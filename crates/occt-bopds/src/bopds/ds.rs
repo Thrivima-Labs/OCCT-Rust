@@ -259,20 +259,17 @@ impl DS {
 
     fn init_shape(&mut self, shape_info_idx: i32, s: &Shape) {
         self.lines[shape_info_idx as usize].set_shape_type(s.shape_type());
-        let mut existing: HashSet<i32> = self.lines[shape_info_idx as usize]
-            .sub_shapes()
-            .iter()
-            .copied()
-            .collect();
+        let mut existing: HashSet<i32> = HashSet::new();
 
         for sub in s.children(true, true) {
             let key = ShapeKey(sub.clone());
             let sub_idx = if let Some(&ex) = self.map_shape_index.get(&key) {
                 ex
             } else {
-                self.append(sub.clone())
+                let idx = self.append(sub.clone());
+                self.init_shape(idx, &sub);
+                idx
             };
-            self.init_shape(sub_idx, &sub);
             if existing.insert(sub_idx) {
                 self.lines[shape_info_idx as usize]
                     .change_sub_shapes()
@@ -1330,7 +1327,15 @@ impl DS {
             count += 1;
             let f_shape = self.lines[i].shape_unwrap().clone();
             let mut fb = *self.lines[i].bnd_box();
-            let _ = brep_bnd::add(&f_shape, &mut fb);
+            let is_bounded_plane = f_shape.as_face().is_some_and(|f| {
+                !bt::natural_restriction(&f)
+                    && bt::surface(&f)
+                        .0
+                        .is_some_and(|s| matches!(s.as_ref(), occt_geom::Surface::Plane(_)))
+            });
+            if !is_bounded_plane {
+                let _ = brep_bnd::add(&f_shape, &mut fb);
+            }
 
             let wire_indices: Vec<i32> = self.lines[i].sub_shapes().to_vec();
             let mut new_subs: Vec<i32> = Vec::new();
@@ -1367,6 +1372,14 @@ impl DS {
                     if v_idx >= 0 && seen.insert(v_idx) {
                         new_subs.push(v_idx);
                     }
+                }
+            }
+
+            if is_bounded_plane {
+                if fb.is_void() {
+                    let _ = brep_bnd::add(&f_shape, &mut fb);
+                } else if let Some(f) = f_shape.as_face() {
+                    fb.enlarge(bt::tolerance_face(&f));
                 }
             }
 

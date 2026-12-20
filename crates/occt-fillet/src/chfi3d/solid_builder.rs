@@ -2245,47 +2245,51 @@ pub fn build_fillet(input: &Shape, specs: &[FilletEdgeSpec]) -> Result<(Shape, F
         if specs.len() == 1 && specs[0].variable {
             return build_box_var_rad_1edge(input, &bx, &specs[0]);
         }
-        let mut selected = HashMap::new();
-        for sp in specs {
-            if let Some(key) = match_box_edge(&bx, &sp.edge) {
-                selected.insert(key, (sp.r1, sp.r1, sp.edge.clone()));
+        if specs.iter().all(|s| !s.variable) {
+            let mut selected = HashMap::new();
+            for sp in specs {
+                if let Some(key) = match_box_edge(&bx, &sp.edge) {
+                    selected.insert(key, (sp.r1, sp.r1, sp.edge.clone()));
+                }
             }
-        }
-        if !selected.is_empty() {
-            return build_box_general(input, &bx, true, &selected);
+            if !selected.is_empty() {
+                return build_box_general(input, &bx, true, &selected);
+            }
         }
     }
 
     // 2. Cylinder rim path (top, bottom, or both).
-    if let Some(cyl) = detect_cylinder(input) {
-        let mut top = None;
-        let mut bot = None;
-        let mut top_e = None;
-        let mut bot_e = None;
-        let zdir = Vec3::from_dir(cyl.ax3.direction());
-        let orig = cyl.ax3.location();
-        for sp in specs {
-            if is_degen(&sp.edge) {
-                continue;
-            }
-            if let Ok((p, _)) = edge_endpoints(&sp.edge) {
-                let dz = Vec3::from_points(orig, &p).dot(&zdir);
-                if (dz - cyl.z_max).abs() < 1e-4 {
-                    top = Some((true, sp.r1, sp.r1));
-                    top_e = Some(sp.edge.clone());
-                } else if (dz - cyl.z_min).abs() < 1e-4 {
-                    bot = Some((true, sp.r1, sp.r1));
-                    bot_e = Some(sp.edge.clone());
+    if specs.iter().all(|s| !s.variable) {
+        if let Some(cyl) = detect_cylinder(input) {
+            let mut top = None;
+            let mut bot = None;
+            let mut top_e = None;
+            let mut bot_e = None;
+            let zdir = Vec3::from_dir(cyl.ax3.direction());
+            let orig = cyl.ax3.location();
+            for sp in specs {
+                if is_degen(&sp.edge) {
+                    continue;
+                }
+                if let Ok((p, _)) = edge_endpoints(&sp.edge) {
+                    let dz = Vec3::from_points(orig, &p).dot(&zdir);
+                    if (dz - cyl.z_max).abs() < 1e-4 {
+                        top = Some((true, sp.r1, sp.r1));
+                        top_e = Some(sp.edge.clone());
+                    } else if (dz - cyl.z_min).abs() < 1e-4 {
+                        bot = Some((true, sp.r1, sp.r1));
+                        bot_e = Some(sp.edge.clone());
+                    }
                 }
             }
-        }
-        if top.is_some() || bot.is_some() {
-            return build_cylinder_rim(input, &cyl, top, bot, top_e.as_ref(), bot_e.as_ref());
+            if top.is_some() || bot.is_some() {
+                return build_cylinder_rim(input, &cyl, top, bot, top_e.as_ref(), bot_e.as_ref());
+            }
         }
     }
 
     // 3. Plane-cylinder concave circular edge fast path (e.g., box + cylinder fused corner).
-    if specs.len() == 1 {
+    if specs.len() == 1 && !specs[0].variable {
         if let Some(res) = try_build_concave_plane_cyl_fillet(input, &specs[0])? {
             return Ok(res);
         }

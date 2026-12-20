@@ -523,6 +523,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "occt-io"
+version = "0.1.0"
+dependencies = [
+ "occt-bnd",
+ "occt-brepbuilder",
+ "occt-bspl",
+ "occt-check",
+ "occt-extrema",
+ "occt-geom",
+ "occt-gp",
+ "occt-gprop",
+ "occt-mesh",
+ "occt-prim",
+ "occt-sewing",
+ "occt-shapeanalysis",
+ "occt-shapefix",
+ "occt-topo",
+]
+
+[[package]]
 name = "occt-math"
 version = "0.1.0"
 dependencies = [
@@ -658,6 +678,7 @@ dependencies = [
  "occt-geom",
  "occt-gp",
  "occt-gprop",
+ "occt-io",
  "occt-mesh",
  "occt-offset",
  "occt-prim",

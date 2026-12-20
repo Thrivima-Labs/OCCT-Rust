@@ -4,10 +4,16 @@
 //!
 //! SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
 
-use crate::eval::{eval_document_value_with_solved, DocumentReport, FeatureOutcome};
-use crate::worker::{
-    build_worker_response_cached_with_key_and_solved, studio_cache_key_with_solved, WorkerCache,
+use crate::eval::{
+    eval_document_value_with_solved, eval_studio_for_worker_with_solved, DocumentReport,
+    FeatureOutcome,
 };
+use crate::metrics::measure_shape;
+use crate::worker::{
+    base64_decode, base64_encode, build_worker_response_cached_with_key_and_solved,
+    studio_cache_key_with_solved, WorkerCache,
+};
+use occt_topo::Builder as TopoBuilder;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
@@ -125,7 +131,7 @@ impl ServerState {
         json!({
             "status": "ok",
             "engine": "occt-rs",
-            "crates": 38,
+            "crates": 39,
             "requests": s.requests,
             "ok": s.ok,
             "skipped_only": s.skipped_only,
@@ -759,6 +765,318 @@ where
     }
 }
 
+fn round2_ms(t: Instant) -> f64 {
+    (t.elapsed().as_secs_f64() * 100_000.0).round() / 100.0
+}
+
+fn handle_worker_export(body: &[u8]) -> (u16, &'static str, Value) {
+    let payload: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                "Bad Request",
+                json!({ "error": format!("invalid json: {e}") }),
+            );
+        }
+    };
+    let Some(studio) = payload.get("studio") else {
+        return (
+            400,
+            "Bad Request",
+            json!({ "error": "missing `studio` field" }),
+        );
+    };
+    let solved_sketches = payload.get("solved_sketches");
+    let format = payload
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("step")
+        .to_ascii_lowercase();
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("occt_part");
+    let lin_defl = payload
+        .get("linear_deflection")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.05);
+    let ang_defl = payload
+        .get("angular_deflection")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.35);
+
+    if !matches!(
+        format.as_str(),
+        "step" | "stp" | "stl" | "stl_binary" | "stl-binary" | "stl_ascii" | "stl-ascii"
+    ) {
+        return (
+            400,
+            "Bad Request",
+            json!({
+                "error": format!(
+                    "unsupported export format `{format}`; expected step, stl_binary, or stl_ascii"
+                )
+            }),
+        );
+    }
+
+    let res = eval_studio_for_worker_with_solved(studio, solved_sketches);
+    let regen_ms = (res.regen_ms * 100.0).round() / 100.0;
+    if !res.eligible || res.bodies.is_empty() {
+        return (
+            200,
+            "OK",
+            json!({
+                "eligible": false,
+                "fallback_reason": res
+                    .fallback_reason
+                    .unwrap_or_else(|| "studio produced no valid bodies to export".to_string()),
+                "regen_ms": regen_ms,
+            }),
+        );
+    }
+
+    let body_count = res.bodies.len();
+    let shape = if body_count == 1 {
+        res.bodies.into_iter().next().unwrap().shape
+    } else {
+        let comp = TopoBuilder.make_compound();
+        for b in &res.bodies {
+            if let Err(e) = TopoBuilder.add(comp.as_shape(), &b.shape) {
+                return (
+                    500,
+                    "Internal Server Error",
+                    json!({ "error": format!("failed to build export compound: {e}") }),
+                );
+            }
+        }
+        comp.into_shape()
+    };
+
+    let t_exp = Instant::now();
+    let export_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match format.as_str() {
+            "step" | "stp" => occt_io::write_step(&shape, name).map(|s| {
+                let bytes = s.len();
+                ("step", "utf8", s, bytes)
+            }),
+            "stl" | "stl_binary" | "stl-binary" => {
+                occt_io::write_stl_binary(&shape, lin_defl, ang_defl).map(|raw| {
+                    let bytes = raw.len();
+                    ("stl_binary", "base64", base64_encode(&raw), bytes)
+                })
+            }
+            "stl_ascii" | "stl-ascii" => {
+                occt_io::write_stl_ascii(&shape, name, lin_defl, ang_defl).map(|s| {
+                    let bytes = s.len();
+                    ("stl_ascii", "utf8", s, bytes)
+                })
+            }
+            _ => unreachable!(),
+        }
+    }));
+
+    match export_res {
+        Ok(Ok((canon_fmt, encoding, data, bytes))) => (
+            200,
+            "OK",
+            json!({
+                "eligible": true,
+                "format": canon_fmt,
+                "encoding": encoding,
+                "data": data,
+                "bytes": bytes,
+                "bodies": body_count,
+                "regen_ms": regen_ms,
+                "export_ms": round2_ms(t_exp),
+            }),
+        ),
+        Ok(Err(e)) => (
+            200,
+            "OK",
+            json!({
+                "eligible": false,
+                "fallback_reason": format!("export failed: {e}"),
+                "regen_ms": regen_ms,
+                "export_ms": round2_ms(t_exp),
+            }),
+        ),
+        Err(_) => (
+            200,
+            "OK",
+            json!({
+                "eligible": false,
+                "fallback_reason": "export panicked",
+                "regen_ms": regen_ms,
+                "export_ms": round2_ms(t_exp),
+            }),
+        ),
+    }
+}
+
+fn handle_worker_import(body: &[u8]) -> (u16, &'static str, Value) {
+    let payload: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                "Bad Request",
+                json!({ "error": format!("invalid json: {e}") }),
+            );
+        }
+    };
+    let format = payload
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("step")
+        .to_ascii_lowercase();
+    let Some(data_str) = payload.get("data").and_then(Value::as_str) else {
+        return (
+            400,
+            "Bad Request",
+            json!({ "error": "missing `data` string field" }),
+        );
+    };
+    let encoding = payload
+        .get("encoding")
+        .and_then(Value::as_str)
+        .unwrap_or("utf8")
+        .to_ascii_lowercase();
+    let sew_tol = payload
+        .get("sew_tol")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1e-4);
+    let run_mesh = payload
+        .get("mesh")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let raw = match encoding.as_str() {
+        "utf8" | "utf-8" | "text" => data_str.as_bytes().to_vec(),
+        "base64" => match base64_decode(data_str) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    400,
+                    "Bad Request",
+                    json!({ "error": format!("invalid base64 data: {e}") }),
+                );
+            }
+        },
+        _ => {
+            return (
+                400,
+                "Bad Request",
+                json!({ "error": format!("unsupported encoding `{encoding}`; expected utf8 or base64") }),
+            );
+        }
+    };
+
+    let t0 = Instant::now();
+    match format.as_str() {
+        "step" | "stp" => {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                occt_io::read_step(&raw)
+            }));
+            match res {
+                Ok(Ok(imp)) => {
+                    let metrics = measure_shape(&imp.shape, run_mesh);
+                    (
+                        200,
+                        "OK",
+                        json!({
+                            "ok": true,
+                            "format": "step",
+                            "solids": imp.solids.len(),
+                            "unit_scale_mm": imp.unit_scale_mm,
+                            "entity_count": imp.entity_count,
+                            "warnings": imp.warnings,
+                            "import_ms": round2_ms(t0),
+                            "metrics": metrics.to_json(),
+                        }),
+                    )
+                }
+                Ok(Err(e)) => (
+                    422,
+                    "Unprocessable Entity",
+                    json!({
+                        "ok": false,
+                        "format": "step",
+                        "error": format!("{e}"),
+                        "import_ms": round2_ms(t0),
+                    }),
+                ),
+                Err(_) => (
+                    500,
+                    "Internal Server Error",
+                    json!({
+                        "ok": false,
+                        "format": "step",
+                        "error": "STEP import panicked",
+                        "import_ms": round2_ms(t0),
+                    }),
+                ),
+            }
+        }
+        "stl" | "stl_binary" | "stl_ascii" => {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mesh = occt_io::read_stl(&raw)?;
+                let tri_count = mesh.triangles.len();
+                let shape = occt_io::stl_to_shape(&mesh, sew_tol)?;
+                Ok::<_, occt_io::IoError>((tri_count, shape))
+            }));
+            match res {
+                Ok(Ok((tri_count, shape))) => {
+                    let metrics = measure_shape(&shape, run_mesh);
+                    (
+                        200,
+                        "OK",
+                        json!({
+                            "ok": true,
+                            "format": "stl",
+                            "solids": metrics.counts.solid,
+                            "triangles": tri_count,
+                            "import_ms": round2_ms(t0),
+                            "metrics": metrics.to_json(),
+                        }),
+                    )
+                }
+                Ok(Err(e)) => (
+                    422,
+                    "Unprocessable Entity",
+                    json!({
+                        "ok": false,
+                        "format": "stl",
+                        "error": format!("{e}"),
+                        "import_ms": round2_ms(t0),
+                    }),
+                ),
+                Err(_) => (
+                    500,
+                    "Internal Server Error",
+                    json!({
+                        "ok": false,
+                        "format": "stl",
+                        "error": "STL import panicked",
+                        "import_ms": round2_ms(t0),
+                    }),
+                ),
+            }
+        }
+        _ => (
+            400,
+            "Bad Request",
+            json!({
+                "error": format!("unsupported import format `{format}`; expected step or stl")
+            }),
+        ),
+    }
+}
+
 fn write_response(mut stream: TcpStream, code: u16, reason: &str, body: &Value) {
     let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     let header = format!(
@@ -842,6 +1160,34 @@ fn handle_client(stream: TcpStream, state: Arc<ServerState>) {
                 return;
             }
             let (code, reason, resp) = handle_worker_rebuild(&state, &body);
+            write_response(stream, code, reason, &resp);
+        }
+        ("POST", "/worker/export") => {
+            let mut body = vec![0u8; content_length];
+            if reader.read_exact(&mut body).is_err() {
+                write_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "incomplete body" }),
+                );
+                return;
+            }
+            let (code, reason, resp) = handle_worker_export(&body);
+            write_response(stream, code, reason, &resp);
+        }
+        ("POST", "/worker/import") => {
+            let mut body = vec![0u8; content_length];
+            if reader.read_exact(&mut body).is_err() {
+                write_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "incomplete body" }),
+                );
+                return;
+            }
+            let (code, reason, resp) = handle_worker_import(&body);
             write_response(stream, code, reason, &resp);
         }
         _ => write_response(stream, 404, "Not Found", &json!({ "error": "not found" })),
@@ -1661,5 +2007,138 @@ mod tests {
         assert_eq!(rs["verdict"], "match", "rs={rs}");
         assert_eq!(rs["rust_bodies"], 2);
         assert!((rs["rust_volume"].as_f64().unwrap() - 8000.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn worker_export_and_import_step_and_stl_round_trip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let _ = serve_listener(listener, None);
+        });
+        thread::sleep(Duration::from_millis(20));
+
+        // 0. Health reports 39 crates.
+        let (hc, health) = http_request(addr, "GET", "/health", None);
+        assert_eq!(hc, 200);
+        assert_eq!(health["crates"], 39);
+
+        let studio = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": {
+                    "id": "sk1", "name": "Sketch 1", "kind": "sketch", "order": "a",
+                    "params": {
+                        "plane": { "v": ["plane:top"] },
+                        "geometry": {
+                            "v": {
+                                "points": [
+                                    {"id": "p1", "x": 0.0, "y": 0.0},
+                                    {"id": "p2", "x": 10.0, "y": 0.0},
+                                    {"id": "p3", "x": 10.0, "y": 20.0},
+                                    {"id": "p4", "x": 0.0, "y": 20.0}
+                                ],
+                                "entities": [
+                                    {"id": "e1", "type": "line", "p1": "p1", "p2": "p2"},
+                                    {"id": "e2", "type": "line", "p1": "p2", "p2": "p3"},
+                                    {"id": "e3", "type": "line", "p1": "p3", "p2": "p4"},
+                                    {"id": "e4", "type": "line", "p1": "p4", "p2": "p1"}
+                                ]
+                            }
+                        }
+                    }
+                },
+                "ex1": {
+                    "id": "ex1", "name": "Extrude 1", "kind": "extrude", "order": "b",
+                    "params": {
+                        "profiles": { "v": ["region:sk1:e1+e2+e3+e4"] },
+                        "depth": { "v": "5" },
+                        "operation": { "v": "new" }
+                    }
+                }
+            }
+        });
+
+        // 1. STEP export -> STEP import round-trip.
+        let step_exp_req = serde_json::to_vec(&json!({
+            "format": "step",
+            "name": "test_box",
+            "studio": studio,
+        }))
+        .unwrap();
+        let (c_se, r_se) = http_request(addr, "POST", "/worker/export", Some(&step_exp_req));
+        assert_eq!(c_se, 200);
+        assert_eq!(r_se["eligible"], true, "r_se={r_se}");
+        assert_eq!(r_se["format"], "step");
+        assert_eq!(r_se["encoding"], "utf8");
+        let step_data = r_se["data"].as_str().unwrap();
+        assert!(step_data.contains("ISO-10303-21;"));
+
+        let step_imp_req = serde_json::to_vec(&json!({
+            "format": "step",
+            "encoding": "utf8",
+            "data": step_data,
+        }))
+        .unwrap();
+        let (c_si, r_si) = http_request(addr, "POST", "/worker/import", Some(&step_imp_req));
+        assert_eq!(c_si, 200);
+        assert_eq!(r_si["ok"], true, "r_si={r_si}");
+        assert_eq!(r_si["solids"], 1);
+        assert_eq!(r_si["metrics"]["valid"], true);
+        let step_vol = r_si["metrics"]["volume"].as_f64().unwrap();
+        assert!((step_vol - 1000.0).abs() < 1e-3, "step_vol={step_vol}");
+
+        // 2. Binary STL export -> STL import round-trip.
+        let stl_exp_req = serde_json::to_vec(&json!({
+            "format": "stl_binary",
+            "name": "test_box",
+            "studio": studio,
+        }))
+        .unwrap();
+        let (c_le, r_le) = http_request(addr, "POST", "/worker/export", Some(&stl_exp_req));
+        assert_eq!(c_le, 200);
+        assert_eq!(r_le["eligible"], true, "r_le={r_le}");
+        assert_eq!(r_le["format"], "stl_binary");
+        assert_eq!(r_le["encoding"], "base64");
+        let stl_b64 = r_le["data"].as_str().unwrap();
+
+        let stl_imp_req = serde_json::to_vec(&json!({
+            "format": "stl",
+            "encoding": "base64",
+            "data": stl_b64,
+        }))
+        .unwrap();
+        let (c_li, r_li) = http_request(addr, "POST", "/worker/import", Some(&stl_imp_req));
+        assert_eq!(c_li, 200);
+        assert_eq!(r_li["ok"], true, "r_li={r_li}");
+        assert_eq!(r_li["solids"], 1);
+        let stl_vol = r_li["metrics"]["volume"].as_f64().unwrap();
+        assert!((stl_vol - 1000.0).abs() < 1e-2, "stl_vol={stl_vol}");
+
+        // 3. ASCII STL export -> STL import round-trip.
+        let stla_exp_req = serde_json::to_vec(&json!({
+            "format": "stl_ascii",
+            "name": "test_box_ascii",
+            "studio": studio,
+        }))
+        .unwrap();
+        let (c_ae, r_ae) = http_request(addr, "POST", "/worker/export", Some(&stla_exp_req));
+        assert_eq!(c_ae, 200);
+        assert_eq!(r_ae["eligible"], true, "r_ae={r_ae}");
+        assert_eq!(r_ae["format"], "stl_ascii");
+        let stla_data = r_ae["data"].as_str().unwrap();
+        assert!(stla_data.starts_with("solid test_box_ascii"));
+
+        let stla_imp_req = serde_json::to_vec(&json!({
+            "format": "stl",
+            "encoding": "utf8",
+            "data": stla_data,
+        }))
+        .unwrap();
+        let (c_ai, r_ai) = http_request(addr, "POST", "/worker/import", Some(&stla_imp_req));
+        assert_eq!(c_ai, 200);
+        assert_eq!(r_ai["ok"], true, "r_ai={r_ai}");
+        let stla_vol = r_ai["metrics"]["volume"].as_f64().unwrap();
+        assert!((stla_vol - 1000.0).abs() < 1e-2, "stla_vol={stla_vol}");
     }
 }

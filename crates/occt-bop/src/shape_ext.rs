@@ -349,8 +349,8 @@ pub(crate) fn map_shapes_and_ancestors(
         }
         exp_a.next();
     }
-    // Note: in OCCT, MapShapesAndAncestors also inserts isolated sub-shapes with empty lists.
-    let mut exp_s = Explorer::find(s, ts);
+    // Insert isolated sub-shapes not belonging to any ancestor `ta` (matching TopExp::MapShapesAndAncestors).
+    let mut exp_s = Explorer::new(s, ts, ta);
     while exp_s.more() {
         map.entry_or_default(ShapeKey(exp_s.current().clone()));
         exp_s.next();
@@ -380,7 +380,7 @@ pub(crate) fn map_shapes_and_unique_ancestors(
         }
         exp_a.next();
     }
-    let mut exp_s = Explorer::find(s, ts);
+    let mut exp_s = Explorer::new(s, ts, ta);
     while exp_s.more() {
         map.entry_or_default(ShapeKey(exp_s.current().clone()));
         exp_s.next();

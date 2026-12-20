@@ -1288,7 +1288,11 @@ impl Builder {
             let mut bs = BuilderSolid::new();
             bs.set_shapes(sfs);
             bs.set_run_parallel(self.run_parallel);
+            bs.set_context(std::mem::take(&mut self.context));
             bs.perform();
+            if let Some(ctx) = bs.take_context() {
+                self.context = ctx;
+            }
             solids_im.add(ShapeKey(sol_s.clone()), bs.areas().to_vec());
 
             // Convert all BuilderSolid errors/warnings to warnings with compound(solid, shape).
@@ -1397,11 +1401,6 @@ impl Builder {
                 .collect()
         };
 
-        let mut msx: IndexedDataMap<ShapeKey, Vec<Shape>> = IndexedDataMap::new();
-        let mut l_sd: Vec<Shape> = Vec::new();
-        let mut ms_or: HashSet<ShapeKey> = HashSet::new();
-        fence.clear();
-
         for s in &source_solids {
             for si in s.children(true, true) {
                 if si.shape_type() != ShapeEnum::Shell {
@@ -1414,6 +1413,19 @@ impl Builder {
                     }
                 }
             }
+        }
+        // Fast path: if there are no candidate internal vertices/edges/faces from either
+        // free arguments or non-shell solid children, skip expensive ancestor mapping.
+        if msi.is_empty() {
+            return;
+        }
+
+        let mut msx: IndexedDataMap<ShapeKey, Vec<Shape>> = IndexedDataMap::new();
+        let mut l_sd: Vec<Shape> = Vec::new();
+        let mut ms_or: HashSet<ShapeKey> = HashSet::new();
+        fence.clear();
+
+        for s in &source_solids {
             if let Some(lsp) = self.images.get(&ShapeKey(s.clone())) {
                 for sp in lsp {
                     if fence.insert(ShapeKey(sp.clone())) {

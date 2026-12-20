@@ -22,13 +22,17 @@
 use crate::expr::{eval_expr, resolve_variables};
 use crate::metrics::{measure_shape, ShapeMetrics};
 use crate::sketch::{
-    add3, cross3, dot3, len3, norm3, scale3, sub3, PlaneFrame, SketchData,
+    add3, build_circle_wire_on_frame, build_open_thin_wall_face, build_path_wire,
+    build_polygon_wire_on_frame, build_thin_wall_face, cross3, dot3, extract_planar_circle, len3,
+    norm3, offset_planar_wire, scale3, sub3, PlaneFrame, SketchData,
 };
 use occt_bnd::{brep_bnd_lib, BndBox};
 use occt_bop::{Common, Cut, Fuse};
-use occt_brepfill::api::ThruSections;
-use occt_geom::{Curve, GeomCurve, Surface};
-use occt_gp::{Ax1, Dir, Pnt, Trsf, Vec3};
+use occt_brepbuilder::{MakeEdge, MakeFace};
+use occt_brepfill::api::{MakePipe, MakePipeShell, ThruSections};
+use occt_brepfill::{TransitionMode, TrihedronKind};
+use occt_geom::{BSplineCurve, Curve, GeomCurve, HCurve, Surface};
+use occt_gp::{Ax1, Circ, Dir, Pnt, Trsf, Vec3};
 use occt_offset::{JoinType, MakeOffsetShape, MakeThickSolid, OffsetMode};
 use occt_prim::api::MakeOneAxis;
 use occt_prim::prism::MakePrism;
@@ -1156,6 +1160,8 @@ struct EvalState {
     sketches: HashMap<String, SketchData>,
     sketch_order: Vec<String>,
     face_sketches: HashSet<String>,
+    /// Named 3D curves from `sketch3d` / `composite_curve` features: `fid -> Vec<(entity_name, Edge)>`.
+    curves: HashMap<String, Vec<(String, Edge)>>,
     bodies: BTreeMap<String, Shape>,
     /// Per-body face names aligned with `shape_faces_ordered(&bodies[body_id])`.
     body_face_names: HashMap<String, Vec<String>>,
@@ -1178,6 +1184,7 @@ impl EvalState {
             sketches: HashMap::new(),
             sketch_order: Vec::new(),
             face_sketches: HashSet::new(),
+            curves: HashMap::new(),
             bodies: BTreeMap::new(),
             body_face_names: HashMap::new(),
             named_faces: HashMap::new(),
@@ -1674,6 +1681,11 @@ fn is_supported_feature_kind(kind: &str) -> bool {
             | "unify"
             | "unify_same_domain"
             | "revolve"
+            | "sweep"
+            | "pipe"
+            | "split"
+            | "sketch3d"
+            | "composite_curve"
     )
 }
 
@@ -2071,6 +2083,11 @@ fn eval_feature(
         "offset" => eval_offset(fid, params, vars, state),
         "unify" | "unify_same_domain" => eval_unify(fid, state),
         "revolve" => eval_revolve(fid, params, vars, state),
+        "sweep" => eval_sweep(fid, params, vars, state),
+        "pipe" => eval_pipe(fid, params, vars, state),
+        "split" => eval_split(fid, params, state),
+        "sketch3d" => eval_sketch3d(fid, params, state),
+        "composite_curve" => eval_composite_curve(fid, params, state),
         other => FeatureOutcome::Skipped(format!("unsupported feature kind `{other}`")),
     }
 }
@@ -2424,19 +2441,357 @@ fn name_prism_faces(
     out
 }
 
+/// Ensure a solid shape has positive enclosed volume by reversing its shell(s) when inverted
+/// (keeping the outer Solid `Orientation::Forward` so downstream booleans remain clean).
+fn ensure_positive_solid(shape: Shape) -> Shape {
+    if let Ok(vp) = occt_gprop::volume_properties(&shape, false, false) {
+        if vp.mass() < -1e-9 {
+            if shape.shape_type() == ShapeEnum::Solid {
+                let bb = Builder;
+                let ns = bb.make_solid();
+                let mut it = occt_topo::topods::Iterator::new(&shape, true, true);
+                while it.more() {
+                    let _ = bb.add(ns.as_shape(), &it.value().reversed());
+                    it.next();
+                }
+                return ns.into_shape();
+            }
+            return shape.reversed();
+        }
+    }
+    shape
+}
+
+/// Parse thin-wall side thicknesses `(side1_inside, side2_outside)` matching GraphiCAD's
+/// `regen/thin.rs`, plus `"symmetric"` as an alias for `"midplane"`.
+fn parse_thin_sides(
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+) -> Result<Option<(f64, f64)>, String> {
+    let mode = param_choice(params, "thin", "off");
+    if mode.is_empty() || mode == "off" {
+        return Ok(None);
+    }
+    let t = param_expr(params, "thickness", vars)?;
+    let (a, b) = match mode {
+        "one_side" => (t, 0.0),
+        "other_side" => (0.0, t),
+        "midplane" | "symmetric" => (t * 0.5, t * 0.5),
+        "two_sides" => (t, param_expr(params, "thickness2", vars)?),
+        other => return Err(format!("unknown thin mode `{other}`")),
+    };
+    if a < 0.0 || b < 0.0 || a + b <= 1e-6 {
+        return Err("thin wall thickness must be positive".to_string());
+    }
+    Ok(Some((a, b)))
+}
+
+/// Resolve profiles for extrude/revolve/sweep, converting them into thin-wall faces when
+/// `thin != "off"` (supporting both closed profiles and open `thin_curves` chains).
+fn resolve_profiles_or_thin(
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &EvalState,
+) -> Result<Vec<ResolvedProfile>, String> {
+    let Some((side1, side2)) = parse_thin_sides(params, vars)? else {
+        let prof_refs = param_refs(params, "profiles");
+        return resolve_profiles(&prof_refs, state, &|f| f);
+    };
+
+    let mut out = Vec::new();
+    let prof_refs = param_refs(params, "profiles");
+    if !prof_refs.is_empty() {
+        let base = resolve_profiles(&prof_refs, state, &|f| f)?;
+        for bp in base {
+            let (wall_face, wall_tags) =
+                build_thin_wall_face(&bp.face, &bp.edge_tags, &bp.frame, side1, side2)?;
+            out.push(ResolvedProfile {
+                face: wall_face,
+                edge_tags: wall_tags,
+                frame: bp.frame,
+            });
+        }
+    }
+
+    let open_refs = param_refs(params, "thin_curves");
+    if !open_refs.is_empty() {
+        let mut by_sketch: Vec<(&str, Vec<&str>)> = Vec::new();
+        for r in open_refs {
+            let Some(rest) = r.strip_prefix("sline:").or_else(|| r.strip_prefix("line:")) else {
+                return Err(format!("thin_curves `{r}` is not a sketch line ref"));
+            };
+            let Some((sk_id, eid)) = rest.split_once(':') else {
+                return Err(format!("malformed thin_curves ref `{r}`"));
+            };
+            if let Some((_, list)) = by_sketch.iter_mut().find(|(s, _)| *s == sk_id) {
+                list.push(eid);
+            } else {
+                by_sketch.push((sk_id, vec![eid]));
+            }
+        }
+        for (sk_id, eids) in by_sketch {
+            let sk = state
+                .sketches
+                .get(sk_id)
+                .ok_or_else(|| format!("thin_curves unknown sketch `{sk_id}`"))?;
+            let mut edges = Vec::new();
+            for eid in eids {
+                let e = sk
+                    .edges
+                    .get(eid)
+                    .ok_or_else(|| format!("thin_curves unknown edge `{eid}` in `{sk_id}`"))?;
+                edges.push((e.clone(), eid.to_string()));
+            }
+            let (wall_face, wall_tags) =
+                build_open_thin_wall_face(&edges, &sk.frame, side1, side2)?;
+            out.push(ResolvedProfile {
+                face: wall_face,
+                edge_tags: wall_tags,
+                frame: sk.frame,
+            });
+        }
+    }
+
+    if out.is_empty() {
+        return Err("thin feature has no profiles or open curves".to_string());
+    }
+    Ok(out)
+}
+
+/// Extract outer wire and any inner hole wires from a planar `Face`.
+fn split_face_wires(face: &Face) -> Result<(Wire, Vec<Wire>), String> {
+    let outer = occt_brepbuilder::tools::outer_wire(face).or_else(|_| {
+        let mut wm = IndexedMapOfShape::new();
+        top_exp::map_shapes(face.as_shape(), ShapeEnum::Wire, &mut wm);
+        if wm.extent() == 0 {
+            return Err("face has no wire".to_string());
+        }
+        Ok(Wire::from_shape_unchecked(wm.find_key(1).clone()))
+    })?;
+    let mut wm = IndexedMapOfShape::new();
+    top_exp::map_shapes(face.as_shape(), ShapeEnum::Wire, &mut wm);
+    let mut holes = Vec::new();
+    for i in 1..=wm.extent() {
+        let w = Wire::from_shape_unchecked(wm.find_key(i).clone());
+        if !w.as_shape().is_same(outer.as_shape()) {
+            holes.push(w);
+        }
+    }
+    Ok((outer, holes))
+}
+
+/// Name faces of a tapered/drafted extrude solid (`{fid}.start`, `{fid}.end`, `{fid}.side.{eid}`).
+fn name_extruded_faces_geom(
+    fid: &str,
+    shape: &Shape,
+    edge_tags: &[(Edge, String)],
+    start_origin: [f64; 3],
+    dir: [f64; 3],
+    len: f64,
+) -> Vec<String> {
+    let faces = shape_faces_ordered(shape);
+    let geoms: Vec<FaceGeom> = faces.iter().map(extract_face_geom).collect();
+    let centroids: Vec<[f64; 3]> = geoms.iter().map(|g| g.centroid).collect();
+    let end_origin = add3(start_origin, scale3(dir, len));
+    let half_extrude = scale3(dir, len * 0.5);
+    let edge_expected: Vec<([f64; 3], &str)> = edge_tags
+        .iter()
+        .map(|(e, eid)| (add3(edge_midpoint(e), half_extrude), eid.as_str()))
+        .collect();
+
+    let mut out = Vec::with_capacity(faces.len());
+    for (i, g) in geoms.iter().enumerate() {
+        let assigned = match g.surf {
+            SurfKind::Plane { normal, .. }
+                if dot3(normal, dir).abs() > 1.0 - 1e-4
+                    && dot3(sub3(g.centroid, end_origin), dir).abs() < 2e-3 =>
+            {
+                format!("{fid}.end")
+            }
+            SurfKind::Plane { normal, .. }
+                if dot3(normal, dir).abs() > 1.0 - 1e-4
+                    && dot3(sub3(g.centroid, start_origin), dir).abs() < 2e-3 =>
+            {
+                format!("{fid}.start")
+            }
+            _ => {
+                if let Some((_, eid)) = edge_expected.iter().min_by(|(a, _), (b, _)| {
+                    len3(sub3(g.centroid, *a)).total_cmp(&len3(sub3(g.centroid, *b)))
+                }) {
+                    format!("{fid}.side.{eid}")
+                } else {
+                    format!("{fid}.side.f{i}")
+                }
+            }
+        };
+        out.push(assigned);
+    }
+    dedupe_names(&centroids, &mut out);
+    out
+}
+
+enum DraftBuildResult {
+    Solid(Shape, Vec<String>),
+    Collapsed(String),
+}
+
+/// Build an exact tapered (`draft != 0`) extrude solid from a planar profile `face` along `dir`
+/// for distance `len`, where `delta` is the outward offset at the end (`delta < 0` narrows).
+#[allow(clippy::too_many_arguments)]
+fn build_drafted_extrude_solid(
+    fid: &str,
+    face: &Face,
+    edge_tags: &[(Edge, String)],
+    start_origin: [f64; 3],
+    frame_x: [f64; 3],
+    dir: [f64; 3],
+    len: f64,
+    delta: f64,
+) -> Result<DraftBuildResult, String> {
+    let x_proj = sub3(frame_x, scale3(dir, dot3(frame_x, dir)));
+    let extrude_frame = if len3(x_proj) > 1e-9 {
+        let x = norm3(x_proj);
+        PlaneFrame {
+            origin: start_origin,
+            x,
+            y: cross3(dir, x),
+            n: dir,
+        }
+    } else {
+        PlaneFrame::from_normal(start_origin, dir)
+    };
+    let end_frame = extrude_frame.offset(len);
+
+    let (outer_wire, hole_wires) = split_face_wires(face)?;
+
+    // Build a single drafted solid for a closed planar loop with outward offset `off_delta`.
+    let build_loop_solid = |w: &Wire, off_delta: f64| -> Result<Option<Shape>, String> {
+        // Exact analytical frustum/cone for circular profiles.
+        if let Some((c2, r1)) = extract_planar_circle(w, &extrude_frame) {
+            let r2 = r1 + off_delta;
+            if r2 < -1e-6 {
+                return Ok(None);
+            }
+            let r2_clamped = if r2 <= 1e-6 { 0.0 } else { r2 };
+            let ax2 = extrude_frame.ax2_at(c2)?;
+            let cone = MakeOneAxis::cone_axes(ax2, r1, r2_clamped, len)
+                .and_then(|mut c| c.solid())
+                .map_err(|e| format!("draft cone: {e}"))?;
+            return Ok(Some(ensure_positive_solid(cone.into_shape())));
+        }
+
+        // General polygon / line+arc profile: exact 2D offset loop + ruled ThruSections.
+        let (start_w, _) = match offset_planar_wire(w, &extrude_frame, &extrude_frame, 0.0) {
+            Ok(x) => x,
+            Err(_) => return Ok(None),
+        };
+        let (end_w, _) = match offset_planar_wire(w, &extrude_frame, &end_frame, off_delta) {
+            Ok(x) => x,
+            Err(_) => return Ok(None),
+        };
+        let mut ts = ThruSections::new(true, true, 1e-6);
+        ts.add_wire(&start_w);
+        ts.add_wire(&end_w);
+        ts.build().map_err(|e| format!("draft ThruSections: {e}"))?;
+        if !ts.is_done() {
+            return Ok(None);
+        }
+        let solid = ensure_positive_solid(ts.shape().clone());
+        Ok(Some(solid))
+    };
+
+    let Some(mut outer_solid) = build_loop_solid(&outer_wire, delta)? else {
+        return Ok(DraftBuildResult::Collapsed(
+            "draft offset collapsed or self-intersected".to_string(),
+        ));
+    };
+
+    // Subtract any inner hole loops (drafting inner walls in the opposite outward sense so
+    // narrowing material widens interior cavities, matching OCCT LocOpe_DPrism).
+    if !hole_wires.is_empty() {
+        let mut hole_cutters = Vec::new();
+        for hw in &hole_wires {
+            // Extend cutter slightly past start & end caps for clean non-coplanar boolean cut.
+            let eps = 0.25_f64.min(len * 0.1).max(1e-3);
+            let h_delta_per_mm = -delta / len;
+            let hole_start_frame = extrude_frame.offset(-eps);
+            let hole_end_frame = extrude_frame.offset(len + eps);
+            let hole_solid = if let Some((c2, r_mid)) = extract_planar_circle(hw, &extrude_frame) {
+                let r_s = r_mid - h_delta_per_mm * eps;
+                let r_e = r_mid + h_delta_per_mm * (len + eps);
+                if r_s <= 1e-6 || r_e <= 1e-6 {
+                    return Ok(DraftBuildResult::Collapsed(
+                        "draft hole collapsed".to_string(),
+                    ));
+                }
+                let ax2 = hole_start_frame.ax2_at(c2)?;
+                MakeOneAxis::cone_axes(ax2, r_s, r_e, len + 2.0 * eps)
+                    .and_then(|mut c| c.solid())
+                    .map(|s| ensure_positive_solid(s.into_shape()))
+                    .map_err(|e| format!("draft hole cone: {e}"))?
+            } else {
+                let (w_s, _) = match offset_planar_wire(
+                    hw,
+                    &extrude_frame,
+                    &hole_start_frame,
+                    -h_delta_per_mm * eps,
+                ) {
+                    Ok(x) => x,
+                    Err(_) => {
+                        return Ok(DraftBuildResult::Collapsed(
+                            "draft hole start offset collapsed".to_string(),
+                        ))
+                    }
+                };
+                let (w_e, _) = match offset_planar_wire(
+                    hw,
+                    &extrude_frame,
+                    &hole_end_frame,
+                    h_delta_per_mm * (len + eps),
+                ) {
+                    Ok(x) => x,
+                    Err(_) => {
+                        return Ok(DraftBuildResult::Collapsed(
+                            "draft hole end offset collapsed".to_string(),
+                        ))
+                    }
+                };
+                let mut ts = ThruSections::new(true, true, 1e-6);
+                ts.add_wire(&w_s);
+                ts.add_wire(&w_e);
+                ts.build()
+                    .map_err(|e| format!("draft hole ThruSections: {e}"))?;
+                if !ts.is_done() {
+                    return Ok(DraftBuildResult::Collapsed(
+                        "draft hole ThruSections failed".to_string(),
+                    ));
+                }
+                ensure_positive_solid(ts.shape().clone())
+            };
+            hole_cutters.push(hole_solid);
+        }
+        let cut = Cut::new_multi(vec![outer_solid], hole_cutters);
+        if !cut.is_done() || cut.has_errors() || face_count(cut.shape()) == 0 {
+            return Ok(DraftBuildResult::Collapsed(
+                "draft hole boolean cut failed".to_string(),
+            ));
+        }
+        outer_solid = cut.shape().clone();
+    }
+
+    let names = name_extruded_faces_geom(fid, &outer_solid, edge_tags, start_origin, dir, len);
+    Ok(DraftBuildResult::Solid(outer_solid, names))
+}
+
 fn eval_extrude(
     fid: &str,
     params: &serde_json::Map<String, Value>,
     vars: &HashMap<String, f64>,
     state: &mut EvalState,
 ) -> FeatureOutcome {
-    let thin = param_choice(params, "thin", "off");
-    if thin != "off" && !thin.is_empty() {
-        return FeatureOutcome::Skipped(format!("thin extrude `{thin}`"));
-    }
     let draft_deg = param_angle_deg(params, "draft", vars, &state.angle_vars).unwrap_or(0.0);
-    if draft_deg.abs() > 1e-6 {
-        return FeatureOutcome::Skipped(format!("extrude with draft {draft_deg:.2} deg"));
+    if draft_deg.abs() >= 89.5 {
+        return FeatureOutcome::Skipped(format!("extrude draft angle out of range: {draft_deg:.2} deg"));
     }
     let end = param_choice(params, "end", "blind");
     let op = param_choice(params, "operation", "new");
@@ -2444,6 +2799,7 @@ fn eval_extrude(
     let flip_rule = param_i64(params, "flip_rule", 1);
     let legacy_flip = flip_rule < 2;
     let offset_rule2 = param_i64(params, "offset_rule", 1) >= 2;
+    let draft_rule2 = param_i64(params, "draft_rule", 1) >= 2;
     let start_offset = param_expr(params, "start_offset", vars).unwrap_or(0.0);
 
     let depth = if matches!(end, "blind" | "symmetric") {
@@ -2458,28 +2814,33 @@ fn eval_extrude(
         return FeatureOutcome::Err("extrude depth is zero".to_string());
     }
 
-    let prof_refs = param_refs(params, "profiles");
     let scope_refs = param_refs(params, "merge_scope");
     let scope_ids: Vec<String> = scope_refs
         .iter()
         .filter_map(|r| state.resolve_body_id(r))
         .collect();
 
-    let build_tool = |reverse: bool| -> Result<(Shape, Vec<String>), String> {
+    let base_profiles = match resolve_profiles_or_thin(params, vars, state) {
+        Ok(p) if !p.is_empty() => p,
+        Ok(_) => return FeatureOutcome::Err("no profiles resolved for extrude".to_string()),
+        Err(e) => {
+            if param_choice(params, "thin", "off") != "off" {
+                return FeatureOutcome::Skipped(format!("thin extrude: {e}"));
+            }
+            return FeatureOutcome::Err(e);
+        }
+    };
+
+    let mut collapsed_reason: Option<String> = None;
+    let mut build_tool = |reverse: bool| -> Result<(Shape, Vec<String>), String> {
         let against = if legacy_flip {
             (op == "remove") != flip
         } else {
             flip
         };
 
-        // Pre-resolve profiles on their base frames to inspect frames, then build shifted prisms.
-        let base_profiles = resolve_profiles(&prof_refs, state, &|f| f)?;
-        if base_profiles.is_empty() {
-            return Err("no profiles resolved for extrude".to_string());
-        }
-
         let mut built: Vec<(Shape, Vec<String>)> = Vec::new();
-        for (pidx, bp) in base_profiles.iter().enumerate() {
+        for bp in &base_profiles {
             let mut dir = bp.frame.n;
             if against != reverse {
                 dir = scale3(dir, -1.0);
@@ -2548,11 +2909,38 @@ fn eval_extrude(
                 (bp.face.clone(), bp.edge_tags.clone())
             };
 
+            if draft_deg.abs() > 1e-6 && !matches!(end, "symmetric" | "through_all_both") {
+                let flipped = if dot3(dir, bp.frame.n) < 0.0 { -1.0 } else { 1.0 };
+                let inward = if draft_rule2 {
+                    len * draft_deg.to_radians().tan()
+                } else {
+                    len * flipped * draft_deg.to_radians().tan()
+                };
+                match build_drafted_extrude_solid(
+                    fid,
+                    &face,
+                    &edge_tags,
+                    shifted_origin,
+                    bp.frame.x,
+                    dir,
+                    len,
+                    -inward,
+                )? {
+                    DraftBuildResult::Solid(s, fnames) => {
+                        built.push((s, fnames));
+                        continue;
+                    }
+                    DraftBuildResult::Collapsed(why) => {
+                        collapsed_reason = Some(why.clone());
+                        return Err(why);
+                    }
+                }
+            }
+
             let vec = Vec3::new(dir[0] * len, dir[1] * len, dir[2] * len);
             let mut mp = MakePrism::new(face.as_shape(), &vec, true, true)
                 .map_err(|e| format!("MakePrism: {e}"))?;
             let fnames = name_prism_faces(fid, &mut mp, &edge_tags, shifted_origin, dir, len);
-            let _ = pidx;
             built.push((mp.shape, fnames));
         }
 
@@ -2561,7 +2949,12 @@ fn eval_extrude(
 
     let (mut tool_shape, mut tool_names) = match build_tool(false) {
         Ok(x) => x,
-        Err(e) => return FeatureOutcome::Err(e),
+        Err(e) => {
+            if let Some(why) = collapsed_reason {
+                return FeatureOutcome::Skipped(format!("draft extrude skipped: {why}"));
+            }
+            return FeatureOutcome::Err(e);
+        }
     };
 
     // Auto-side detection (F17): for unflipped blind/through_all remove/intersect, if default side
@@ -2651,10 +3044,6 @@ fn eval_revolve(
     vars: &HashMap<String, f64>,
     state: &mut EvalState,
 ) -> FeatureOutcome {
-    let thin = param_choice(params, "thin", "off");
-    if thin != "off" && !thin.is_empty() {
-        return FeatureOutcome::Skipped(format!("thin revolve `{thin}`"));
-    }
     let axis_refs = param_refs(params, "axis");
     let Some(axis_ref) = axis_refs.first().copied() else {
         return FeatureOutcome::Err("revolve missing axis ref".to_string());
@@ -2698,11 +3087,15 @@ fn eval_revolve(
         }
     };
 
-    let prof_refs = param_refs(params, "profiles");
-    let base_profiles = match resolve_profiles(&prof_refs, state, &|f| f) {
+    let base_profiles = match resolve_profiles_or_thin(params, vars, state) {
         Ok(p) if !p.is_empty() => p,
         Ok(_) => return FeatureOutcome::Err("no profiles resolved for revolve".to_string()),
-        Err(e) => return FeatureOutcome::Err(e),
+        Err(e) => {
+            if param_choice(params, "thin", "off") != "off" {
+                return FeatureOutcome::Skipped(format!("thin revolve: {e}"));
+            }
+            return FeatureOutcome::Err(e);
+        }
     };
 
     let ax_dir = match Dir::new(dir[0], dir[1], dir[2]) {
@@ -2733,12 +3126,7 @@ fn eval_revolve(
             Err(e) => return FeatureOutcome::Err(format!("MakeRevol: {e}")),
         };
         let fnames = name_revol_faces(fid, &mr, &edge_tags);
-        let mut rshape = mr.shape().clone();
-        if let Ok(vp) = occt_gprop::volume_properties(&rshape, false, false) {
-            if vp.mass() < -1e-9 {
-                rshape = rshape.reversed();
-            }
-        }
+        let rshape = ensure_positive_solid(mr.shape().clone());
         built.push((rshape, fnames));
     }
 
@@ -3328,6 +3716,8 @@ fn eval_hole(
     }
 
     const EPS: f64 = 1e-2;
+    let bottom = param_choice(params, "bottom", "drill");
+    let tip_angle_deg = param_angle_deg(params, "tip_angle", vars, &state.angle_vars).unwrap_or(118.0);
     let mut all_hole_tools: Vec<(Shape, Vec<String>, Option<[f64; 6]>)> = Vec::new();
 
     for (at, normal, label) in locations {
@@ -3346,6 +3736,31 @@ fn eval_hole(
             Err(e) => return FeatureOutcome::Err(e),
         };
         let mut tool_parts: Vec<(Shape, &str)> = vec![(main_cyl, "wall")];
+
+        // Conical drill point at the bottom of a blind hole (GraphiCAD default: 118 deg, omitted when bottom == "flat").
+        if end == "blind"
+            && bottom != "flat"
+            && tip_angle_deg > 1.0
+            && tip_angle_deg < 179.0
+        {
+            let r = diameter * 0.5;
+            let tip_h = r / (tip_angle_deg * 0.5).to_radians().tan();
+            if tip_h > 1e-6 {
+                let tip_origin = add3(at, scale3(down, depth));
+                let cf = PlaneFrame::from_normal(tip_origin, down);
+                let ax2 = match cf.ax2_at([0.0, 0.0]) {
+                    Ok(a) => a,
+                    Err(e) => return FeatureOutcome::Err(e),
+                };
+                let tip_cone = match MakeOneAxis::cone_axes(ax2, r, 0.0, tip_h)
+                    .and_then(|mut c| c.solid())
+                {
+                    Ok(s) => s.into_shape(),
+                    Err(e) => return FeatureOutcome::Err(format!("hole drill tip cone: {e}")),
+                };
+                tool_parts.push((tip_cone, "tip"));
+            }
+        }
 
         match style {
             "counterbore" | "spotface" => {
@@ -3393,11 +3808,37 @@ fn eval_hole(
             _ => {}
         }
 
-        for (tool, part_tag) in tool_parts {
-            let n_faces = face_count(&tool);
-            let tool_names: Vec<String> = (0..n_faces)
-                .map(|i| format!("{fid}.hole.{label}.{part_tag}{i}"))
-                .collect();
+        // Fuse multi-part hole tool (e.g. cylinder + conical drill tip / counterbore) into one
+        // manifold solid per location so touching internal caps vanish cleanly before cutting.
+        let named_parts: Vec<(Shape, Vec<String>)> = tool_parts
+            .into_iter()
+            .map(|(tool, part_tag)| {
+                let n_faces = face_count(&tool);
+                let tool_names: Vec<String> = (0..n_faces)
+                    .map(|i| format!("{fid}.hole.{label}.{part_tag}{i}"))
+                    .collect();
+                (tool, tool_names)
+            })
+            .collect();
+
+        if named_parts.len() > 1 {
+            match fuse_named_shapes(fid, named_parts.clone(), "Fuse hole tool parts") {
+                Ok((fused_tool, fused_names)) => {
+                    let tb = shape_bbox(&fused_tool);
+                    state
+                        .feature_cuts
+                        .entry(fid.to_string())
+                        .or_default()
+                        .push(fused_tool.clone());
+                    all_hole_tools.push((fused_tool, fused_names, tb));
+                    continue;
+                }
+                Err(_) => {
+                    // Fallback: pass individual parts to Cut::new_multi.
+                }
+            }
+        }
+        for (tool, tool_names) in named_parts {
             let tb = shape_bbox(&tool);
             state
                 .feature_cuts
@@ -4342,6 +4783,811 @@ fn eval_loft(
     apply_body_op(fid, op, shape, names, &scope_ids, state)
 }
 
+// ---------------------------------------------------------------- sketch3d, composite_curve, sweep, pipe
+
+fn build_arc3_edge(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> Result<Edge, String> {
+    let a = sub3(p0, p1);
+    let b = sub3(p2, p1);
+    let n = cross3(a, b);
+    let nl = len3(n);
+    if nl < 1e-8 {
+        // Collinear: fall back to straight segment p0 -> p2.
+        let me = MakeEdge::from_points(&Pnt::new(p0[0], p0[1], p0[2]), &Pnt::new(p2[0], p2[1], p2[2]))
+            .map_err(|e| format!("arc3 collinear line: {e}"))?;
+        return Ok(me.edge().map_err(|e| format!("arc3 line edge: {e}"))?.clone());
+    }
+    let n_unit = scale3(n, 1.0 / nl);
+    // Circumcenter in 3D: c = p1 + (|b|^2 (a x b) x a + |a|^2 b x (a x b)) / (2 |a x b|^2)
+    let a2 = dot3(a, a);
+    let b2 = dot3(b, b);
+    let num = add3(scale3(cross3(n, a), b2), scale3(cross3(b, n), a2));
+    let center = add3(p1, scale3(num, 0.5 / (nl * nl)));
+    let r_vec = sub3(p0, center);
+    let r = len3(r_vec);
+    if r < 1e-7 {
+        return Err("arc3 degenerate radius".to_string());
+    }
+    let x = scale3(r_vec, 1.0 / r);
+    // Choose plane normal so p0 -> p1 -> p2 goes CCW.
+    let mut normal = n_unit;
+    let y_try = cross3(normal, x);
+    let ang_of = |q: [f64; 3], xv: [f64; 3], yv: [f64; 3]| {
+        let d = sub3(q, center);
+        dot3(d, yv).atan2(dot3(d, xv)).rem_euclid(std::f64::consts::TAU)
+    };
+    let a1_try = ang_of(p1, x, y_try);
+    let a2_try = ang_of(p2, x, y_try);
+    if a1_try > a2_try {
+        normal = scale3(normal, -1.0);
+    }
+    let y = cross3(normal, x);
+    let end_ang = ang_of(p2, x, y);
+    let ax2 = occt_gp::Ax2::new(
+        Pnt::new(center[0], center[1], center[2]),
+        Dir::new(normal[0], normal[1], normal[2]).map_err(|e| format!("arc3 dir: {e:?}"))?,
+        Dir::new(x[0], x[1], x[2]).map_err(|e| format!("arc3 x: {e:?}"))?,
+    )
+    .map_err(|e| format!("arc3 ax2: {e:?}"))?;
+    let circ = Circ::new(ax2, r).map_err(|e| format!("arc3 circ: {e:?}"))?;
+    let hc = MakeEdge::circle(&circ);
+    let me = MakeEdge::curve_params(&hc, 0.0, end_ang).map_err(|e| format!("arc3 edge: {e}"))?;
+    Ok(me.edge().map_err(|e| format!("arc3 edge result: {e}"))?.clone())
+}
+
+fn eval_sketch3d(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let Some(geom) = params.get("geometry").and_then(|v| v.get("v")) else {
+        return FeatureOutcome::Err(format!("sketch3d `{fid}` missing geometry.v"));
+    };
+    let mut pts: HashMap<String, [f64; 3]> = HashMap::new();
+    if let Some(arr) = geom.get("points").and_then(Value::as_array) {
+        for q in arr {
+            let Some(id) = q.get("id").and_then(Value::as_str) else { continue };
+            let x = q.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+            let y = q.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            let z = q.get("z").and_then(Value::as_f64).unwrap_or(0.0);
+            pts.insert(id.to_string(), [x, y, z]);
+        }
+    }
+    let bend = geom.get("bend_radius").and_then(Value::as_f64).unwrap_or(0.0);
+
+    enum Piece3 {
+        Line(String, String, String, [f64; 3], [f64; 3]),
+        Arc(String, [f64; 3], [f64; 3], [f64; 3]),
+        Spline(String, Vec<[f64; 3]>),
+    }
+
+    let mut pieces: Vec<Piece3> = Vec::new();
+    if let Some(ents) = geom.get("entities").and_then(Value::as_array) {
+        for e in ents {
+            let Some(eid) = e.get("id").and_then(Value::as_str) else { continue };
+            let ty = e
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let pids: Vec<&str> = e
+                .get("points")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let get = |id: &str| -> Result<[f64; 3], String> {
+                pts.get(id)
+                    .copied()
+                    .ok_or_else(|| format!("sketch3d `{fid}` unknown point `{id}`"))
+            };
+            match ty.as_str() {
+                "line" | "segment" | "polyline" if pids.len() >= 2 => {
+                    for (k, w) in pids.windows(2).enumerate() {
+                        let (Ok(a), Ok(b)) = (get(w[0]), get(w[1])) else {
+                            return FeatureOutcome::Err(format!("sketch3d `{fid}` bad point ref"));
+                        };
+                        let name = if pids.len() == 2 {
+                            eid.to_string()
+                        } else {
+                            format!("{eid}:{}", k + 1)
+                        };
+                        pieces.push(Piece3::Line(name, w[0].to_string(), w[1].to_string(), a, b));
+                    }
+                }
+                "arc" if pids.len() == 3 => {
+                    let (Ok(a), Ok(b), Ok(c)) = (get(pids[0]), get(pids[1]), get(pids[2])) else {
+                        return FeatureOutcome::Err(format!("sketch3d `{fid}` bad arc point ref"));
+                    };
+                    pieces.push(Piece3::Arc(eid.to_string(), a, b, c));
+                }
+                "spline" if pids.len() >= 2 => {
+                    let Ok(ps) = pids.iter().map(|p| get(p)).collect::<Result<Vec<_>, _>>() else {
+                        return FeatureOutcome::Err(format!("sketch3d `{fid}` bad spline point"));
+                    };
+                    pieces.push(Piece3::Spline(eid.to_string(), ps));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Apply tangent bend_radius fillets between consecutive connected straight lines.
+    struct BendArc {
+        name: String,
+        t1: [f64; 3],
+        mid: [f64; 3],
+        t2: [f64; 3],
+    }
+    let mut bends: Vec<BendArc> = Vec::new();
+    if bend > 1e-9 && pieces.len() >= 2 {
+        for i in 0..pieces.len() - 1 {
+            let conn = match (&pieces[i], &pieces[i + 1]) {
+                (
+                    Piece3::Line(id1, _, pe, a, p0),
+                    Piece3::Line(id2, ns, _, _, b),
+                ) if pe == ns => Some((id1.clone(), id2.clone(), *a, *p0, *b)),
+                _ => None,
+            };
+            let Some((id1, id2, a, p0, b)) = conn else { continue };
+            let (u, v) = (norm3(sub3(a, p0)), norm3(sub3(b, p0)));
+            let phi = dot3(u, v).clamp(-1.0, 1.0).acos();
+            if phi > std::f64::consts::PI - 1e-6 || phi < 1e-6 {
+                continue;
+            }
+            let d = bend / (phi * 0.5).tan();
+            if d >= len3(sub3(a, p0)) - 1e-6 || d >= len3(sub3(b, p0)) - 1e-6 {
+                return FeatureOutcome::Err(format!("sketch3d `{fid}` bend_radius too large"));
+            }
+            let t1 = add3(p0, scale3(u, d));
+            let t2 = add3(p0, scale3(v, d));
+            let bis = norm3(add3(u, v));
+            let center = add3(p0, scale3(bis, bend / (phi * 0.5).sin()));
+            let mid = sub3(center, scale3(bis, bend));
+            if let Piece3::Line(_, _, _, _, ref mut end_a) = pieces[i] {
+                *end_a = t1;
+            }
+            if let Piece3::Line(_, _, _, ref mut start_b, _) = pieces[i + 1] {
+                *start_b = t2;
+            }
+            bends.push(BendArc {
+                name: format!("{id1}~{id2}"),
+                t1,
+                mid,
+                t2,
+            });
+        }
+    }
+
+    let mut edges: Vec<(String, Edge)> = Vec::new();
+    for pc in pieces {
+        match pc {
+            Piece3::Line(name, _, _, a, b) => {
+                if len3(sub3(b, a)) < 1e-7 {
+                    continue;
+                }
+                let me = match MakeEdge::from_points(
+                    &Pnt::new(a[0], a[1], a[2]),
+                    &Pnt::new(b[0], b[1], b[2]),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return FeatureOutcome::Err(format!("sketch3d line `{name}`: {e}")),
+                };
+                match me.edge() {
+                    Ok(ed) => edges.push((name, ed.clone())),
+                    Err(e) => return FeatureOutcome::Err(format!("sketch3d line `{name}`: {e}")),
+                }
+            }
+            Piece3::Arc(name, a, b, c) => match build_arc3_edge(a, b, c) {
+                Ok(ed) => edges.push((name, ed)),
+                Err(e) => return FeatureOutcome::Err(format!("sketch3d arc `{name}`: {e}")),
+            },
+            Piece3::Spline(name, ps) => {
+                let pts3: Vec<Pnt> = ps.iter().map(|p| Pnt::new(p[0], p[1], p[2])).collect();
+                let edge = if pts3.len() == 2 {
+                    MakeEdge::from_points(&pts3[0], &pts3[1])
+                        .and_then(|m| m.edge().cloned())
+                        .map_err(|e| format!("{e}"))
+                } else {
+                    occt_approx::GeomApiInterpolate::new(&pts3, false, 1e-6)
+                        .and_then(|mut interp| {
+                            interp.perform()?;
+                            interp.curve()
+                        })
+                        .map_err(|e| format!("{e:?}"))
+                        .and_then(|bsp: BSplineCurve| {
+                            let hc: HCurve = Arc::new(Curve::BSpline(bsp));
+                            MakeEdge::curve(&hc)
+                                .and_then(|m| m.edge().cloned())
+                                .map_err(|e| format!("{e}"))
+                        })
+                };
+                match edge {
+                    Ok(ed) => edges.push((name, ed)),
+                    Err(e) => return FeatureOutcome::Err(format!("sketch3d spline `{name}`: {e}")),
+                }
+            }
+        }
+    }
+    for b in bends {
+        match build_arc3_edge(b.t1, b.mid, b.t2) {
+            Ok(ed) => edges.push((b.name, ed)),
+            Err(e) => return FeatureOutcome::Err(format!("sketch3d bend `{}`: {e}", b.name)),
+        }
+    }
+
+    state.curves.insert(fid.to_string(), edges);
+    FeatureOutcome::Ok
+}
+
+fn eval_composite_curve(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let refs = param_refs(params, "curves");
+    let edges = match resolve_path_edges(&refs, state) {
+        Ok(e) => e,
+        Err(e) => return FeatureOutcome::Err(e),
+    };
+    let named: Vec<(String, Edge)> = edges
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| (format!("e{i}"), e))
+        .collect();
+    state.curves.insert(fid.to_string(), named);
+    FeatureOutcome::Ok
+}
+
+/// Resolve path references (`sline:`, `line:`, `sketch:`, `feature:`, `curve:`, `edge:`) into
+/// an ordered list of 3D `Edge`s.
+fn resolve_path_edges(path_refs: &[&str], state: &EvalState) -> Result<Vec<Edge>, String> {
+    if path_refs.is_empty() {
+        return Err("path has no curve references".to_string());
+    }
+    let mut out = Vec::new();
+    for &r in path_refs {
+        if let Some(rest) = r.strip_prefix("sline:").or_else(|| r.strip_prefix("line:")) {
+            let Some((sk_id, eid)) = rest.split_once(':') else {
+                return Err(format!("malformed sketch curve ref `{r}`"));
+            };
+            let sk = state
+                .sketches
+                .get(sk_id)
+                .ok_or_else(|| format!("path unknown sketch `{sk_id}`"))?;
+            let e = sk
+                .edges
+                .get(eid)
+                .ok_or_else(|| format!("path unknown entity `{eid}` in sketch `{sk_id}`"))?;
+            out.push(e.clone());
+        } else if let Some(rest) = r.strip_prefix("curve:") {
+            let (cfid, ent) = match rest.split_once(':') {
+                Some((a, b)) => (a, Some(b)),
+                None => (rest, None),
+            };
+            let set = state
+                .curves
+                .get(cfid)
+                .ok_or_else(|| format!("path unknown curve feature `{cfid}`"))?;
+            match ent {
+                None => out.extend(set.iter().map(|(_, e)| e.clone())),
+                Some(ename) => {
+                    let e = set
+                        .iter()
+                        .find(|(n, _)| n == ename)
+                        .map(|(_, e)| e.clone())
+                        .ok_or_else(|| format!("path unknown curve `{ename}` in `{cfid}`"))?;
+                    out.push(e);
+                }
+            }
+        } else if let Some(sk_id) = r
+            .strip_prefix("sketch:")
+            .or_else(|| r.strip_prefix("feature:"))
+        {
+            if let Some(sk) = state.sketches.get(sk_id) {
+                for eid in &sk.edge_order {
+                    if let Some(e) = sk.edges.get(eid) {
+                        out.push(e.clone());
+                    }
+                }
+            } else if let Some(set) = state.curves.get(sk_id) {
+                out.extend(set.iter().map(|(_, e)| e.clone()));
+            } else {
+                return Err(format!("path unknown feature/sketch `{sk_id}`"));
+            }
+        } else if let Some(ename) = r.strip_prefix("edge:") {
+            let (_, edge, _) = state
+                .find_edge(ename)
+                .ok_or_else(|| format!("path unknown edge `{ename}`"))?;
+            out.push(edge);
+        } else {
+            return Err(format!("unsupported path ref `{r}`"));
+        }
+    }
+    if out.is_empty() {
+        return Err("path resolved to 0 edges".to_string());
+    }
+    Ok(out)
+}
+
+/// Extract `(point, unit_tangent)` at the start (`at_end == false`) or end (`at_end == true`)
+/// of an ordered spine `Wire`.
+fn spine_endpoint_frame(spine: &Wire, at_end: bool) -> Result<([f64; 3], [f64; 3]), String> {
+    let mut edges = Vec::new();
+    let mut it = occt_topo::topods::Iterator::new(spine.as_shape(), true, true);
+    while it.more() {
+        if let Ok(e) = Edge::try_from(it.value().clone()) {
+            edges.push(e);
+        }
+        it.next();
+    }
+    let edge = if at_end {
+        edges.last()
+    } else {
+        edges.first()
+    }
+    .ok_or("spine wire has no edges")?;
+
+    let (Some(c), f, l) = bt::curve_transformed(edge).map_err(|e| format!("spine curve: {e}"))?
+    else {
+        return Err("spine edge has no 3D curve".to_string());
+    };
+    let rev = edge.orientation() == Orientation::Reversed;
+    let t = match (at_end, rev) {
+        (false, false) | (true, true) => f,
+        (true, false) | (false, true) => l,
+    };
+    let d1 = c.d1(t).map_err(|e| format!("spine d1: {e:?}"))?;
+    let mut tan = [d1.d1.x(), d1.d1.y(), d1.d1.z()];
+    if rev {
+        tan = scale3(tan, -1.0);
+    }
+    if len3(tan) < 1e-12 {
+        return Err("spine has zero tangent at endpoint".to_string());
+    }
+    Ok(([d1.p.x(), d1.p.y(), d1.p.z()], norm3(tan)))
+}
+
+/// Build an extended copy of an open spine wire by prepending/appending short tangent line
+/// segments of length `ext` (used so inner pipe cutters cleanly pierce outer pipe end caps).
+fn extend_open_spine(spine: &Wire, ext: f64) -> Result<Wire, String> {
+    let mut edges = Vec::new();
+    let mut it = occt_topo::topods::Iterator::new(spine.as_shape(), true, true);
+    while it.more() {
+        if let Ok(e) = Edge::try_from(it.value().clone()) {
+            edges.push(e);
+        }
+        it.next();
+    }
+    if edges.is_empty() {
+        return Err("empty spine".to_string());
+    }
+    let (p0, t0) = spine_endpoint_frame(spine, false)?;
+    let (p1, t1) = spine_endpoint_frame(spine, true)?;
+    if len3(sub3(p0, p1)) < 1e-5 {
+        return Ok(spine.clone());
+    }
+    let p0_ext = sub3(p0, scale3(t0, ext));
+    let p1_ext = add3(p1, scale3(t1, ext));
+    let e_pre = MakeEdge::from_points(
+        &Pnt::new(p0_ext[0], p0_ext[1], p0_ext[2]),
+        &Pnt::new(p0[0], p0[1], p0[2]),
+    )
+    .and_then(|m| m.edge().cloned())
+    .map_err(|e| format!("extend spine start: {e}"))?;
+    let e_post = MakeEdge::from_points(
+        &Pnt::new(p1[0], p1[1], p1[2]),
+        &Pnt::new(p1_ext[0], p1_ext[1], p1_ext[2]),
+    )
+    .and_then(|m| m.edge().cloned())
+    .map_err(|e| format!("extend spine end: {e}"))?;
+
+    let mut all = Vec::with_capacity(edges.len() + 2);
+    all.push(e_pre);
+    all.extend(edges);
+    all.push(e_post);
+    build_path_wire(&all)
+}
+
+/// Sweep a planar `Face` along a 3D `Wire` spine into a positive-volume solid using
+/// `MakePipe`, falling back to `MakePipeShell` if needed.
+fn sweep_face_along_spine(
+    face: &Face,
+    spine: &Wire,
+    keep_orientation: bool,
+) -> Result<Shape, String> {
+    let mode = if keep_orientation {
+        TrihedronKind::Fixed
+    } else {
+        TrihedronKind::CorrectedFrenet
+    };
+
+    // 1. Primary path: `BRepOffsetAPI_MakePipe` (directly handles faces, including holes, and closes caps).
+    if let Ok(mp) = MakePipe::with_mode(spine, face.as_shape(), mode, false) {
+        if mp.is_done() && face_count(mp.shape()) > 0 {
+            let s = ensure_positive_solid(mp.shape().clone());
+            if let Ok(vp) = occt_gprop::volume_properties(&s, false, false) {
+                if vp.mass() > 1e-6 {
+                    return Ok(s);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: `BRepOffsetAPI_MakePipeShell` with `RoundCorner` transition + `make_solid()`.
+    let (outer_wire, hole_wires) = split_face_wires(face)?;
+    let sweep_wire_solid = |w: &Wire, sp: &Wire| -> Result<Shape, String> {
+        let mut ps = MakePipeShell::new(sp);
+        if !keep_orientation {
+            let _ = ps.set_mode_frenet(false);
+        }
+        ps.set_transition_mode(TransitionMode::Round);
+        ps.add(w.as_shape(), false, false)
+            .map_err(|e| format!("MakePipeShell::add: {e}"))?;
+        ps.build()
+            .map_err(|e| format!("MakePipeShell::build: {e}"))?;
+        if !ps.is_done() {
+            return Err("MakePipeShell did not finish".to_string());
+        }
+        let _ = ps.make_solid();
+        let s = ensure_positive_solid(ps.shape().clone());
+        let vol = occt_gprop::volume_properties(&s, false, false)
+            .map(|v| v.mass())
+            .unwrap_or(0.0);
+        if vol <= 1e-6 {
+            return Err(format!("MakePipeShell produced non-positive volume ({vol})"));
+        }
+        Ok(s)
+    };
+
+    let mut solid = sweep_wire_solid(&outer_wire, spine)?;
+    if !hole_wires.is_empty() {
+        let ext_spine = extend_open_spine(spine, 0.5).unwrap_or_else(|_| spine.clone());
+        let mut cutters = Vec::new();
+        for hw in &hole_wires {
+            cutters.push(sweep_wire_solid(hw, &ext_spine)?);
+        }
+        let cut = Cut::new_multi(vec![solid], cutters);
+        if !cut.is_done() || cut.has_errors() || face_count(cut.shape()) == 0 {
+            return Err("sweep inner-hole Cut failed".to_string());
+        }
+        solid = cut.shape().clone();
+    }
+    Ok(solid)
+}
+
+fn eval_sweep(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let path_refs = param_refs(params, "path");
+    let path_edges = match resolve_path_edges(&path_refs, state) {
+        Ok(e) => e,
+        Err(e) => return FeatureOutcome::Err(format!("sweep path: {e}")),
+    };
+    let spine = match build_path_wire(&path_edges) {
+        Ok(w) => w,
+        Err(e) => return FeatureOutcome::Err(format!("sweep spine wire: {e}")),
+    };
+
+    let profiles = match resolve_profiles_or_thin(params, vars, state) {
+        Ok(p) if !p.is_empty() => p,
+        Ok(_) => return FeatureOutcome::Err("sweep has no profiles".to_string()),
+        Err(e) => return FeatureOutcome::Err(format!("sweep profiles: {e}")),
+    };
+
+    let keep_orientation = param_bool(params, "keep_orientation", false);
+    let mut built: Vec<(Shape, Vec<String>)> = Vec::new();
+    for bp in &profiles {
+        let solid = match sweep_face_along_spine(&bp.face, &spine, keep_orientation) {
+            Ok(s) => s,
+            Err(e) => return FeatureOutcome::Err(format!("sweep: {e}")),
+        };
+        let n_faces = face_count(&solid);
+        let fnames: Vec<String> = (0..n_faces)
+            .map(|i| format!("{fid}.sweep.{i}"))
+            .collect();
+        built.push((solid, fnames));
+    }
+
+    let (tool_shape, tool_names) = match fuse_named_shapes(fid, built, "Fuse multi-profile sweep") {
+        Ok(x) => x,
+        Err(e) => return FeatureOutcome::Err(e),
+    };
+    let op = param_choice(params, "operation", "new");
+    let scope_ids: Vec<String> = param_refs(params, "merge_scope")
+        .iter()
+        .filter_map(|r| state.resolve_body_id(r))
+        .collect();
+    apply_body_op(fid, op, tool_shape, tool_names, &scope_ids, state)
+}
+
+fn eval_pipe(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let path_refs = param_refs(params, "path");
+    let path_edges = match resolve_path_edges(&path_refs, state) {
+        Ok(e) => e,
+        Err(e) => return FeatureOutcome::Err(format!("pipe path: {e}")),
+    };
+    let spine = match build_path_wire(&path_edges) {
+        Ok(w) => w,
+        Err(e) => return FeatureOutcome::Err(format!("pipe spine wire: {e}")),
+    };
+
+    let diameter = match param_expr(params, "diameter", vars)
+        .or_else(|_| param_expr(params, "od", vars))
+    {
+        Ok(d) => d,
+        Err(e) => return FeatureOutcome::Err(format!("pipe diameter/od: {e}")),
+    };
+    if diameter <= 1e-6 {
+        return FeatureOutcome::Err(format!("pipe diameter must be > 0 (got {diameter})"));
+    }
+    let r_out = diameter * 0.5;
+
+    let r_in = if params.contains_key("id") {
+        match param_expr(params, "id", vars) {
+            Ok(id) => (id * 0.5).max(0.0),
+            Err(e) => return FeatureOutcome::Err(format!("pipe id: {e}")),
+        }
+    } else if param_bool(params, "hollow", false)
+        || params.contains_key("wall_thickness")
+        || (params.contains_key("wall") && !params.contains_key("hollow"))
+    {
+        let wall = match param_expr(params, "wall", vars)
+            .or_else(|_| param_expr(params, "wall_thickness", vars))
+        {
+            Ok(w) => w,
+            Err(e) => return FeatureOutcome::Err(format!("pipe wall thickness: {e}")),
+        };
+        if wall <= 0.0 || wall >= r_out - 1e-6 {
+            return FeatureOutcome::Err("pipe wall must be between 0 and outer radius".to_string());
+        }
+        r_out - wall
+    } else {
+        0.0
+    };
+    if r_in >= r_out - 1e-6 {
+        return FeatureOutcome::Err("pipe inner radius must be smaller than outer radius".to_string());
+    }
+
+    let (p0, t0) = match spine_endpoint_frame(&spine, false) {
+        Ok(x) => x,
+        Err(e) => return FeatureOutcome::Err(format!("pipe start frame: {e}")),
+    };
+    let start_frame = PlaneFrame::from_normal(p0, t0);
+    let surf = match start_frame.plane_surface() {
+        Ok(s) => s,
+        Err(e) => return FeatureOutcome::Err(e),
+    };
+    let (outer_wire, _) = match build_circle_wire_on_frame(&start_frame, [0.0, 0.0], r_out) {
+        Ok(x) => x,
+        Err(e) => return FeatureOutcome::Err(e),
+    };
+    let outer_face = match MakeFace::surface_wire(&surf, &outer_wire, true)
+        .and_then(|mf| mf.face_result().cloned())
+    {
+        Ok(f) => f,
+        Err(e) => return FeatureOutcome::Err(format!("pipe outer face: {e}")),
+    };
+
+    let outer_solid = match sweep_face_along_spine(&outer_face, &spine, false) {
+        Ok(s) => s,
+        Err(e) => return FeatureOutcome::Err(format!("pipe outer sweep: {e}")),
+    };
+
+    let pipe_solid = if r_in > 1e-6 {
+        // Cut an extended inner pipe from the outer pipe so hollow pipes are always clean
+        // manifold solids (avoiding coplanar end caps on open paths).
+        let ext_spine = extend_open_spine(&spine, 0.5).unwrap_or_else(|_| spine.clone());
+        let (p0_in, t0_in) = match spine_endpoint_frame(&ext_spine, false) {
+            Ok(x) => x,
+            Err(e) => return FeatureOutcome::Err(format!("pipe inner start frame: {e}")),
+        };
+        let in_frame = PlaneFrame::from_normal(p0_in, t0_in);
+        let in_surf = match in_frame.plane_surface() {
+            Ok(s) => s,
+            Err(e) => return FeatureOutcome::Err(e),
+        };
+        let (in_wire, _) = match build_circle_wire_on_frame(&in_frame, [0.0, 0.0], r_in) {
+            Ok(x) => x,
+            Err(e) => return FeatureOutcome::Err(e),
+        };
+        let in_face = match MakeFace::surface_wire(&in_surf, &in_wire, true)
+            .and_then(|mf| mf.face_result().cloned())
+        {
+            Ok(f) => f,
+            Err(e) => return FeatureOutcome::Err(format!("pipe inner face: {e}")),
+        };
+        let inner_solid = match sweep_face_along_spine(&in_face, &ext_spine, false) {
+            Ok(s) => s,
+            Err(e) => return FeatureOutcome::Err(format!("pipe inner sweep: {e}")),
+        };
+        let cut = Cut::new(outer_solid, inner_solid);
+        if !cut.is_done() || cut.has_errors() || face_count(cut.shape()) == 0 {
+            return FeatureOutcome::Err("pipe hollow boolean Cut failed".to_string());
+        }
+        cut.shape().clone()
+    } else {
+        outer_solid
+    };
+
+    let n_faces = face_count(&pipe_solid);
+    let names: Vec<String> = (0..n_faces).map(|i| format!("{fid}.pipe.{i}")).collect();
+    let op = param_choice(params, "operation", "new");
+    let scope_ids: Vec<String> = param_refs(params, "merge_scope")
+        .iter()
+        .filter_map(|r| state.resolve_body_id(r))
+        .collect();
+    apply_body_op(fid, op, pipe_solid, names, &scope_ids, state)
+}
+
+// ---------------------------------------------------------------- split
+
+fn make_halfspace_box(plane: &PlaneFrame, big: f64, positive_side: bool) -> Result<Shape, String> {
+    let rect = [[-big, -big], [big, -big], [big, big], [-big, big]];
+    let (wire, _) = build_polygon_wire_on_frame(plane, &rect)?;
+    let surf = plane.plane_surface()?;
+    let face = MakeFace::surface_wire(&surf, &wire, true)
+        .and_then(|mf| mf.face_result().cloned())
+        .map_err(|e| format!("split halfspace face: {e}"))?;
+    let sign = if positive_side { 1.0 } else { -1.0 };
+    let vec = Vec3::new(
+        plane.n[0] * sign * big,
+        plane.n[1] * sign * big,
+        plane.n[2] * sign * big,
+    );
+    let mp = MakePrism::new(face.as_shape(), &vec, true, true)
+        .map_err(|e| format!("split halfspace MakePrism: {e}"))?;
+    Ok(ensure_positive_solid(mp.shape))
+}
+
+fn eval_split(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let tool_refs = param_refs(params, "tool");
+    let Some(tool_ref) = tool_refs.first().copied() else {
+        return FeatureOutcome::Err("split missing tool plane ref".to_string());
+    };
+    let plane = match state.resolve_plane_frame(tool_ref) {
+        Ok(f) => f,
+        Err(e) => return FeatureOutcome::Err(format!("split tool plane: {e}")),
+    };
+    let keep = param_choice(params, "keep", "both");
+
+    let mut body_refs = param_refs(params, "bodies");
+    if body_refs.is_empty() {
+        body_refs = param_refs(params, "targets");
+    }
+    let target_ids: Vec<String> = if body_refs.is_empty() {
+        state.bodies.keys().cloned().collect()
+    } else {
+        let mut ids = Vec::new();
+        for r in body_refs {
+            if let Some(id) = state.resolve_body_id(r) {
+                ids.push(id);
+            } else {
+                return FeatureOutcome::Err(format!("split target body `{r}` not found"));
+            }
+        }
+        ids
+    };
+    if target_ids.is_empty() {
+        return FeatureOutcome::Err("split has no target bodies".to_string());
+    }
+
+    for bid in target_ids {
+        let Some(body) = state.bodies.get(&bid).cloned() else { continue };
+        let body_names = state.body_face_names.get(&bid).cloned().unwrap_or_default();
+        let Some(bb) = shape_bbox(&body) else { continue };
+
+        // Check whether the splitting plane actually crosses the target body's bounding box.
+        let mut min_d = f64::INFINITY;
+        let mut max_d = f64::NEG_INFINITY;
+        let mut max_r = 0.0_f64;
+        for i in 0..8 {
+            let c = [
+                if i & 1 == 0 { bb[0] } else { bb[3] },
+                if i & 2 == 0 { bb[1] } else { bb[4] },
+                if i & 4 == 0 { bb[2] } else { bb[5] },
+            ];
+            let rel = sub3(c, plane.origin);
+            let d = dot3(rel, plane.n);
+            min_d = min_d.min(d);
+            max_d = max_d.max(d);
+            max_r = max_r.max(len3(rel));
+        }
+        if max_d <= 1e-6 || min_d >= -1e-6 {
+            // Plane lies entirely to one side of the body: leave untouched (matching gc-features/regen/split.rs).
+            continue;
+        }
+        let big = (max_r * 2.5).max(50.0);
+
+        let front_box = match make_halfspace_box(&plane, big, true) {
+            Ok(b) => b,
+            Err(e) => return FeatureOutcome::Err(e),
+        };
+        let back_box = match make_halfspace_box(&plane, big, false) {
+            Ok(b) => b,
+            Err(e) => return FeatureOutcome::Err(e),
+        };
+
+        let box_names = |b: &Shape| -> Vec<String> {
+            (0..face_count(b)).map(|_| format!("{fid}.split")).collect()
+        };
+
+        // Cut by front_box -> back piece (on -n side); Cut by back_box -> front piece (on +n side).
+        let back_res = cut_named_tools(
+            fid,
+            (body.clone(), body_names.clone()),
+            vec![(front_box.clone(), box_names(&front_box))],
+            "BOP Cut (split back)",
+        );
+        let front_res = cut_named_tools(
+            fid,
+            (body, body_names),
+            vec![(back_box.clone(), box_names(&back_box))],
+            "BOP Cut (split front)",
+        );
+
+        let (back_shape, back_names) = match back_res {
+            Ok(x) => x,
+            Err(e) => return FeatureOutcome::Err(e),
+        };
+        let (front_shape, front_names) = match front_res {
+            Ok(x) => x,
+            Err(e) => return FeatureOutcome::Err(e),
+        };
+
+        let back_vol = occt_gprop::volume_properties(&back_shape, false, false)
+            .map(|v| v.mass())
+            .unwrap_or(0.0);
+        let front_vol = occt_gprop::volume_properties(&front_shape, false, false)
+            .map(|v| v.mass())
+            .unwrap_or(0.0);
+        if back_vol <= 1e-6 || front_vol <= 1e-6 {
+            // Plane did not truly bisect the solid.
+            continue;
+        }
+
+        match keep {
+            "front" => {
+                state.set_body(bid.clone(), front_shape, front_names);
+                state
+                    .feature_bodies
+                    .entry(fid.to_string())
+                    .or_default()
+                    .push(bid);
+            }
+            "back" => {
+                state.set_body(bid.clone(), back_shape, back_names);
+                state
+                    .feature_bodies
+                    .entry(fid.to_string())
+                    .or_default()
+                    .push(bid);
+            }
+            _ => {
+                // "both": back piece keeps original body ID; front piece gets `{bid}.{fid}`.
+                let front_id = format!("{bid}.{fid}");
+                state.set_body(bid.clone(), back_shape, back_names);
+                state.set_body(front_id.clone(), front_shape, front_names);
+                let entry = state.feature_bodies.entry(fid.to_string()).or_default();
+                entry.push(bid);
+                entry.push(front_id);
+            }
+        }
+    }
+
+    FeatureOutcome::Ok
+}
+
 // ---------------------------------------------------------------- shell, offset, unify
 
 fn eval_shell(
@@ -4892,8 +6138,11 @@ mod tests {
         let v_h1 = PI * 9.0 * 12.0;
         let v_h2 = PI * 4.0 * 8.0 + PI * 16.0 * 4.0;
         // Countersink: frustum height = (8-4)/2 / tan(45°) = 2 mm; frustum vol = PI*h/3*(R^2+R*r+r^2) = PI*2/3*(16+8+4)
+        // Plus default 118° blind drill tip at bottom: h_tip = r / tan(59°), vol = (1/3)*PI*r^2*h_tip.
         let v_cs_cone = PI * 2.0 / 3.0 * (16.0 + 8.0 + 4.0);
-        let v_h3 = v_cs_cone + PI * 4.0 * 6.0;
+        let tip_h = 2.0 / 59.0_f64.to_radians().tan();
+        let v_tip = (1.0 / 3.0) * PI * 4.0 * tip_h;
+        let v_h3 = v_cs_cone + PI * 4.0 * 6.0 + v_tip;
         let expected = v_plate - v_h1 - v_h2 - v_h3;
         assert!((vol - expected).abs() < 0.5, "holes vol {vol} != {expected}");
     }
@@ -5457,5 +6706,607 @@ mod tests {
             (v6 - exp6).abs() < 0.5,
             "6-copy circular pattern vol {v6} != {exp6}"
         );
+    }
+
+    #[test]
+    fn blind_hole_118_deg_conical_drill_tip_vs_flat_bottom() {
+        use std::f64::consts::PI;
+
+        // 40x40x30 block with a blind hole d=10mm, depth=15mm:
+        // 1) default 118-deg drill tip: V_hole = pi*r^2*15 + (1/3)*pi*r^2*(r/tan(59 deg))
+        // 2) bottom="flat": V_hole = pi*r^2*15
+        let make_tab = |bottom: &str| {
+            json!({
+                "type": "part_studio",
+                "features": {
+                    "sk1": rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 40.0, 40.0),
+                    "ex1": {
+                        "id": "ex1", "name": "Block", "order": "B", "kind": "extrude",
+                        "params": {
+                            "depth": {"t": "expr", "v": "30 mm"},
+                            "operation": {"t": "choice", "v": "new"},
+                            "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]}
+                        }
+                    },
+                    "sk_h": {
+                        "id": "sk_h", "name": "CenterPt", "order": "C", "kind": "sketch",
+                        "params": {
+                            "plane": {"t": "refs", "v": ["face:ex1.end"]},
+                            "geometry": {"t": "json", "v": {
+                                "points": [{"id": "p1", "x": 0.0, "y": 0.0}],
+                                "entities": []
+                            }}
+                        }
+                    },
+                    "h1": {
+                        "id": "h1", "name": "BlindHole", "order": "D", "kind": "hole",
+                        "params": {
+                            "points": {"t": "refs", "v": ["spoint:sk_h:p1"]},
+                            "type": {"t": "choice", "v": "drilled"},
+                            "style": {"t": "choice", "v": "simple"},
+                            "diameter": {"t": "expr", "v": "10 mm"},
+                            "end": {"t": "choice", "v": "blind"},
+                            "depth": {"t": "expr", "v": "15 mm"},
+                            "bottom": {"t": "choice", "v": bottom},
+                            "tip_angle": {"t": "expr", "v": "118 deg"}
+                        }
+                    }
+                }
+            })
+        };
+
+        let r = 5.0_f64;
+        let tip_h = r / 59.0_f64.to_radians().tan();
+        let v_block = 40.0 * 40.0 * 30.0;
+        let v_cyl = PI * r * r * 15.0;
+        let v_tip = (1.0 / 3.0) * PI * r * r * tip_h;
+
+        let w_drill = eval_studio_for_worker(&make_tab("drill"));
+        assert!(w_drill.eligible, "drill blind hole failed: {:?}", w_drill.fallback_reason);
+        assert!(w_drill.bodies[0].valid);
+        let vol_drill = occt_gprop::volume_properties(&w_drill.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        let exp_drill = v_block - (v_cyl + v_tip);
+        assert!(
+            (vol_drill - exp_drill).abs() < 0.2,
+            "118-deg blind hole vol {vol_drill} != {exp_drill} (tip_vol={v_tip})"
+        );
+
+        let w_flat = eval_studio_for_worker(&make_tab("flat"));
+        assert!(w_flat.eligible, "flat blind hole failed: {:?}", w_flat.fallback_reason);
+        assert!(w_flat.bodies[0].valid);
+        let vol_flat = occt_gprop::volume_properties(&w_flat.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        let exp_flat = v_block - v_cyl;
+        assert!(
+            (vol_flat - exp_flat).abs() < 0.2,
+            "flat blind hole vol {vol_flat} != {exp_flat}"
+        );
+        assert!((vol_flat - vol_drill - v_tip).abs() < 0.2);
+    }
+
+    #[test]
+    fn tapered_draft_extrude_circle_and_square_frustums_and_collapse_skip() {
+        use std::f64::consts::PI;
+
+        // 1. Circle frustum: r1 = 10, height = 20, draft = 10 deg -> r2 = 10 - 20*tan(10 deg)
+        let h = 20.0_f64;
+        let draft_deg = 10.0_f64;
+        let inward = h * draft_deg.to_radians().tan();
+        let r1 = 10.0_f64;
+        let r2 = r1 - inward;
+        let exp_cone = (PI * h / 3.0) * (r1 * r1 + r1 * r2 + r2 * r2);
+
+        let tab_circ = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": {
+                    "id": "sk1", "name": "Circ", "order": "A", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:top"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "c", "x": 0.0, "y": 0.0}],
+                            "entities": [{"id": "c1", "type": "circle", "center": "c", "r": 10.0}]
+                        }}
+                    }
+                },
+                "ex1": {
+                    "id": "ex1", "name": "ConeFrustum", "order": "B", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "20 mm"},
+                        "draft": {"t": "expr", "v": "10 deg"},
+                        "draft_rule": {"t": "int", "v": 2},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk1:c1"]}
+                    }
+                }
+            }
+        });
+        let wc = eval_studio_for_worker(&tab_circ);
+        assert!(wc.eligible, "draft circle failed: {:?}", wc.fallback_reason);
+        assert!(wc.bodies[0].valid);
+        let vc = occt_gprop::volume_properties(&wc.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        assert!((vc - exp_cone).abs() < 0.1, "circle frustum vol {vc} != {exp_cone}");
+
+        // 2. Square frustum: base 20x20, height 20, draft = 10 deg -> top side b = 20 - 2*inward
+        let a = 20.0_f64;
+        let b = a - 2.0 * inward;
+        let exp_sq = (h / 3.0) * (a * a + a * b + b * b);
+        let tab_sq = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 20.0, 20.0),
+                "ex1": {
+                    "id": "ex1", "name": "SqFrustum", "order": "B", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "20 mm"},
+                        "draft": {"t": "expr", "v": "10 deg"},
+                        "draft_rule": {"t": "int", "v": 2},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]}
+                    }
+                }
+            }
+        });
+        let ws = eval_studio_for_worker(&tab_sq);
+        assert!(ws.eligible, "draft square failed: {:?}", ws.fallback_reason);
+        assert!(ws.bodies[0].valid);
+        let vs = occt_gprop::volume_properties(&ws.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        assert!((vs - exp_sq).abs() < 0.2, "square frustum vol {vs} != {exp_sq}");
+
+        // 3. Collapsed draft (45 deg over 20mm on 10mm square) must cleanly return Skipped.
+        let tab_collapse = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 10.0, 10.0),
+                "ex1": {
+                    "id": "ex1", "name": "Collapse", "order": "B", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "20 mm"},
+                        "draft": {"t": "expr", "v": "45 deg"},
+                        "draft_rule": {"t": "int", "v": 2},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]}
+                    }
+                }
+            }
+        });
+        let rep = eval_document_value("collapse_draft", &json!({"id": "t", "kind": tab_collapse}), false);
+        let ex_rep = &rep.studios[0].features[1];
+        assert_eq!(ex_rep.outcome.label(), "skipped", "expected skipped, got {:?}", ex_rep.outcome);
+    }
+
+    #[test]
+    fn thin_wall_extrude_square_tube_pipe_and_revolve() {
+        use std::f64::consts::PI;
+
+        // 1. Hollow square tube: 20x20 square, thin="one_side", thickness=2mm, depth=30mm
+        //    -> outer 20x20, inner 16x16 -> area = 400 - 256 = 144, vol = 4320
+        let tab_sq = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 20.0, 20.0),
+                "ex1": {
+                    "id": "ex1", "name": "SqTube", "order": "B", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "30 mm"},
+                        "thin": {"t": "choice", "v": "one_side"},
+                        "thickness": {"t": "expr", "v": "2 mm"},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]}
+                    }
+                }
+            }
+        });
+        let wsq = eval_studio_for_worker(&tab_sq);
+        assert!(wsq.eligible, "thin square tube failed: {:?}", wsq.fallback_reason);
+        assert!(wsq.bodies[0].valid);
+        let vsq = occt_gprop::volume_properties(&wsq.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        assert!((vsq - 4320.0).abs() < 0.2, "hollow sq tube vol {vsq} != 4320");
+
+        // 2. Thin circular pipe: R=10, thin="symmetric", thickness=2mm (R_out=11, R_in=9), depth=25mm
+        //    -> vol = pi * (121 - 81) * 25 = 1000 * pi
+        let tab_circ = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": {
+                    "id": "sk1", "name": "Circ", "order": "A", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:top"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "c", "x": 0.0, "y": 0.0}],
+                            "entities": [{"id": "c1", "type": "circle", "center": "c", "r": 10.0}]
+                        }}
+                    }
+                },
+                "ex1": {
+                    "id": "ex1", "name": "ThinPipe", "order": "B", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "25 mm"},
+                        "thin": {"t": "choice", "v": "symmetric"},
+                        "thickness": {"t": "expr", "v": "2 mm"},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk1:c1"]}
+                    }
+                }
+            }
+        });
+        let wc = eval_studio_for_worker(&tab_circ);
+        assert!(wc.eligible, "thin circular pipe failed: {:?}", wc.fallback_reason);
+        assert!(wc.bodies[0].valid);
+        let vc = occt_gprop::volume_properties(&wc.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        let exp_c = 1000.0 * PI;
+        assert!((vc - exp_c).abs() < 0.2, "thin pipe vol {vc} != {exp_c}");
+
+        // 3. Thin revolve: 20x10 rectangle on plane:front at x in [20, 40], z in [0, 10],
+        //    thin="one_side", thickness=2mm -> hollow torus-like ring:
+        //    outer box [20,40]x[0,10], inner hole [22,38]x[2,8], centroid x=30, area=200-96=104
+        //    -> Pappus volume = 2*pi*30*104 = 6240*pi
+        let tab_rev = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": rect_sketch("sk1", "A", "plane:front", 20.0, 0.0, 40.0, 10.0),
+                "rev1": {
+                    "id": "rev1", "name": "ThinRevolve", "order": "B", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "thin": {"t": "choice", "v": "one_side"},
+                        "thickness": {"t": "expr", "v": "2 mm"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }
+            }
+        });
+        let wr = eval_studio_for_worker(&tab_rev);
+        assert!(wr.eligible, "thin revolve failed: {:?}", wr.fallback_reason);
+        assert!(wr.bodies[0].valid);
+        let vr = occt_gprop::volume_properties(&wr.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        let exp_r = 2.0 * PI * 30.0 * (200.0 - 96.0);
+        assert!((vr - exp_r).abs() < 1.0, "thin revolve vol {vr} != {exp_r}");
+    }
+
+    #[test]
+    fn sweep_and_pipe_straight_and_90_deg_elbow() {
+        use std::f64::consts::PI;
+
+        // 1. Straight solid sweep: 10x10 square on plane:top swept along 40mm vertical line on plane:front
+        let tab_sweep_straight = json!({
+            "type": "part_studio",
+            "features": {
+                "sk_prof": rect_sketch("sk_prof", "A", "plane:top", -5.0, -5.0, 5.0, 5.0),
+                "sk_path": {
+                    "id": "sk_path", "name": "Path", "order": "B", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:front"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "p0", "x": 0.0, "y": 0.0},
+                                {"id": "p1", "x": 0.0, "y": 40.0}
+                            ],
+                            "entities": [
+                                {"id": "l1", "type": "line", "p1": "p0", "p2": "p1"}
+                            ]
+                        }}
+                    }
+                },
+                "sw1": {
+                    "id": "sw1", "name": "StraightSweep", "order": "C", "kind": "sweep",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk_prof:l1+l2+l3+l4"]},
+                        "path": {"t": "refs", "v": ["sline:sk_path:l1"]},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }
+            }
+        });
+        let wsw = eval_studio_for_worker(&tab_sweep_straight);
+        assert!(wsw.eligible, "straight sweep failed: {:?}", wsw.fallback_reason);
+        let vsw = occt_gprop::volume_properties(&wsw.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        assert!((vsw - 4000.0).abs() < 1.0, "straight sweep vol {vsw} != 4000");
+
+        // 2. 90-degree smooth elbow pipe (hollow!):
+        //    Path on plane:front: straight (0,0)->(0,20), 90-deg arc center (20,20) R=20 from (0,20) to (20,40),
+        //    straight (20,40)->(40,40).
+        //    Total path length = 20 + (pi/2)*20 + 20 = 40 + 10*pi.
+        //    OD = 10 (r_out = 5), wall = 1.5 (r_in = 3.5).
+        //    Pappus exact volume = pi * (r_out^2 - r_in^2) * total_length!
+        let path_len = 20.0 + 0.5 * PI * 20.0 + 20.0;
+        let exp_pipe_vol = PI * (25.0 - 12.25) * path_len;
+        let tab_pipe_elbow = json!({
+            "type": "part_studio",
+            "features": {
+                "sk_elbow": {
+                    "id": "sk_elbow", "name": "ElbowPath", "order": "A", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:front"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "p0", "x": 0.0, "y": 0.0},
+                                {"id": "p1", "x": 0.0, "y": 20.0},
+                                {"id": "c",  "x": 20.0, "y": 20.0},
+                                {"id": "p2", "x": 20.0, "y": 40.0},
+                                {"id": "p3", "x": 40.0, "y": 40.0}
+                            ],
+                            "entities": [
+                                {"id": "s1", "type": "line", "p1": "p0", "p2": "p1"},
+                                {"id": "a1", "type": "arc", "center": "c", "start": "p2", "end": "p1"},
+                                {"id": "s2", "type": "line", "p1": "p2", "p2": "p3"}
+                            ]
+                        }}
+                    }
+                },
+                "pipe1": {
+                    "id": "pipe1", "name": "ElbowPipe", "order": "B", "kind": "pipe",
+                    "params": {
+                        "path": {"t": "refs", "v": ["sline:sk_elbow:s1", "sline:sk_elbow:a1", "sline:sk_elbow:s2"]},
+                        "diameter": {"t": "expr", "v": "10 mm"},
+                        "hollow": {"t": "bool", "v": true},
+                        "wall": {"t": "expr", "v": "1.5 mm"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }
+            }
+        });
+        let wp = eval_studio_for_worker(&tab_pipe_elbow);
+        assert!(wp.eligible, "90-deg elbow pipe failed: {:?}", wp.fallback_reason);
+        let vp = occt_gprop::volume_properties(&wp.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        let rel_err = (vp - exp_pipe_vol).abs() / exp_pipe_vol;
+        assert!(
+            rel_err < 0.005,
+            "90-deg hollow elbow pipe vol {vp} != {exp_pipe_vol} (rel_err={rel_err:.4})"
+        );
+    }
+
+    #[test]
+    fn split_feature_keep_both_and_keep_front() {
+        // 40x20x30 box (z in [0, 30], vol = 24000) split by horizontal plane at z = 10:
+        // back (z in [0, 10]) = 8000, front (z in [10, 30]) = 16000.
+        let make_split_tab = |keep: &str| {
+            json!({
+                "type": "part_studio",
+                "features": {
+                    "sk1": rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 40.0, 20.0),
+                    "ex1": {
+                        "id": "ex1", "name": "Block", "order": "B", "kind": "extrude",
+                        "params": {
+                            "depth": {"t": "expr", "v": "30 mm"},
+                            "operation": {"t": "choice", "v": "new"},
+                            "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]}
+                        }
+                    },
+                    "pl_cut": {
+                        "id": "pl_cut", "name": "CutPlane", "order": "C", "kind": "plane",
+                        "params": {
+                            "method": {"t": "choice", "v": "offset"},
+                            "reference": {"t": "refs", "v": ["plane:top"]},
+                            "offset": {"t": "expr", "v": "10 mm"}
+                        }
+                    },
+                    "sp1": {
+                        "id": "sp1", "name": "SplitBlock", "order": "D", "kind": "split",
+                        "params": {
+                            "bodies": {"t": "refs", "v": ["body:ex1"]},
+                            "tool": {"t": "refs", "v": ["feature:pl_cut"]},
+                            "keep": {"t": "choice", "v": keep}
+                        }
+                    }
+                }
+            })
+        };
+
+        // 1. keep == "both": 2 bodies (`ex1` back = 8000, `ex1.sp1` front = 16000)
+        let wb = eval_studio_for_worker(&make_split_tab("both"));
+        assert!(wb.eligible, "split keep=both failed: {:?}", wb.fallback_reason);
+        assert_eq!(wb.bodies.len(), 2);
+        let back = wb.bodies.iter().find(|b| b.id == "ex1").expect("back body ex1");
+        let front = wb.bodies.iter().find(|b| b.id == "ex1.sp1").expect("front body ex1.sp1");
+        assert!(back.valid && front.valid);
+        let vb = occt_gprop::volume_properties(&back.shape, false, false).unwrap().mass();
+        let vf = occt_gprop::volume_properties(&front.shape, false, false).unwrap().mass();
+        assert!((vb - 8000.0).abs() < 0.2, "back vol {vb} != 8000");
+        assert!((vf - 16000.0).abs() < 0.2, "front vol {vf} != 16000");
+
+        // 2. keep == "front": 1 body (`ex1` = 16000)
+        let wf = eval_studio_for_worker(&make_split_tab("front"));
+        assert!(wf.eligible, "split keep=front failed: {:?}", wf.fallback_reason);
+        assert_eq!(wf.bodies.len(), 1);
+        assert_eq!(wf.bodies[0].id, "ex1");
+        let v_only_front = occt_gprop::volume_properties(&wf.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        assert!((v_only_front - 16000.0).abs() < 0.2, "keep=front vol {v_only_front} != 16000");
+    }
+
+    #[test]
+    fn revolve_plane_front_negative_x_axis_touching_and_multi_region() {
+        use std::f64::consts::PI;
+
+        // Reproduces multi-region revolve on `plane:front` (`x = +X, y = +Z, n = -Y`) around `axis:z`
+        // with 4 separate regions in one sketch:
+        //   R1: negative-X off-axis rectangle x in [-15, -5], z in [0, 10]
+        //       -> annulus cylinder: pi * (15^2 - 5^2) * 10 = 2000 * pi
+        //   R2: negative-X axis-touching rectangle x in [-10, 0], z in [12, 22]
+        //       -> solid cylinder: pi * 10^2 * 10 = 1000 * pi
+        //   R3: positive-X axis-touching stepped polygon (6 lines, touching x=0)
+        //       (0,0)->(8,0)->(8,5)->(4,5)->(4,10)->(0,10)->(0,0) shifted z += 25
+        //       -> pi * (8^2 * 5 + 4^2 * 5) = 400 * pi
+        //   R4: negative-X C-shape touching axis x=0 at TWO disjoint vertical edges (8 lines):
+        //       (0,40)->(-10,40)->(-10,55)->(0,55)->(0,50)->(-4,50)->(-4,45)->(0,45)->(0,40)
+        //       -> cylinder R=10 H=15 minus inner cylinder R=4 H=5 = pi * (1500 - 80) = 1420 * pi
+        let tab = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": {
+                    "id": "sk1", "name": "MultiProfile", "order": "A", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:front"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                // R1: [-15,-5] x [0,10] (given CW to also stress wire orientation!)
+                                {"id": "a0", "x": -15.0, "y": 0.0},
+                                {"id": "a1", "x": -15.0, "y": 10.0},
+                                {"id": "a2", "x": -5.0, "y": 10.0},
+                                {"id": "a3", "x": -5.0, "y": 0.0},
+                                // R2: [-10,0] x [12,22]
+                                {"id": "b0", "x": -10.0, "y": 12.0},
+                                {"id": "b1", "x": 0.0, "y": 12.0},
+                                {"id": "b2", "x": 0.0, "y": 22.0},
+                                {"id": "b3", "x": -10.0, "y": 22.0},
+                                // R3: stepped positive-X axis-touching
+                                {"id": "c0", "x": 0.0, "y": 25.0},
+                                {"id": "c1", "x": 8.0, "y": 25.0},
+                                {"id": "c2", "x": 8.0, "y": 30.0},
+                                {"id": "c3", "x": 4.0, "y": 30.0},
+                                {"id": "c4", "x": 4.0, "y": 35.0},
+                                {"id": "c5", "x": 0.0, "y": 35.0},
+                                // R4: negative-X C-shape touching axis at two segments
+                                {"id": "d0", "x": 0.0, "y": 40.0},
+                                {"id": "d1", "x": -10.0, "y": 40.0},
+                                {"id": "d2", "x": -10.0, "y": 55.0},
+                                {"id": "d3", "x": 0.0, "y": 55.0},
+                                {"id": "d4", "x": 0.0, "y": 50.0},
+                                {"id": "d5", "x": -4.0, "y": 50.0},
+                                {"id": "d6", "x": -4.0, "y": 45.0},
+                                {"id": "d7", "x": 0.0, "y": 45.0}
+                            ],
+                            "entities": [
+                                {"id": "r1_1", "type": "line", "p1": "a0", "p2": "a1"},
+                                {"id": "r1_2", "type": "line", "p1": "a1", "p2": "a2"},
+                                {"id": "r1_3", "type": "line", "p1": "a2", "p2": "a3"},
+                                {"id": "r1_4", "type": "line", "p1": "a3", "p2": "a0"},
+
+                                {"id": "r2_1", "type": "line", "p1": "b0", "p2": "b1"},
+                                {"id": "r2_2", "type": "line", "p1": "b1", "p2": "b2"},
+                                {"id": "r2_3", "type": "line", "p1": "b2", "p2": "b3"},
+                                {"id": "r2_4", "type": "line", "p1": "b3", "p2": "b0"},
+
+                                {"id": "r3_1", "type": "line", "p1": "c0", "p2": "c1"},
+                                {"id": "r3_2", "type": "line", "p1": "c1", "p2": "c2"},
+                                {"id": "r3_3", "type": "line", "p1": "c2", "p2": "c3"},
+                                {"id": "r3_4", "type": "line", "p1": "c3", "p2": "c4"},
+                                {"id": "r3_5", "type": "line", "p1": "c4", "p2": "c5"},
+                                {"id": "r3_6", "type": "line", "p1": "c5", "p2": "c0"},
+
+                                {"id": "r4_1", "type": "line", "p1": "d0", "p2": "d1"},
+                                {"id": "r4_2", "type": "line", "p1": "d1", "p2": "d2"},
+                                {"id": "r4_3", "type": "line", "p1": "d2", "p2": "d3"},
+                                {"id": "r4_4", "type": "line", "p1": "d3", "p2": "d4"},
+                                {"id": "r4_5", "type": "line", "p1": "d4", "p2": "d5"},
+                                {"id": "r4_6", "type": "line", "p1": "d5", "p2": "d6"},
+                                {"id": "r4_7", "type": "line", "p1": "d6", "p2": "d7"},
+                                {"id": "r4_8", "type": "line", "p1": "d7", "p2": "d0"}
+                            ]
+                        }}
+                    }
+                },
+                "rev1": {
+                    "id": "rev1", "name": "RevNegXRing", "order": "B", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:r1_1+r1_2+r1_3+r1_4"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "rev2": {
+                    "id": "rev2", "name": "RevNegXCyl", "order": "C", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:r2_1+r2_2+r2_3+r2_4"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "rev3": {
+                    "id": "rev3", "name": "RevPosXStep", "order": "D", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:r3_1+r3_2+r3_3+r3_4+r3_5+r3_6"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "rev4": {
+                    "id": "rev4", "name": "RevNegXMultiAxis", "order": "E", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:r4_1+r4_2+r4_3+r4_4+r4_5+r4_6+r4_7+r4_8"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "sk_cone": {
+                    "id": "sk_cone", "name": "NegXTrap", "order": "F", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:front"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "t0", "x": 0.0, "y": 60.0},
+                                {"id": "t1", "x": -12.0, "y": 60.0},
+                                {"id": "t2", "x": -6.0, "y": 75.0},
+                                {"id": "t3", "x": 0.0, "y": 75.0}
+                            ],
+                            "entities": [
+                                {"id": "e1", "type": "line", "p1": "t0", "p2": "t1"},
+                                {"id": "e2", "type": "line", "p1": "t1", "p2": "t2"},
+                                {"id": "e3", "type": "line", "p1": "t2", "p2": "t3"},
+                                {"id": "e4", "type": "line", "p1": "t3", "p2": "t0"}
+                            ]
+                        }}
+                    }
+                },
+                "rev5": {
+                    "id": "rev5", "name": "RevNegXFrustum", "order": "G", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk_cone:e1+e2+e3+e4"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }
+            }
+        });
+
+        let w = eval_studio_for_worker(&tab);
+        assert!(w.eligible, "multi-region revolve failed: {:?}", w.fallback_reason);
+        assert_eq!(w.bodies.len(), 5);
+
+        let exp_frustum = (PI * 15.0 / 3.0) * (144.0 + 72.0 + 36.0);
+        let expected = [
+            ("rev1", 2000.0 * PI),
+            ("rev2", 1000.0 * PI),
+            ("rev3", 400.0 * PI),
+            ("rev4", 1420.0 * PI),
+            ("rev5", exp_frustum),
+        ];
+        for (bid, exp_vol) in expected {
+            let b = w.bodies.iter().find(|b| b.id == bid).unwrap();
+            let vol = occt_gprop::volume_properties(&b.shape, false, false)
+                .unwrap()
+                .mass();
+            assert!(
+                (vol - exp_vol).abs() < 1.0,
+                "body `{bid}` vol={vol} expected={exp_vol}"
+            );
+            assert!(b.valid, "body `{bid}` failed B-Rep validity");
+        }
     }
 }

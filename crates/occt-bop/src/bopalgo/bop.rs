@@ -898,6 +898,29 @@ impl Bop {
                 continue;
             }
             let solid = si.shape_unwrap();
+            let is_failed = failed_solids.contains(&ShapeKey(solid.clone()));
+            let has_image_internal = self
+                .tp
+                .builder
+                .images
+                .get(&ShapeKey(solid.clone()))
+                .is_some_and(|im| {
+                    im.iter().any(|s_im| {
+                        s_im.children(true, true).into_iter().any(|sh| {
+                            sh.shape_type() == ShapeEnum::Shell
+                                && sh
+                                    .children(true, true)
+                                    .into_iter()
+                                    .any(|f| f.orientation() == Orientation::Internal)
+                        })
+                    })
+                });
+            // If this solid neither triggered SolidBuilderUnusedFaces nor acquired an
+            // internal face in its image, it can never satisfy the open-solid fallback trigger.
+            if !is_failed && !has_image_internal {
+                continue;
+            }
+
             let mut mef: IndexedDataMap<ShapeKey, Vec<Shape>> = IndexedDataMap::new();
             let mut mf_internal: HashSet<ShapeKey> = HashSet::new();
 
@@ -915,7 +938,12 @@ impl Bop {
                             mf_internal.insert(ShapeKey(f));
                         }
                     } else {
-                        map_shapes_and_ancestors(&f, ShapeEnum::Edge, ShapeEnum::Face, &mut mef);
+                        let mut exp_e = Explorer::find(&f, ShapeEnum::Edge);
+                        while exp_e.more() {
+                            mef.entry_or_default(ShapeKey(exp_e.current().clone()))
+                                .push(f.clone());
+                            exp_e.next();
+                        }
                     }
                 }
             }

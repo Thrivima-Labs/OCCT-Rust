@@ -1047,6 +1047,28 @@ impl SketchData {
             if let Ok(tf) = self.build_solved_region_on_frame(reg, frame) {
                 return Ok(tf);
             }
+        } else if !self.solved_regions.is_empty() {
+            // Fallback: match solved region by normalized sorted outer+hole entity set
+            // (handles cases where entity ID order differs between feature ref and solver output).
+            let norm_key = |spec: &str| -> (Vec<String>, Vec<String>) {
+                let (o, h) = parse_region_spec(spec);
+                let mut ov: Vec<String> = o.into_iter().map(str::to_string).collect();
+                let mut hv: Vec<String> = h.into_iter().map(str::to_string).collect();
+                ov.sort();
+                hv.sort();
+                (ov, hv)
+            };
+            let want = norm_key(region_spec);
+            let matches: Vec<&SolvedRegion> = self
+                .solved_regions
+                .iter()
+                .filter(|r| norm_key(&r.id) == want)
+                .collect();
+            if matches.len() == 1 {
+                if let Ok(tf) = self.build_solved_region_on_frame(matches[0], frame) {
+                    return Ok(tf);
+                }
+            }
         }
 
         let (outer_ids, hole_ids) = parse_region_spec(region_spec);
@@ -1799,7 +1821,698 @@ pub fn build_closed_wire(edges: &[Edge]) -> Result<Wire, String> {
         ));
     }
     let w = mw.wire().map_err(|e| format!("MakeWire wire: {e}"))?.clone();
+    // Ensure closed flag is set when endpoints match within SNAP so MakeFace::surface_wire
+    // always runs `check_inside()` and never leaves a clockwise outer wire inverted.
+    if !bt::is_closed(w.as_shape()) {
+        let (v_start, v_end) = top_exp::wire_vertices(&w);
+        if v_start.is_same(&v_end) || bt::pnt(&v_start).distance(&bt::pnt(&v_end)) <= SNAP {
+            w.as_shape().set_closed(true);
+        }
+    }
     Ok(w)
+}
+
+/// Build an open or closed continuous `Wire` from unordered 3D edges (e.g. a `sweep`/`pipe` path),
+/// starting at a degree-1 endpoint when open so edge traversal order is monotonic start-to-end.
+pub fn build_path_wire(edges: &[Edge]) -> Result<Wire, String> {
+    if edges.is_empty() {
+        return Err("build_path_wire called with 0 edges".into());
+    }
+    if edges.len() == 1 {
+        let mut mw = MakeWire::new();
+        mw.add_edge(&edges[0])
+            .map_err(|e| format!("MakeWire path single edge: {e}"))?;
+        return Ok(mw
+            .wire()
+            .map_err(|e| format!("MakeWire path single wire: {e}"))?
+            .clone());
+    }
+
+    let edge_pts = |e: &Edge| -> (Pnt, Pnt) {
+        let (v1, v2) = top_exp::vertices(e, true);
+        (bt::pnt(&v1), bt::pnt(&v2))
+    };
+
+    // Find an edge with a degree-1 (free) endpoint so open chains start at an actual end.
+    let pts: Vec<(Pnt, Pnt)> = edges.iter().map(edge_pts).collect();
+    let degree_at = |p: &Pnt| -> usize {
+        pts.iter()
+            .map(|(a, b)| usize::from(p.distance(a) <= SNAP) + usize::from(p.distance(b) <= SNAP))
+            .sum()
+    };
+    let mut start_idx = 0usize;
+    let mut start_rev = false;
+    for (i, (a, b)) in pts.iter().enumerate() {
+        if degree_at(a) == 1 {
+            start_idx = i;
+            start_rev = false;
+            break;
+        }
+        if degree_at(b) == 1 {
+            start_idx = i;
+            start_rev = true;
+            break;
+        }
+    }
+
+    let mut remaining: Vec<Edge> = edges.to_vec();
+    let mut first = remaining.remove(start_idx);
+    if start_rev {
+        first = first.reversed();
+    }
+    let (mut head_pt, mut tail_pt) = edge_pts(&first);
+    let mut ordered = vec![first];
+
+    while !remaining.is_empty() {
+        let mut best_tail: Option<(usize, bool, f64)> = None;
+        for (i, e) in remaining.iter().enumerate() {
+            let (p1, p2) = edge_pts(e);
+            let d1 = tail_pt.distance(&p1);
+            if d1 <= SNAP && best_tail.is_none_or(|(_, _, bd)| d1 < bd) {
+                best_tail = Some((i, false, d1));
+            }
+            let d2 = tail_pt.distance(&p2);
+            if d2 <= SNAP && best_tail.is_none_or(|(_, _, bd)| d2 < bd) {
+                best_tail = Some((i, true, d2));
+            }
+        }
+        if let Some((idx, rev, _)) = best_tail {
+            let mut e = remaining.remove(idx);
+            if rev {
+                e = e.reversed();
+            }
+            let (_, p2) = edge_pts(&e);
+            tail_pt = p2;
+            ordered.push(e);
+            continue;
+        }
+        let mut best_head: Option<(usize, bool, f64)> = None;
+        for (i, e) in remaining.iter().enumerate() {
+            let (p1, p2) = edge_pts(e);
+            let d2 = head_pt.distance(&p2);
+            if d2 <= SNAP && best_head.is_none_or(|(_, _, bd)| d2 < bd) {
+                best_head = Some((i, false, d2));
+            }
+            let d1 = head_pt.distance(&p1);
+            if d1 <= SNAP && best_head.is_none_or(|(_, _, bd)| d1 < bd) {
+                best_head = Some((i, true, d1));
+            }
+        }
+        if let Some((idx, rev, _)) = best_head {
+            let mut e = remaining.remove(idx);
+            if rev {
+                e = e.reversed();
+            }
+            let (p1, _) = edge_pts(&e);
+            head_pt = p1;
+            ordered.insert(0, e);
+            continue;
+        }
+        return Err(format!(
+            "path edges are disconnected ({} remaining)",
+            remaining.len()
+        ));
+    }
+
+    // Bump vertex tolerances across tiny gaps <= SNAP so MakeWire stitches them cleanly.
+    let builder = Builder;
+    for i in 0..ordered.len().saturating_sub(1) {
+        let (_, v_end) = top_exp::vertices(&ordered[i], true);
+        let (v_start, _) = top_exp::vertices(&ordered[i + 1], true);
+        if !v_end.is_same(&v_start) {
+            let d = bt::pnt(&v_end).distance(&bt::pnt(&v_start));
+            let max_tol = bt::tolerance_vertex(&v_end).max(bt::tolerance_vertex(&v_start));
+            if d >= max_tol && d <= SNAP {
+                let needed = d * 1.1 + 1e-6;
+                let _ = builder.update_vertex_tol(&v_end, needed);
+                let _ = builder.update_vertex_tol(&v_start, needed);
+            }
+        }
+    }
+
+    let mut mw = MakeWire::new();
+    for e in &ordered {
+        if mw.add_edge(e).is_err() || !mw.is_done() {
+            let er = e.reversed();
+            mw.add_edge(&er)
+                .map_err(|err| format!("MakeWire path add_edge: {err}"))?;
+        }
+    }
+    Ok(mw
+        .wire()
+        .map_err(|e| format!("MakeWire path wire: {e}"))?
+        .clone())
+}
+
+// ---------------------------------------------------------------- 2D planar wire offset & thin walls
+
+/// Extract ordered edges of a closed wire in traversal order (respecting edge orientation).
+fn wire_ordered_edges(wire: &Wire) -> Vec<Edge> {
+    let mut raw = Vec::new();
+    let mut it = occt_topo::topods::Iterator::new(wire.as_shape(), true, true);
+    while it.more() {
+        if let Ok(e) = Edge::try_from(it.value().clone()) {
+            raw.push(e);
+        }
+        it.next();
+    }
+    if raw.len() <= 1 {
+        return raw;
+    }
+    // Ensure edges are chained tail-to-head.
+    let edge_pts = |e: &Edge| -> (Pnt, Pnt) {
+        let (v1, v2) = top_exp::vertices(e, true);
+        (bt::pnt(&v1), bt::pnt(&v2))
+    };
+    let mut remaining = raw;
+    let first = remaining.remove(0);
+    let (_, mut tail) = edge_pts(&first);
+    let mut ordered = vec![first];
+    while !remaining.is_empty() {
+        let mut best: Option<(usize, bool, f64)> = None;
+        for (i, e) in remaining.iter().enumerate() {
+            let (p1, p2) = edge_pts(e);
+            let d1 = tail.distance(&p1);
+            if best.is_none_or(|(_, _, bd)| d1 < bd) {
+                best = Some((i, false, d1));
+            }
+            let d2 = tail.distance(&p2);
+            if best.is_none_or(|(_, _, bd)| d2 < bd) {
+                best = Some((i, true, d2));
+            }
+        }
+        let Some((idx, rev, _)) = best else { break };
+        let mut e = remaining.remove(idx);
+        if rev {
+            e = e.reversed();
+        }
+        tail = edge_pts(&e).1;
+        ordered.push(e);
+    }
+    ordered
+}
+
+/// If `wire` consists of a single full circle on `frame`, returns `Some((center_2d, radius))`.
+pub fn extract_planar_circle(wire: &Wire, frame: &PlaneFrame) -> Option<([f64; 2], f64)> {
+    let edges = wire_ordered_edges(wire);
+    if edges.len() != 1 {
+        return None;
+    }
+    let (Some(c), f, l) = bt::curve_transformed(&edges[0]).ok()? else {
+        return None;
+    };
+    if (l - f).abs() < TAU - 1e-4 {
+        return None;
+    }
+    if let Curve::Circle(circ) = c.as_ref() {
+        let loc = circ.location();
+        let c2 = frame.to_plane([loc.x(), loc.y(), loc.z()]);
+        Some((c2, circ.radius()))
+    } else {
+        None
+    }
+}
+
+/// Build a single-edge full circle `Wire` centered at `c2` with radius `r` on `frame` (CCW).
+pub fn build_circle_wire_on_frame(
+    frame: &PlaneFrame,
+    c2: [f64; 2],
+    r: f64,
+) -> Result<(Wire, Edge), String> {
+    if r <= 1e-6 || !r.is_finite() {
+        return Err(format!("invalid circle radius {r}"));
+    }
+    let ax2 = frame.ax2_at(c2)?;
+    let circ = Circ::new(ax2, r).map_err(|e| format!("Circ::new: {e:?}"))?;
+    let hc = MakeEdge::circle(&circ);
+    let me = MakeEdge::curve(&hc).map_err(|e| format!("MakeEdge circle: {e}"))?;
+    let edge = me.edge().map_err(|e| format!("circle edge: {e}"))?.clone();
+    let wire = build_closed_wire(std::slice::from_ref(&edge))?;
+    Ok((wire, edge))
+}
+
+fn signed_area_2d(pts: &[[f64; 2]]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut a = 0.0;
+    for i in 0..n {
+        let p = pts[i];
+        let q = pts[(i + 1) % n];
+        a += p[0] * q[1] - q[0] * p[1];
+    }
+    0.5 * a
+}
+
+fn seg2_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn segments_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let d1 = seg2_cross(c, d, a);
+    let d2 = seg2_cross(c, d, b);
+    let d3 = seg2_cross(a, b, c);
+    let d4 = seg2_cross(a, b, d);
+    ((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9))
+        && ((d3 > 1e-9 && d4 < -1e-9) || (d3 < -1e-9 && d4 > 1e-9))
+}
+
+/// Compute exact 2D miter offset of a closed CCW polygon `pts` by `delta`
+/// (`delta > 0` outward, `delta < 0` inward). Rejects collapsed or self-intersecting results.
+pub fn offset_polygon_2d(pts_in: &[[f64; 2]], delta: f64) -> Result<Vec<[f64; 2]>, String> {
+    if pts_in.len() < 3 {
+        return Err("polygon needs at least 3 vertices".into());
+    }
+    let mut pts: Vec<[f64; 2]> = pts_in.to_vec();
+    let orig_ccw = signed_area_2d(&pts) >= 0.0;
+    if !orig_ccw {
+        pts.reverse();
+    }
+    let n = pts.len();
+    if delta.abs() < 1e-12 {
+        return Ok(pts);
+    }
+
+    // Offset line (q0, unit_t) for each CCW edge: outward normal is right-hand (t_y, -t_x).
+    let mut lines: Vec<([f64; 2], [f64; 2], [f64; 2])> = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let l = dx.hypot(dy);
+        if l < 1e-8 {
+            return Err("degenerate zero-length polygon edge".into());
+        }
+        let t = [dx / l, dy / l];
+        let n_out = [t[1], -t[0]];
+        let q0 = [a[0] + delta * n_out[0], a[1] + delta * n_out[1]];
+        lines.push((q0, t, n_out));
+    }
+
+    let mut out = Vec::with_capacity(n);
+    let max_miter = 25.0 * delta.abs() + 1e-2;
+    for i in 0..n {
+        let (q_prev, t_prev, _) = lines[(i + n - 1) % n];
+        let (q_cur, t_cur, n_cur) = lines[i];
+        let det = t_prev[0] * t_cur[1] - t_prev[1] * t_cur[0];
+        let v = if det.abs() < 1e-8 {
+            [pts[i][0] + delta * n_cur[0], pts[i][1] + delta * n_cur[1]]
+        } else {
+            let rhs = [q_cur[0] - q_prev[0], q_cur[1] - q_prev[1]];
+            let s = (rhs[0] * t_cur[1] - rhs[1] * t_cur[0]) / det;
+            [q_prev[0] + s * t_prev[0], q_prev[1] + s * t_prev[1]]
+        };
+        if !v[0].is_finite() || !v[1].is_finite() || dist2(v, pts[i]) > max_miter {
+            return Err("polygon offset miter spike / collapse".into());
+        }
+        out.push(v);
+    }
+
+    // Validate positive area, no edge reversal, and no non-adjacent self-intersections.
+    if signed_area_2d(&out) <= 1e-6 {
+        return Err("polygon offset collapsed to non-positive area".into());
+    }
+    for i in 0..n {
+        let oa = pts[i];
+        let ob = pts[(i + 1) % n];
+        let na = out[i];
+        let nb = out[(i + 1) % n];
+        let od = [ob[0] - oa[0], ob[1] - oa[1]];
+        let nd = [nb[0] - na[0], nb[1] - na[1]];
+        if od[0] * nd[0] + od[1] * nd[1] <= 1e-7 {
+            return Err("polygon offset inverted an edge".into());
+        }
+    }
+    for i in 0..n {
+        let a = out[i];
+        let b = out[(i + 1) % n];
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            if segments_intersect_2d(a, b, out[j], out[(j + 1) % n]) {
+                return Err("polygon offset self-intersects".into());
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Build a closed polygonal `Wire` on `frame` from 2D vertices `pts` (in order).
+pub fn build_polygon_wire_on_frame(
+    frame: &PlaneFrame,
+    pts: &[[f64; 2]],
+) -> Result<(Wire, Vec<Edge>), String> {
+    if pts.len() < 3 {
+        return Err("polygon wire requires at least 3 vertices".into());
+    }
+    let mut edges = Vec::with_capacity(pts.len());
+    for i in 0..pts.len() {
+        let p1 = frame.to_world(pts[i]);
+        let p2 = frame.to_world(pts[(i + 1) % pts.len()]);
+        if p1.distance(&p2) < 1e-7 {
+            return Err("degenerate edge in polygon wire".into());
+        }
+        let me = MakeEdge::from_points(&p1, &p2)
+            .map_err(|e| format!("polygon edge {i}: {e}"))?;
+        edges.push(
+            me.edge()
+                .map_err(|e| format!("polygon edge {i}: {e}"))?
+                .clone(),
+        );
+    }
+    let wire = build_closed_wire(&edges)?;
+    Ok((wire, edges))
+}
+
+/// Offset a closed planar `wire` (currently supporting full circles, all-line polygons, and
+/// tangent line+arc closed loops) from `src_frame` onto `dst_frame` by `delta`
+/// (`delta > 0` outward, `delta < 0` inward). Always outputs a CCW wire on `dst_frame`.
+pub fn offset_planar_wire(
+    wire: &Wire,
+    src_frame: &PlaneFrame,
+    dst_frame: &PlaneFrame,
+    delta: f64,
+) -> Result<(Wire, Vec<Edge>), String> {
+    // 1. Single full circle
+    if let Some((c2, r)) = extract_planar_circle(wire, src_frame) {
+        let r_new = r + delta;
+        if r_new <= 1e-6 {
+            return Err(format!("circle offset collapsed (r={r}, delta={delta})"));
+        }
+        let (w, e) = build_circle_wire_on_frame(dst_frame, c2, r_new)?;
+        return Ok((w, vec![e]));
+    }
+
+    let edges = wire_ordered_edges(wire);
+    if edges.is_empty() {
+        return Err("empty wire cannot be offset".into());
+    }
+
+    // 2. Check if all edges are straight lines -> exact polygon miter offset.
+    let mut all_lines = true;
+    let mut poly_pts: Vec<[f64; 2]> = Vec::with_capacity(edges.len());
+    for e in &edges {
+        let Ok((Some(c), _, _)) = bt::curve_transformed(e) else {
+            all_lines = false;
+            break;
+        };
+        if !matches!(c.as_ref(), Curve::Line(_)) {
+            all_lines = false;
+            break;
+        }
+        let (v1, _) = top_exp::vertices(e, true);
+        let p = bt::pnt(&v1);
+        let p2 = src_frame.to_plane([p.x(), p.y(), p.z()]);
+        if poly_pts.last().is_none_or(|&prev| dist2(prev, p2) > 1e-7) {
+            poly_pts.push(p2);
+        }
+    }
+    if all_lines && poly_pts.len() >= 3 {
+        let off_pts = offset_polygon_2d(&poly_pts, delta)?;
+        return build_polygon_wire_on_frame(dst_frame, &off_pts);
+    }
+
+    // 3. Tangent Line + Circular Arc closed loop (e.g. rounded rectangle / slot).
+    #[derive(Clone, Debug)]
+    enum Seg2 {
+        Line { a: [f64; 2], b: [f64; 2] },
+        Arc { c: [f64; 2], r: f64, a0: f64, a1: f64, ccw: bool },
+    }
+    let mut segs: Vec<Seg2> = Vec::with_capacity(edges.len());
+    for e in &edges {
+        let Ok((Some(c), f, l)) = bt::curve_transformed(e) else {
+            return Err("unsupported curve in planar offset".into());
+        };
+        let rev = e.orientation() == occt_topo::Orientation::Reversed;
+        let (t0, t1) = if rev { (l, f) } else { (f, l) };
+        let p0 = c.d0(t0).map_err(|_| "curve d0 failed")?;
+        let p1 = c.d0(t1).map_err(|_| "curve d0 failed")?;
+        let a = src_frame.to_plane([p0.x(), p0.y(), p0.z()]);
+        let b = src_frame.to_plane([p1.x(), p1.y(), p1.z()]);
+        match c.as_ref() {
+            Curve::Line(_) => segs.push(Seg2::Line { a, b }),
+            Curve::Circle(circ) => {
+                let loc = circ.location();
+                let c2 = src_frame.to_plane([loc.x(), loc.y(), loc.z()]);
+                let r = circ.radius();
+                let ax_d = circ.axis().direction();
+                let same_n = dot3([ax_d.x(), ax_d.y(), ax_d.z()], src_frame.n) >= 0.0;
+                let ccw = same_n != rev;
+                let a0 = (a[1] - c2[1]).atan2(a[0] - c2[0]);
+                let mut a1 = (b[1] - c2[1]).atan2(b[0] - c2[0]);
+                if ccw {
+                    while a1 <= a0 + 1e-12 {
+                        a1 += TAU;
+                    }
+                } else {
+                    while a1 >= a0 - 1e-12 {
+                        a1 -= TAU;
+                    }
+                }
+                segs.push(Seg2::Arc { c: c2, r, a0, a1, ccw });
+            }
+            _ => return Err("unsupported curve type for 2D planar offset".into()),
+        }
+    }
+
+    // Orient the loop CCW by sampling points around it.
+    let mut sample_pts: Vec<[f64; 2]> = Vec::new();
+    for s in &segs {
+        match *s {
+            Seg2::Line { a, .. } => sample_pts.push(a),
+            Seg2::Arc { c, r, a0, a1, .. } => {
+                for k in 0..8 {
+                    let th = a0 + (a1 - a0) * (k as f64 / 8.0);
+                    sample_pts.push([c[0] + r * th.cos(), c[1] + r * th.sin()]);
+                }
+            }
+        }
+    }
+    if signed_area_2d(&sample_pts) < 0.0 {
+        segs.reverse();
+        for s in &mut segs {
+            match s {
+                Seg2::Line { a, b } => std::mem::swap(a, b),
+                Seg2::Arc { a0, a1, ccw, .. } => {
+                    std::mem::swap(a0, a1);
+                    *ccw = !*ccw;
+                }
+            }
+        }
+    }
+
+    let mut out_edges: Vec<Edge> = Vec::with_capacity(segs.len());
+    for s in &segs {
+        match *s {
+            Seg2::Line { a, b } => {
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let l = dx.hypot(dy);
+                if l < 1e-8 {
+                    continue;
+                }
+                let n_out = [dy / l, -dx / l];
+                let qa = [a[0] + delta * n_out[0], a[1] + delta * n_out[1]];
+                let qb = [b[0] + delta * n_out[0], b[1] + delta * n_out[1]];
+                let me = MakeEdge::from_points(&dst_frame.to_world(qa), &dst_frame.to_world(qb))
+                    .map_err(|e| format!("offset line edge: {e}"))?;
+                out_edges.push(me.edge().map_err(|e| format!("offset line: {e}"))?.clone());
+            }
+            Seg2::Arc { c, r, a0, a1, ccw } => {
+                let r_new = if ccw { r + delta } else { r - delta };
+                if r_new <= 1e-6 {
+                    return Err("arc offset collapsed to non-positive radius".into());
+                }
+                let ax2 = dst_frame.ax2_at(c)?;
+                let circ = Circ::new(ax2, r_new).map_err(|e| format!("offset arc circ: {e:?}"))?;
+                let hc = MakeEdge::circle(&circ);
+                let (u0, u1) = if ccw { (a0, a1) } else { (a1, a0) };
+                let me = MakeEdge::curve_params(&hc, u0, u1)
+                    .map_err(|e| format!("offset arc edge: {e}"))?;
+                let mut e = me.edge().map_err(|e| format!("offset arc: {e}"))?.clone();
+                if !ccw {
+                    e = e.reversed();
+                }
+                out_edges.push(e);
+            }
+        }
+    }
+    let wire = build_closed_wire(&out_edges)?;
+    Ok((wire, out_edges))
+}
+
+/// Build a thin-walled annular planar `Face` from a closed planar `face` on `frame`,
+/// offsetting `side1` inward and `side2` outward (matching GraphiCAD's `thin_wall`).
+pub fn build_thin_wall_face(
+    face: &Face,
+    edge_tags: &[(Edge, String)],
+    frame: &PlaneFrame,
+    side1: f64,
+    side2: f64,
+) -> Result<TaggedFace, String> {
+    if side1 < 0.0 || side2 < 0.0 || side1 + side2 <= 1e-6 {
+        return Err("thin wall thickness must be positive".into());
+    }
+    let outer_orig = occt_brepbuilder::tools::outer_wire(face)
+        .map_err(|e| format!("thin wall outer_wire: {e}"))?;
+
+    let (outer_wire, outer_edges) = if side2 > 1e-9 {
+        offset_planar_wire(&outer_orig, frame, frame, side2)?
+    } else {
+        offset_planar_wire(&outer_orig, frame, frame, 0.0)?
+    };
+    let (inner_wire_ccw, inner_edges) = if side1 > 1e-9 {
+        offset_planar_wire(&outer_orig, frame, frame, -side1)?
+    } else {
+        offset_planar_wire(&outer_orig, frame, frame, 0.0)?
+    };
+
+    let surf = frame.plane_surface()?;
+    let mut mf = MakeFace::surface_wire(&surf, &outer_wire, true)
+        .map_err(|e| format!("thin wall outer MakeFace: {e}"))?;
+    let inner_cw = orient_hole_wire(&surf, &inner_wire_ccw)?;
+    mf.add(&inner_cw)
+        .map_err(|e| format!("thin wall inner MakeFace::add: {e}"))?;
+    let wall_face = mf
+        .face_result()
+        .map_err(|e| format!("thin wall face result: {e}"))?
+        .clone();
+
+    // Tag outer and inner edges cleanly from nearest source edge tag.
+    let orig_mids: Vec<([f64; 3], &str)> = edge_tags
+        .iter()
+        .map(|(e, tag)| {
+            let (v1, v2) = top_exp::vertices(e, false);
+            let (p1, p2) = (bt::pnt(&v1), bt::pnt(&v2));
+            (
+                [0.5 * (p1.x() + p2.x()), 0.5 * (p1.y() + p2.y()), 0.5 * (p1.z() + p2.z())],
+                tag.as_str(),
+            )
+        })
+        .collect();
+    let tag_for = |e: &Edge, is_offset: bool, fallback_idx: usize| -> String {
+        let (v1, v2) = top_exp::vertices(e, false);
+        let (p1, p2) = (bt::pnt(&v1), bt::pnt(&v2));
+        let m = [0.5 * (p1.x() + p2.x()), 0.5 * (p1.y() + p2.y()), 0.5 * (p1.z() + p2.z())];
+        let base = orig_mids
+            .iter()
+            .min_by(|(a, _), (b, _)| len3(sub3(m, *a)).total_cmp(&len3(sub3(m, *b))))
+            .map(|(_, t)| (*t).to_string())
+            .unwrap_or_else(|| format!("e{fallback_idx}"));
+        if is_offset {
+            format!("{base}.thin")
+        } else {
+            base
+        }
+    };
+
+    let mut tagged = Vec::with_capacity(outer_edges.len() + inner_edges.len());
+    for (i, e) in outer_edges.into_iter().enumerate() {
+        let tag = tag_for(&e, side2 > 1e-9, i);
+        tagged.push((e, tag));
+    }
+    for (i, e) in inner_edges.into_iter().enumerate() {
+        let tag = tag_for(&e, side1 > 1e-9, i);
+        tagged.push((e, tag));
+    }
+    let actual_tags = match_face_edge_tags(&wall_face, tagged);
+    Ok((wall_face, actual_tags))
+}
+
+/// Build a thin-walled strip `Face` from an open chain of straight sketch edges on `frame`,
+/// offsetting `side1` to the left and `side2` to the right of the travel direction.
+pub fn build_open_thin_wall_face(
+    edges: &[(Edge, String)],
+    frame: &PlaneFrame,
+    side1: f64,
+    side2: f64,
+) -> Result<TaggedFace, String> {
+    if edges.is_empty() {
+        return Err("open thin wall has no edges".into());
+    }
+    let raw_edges: Vec<Edge> = edges.iter().map(|(e, _)| e.clone()).collect();
+    let path_wire = build_path_wire(&raw_edges)?;
+    let ordered = wire_ordered_edges(&path_wire);
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(ordered.len() + 1);
+    for (i, e) in ordered.iter().enumerate() {
+        let (v1, v2) = top_exp::vertices(e, true);
+        if i == 0 {
+            let p1 = bt::pnt(&v1);
+            pts.push(frame.to_plane([p1.x(), p1.y(), p1.z()]));
+        }
+        let p2 = bt::pnt(&v2);
+        pts.push(frame.to_plane([p2.x(), p2.y(), p2.z()]));
+    }
+    if pts.len() < 2 {
+        return Err("open thin wall needs at least 2 points".into());
+    }
+
+    let offset_polyline = |pts: &[[f64; 2]], d_right: f64| -> Result<Vec<[f64; 2]>, String> {
+        let m = pts.len() - 1;
+        let mut lines = Vec::with_capacity(m);
+        for i in 0..m {
+            let dx = pts[i + 1][0] - pts[i][0];
+            let dy = pts[i + 1][1] - pts[i][1];
+            let l = dx.hypot(dy);
+            if l < 1e-8 {
+                return Err("zero-length segment in open thin curve".into());
+            }
+            let t = [dx / l, dy / l];
+            let n_r = [t[1], -t[0]];
+            lines.push(([pts[i][0] + d_right * n_r[0], pts[i][1] + d_right * n_r[1]], t, n_r));
+        }
+        let mut out = Vec::with_capacity(pts.len());
+        out.push(lines[0].0);
+        for i in 1..m {
+            let (q0, t0, _) = lines[i - 1];
+            let (q1, t1, n1) = lines[i];
+            let det = t0[0] * t1[1] - t0[1] * t1[0];
+            let v = if det.abs() < 1e-8 {
+                [pts[i][0] + d_right * n1[0], pts[i][1] + d_right * n1[1]]
+            } else {
+                let rhs = [q1[0] - q0[0], q1[1] - q0[1]];
+                let s = (rhs[0] * t1[1] - rhs[1] * t1[0]) / det;
+                [q0[0] + s * t0[0], q0[1] + s * t0[1]]
+            };
+            out.push(v);
+        }
+        let (_, _, n_last) = lines[m - 1];
+        out.push([
+            pts[m][0] + d_right * n_last[0],
+            pts[m][1] + d_right * n_last[1],
+        ]);
+        Ok(out)
+    };
+
+    let right_pts = offset_polyline(&pts, side2)?;
+    let mut left_pts = offset_polyline(&pts, -side1)?;
+    left_pts.reverse();
+    let mut loop_pts = right_pts;
+    loop_pts.extend(left_pts);
+
+    let (wire, poly_edges) = build_polygon_wire_on_frame(frame, &loop_pts)?;
+    let surf = frame.plane_surface()?;
+    let mf = MakeFace::surface_wire(&surf, &wire, true)
+        .map_err(|e| format!("open thin wall MakeFace: {e}"))?;
+    let face = mf
+        .face_result()
+        .map_err(|e| format!("open thin wall face: {e}"))?
+        .clone();
+    let base_tag = edges
+        .first()
+        .map(|(_, t)| t.clone())
+        .unwrap_or_else(|| "thin".to_string());
+    let tagged: Vec<(Edge, String)> = poly_edges
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| (e, format!("{base_tag}.thin{i}")))
+        .collect();
+    let actual_tags = match_face_edge_tags(&face, tagged);
+    Ok((face, actual_tags))
 }
 
 /// Convert a wire reference to a shape reference.

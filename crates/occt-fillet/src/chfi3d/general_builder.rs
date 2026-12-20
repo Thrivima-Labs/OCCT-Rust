@@ -5,16 +5,20 @@
 //
 // SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
 
-//! General analytical solid fillet and chamfer builder using exact swept/revolved
-//! tool solids (`occt-prim`) and Boolean operations (`occt-bop`), verified with
+//! General analytical & rolling-ball solid fillet and chamfer builder using exact swept/revolved
+//! tool solids (`occt-prim`), `occt-sewing`, `occt-blend` (`BlendFuncConstRad`), `BSplineSurface`
+//! skinning, and Boolean operations (`occt-bop`), verified with
 //! `occt-classify::brep_class3d::SolidClassifier` and `occt-check::Analyzer`.
 //!
 //! Handles arbitrary manifold solids (plates with holes, L-brackets, extruded polygons,
-//! tubes, stepped shafts, bosses on plates, multi-edge & connected corner chains):
-//! - Planar-Planar straight edges (convex & concave, any dihedral angle `0 < θ < π`)
-//! - Plane-Cylinder circular edges (convex & concave: outer rims, hole rims, boss bases,
-//!   blind-hole bottoms; full circles and partial circular arcs)
-//! - Multi-edge sequences with geometric edge rematching & history tracking across BOP steps.
+//! tubes, stepped shafts, bosses on plates, frustums, T-pipes, extruded B-spline walls):
+//! - Planar-Planar straight edges (convex & concave, any dihedral angle `0 < θ < π`, constant & variable radius)
+//! - Axisymmetric circular edges: `Plane`–`Cylinder`, `Plane`–`Cone`, `Cylinder`–`Cone`, `Cone`–`Cone`
+//!   (convex & concave, full circles & partial arcs, fillets & chamfers, variable radius)
+//! - Tangent-chain perimeters: mixed straight `Plane`–`Plane` + `Plane`–`Cylinder` circular-arc chains
+//!   on a common planar face built as ONE piecewise-analytic closed ring / open ribbon tool solid
+//! - Free-form rolling-ball blends: `Cylinder`–`Cylinder` 3D saddle intersections, `Plane`–`BSpline`,
+//!   `Cylinder`–`BSpline`, `Cone`–`BSpline`, `BSpline`–`BSpline` via `BlendFuncConstRad` + `BSplineSurface`.
 
 use std::collections::HashSet;
 use std::f64::consts::PI;
@@ -23,23 +27,32 @@ use std::sync::Arc;
 use occt_blend::chfids::ChamfMethod;
 use occt_bop::{Cut, Fuse};
 use occt_brepadaptor::{BRepAdaptorCurve, BRepAdaptorSurface};
+use occt_brepbuilder::MakeSolid;
 use occt_check::Analyzer;
 use occt_classify::brep_class3d::SolidClassifier;
 use occt_geom::geom2d::{Circle2d, Curve2d, Line2d};
-use occt_geom::{Circle, Curve, CurveType, Line, Plane, Surface, SurfaceType};
-use occt_gp::{elslib, precision, Ax1, Ax2, Ax2d, Ax3, Circ, Dir, Dir2d, Lin, Lin2d, Pln, Pnt, Pnt2d, Vec3};
+use occt_geom::{Circle, Curve, CurveType, GeomSurface, Line, Plane, Surface, SurfaceType};
+use occt_gp::{
+    elslib, precision, Ax1, Ax2, Ax2d, Ax3, Circ, Dir, Dir2d, Lin, Lin2d, Pln, Pnt, Pnt2d, Vec3,
+};
 use occt_gprop::brep_gprop;
 use occt_prim::prism::MakePrism;
 use occt_prim::MakeRevol;
+use occt_sewing::Sewing;
 use occt_topo::brep::tool as brep_tool;
 use occt_topo::top_abs::State;
 use occt_topo::top_exp;
-use occt_topo::topods::{edge as to_edge, face as to_face, Iterator as TIterator};
+use occt_topo::topods::{edge as to_edge, face as to_face, shell as to_shell, Iterator as TIterator};
 use occt_topo::{
     Builder as BRepBuilder, Edge, Face, IndexedDataMapOfShape, IndexedDataMapOfShapeListOfShape,
     IndexedMapOfShape, Location, Orientation, Shape, ShapeEnum, Vertex,
 };
 
+use crate::chfi3d::rolling_ball::{
+    apply_closed_rolling_ball_direct, apply_var_rad_planar_direct, apply_var_rad_plane_cyl_direct,
+    build_rolling_ball_tool, build_var_rad_planar_tool, project_pnt_on_surface,
+    sample_var_rad_plane_cyl_sections, skin_sections_to_tool_solid, RollingBallSegment,
+};
 use crate::chfi3d::solid_builder::{ChamferEdgeSpec, FilletEdgeSpec, FilletHistory};
 use crate::error::{Error, Result};
 
@@ -49,8 +62,25 @@ const TOL: f64 = precision::confusion();
 /// across sequential BOP rebuilds.
 #[derive(Clone, Debug)]
 enum FaceFingerprint {
-    Plane { origin: Pnt, normal: Dir },
-    Cylinder { origin: Pnt, axis: Dir, radius: f64 },
+    Plane {
+        origin: Pnt,
+        normal: Dir,
+    },
+    Cylinder {
+        origin: Pnt,
+        axis: Dir,
+        radius: f64,
+    },
+    Cone {
+        origin: Pnt,
+        axis: Dir,
+        ref_radius: f64,
+        semi_angle: f64,
+    },
+    Sampled {
+        mid: Pnt,
+        normal: Dir,
+    },
     Other(usize),
 }
 
@@ -75,7 +105,27 @@ impl FaceFingerprint {
                         };
                     }
                 }
-                _ => {}
+                SurfaceType::Cone => {
+                    if let Ok(cone) = bas.cone() {
+                        return Self::Cone {
+                            origin: *cone.location(),
+                            axis: *cone.axis().direction(),
+                            ref_radius: cone.ref_radius(),
+                            semi_angle: cone.semi_angle(),
+                        };
+                    }
+                }
+                _ => {
+                    let um = 0.5 * (bas.first_u_parameter() + bas.last_u_parameter());
+                    let vm = 0.5 * (bas.first_v_parameter() + bas.last_v_parameter());
+                    if um.is_finite() && vm.is_finite() {
+                        if let Ok(d1) = bas.d1(um, vm) {
+                            if let Ok(n) = Dir::from_vec(d1.d1u.crossed(&d1.d1v)) {
+                                return Self::Sampled { mid: d1.p, normal: n };
+                            }
+                        }
+                    }
+                }
             }
         }
         Self::Other(f.as_shape().tshape_addr())
@@ -105,6 +155,34 @@ impl FaceFingerprint {
                 let perp = v.subtracted(&ax.scaled(v.dot(&ax)));
                 perp.magnitude() < 1e-4
             }
+            (
+                Self::Cone { origin: o1, axis: a1, ref_radius: r1, semi_angle: al1 },
+                Self::Cone { origin: o2, axis: a2, ref_radius: r2, semi_angle: al2 },
+            ) => {
+                let adot = a1.dot(a2);
+                if adot.abs() < 1.0 - 1e-4 {
+                    return false;
+                }
+                let v = Vec3::from_points(o2, o1);
+                let ax2 = Vec3::from_dir(a2);
+                let dz = v.dot(&ax2);
+                let perp = v.subtracted(&ax2.scaled(dz));
+                if perp.magnitude() > 1e-4 {
+                    return false;
+                }
+                let r2_at_o1 = r2 + dz * al2.tan();
+                if (r2_at_o1.abs() - r1.abs()).abs() > 1e-3 {
+                    return false;
+                }
+                let slope2_along_a1 = (if adot >= 0.0 { 1.0 } else { -1.0 })
+                    * (if r2_at_o1 >= 0.0 { 1.0 } else { -1.0 })
+                    * al2.tan();
+                (slope2_along_a1 - al1.tan()).abs() < 1e-3
+            }
+            (
+                Self::Sampled { mid: m1, normal: n1 },
+                Self::Sampled { mid: m2, normal: n2 },
+            ) => m1.distance(m2) < 1e-3 && n1.dot(n2).abs() > 1.0 - 1e-3,
             (Self::Other(a), Self::Other(b)) => a == b,
             _ => false,
         }
@@ -115,7 +193,9 @@ impl FaceFingerprint {
 #[derive(Clone, Debug)]
 enum OpParams {
     Fillet {
-        r: f64,
+        r1: f64,
+        r2: f64,
+        variable: bool,
     },
     Chamfer {
         method: ChamfMethod,
@@ -143,8 +223,8 @@ enum PreparedGeom {
         f2_fp: FaceFingerprint,
         is_convex: bool,
     },
-    /// Circular edge (full circle or arc) shared by a planar face and a cylindrical face.
-    PlaneCylinder {
+    /// Coaxial circular edge (full circle or arc) shared by any two of `{Plane, Cylinder, Cone}`.
+    AxisymmetricCircle {
         center: Pnt,
         z_dir: Dir,
         x_dir: Dir,
@@ -153,13 +233,28 @@ enum PreparedGeom {
         u0: f64,
         u1: f64,
         is_full: bool,
-        /// Sign of cylinder outward normal relative to `+r_hat` (`+1.0` for boss/outer wall, `-1.0` for hole).
-        n_r_sign: f64,
-        /// Sign of plane outward normal relative to `+z_dir` (`+1.0` or `-1.0`).
-        n_p_sign: f64,
-        plane_fp: FaceFingerprint,
-        cyl_fp: FaceFingerprint,
+        /// Verified outward unit normals of face 1 and face 2 in meridian `(r_hat, z_dir)` 2D coordinates.
+        n1_rz: (f64, f64),
+        n2_rz: (f64, f64),
+        f1_type: SurfaceType,
+        f2_type: SurfaceType,
+        f1_fp: FaceFingerprint,
+        f2_fp: FaceFingerprint,
         is_convex: bool,
+    },
+    /// General curved edge (`Cylinder`–`Cylinder`, `Plane`–`BSpline`, `Cylinder`–`BSpline`, etc.)
+    /// solved via `occt-blend` (`BlendFuncConstRad`) rolling-ball spine evaluation.
+    RollingBall {
+        p_start: Pnt,
+        p_mid: Pnt,
+        p_end: Pnt,
+        /// Outward unit normals of face 1 and face 2 at `p_mid` (used for rematching after BOP/bake).
+        n1_mid_out: Vec3,
+        n2_mid_out: Vec3,
+        f1_fp: FaceFingerprint,
+        f2_fp: FaceFingerprint,
+        is_convex: bool,
+        is_self_closed: bool,
     },
 }
 
@@ -636,9 +731,9 @@ fn prepare_specs(
             return Err(Error::NoSuchObject("edge not found in input solid"));
         }
         let adj = ef.find_from_index(eidx);
-        if adj.len() != 2 {
+        if adj.len() != 2 || adj[0].is_same(&adj[1]) {
             return Err(Error::NotImplemented(
-                "edge does not have exactly two adjacent faces",
+                "edge does not have two distinct adjacent faces",
             ));
         }
         let f1 = to_face(&adj[0])?;
@@ -707,16 +802,12 @@ fn prepare_specs(
                     },
                 });
             }
-            (CurveType::Circle, SurfaceType::Plane, SurfaceType::Cylinder)
-            | (CurveType::Circle, SurfaceType::Cylinder, SurfaceType::Plane) => {
-                let (pf, cf, p_bas, c_bas) = if t1 == SurfaceType::Plane {
-                    (&f1, &f2, &bas1, &bas2)
-                } else {
-                    (&f2, &f1, &bas2, &bas1)
-                };
+            (CurveType::Circle, t1, t2)
+                if matches!(t1, SurfaceType::Plane | SurfaceType::Cylinder | SurfaceType::Cone)
+                    && matches!(t2, SurfaceType::Plane | SurfaceType::Cylinder | SurfaceType::Cone)
+                    && !(t1 == SurfaceType::Plane && t2 == SurfaceType::Plane) =>
+            {
                 let gp_circ = bac.circle()?;
-                let pln = p_bas.plane()?;
-                let cyl = c_bas.cylinder()?;
                 let z_dir = *gp_circ.axis().direction();
                 let x_dir = *gp_circ.x_axis().direction();
                 let y_dir = *gp_circ.y_axis().direction();
@@ -727,74 +818,140 @@ fn prepare_specs(
                 let span = (u1 - u0).abs();
                 let is_full = (span - 2.0 * PI).abs() < 1e-4;
 
-                // Plane normal must be parallel to cylinder axis (perpendicular intersection).
-                if pln.axis().direction().dot(&z_dir).abs() < 1.0 - 1e-3
-                    || cyl.axis().direction().dot(&z_dir).abs() < 1.0 - 1e-3
-                {
-                    return Err(Error::NotImplemented(
-                        "non-perpendicular plane-cylinder edge not supported",
-                    ));
-                }
-
-                // Sample a few points along the circle to classify the meridian 4-sector.
-                let sample_params = if is_full {
-                    [0.0, 1.13, 2.57, 4.19]
-                } else {
-                    [
-                        u0 + 0.5 * (u1 - u0),
-                        u0 + 0.31 * (u1 - u0),
-                        u0 + 0.69 * (u1 - u0),
-                        u0 + 0.17 * (u1 - u0),
-                    ]
-                };
-                let z_vec = Vec3::from_dir(&z_dir);
-                let base_eps = (radius * 0.02).clamp(1e-4, 0.05);
-                let mut classified = None;
-                for &u_s in &sample_params {
-                    let p_s = bac.d0(u_s)?;
-                    let r_vec = Vec3::from_points(&center, &p_s);
-                    let Ok(r_hat) = r_vec.normalized() else { continue };
-                    if let Some((is_convex, n_r, n_p)) =
-                        classify_4_sectors(&mut clf, &[p_s], r_hat, z_vec, base_eps)
-                    {
-                        let n_r_sign = if n_r.dot(&r_hat) >= 0.0 { 1.0 } else { -1.0 };
-                        let n_p_sign = if n_p.dot(&z_vec) >= 0.0 { 1.0 } else { -1.0 };
-                        classified = Some((is_convex, n_r_sign, n_p_sign));
-                        break;
+                let meridian_normal_rz = |bas: &BRepAdaptorSurface,
+                                          st: SurfaceType|
+                 -> Option<(f64, f64)> {
+                    match st {
+                        SurfaceType::Plane => {
+                            let pln = bas.plane().ok()?;
+                            if pln.axis().direction().dot(&z_dir).abs() < 1.0 - 1e-3 {
+                                return None;
+                            }
+                            Some((0.0, 1.0))
+                        }
+                        SurfaceType::Cylinder => {
+                            let cyl = bas.cylinder().ok()?;
+                            if cyl.axis().direction().dot(&z_dir).abs() < 1.0 - 1e-3 {
+                                return None;
+                            }
+                            let v = Vec3::from_points(cyl.location(), &center);
+                            let ax = Vec3::from_dir(&z_dir);
+                            let perp = v.subtracted(&ax.scaled(v.dot(&ax)));
+                            if perp.magnitude() > 1e-3 {
+                                return None;
+                            }
+                            Some((1.0, 0.0))
+                        }
+                        SurfaceType::Cone => {
+                            let cone = bas.cone().ok()?;
+                            let c_ax = *cone.axis().direction();
+                            let adot = c_ax.dot(&z_dir);
+                            if adot.abs() < 1.0 - 1e-3 {
+                                return None;
+                            }
+                            let v = Vec3::from_points(cone.location(), &center);
+                            let ax = Vec3::from_dir(&z_dir);
+                            let perp = v.subtracted(&ax.scaled(v.dot(&ax)));
+                            if perp.magnitude() > 1e-3 {
+                                return None;
+                            }
+                            let alpha = cone.semi_angle();
+                            let s_z = if adot >= 0.0 { 1.0 } else { -1.0 };
+                            let z_local = v.dot(&Vec3::from_dir(&c_ax));
+                            let r_signed = cone.ref_radius() + z_local * alpha.tan();
+                            let s_nappe = if r_signed >= 0.0 { 1.0 } else { -1.0 };
+                            // Tangent in (r_hat, z_dir): (s_nappe * sin(alpha), s_z * cos(alpha))
+                            // Unit normal in (r_hat, z_dir): (cos(alpha), -s_nappe * s_z * sin(alpha))
+                            Some((alpha.cos(), -s_nappe * s_z * alpha.sin()))
+                        }
+                        _ => None,
                     }
-                }
-                let Some((is_convex, n_r_sign, n_p_sign)) = classified else {
-                    return Err(Error::NotDone(
-                        "could not classify plane-cylinder circular edge concavity",
-                    ));
                 };
 
-                prepared.push(PreparedSpec {
-                    orig_edge: edge,
-                    orig_f1: pf.clone(),
-                    orig_f2: cf.clone(),
-                    op,
-                    geom: PreparedGeom::PlaneCylinder {
-                        center,
-                        z_dir,
-                        x_dir,
-                        y_dir,
-                        radius,
-                        u0,
-                        u1,
-                        is_full,
-                        n_r_sign,
-                        n_p_sign,
-                        plane_fp: FaceFingerprint::from_face(pf),
-                        cyl_fp: FaceFingerprint::from_face(cf),
-                        is_convex,
-                    },
-                });
+                // Order faces canonically if one is a Plane (Plane first) to simplify tangent chains.
+                let (fa, fb, ta, tb, basa, basb) = if t2 == SurfaceType::Plane && t1 != SurfaceType::Plane {
+                    (&f2, &f1, t2, t1, &bas2, &bas1)
+                } else {
+                    (&f1, &f2, t1, t2, &bas1, &bas2)
+                };
+
+                if let (Some(u1_rz), Some(u2_rz)) = (
+                    meridian_normal_rz(basa, ta),
+                    meridian_normal_rz(basb, tb),
+                ) {
+                    let cross2 = (u1_rz.0 * u2_rz.1 - u1_rz.1 * u2_rz.0).abs();
+                    if cross2 < 1e-4 {
+                        return Err(Error::Construction(
+                            "tangent or colinear meridians on axisymmetric circular edge",
+                        ));
+                    }
+
+                    let sample_params = if is_full {
+                        [0.0, 1.13, 2.57, 4.19]
+                    } else {
+                        [
+                            u0 + 0.5 * (u1 - u0),
+                            u0 + 0.31 * (u1 - u0),
+                            u0 + 0.69 * (u1 - u0),
+                            u0 + 0.17 * (u1 - u0),
+                        ]
+                    };
+                    let z_vec = Vec3::from_dir(&z_dir);
+                    let base_eps = (radius * 0.02).clamp(1e-4, 0.05);
+                    let mut classified = None;
+                    for &u_s in &sample_params {
+                        let p_s = bac.d0(u_s)?;
+                        let r_vec = Vec3::from_points(&center, &p_s);
+                        let Ok(r_hat) = r_vec.normalized() else { continue };
+                        let u_a = r_hat.scaled(u1_rz.0).added(&z_vec.scaled(u1_rz.1));
+                        let u_b = r_hat.scaled(u2_rz.0).added(&z_vec.scaled(u2_rz.1));
+                        if let Some((is_convex, n_a, n_b)) =
+                            classify_4_sectors(&mut clf, &[p_s], u_a, u_b, base_eps)
+                        {
+                            let n1_rz = normalize2((n_a.dot(&r_hat), n_a.dot(&z_vec)))?;
+                            let n2_rz = normalize2((n_b.dot(&r_hat), n_b.dot(&z_vec)))?;
+                            classified = Some((is_convex, n1_rz, n2_rz));
+                            break;
+                        }
+                    }
+                    let Some((is_convex, n1_rz, n2_rz)) = classified else {
+                        return Err(Error::NotDone(
+                            "could not classify axisymmetric circular edge concavity",
+                        ));
+                    };
+
+                    prepared.push(PreparedSpec {
+                        orig_edge: edge,
+                        orig_f1: fa.clone(),
+                        orig_f2: fb.clone(),
+                        op,
+                        geom: PreparedGeom::AxisymmetricCircle {
+                            center,
+                            z_dir,
+                            x_dir,
+                            y_dir,
+                            radius,
+                            u0,
+                            u1,
+                            is_full,
+                            n1_rz,
+                            n2_rz,
+                            f1_type: ta,
+                            f2_type: tb,
+                            f1_fp: FaceFingerprint::from_face(fa),
+                            f2_fp: FaceFingerprint::from_face(fb),
+                            is_convex,
+                        },
+                    });
+                } else {
+                    // Non-coaxial circular intersection (e.g. oblique plane-cylinder) -> RollingBall!
+                    prepare_rolling_ball_spec(input, edge, &f1, &f2, &bac, op, &mut prepared)?;
+                }
             }
             _ => {
-                return Err(Error::NotImplemented(
-                    "fillet geometry not yet supported by ChFi3d solid builder",
-                ));
+                // Free-form / curved intersection edge (Cylinder-Cylinder, Plane-BSpline,
+                // Cylinder-BSpline, Cone-BSpline, BSpline-BSpline, etc.) -> RollingBall!
+                prepare_rolling_ball_spec(input, edge, &f1, &f2, &bac, op, &mut prepared)?;
             }
         }
     }
@@ -803,6 +960,177 @@ fn prepare_specs(
         return Err(Error::NotDone("no valid edges to fillet or chamfer"));
     }
     Ok(prepared)
+}
+
+/// Prepare a free-form rolling-ball edge specification by classifying its concavity and outward
+/// normals on `F1` and `F2` directly from B-Rep topology & face orientations (works on any
+/// manifold solid, including free-form `BSplineSurface` / `Extrusion` faces without raycasting).
+fn prepare_rolling_ball_spec(
+    input: &Shape,
+    edge: Edge,
+    f1: &Face,
+    f2: &Face,
+    bac: &BRepAdaptorCurve,
+    op: OpParams,
+    prepared: &mut Vec<PreparedSpec>,
+) -> Result<()> {
+    if matches!(op, OpParams::Chamfer { .. }) {
+        return Err(Error::NotImplemented(
+            "chamfer on free-form curved edge not yet supported",
+        ));
+    }
+    let (Some(s1_arc), loc1) = brep_tool::surface(f1) else {
+        return Err(Error::NotImplemented("missing surface on rolling-ball face 1"));
+    };
+    let (Some(s2_arc), loc2) = brep_tool::surface(f2) else {
+        return Err(Error::NotImplemented("missing surface on rolling-ball face 2"));
+    };
+    let s1 = if loc1.is_identity() {
+        s1_arc
+    } else {
+        Arc::new(s1_arc.transformed(loc1.transformation())?)
+    };
+    let s2 = if loc2.is_identity() {
+        s2_arc
+    } else {
+        Arc::new(s2_arc.transformed(loc2.transformation())?)
+    };
+
+    let u0 = bac.first_parameter();
+    let u1 = bac.last_parameter();
+    if !u0.is_finite() || !u1.is_finite() || (u1 - u0).abs() < 1e-9 {
+        return Err(Error::Construction("degenerate curved edge range"));
+    }
+
+    let p_start = bac.d0(u0)?;
+    let p_end = bac.d0(u1)?;
+    let p_mid = bac.d0(0.5 * (u0 + u1))?;
+    let is_self_closed = p_start.distance(&p_end) < 1e-4;
+
+    // Extract exact accumulated orientations of f1 and f2 inside `input`, and orientation of
+    // `edge` inside the oriented `f1`!
+    let s_vol = if shape_volume(input) >= 0.0 { 1.0 } else { -1.0 };
+    let mut f1_ori = Orientation::Forward;
+    let mut f2_ori = Orientation::Forward;
+    let mut f1_oriented_opt: Option<Shape> = None;
+    let mut ex_f = occt_topo::Explorer::find(input, ShapeEnum::Face);
+    while ex_f.more() {
+        let cur = ex_f.current();
+        if cur.is_same(f1.as_shape()) {
+            f1_ori = cur.orientation();
+            f1_oriented_opt = Some(cur.clone());
+        } else if cur.is_same(f2.as_shape()) {
+            f2_ori = cur.orientation();
+        }
+        ex_f.next();
+    }
+    let s1_sign = s_vol * if f1_ori == Orientation::Reversed { -1.0 } else { 1.0 };
+    let s2_sign = s_vol * if f2_ori == Orientation::Reversed { -1.0 } else { 1.0 };
+
+    // Orientation of `edge` inside `f1` (accumulated with `f1_ori` -> CCW boundary around n1_out).
+    let mut e_ori_in_f1 = Orientation::Forward;
+    if let Some(ref f1_sh) = f1_oriented_opt {
+        let mut ex_e = occt_topo::Explorer::find(f1_sh, ShapeEnum::Edge);
+        while ex_e.more() {
+            if ex_e.current().is_same(edge.as_shape()) {
+                e_ori_in_f1 = ex_e.current().orientation();
+                break;
+            }
+            ex_e.next();
+        }
+    }
+    let t_sign_f1 = s_vol * if e_ori_in_f1 == Orientation::Reversed { -1.0 } else { 1.0 };
+
+    let fracs = [0.5, 0.31, 0.69, 0.19, 0.81];
+    let mut classified = None;
+    for &fr in &fracs {
+        let u_s = u0 + fr * (u1 - u0);
+        let Ok(d1_e) = bac.d1(u_s) else { continue };
+        let Ok(t_curve) = d1_e.d1.normalized() else { continue };
+        let p_s = d1_e.p;
+
+        let Some((u1s, v1s)) =
+            project_pnt_on_surface(s1.as_ref(), Some(f1), Some(&edge), Some(u_s), &p_s)
+        else {
+            continue;
+        };
+        let Some((u2s, v2s)) =
+            project_pnt_on_surface(s2.as_ref(), Some(f2), Some(&edge), Some(u_s), &p_s)
+        else {
+            continue;
+        };
+        let (Ok(r1), Ok(r2)) = (s1.d1(u1s, v1s), s2.d1(u2s, v2s)) else {
+            continue;
+        };
+        let (Ok(n1g), Ok(n2g)) = (
+            r1.d1u.crossed(&r1.d1v).normalized(),
+            r2.d1u.crossed(&r2.d1v).normalized(),
+        ) else {
+            continue;
+        };
+        let n1_out = n1g.scaled(s1_sign);
+        let n2_out = n2g.scaled(s2_sign);
+
+        // Tangent along edge in F1's CCW boundary direction -> w1 = n1_out × T_dir points INTO F1!
+        let t_dir = t_curve.scaled(t_sign_f1);
+        let Ok(w1) = n1_out.crossed(&t_dir).normalized() else { continue };
+        let dot_w1_n2 = w1.dot(&n2_out);
+        if dot_w1_n2.abs() < 1e-4 {
+            continue;
+        }
+        let is_convex = dot_w1_n2 < 0.0;
+
+        // Evaluate exact outward normals at p_mid for later rematching.
+        let n1_mid_out = project_pnt_on_surface(
+            s1.as_ref(),
+            Some(f1),
+            Some(&edge),
+            Some(0.5 * (u0 + u1)),
+            &p_mid,
+        )
+        .and_then(|(um, vm)| s1.d1(um, vm).ok())
+        .and_then(|d| d.d1u.crossed(&d.d1v).normalized().ok())
+        .map(|n| n.scaled(s1_sign))
+        .unwrap_or(n1_out);
+        let n2_mid_out = project_pnt_on_surface(
+            s2.as_ref(),
+            Some(f2),
+            Some(&edge),
+            Some(0.5 * (u0 + u1)),
+            &p_mid,
+        )
+        .and_then(|(um, vm)| s2.d1(um, vm).ok())
+        .and_then(|d| d.d1u.crossed(&d.d1v).normalized().ok())
+        .map(|n| n.scaled(s2_sign))
+        .unwrap_or(n2_out);
+        classified = Some((is_convex, n1_mid_out, n2_mid_out));
+        break;
+    }
+
+    let Some((is_convex, n1_mid_out, n2_mid_out)) = classified else {
+        return Err(Error::NotDone(
+            "could not classify free-form curved edge concavity",
+        ));
+    };
+
+    prepared.push(PreparedSpec {
+        orig_edge: edge,
+        orig_f1: f1.clone(),
+        orig_f2: f2.clone(),
+        op,
+        geom: PreparedGeom::RollingBall {
+            p_start,
+            p_mid,
+            p_end,
+            n1_mid_out,
+            n2_mid_out,
+            f1_fp: FaceFingerprint::from_face(f1),
+            f2_fp: FaceFingerprint::from_face(f2),
+            is_convex,
+            is_self_closed,
+        },
+    });
+    Ok(())
 }
 
 /// Check that a straight edge still exists (possibly shortened) on `solid`.
@@ -950,12 +1278,12 @@ fn safe_concave_embed(
     d.max(1e-3)
 }
 
-/// Build the analytical tool solid (`Shape`) and its blend face (`Option<Shape>`) for a single step.
+/// Build the analytical tool solid (`Shape`) and its blend face(s) (`Vec<Shape>`) for a single step.
 fn build_step_tool(
     current_solid: &Shape,
     clf: &mut SolidClassifier,
     spec: &PreparedSpec,
-) -> Result<(Shape, Option<Shape>, bool)> {
+) -> Result<(Shape, Vec<Shape>, bool)> {
     match &spec.geom {
         PreparedGeom::PlanarPlanar {
             p0,
@@ -978,8 +1306,74 @@ fn build_step_tool(
             let sin_h = half.sin();
             let tan_h = half.tan();
 
+            // Handle variable-radius planar-planar fillet (`r1 != r2`).
+            if let OpParams::Fillet { r1, r2, variable: true } = &spec.op {
+                if !r1.is_finite() || !r2.is_finite() || *r1 <= 1e-9 || *r2 <= 1e-9 {
+                    return Err(Error::Domain("variable fillet radii must be positive"));
+                }
+                let (w1, w2) = if *is_convex {
+                    (
+                        n2.reversed().added(&n1.scaled(ndot)).normalized()?,
+                        n1.reversed().added(&n2.scaled(ndot)).normalized()?,
+                    )
+                } else {
+                    (
+                        n2.subtracted(&n1.scaled(ndot)).normalized()?,
+                        n1.subtracted(&n2.scaled(ndot)).normalized()?,
+                    )
+                };
+                let ue_v = Vec3::from_dir(u_e);
+                let sample_pairs = [
+                    (p0.translated(&ue_v.scaled(0.05 * len)), r1 + 0.05 * (r2 - r1)),
+                    (p0.translated(&ue_v.scaled(0.5 * len)), 0.5 * (r1 + r2)),
+                    (p0.translated(&ue_v.scaled(0.95 * len)), r1 + 0.95 * (r2 - r1)),
+                ];
+                let mut t1_ok = false;
+                let mut t2_ok = false;
+                for (anc, rv) in &sample_pairs {
+                    let tv = rv / tan_h;
+                    let tiny_in = (tv * 0.02).clamp(1e-4, 0.02);
+                    let p_t1 = anc.translated(&w1.scaled(tv)).translated(&n1.scaled(-tiny_in));
+                    let p_t2 = anc.translated(&w2.scaled(tv)).translated(&n2.scaled(-tiny_in));
+                    if matches!(classify_pnt(clf, &p_t1), State::In | State::On) {
+                        t1_ok = true;
+                    }
+                    if matches!(classify_pnt(clf, &p_t2), State::In | State::On) {
+                        t2_ok = true;
+                    }
+                }
+                if !t1_ok || !t2_ok {
+                    return Err(Error::RadiusTooBig(
+                        "variable fillet setback exceeds adjacent face extent",
+                    ));
+                }
+
+                let max_t = r1.max(*r2) / tan_h;
+                let min_t = r1.min(*r2) / tan_h;
+                let b_out = n1.added(n2).normalized()?;
+                let b_in = b_out.reversed();
+                let (ext0, ext1) = if *is_convex {
+                    let e0 = safe_convex_end_extension(clf, p0, &ue_v.reversed(), &b_in, r1 / tan_h, *len);
+                    let e1 = safe_convex_end_extension(clf, p1, &ue_v, &b_in, r2 / tan_h, *len);
+                    (e0, e1)
+                } else {
+                    (0.0, 0.0)
+                };
+                let margin = if *is_convex {
+                    (min_t * 0.25).clamp(1e-2, 0.5) * sin_h
+                } else {
+                    let max_emb = (min_t * 0.25).clamp(1e-2, 0.5) * sin_h;
+                    let anchors: Vec<Pnt> = sample_pairs.iter().map(|(a, _)| *a).collect();
+                    safe_concave_embed(clf, &anchors, n1, n2, &w1, &w2, max_t, max_t, sin_h, max_emb)
+                };
+                let (tool, bf_opt) = build_var_rad_planar_tool(
+                    p0, u_e, *len, n1, n2, *is_convex, *r1, *r2, ext0, ext1, margin,
+                )?;
+                return Ok((tool, bf_opt.into_iter().collect(), *is_convex));
+            }
+
             let (is_fillet, d1, d2) = match &spec.op {
-                OpParams::Fillet { r } => {
+                OpParams::Fillet { r1: r, .. } => {
                     if !r.is_finite() || *r <= 1e-9 {
                         return Err(Error::Domain("fillet radius must be positive"));
                     }
@@ -1071,7 +1465,7 @@ fn build_step_tool(
             let n2_uv = (n2.dot(&x_v), n2.dot(&y_v));
 
             let r_or_d1 = match &spec.op {
-                OpParams::Fillet { r } => *r,
+                OpParams::Fillet { r1: r, .. } => *r,
                 OpParams::Chamfer { .. } => d1,
             };
 
@@ -1103,10 +1497,10 @@ fn build_step_tool(
             if shape_volume(&tool) <= 1e-12 {
                 return Err(Error::Construction("degenerate prism tool solid"));
             }
-            Ok((tool, blend_face, *is_convex))
+            Ok((tool, blend_face.into_iter().collect(), *is_convex))
         }
 
-        PreparedGeom::PlaneCylinder {
+        PreparedGeom::AxisymmetricCircle {
             center,
             z_dir,
             x_dir,
@@ -1115,62 +1509,90 @@ fn build_step_tool(
             u0,
             u1,
             is_full,
-            n_r_sign,
-            n_p_sign,
-            plane_fp,
-            cyl_fp,
+            n1_rz,
+            n2_rz,
+            f1_type,
+            f2_type,
+            f1_fp,
+            f2_fp,
             is_convex,
         } => {
             if !has_matching_circle_edge(current_solid, center, z_dir, *radius) {
                 return Err(Error::NotDone("circular edge no longer present on solid"));
             }
 
-            let theta = PI * 0.5;
-            let sin_h = (0.5 * theta).sin();
+            // Variable-radius fillet on Plane-Cylinder circular edge.
+            if let OpParams::Fillet { r1, r2, variable: true } = &spec.op {
+                if *f1_type == SurfaceType::Plane && *f2_type == SurfaceType::Cylinder {
+                    let n_p_sign = if n1_rz.1 >= 0.0 { 1.0 } else { -1.0 };
+                    let n_r_sign = if n2_rz.0 >= 0.0 { 1.0 } else { -1.0 };
+                    let sections = sample_var_rad_plane_cyl_sections(
+                        center, z_dir, x_dir, y_dir, *radius, *u0, *u1, *is_full, n_p_sign,
+                        n_r_sign, *is_convex, *r1, *r2, 9,
+                    )?;
+                    let (tool, bfs) = skin_sections_to_tool_solid(clf, &sections, *is_full, *is_convex)?;
+                    return Ok((tool, bfs, *is_convex));
+                }
+                return Err(Error::NotImplemented(
+                    "variable-radius fillet on cone axisymmetric edge not yet supported",
+                ));
+            }
 
-            // Face 1 = plane (normal n_p), Face 2 = cylinder (normal n_r).
-            let (is_fillet, d_p, d_c) = match &spec.op {
-                OpParams::Fillet { r } => {
+            let ndot = dot2(*n1_rz, *n2_rz).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
+            let theta = PI - ndot.acos();
+            let half = 0.5 * theta;
+            let sin_h = half.sin();
+            let tan_h = half.tan();
+
+            let (is_fillet, d1, d2) = match &spec.op {
+                OpParams::Fillet { r1: r, .. } => {
                     if !r.is_finite() || *r <= 1e-9 {
                         return Err(Error::Domain("fillet radius must be positive"));
                     }
-                    (true, *r, *r)
+                    let t = *r / tan_h;
+                    (true, t, t)
                 }
                 OpParams::Chamfer { method, d1, d2, angle, ref_face_fp } => {
-                    let (dp, dc) = resolve_chamfer_dists(
+                    let (da, db) = resolve_chamfer_dists(
                         *method,
                         *d1,
                         *d2,
                         *angle,
                         ref_face_fp.as_ref(),
-                        plane_fp,
-                        cyl_fp,
+                        f1_fp,
+                        f2_fp,
                         theta,
                     )?;
-                    (false, dp, dc)
+                    (false, da, db)
                 }
             };
 
-            // Meridian 2D basis: X = +r_hat (radial outward), Y = +z_dir (axial).
-            // Outward normals in 2D: n_p = (0, n_p_sign), n_r = (n_r_sign, 0).
-            // Rays along faces in 2D:
-            //   convex:  w_p = (-n_r_sign, 0), w_c = (0, -n_p_sign)
-            //   concave: w_p = (+n_r_sign, 0), w_c = (0, +n_p_sign)
-            let wp_r = if *is_convex { -*n_r_sign } else { *n_r_sign };
-            let wc_z = if *is_convex { -*n_p_sign } else { *n_p_sign };
+            // Meridian 2D basis: R = +r_hat (radial outward), Z = +z_dir (axial).
+            let (w1, w2) = if *is_convex {
+                (
+                    normalize2(add2(scale2(*n2_rz, -1.0), scale2(*n1_rz, ndot)))?,
+                    normalize2(add2(scale2(*n1_rz, -1.0), scale2(*n2_rz, ndot)))?,
+                )
+            } else {
+                (
+                    normalize2(sub2(*n2_rz, scale2(*n1_rz, ndot)))?,
+                    normalize2(sub2(*n1_rz, scale2(*n2_rz, ndot)))?,
+                )
+            };
+            let b_out = normalize2(add2(*n1_rz, *n2_rz))?;
 
-            // Check that the fillet/chamfer never crosses the cylinder axis r = 0.
-            let r_tp = *radius + wp_r * d_p;
-            if r_tp <= 1e-4 {
+            let corner_rz = (*radius, 0.0);
+            let t1_rz = add2(corner_rz, scale2(w1, d1));
+            let t2_rz = add2(corner_rz, scale2(w2, d2));
+
+            // Check that the fillet/chamfer never crosses the revolution axis r = 0.
+            if t1_rz.0 <= 1e-4 || t2_rz.0 <= 1e-4 {
                 return Err(Error::RadiusTooBig(
-                    "fillet/chamfer radius exceeds cylinder radius",
+                    "fillet/chamfer radius crosses axis of revolution",
                 ));
             }
-            // For outer convex fillet on a boss/shaft, QuadQuadGeo (Pln-Torus / Cyl-Torus)
-            // requires torus minor_r < major_r, i.e., r < R - r => 2r < R.
-            // (If r >= R/2 on an outer rim, let it run if BOP supports it, or check radius.)
+            let min_r_ref = radius.min(t1_rz.0).min(t2_rz.0);
 
-            // Starting meridian angle: 0 for full circle, or u0 for partial arc.
             let start_angle = if *is_full { 0.0 } else { *u0 };
             let x_v = Vec3::from_dir(x_dir);
             let y_v = Vec3::from_dir(y_dir);
@@ -1179,8 +1601,10 @@ fn build_step_tool(
             let r_hat_at = |ang: f64| -> Vec3 {
                 x_v.scaled(ang.cos()).added(&y_v.scaled(ang.sin()))
             };
+            let pnt_rz = |rh: &Vec3, rz: (f64, f64)| -> Pnt {
+                center.translated(&rh.scaled(rz.0)).translated(&z_v.scaled(rz.1))
+            };
 
-            // Validate setback doesn't overshoot the planar or cylindrical face extent.
             let sample_angs: Vec<f64> = if *is_full {
                 vec![0.0, 0.5 * PI, PI, 1.5 * PI]
             } else {
@@ -1190,68 +1614,64 @@ fn build_step_tool(
                     u0 + 0.75 * (u1 - u0),
                 ]
             };
-            let tiny_in = (d_p.min(d_c) * 0.02).clamp(1e-4, 0.02);
-            let mut tp_ok = false;
-            let mut tc_ok = false;
-            let mut anchors_3d = Vec::with_capacity(sample_angs.len());
+
+            // Validate setback doesn't overshoot either adjacent face.
+            let tiny_in = (d1.min(d2) * 0.02).clamp(1e-4, 0.02);
+            let mut t1_ok = false;
+            let mut t2_ok = false;
             for &ang in &sample_angs {
                 let rh = r_hat_at(ang);
-                let anc = center.translated(&rh.scaled(*radius));
-                anchors_3d.push(anc);
-                let p_tp = anc
-                    .translated(&rh.scaled(wp_r * d_p))
-                    .translated(&z_v.scaled(-*n_p_sign * tiny_in));
-                let p_tc = anc
-                    .translated(&z_v.scaled(wc_z * d_c))
-                    .translated(&rh.scaled(-*n_r_sign * tiny_in));
-                if matches!(classify_pnt(clf, &p_tp), State::In | State::On) {
-                    tp_ok = true;
+                let p_t1 = pnt_rz(&rh, sub2(t1_rz, scale2(*n1_rz, tiny_in)));
+                let p_t2 = pnt_rz(&rh, sub2(t2_rz, scale2(*n2_rz, tiny_in)));
+                if matches!(classify_pnt(clf, &p_t1), State::In | State::On) {
+                    t1_ok = true;
                 }
-                if matches!(classify_pnt(clf, &p_tc), State::In | State::On) {
-                    tc_ok = true;
+                if matches!(classify_pnt(clf, &p_t2), State::In | State::On) {
+                    t2_ok = true;
                 }
             }
-            if !tp_ok || !tc_ok {
+            if !t1_ok || !t2_ok {
                 return Err(Error::RadiusTooBig(
-                    "plane-cylinder fillet/chamfer exceeds face extent",
+                    "axisymmetric fillet/chamfer exceeds adjacent face extent",
                 ));
             }
 
-            // Compute safe margin staying strictly at r > 0 and (for concave) inside the solid.
-            // Radial coordinate of the extended/embedded corner:
-            //   convex:  r_corner = R + n_r_sign * margin
-            //   concave: r_corner = R - n_r_sign * margin
-            let r_shift_sign = if *is_convex { *n_r_sign } else { -*n_r_sign };
-            let mut max_margin = (d_p.min(d_c) * 0.25).clamp(1e-2, 0.5);
-            if r_shift_sign < 0.0 {
-                max_margin = max_margin.min(*radius * 0.4);
-            }
-            // Also ensure r_tp + r_shift_sign * margin > 0 if applicable.
+            // Compute safe margin staying strictly at r > 1e-3 (and inside solid for concave).
+            let s_dir = if *is_convex { 1.0 } else { -1.0 };
+            let mut max_margin = (d1.min(d2) * 0.25).clamp(1e-2, 0.5) * sin_h;
+            // Ensure p1, p2, p_corner stay at r >= 0.3 * min_r_ref.
+            let r_floor = (min_r_ref * 0.3).max(1e-3);
+            let clamp_r_margin = |base_r: f64, dir_r: f64, cur_m: f64| -> f64 {
+                if dir_r < -1e-9 {
+                    let avail = (base_r - r_floor).max(1e-4);
+                    cur_m.min(avail / (-dir_r))
+                } else {
+                    cur_m
+                }
+            };
+            max_margin = clamp_r_margin(t1_rz.0, s_dir * n1_rz.0, max_margin);
+            max_margin = clamp_r_margin(t2_rz.0, s_dir * n2_rz.0, max_margin);
+            max_margin = clamp_r_margin(corner_rz.0, s_dir * b_out.0 / sin_h, max_margin);
+
             let margin = if *is_convex {
                 max_margin
             } else {
-                // Check concave embedding at all sample meridians.
                 let mut d = max_margin;
                 for _ in 0..10 {
-                    let mut all_in = true;
-                    for &ang in &sample_angs {
-                        let rh = r_hat_at(ang);
-                        let anc = center.translated(&rh.scaled(*radius));
-                        let b1 = anc
-                            .translated(&rh.scaled(wp_r * d_p))
-                            .translated(&z_v.scaled(-*n_p_sign * d));
-                        let b2 = anc
-                            .translated(&z_v.scaled(wc_z * d_c))
-                            .translated(&rh.scaled(-*n_r_sign * d));
-                        let bc = anc
-                            .translated(&rh.scaled(-*n_r_sign * d))
-                            .translated(&z_v.scaled(-*n_p_sign * d));
-                        if classify_pnt(clf, &b1) != State::In
-                            || classify_pnt(clf, &b2) != State::In
-                            || classify_pnt(clf, &bc) != State::In
-                        {
-                            all_in = false;
-                            break;
+                    let p1_rz = sub2(t1_rz, scale2(*n1_rz, d));
+                    let p2_rz = sub2(t2_rz, scale2(*n2_rz, d));
+                    let pc_rz = sub2(corner_rz, scale2(b_out, d / sin_h));
+                    let mut all_in = p1_rz.0 > 1e-3 && p2_rz.0 > 1e-3 && pc_rz.0 > 1e-3;
+                    if all_in {
+                        for &ang in &sample_angs {
+                            let rh = r_hat_at(ang);
+                            if classify_pnt(clf, &pnt_rz(&rh, p1_rz)) != State::In
+                                || classify_pnt(clf, &pnt_rz(&rh, p2_rz)) != State::In
+                                || classify_pnt(clf, &pnt_rz(&rh, pc_rz)) != State::In
+                            {
+                                all_in = false;
+                                break;
+                            }
                         }
                     }
                     if all_in {
@@ -1265,15 +1685,10 @@ fn build_step_tool(
                 d.max(1e-3)
             };
 
-            let mut chord_ext = (d_p.min(d_c) * 0.15).min(margin).max(1e-3);
-            // Clamp chord_ext so Q1, Q2 stay strictly at r > 1e-3 for revolve.
-            let chord_len = d_p.hypot(d_c);
-            let min_r_endpoint = r_tp.min(*radius);
-            if chord_len > 1e-9 {
-                let dr_unit = d_p / chord_len;
-                if dr_unit > 1e-6 {
-                    chord_ext = chord_ext.min((min_r_endpoint * 0.5) / dr_unit);
-                }
+            let mut chord_ext = (d1.min(d2) * 0.15).min(margin).max(1e-3);
+            if let Ok(chord_dir) = normalize2(sub2(t1_rz, t2_rz)) {
+                chord_ext = clamp_r_margin(t1_rz.0, chord_dir.0, chord_ext);
+                chord_ext = clamp_r_margin(t2_rz.0, -chord_dir.0, chord_ext);
             }
 
             // Handle partial arc end extension for convex cuts.
@@ -1286,18 +1701,16 @@ fn build_step_tool(
                     std::mem::swap(&mut a0, &mut a1);
                 }
                 let span = a1 - a0;
+                let setback = d1.max(d2);
                 if *is_convex {
-                    let da_tiny = (0.02 * d_p / *radius).min(0.05 * span).max(1e-4);
-                    let da_ext = (0.25 * d_p / *radius).clamp(1e-3, 0.15);
-                    let p_before = center
-                        .translated(&r_hat_at(a0 - da_tiny).scaled(*radius + wp_r * d_p * 0.25))
-                        .translated(&z_v.scaled(wc_z * d_c * 0.25));
+                    let da_tiny = (0.02 * setback / *radius).min(0.05 * span).max(1e-4);
+                    let da_ext = (0.25 * setback / *radius).clamp(1e-3, 0.15);
+                    let in_rz = sub2(corner_rz, scale2(b_out, setback * 0.25));
+                    let p_before = pnt_rz(&r_hat_at(a0 - da_tiny), in_rz);
                     if classify_pnt(clf, &p_before) == State::Out {
                         a0 -= da_ext;
                     }
-                    let p_after = center
-                        .translated(&r_hat_at(a1 + da_tiny).scaled(*radius + wp_r * d_p * 0.25))
-                        .translated(&z_v.scaled(wc_z * d_c * 0.25));
+                    let p_after = pnt_rz(&r_hat_at(a1 + da_tiny), in_rz);
                     if classify_pnt(clf, &p_after) == State::Out {
                         a1 += da_ext;
                     }
@@ -1312,14 +1725,13 @@ fn build_step_tool(
             let plane_x = Dir::from_vec(r_hat_0)?;
             let pos = Ax3::new(*center, plane_z, plane_x)?;
 
-            // Note: in this plane, X = r_hat_0, Y = z_v (check sign of Y!).
             let y_sign = Vec3::from_dir(pos.y_direction()).dot(&z_v);
-            let n1_uv = (0.0, *n_p_sign * y_sign);
-            let n2_uv = (*n_r_sign, 0.0);
+            let n1_uv = (n1_rz.0, n1_rz.1 * y_sign);
+            let n2_uv = (n2_rz.0, n2_rz.1 * y_sign);
 
             let r_or_d1 = match &spec.op {
-                OpParams::Fillet { r } => *r,
-                OpParams::Chamfer { .. } => d_p,
+                OpParams::Fillet { r1: r, .. } => *r,
+                OpParams::Chamfer { .. } => d1,
             };
 
             let (face, blend_edge) = build_profile_face(
@@ -1330,8 +1742,8 @@ fn build_step_tool(
                 *is_convex,
                 is_fillet,
                 r_or_d1,
-                d_c,
-                margin * sin_h, // build_profile_face divides by sin_h for corner, uses margin directly for P1/P2
+                d2,
+                margin,
                 chord_ext,
             )?;
 
@@ -1364,8 +1776,12 @@ fn build_step_tool(
             if shape_volume(&tool) <= 1e-12 {
                 return Err(Error::Construction("degenerate revolved tool solid"));
             }
-            Ok((tool, blend_face, *is_convex))
+            Ok((tool, blend_face.into_iter().collect(), *is_convex))
         }
+
+        PreparedGeom::RollingBall { .. } => Err(Error::Construction(
+            "RollingBall specs must execute via build_rolling_ball_chain_tool",
+        )),
     }
 }
 
@@ -1598,12 +2014,1053 @@ fn bake_non_identity_locations(s: &Shape) -> Result<(Shape, IndexedDataMapOfShap
     }
 }
 
-/// Core sequential analytical solid fillet/chamfer engine.
+/// A single oriented segment in a planar tangent chain on common planar face `F_p`.
+#[derive(Clone)]
+enum TangentChainSegKind {
+    Line {
+        p0: Pnt,
+        p1: Pnt,
+        u_e: Dir,
+        len: f64,
+        n_w: Vec3,
+    },
+    Arc {
+        center: Pnt,
+        z_dir: Dir,
+        x_dir: Dir,
+        y_dir: Dir,
+        radius: f64,
+        a0: f64,
+        a1: f64,
+        n_r_sign: f64,
+        n_p_sign: f64,
+        reversed_in_chain: bool,
+    },
+}
+
+#[derive(Clone)]
+struct TangentChainSeg {
+    spec_idx: usize,
+    p_start: Pnt,
+    p_end: Pnt,
+    t_start: Vec3,
+    t_end: Vec3,
+    n_w_start: Vec3,
+    n_w_end: Vec3,
+    kind: TangentChainSegKind,
+}
+
+impl TangentChainSeg {
+    fn reversed_copy(&self) -> Self {
+        let kind = match &self.kind {
+            TangentChainSegKind::Line { p0, p1, u_e, len, n_w } => TangentChainSegKind::Line {
+                p0: *p1,
+                p1: *p0,
+                u_e: u_e.reversed(),
+                len: *len,
+                n_w: *n_w,
+            },
+            TangentChainSegKind::Arc {
+                center,
+                z_dir,
+                x_dir,
+                y_dir,
+                radius,
+                a0,
+                a1,
+                n_r_sign,
+                n_p_sign,
+                reversed_in_chain,
+            } => TangentChainSegKind::Arc {
+                center: *center,
+                z_dir: *z_dir,
+                x_dir: *x_dir,
+                y_dir: *y_dir,
+                radius: *radius,
+                a0: *a0,
+                a1: *a1,
+                n_r_sign: *n_r_sign,
+                n_p_sign: *n_p_sign,
+                reversed_in_chain: !reversed_in_chain,
+            },
+        };
+        Self {
+            spec_idx: self.spec_idx,
+            p_start: self.p_end,
+            p_end: self.p_start,
+            t_start: self.t_end.reversed(),
+            t_end: self.t_start.reversed(),
+            n_w_start: self.n_w_end,
+            n_w_end: self.n_w_start,
+            kind,
+        }
+    }
+}
+
+/// Candidate edge on a common planar face for tangent-chain grouping.
+struct PlanarChainCandidate {
+    plane_fp: FaceFingerprint,
+    n_p: Vec3,
+    is_convex: bool,
+    is_fillet: bool,
+    d_plane: f64,
+    d_wall: f64,
+    seg: TangentChainSeg,
+}
+
+/// Try to extract a perpendicular planar-face chain candidate from `spec` (if `plane_choice`
+/// selects which planar face to consider for `PlanarPlanar`: 0 -> `f1`, 1 -> `f2`).
+fn extract_planar_chain_candidate(
+    spec_idx: usize,
+    sp: &PreparedSpec,
+    plane_choice: usize,
+) -> Option<PlanarChainCandidate> {
+    match &sp.geom {
+        PreparedGeom::PlanarPlanar {
+            p0,
+            p1,
+            u_e,
+            len,
+            n1,
+            n2,
+            f1_fp,
+            f2_fp,
+            is_convex,
+        } => {
+            if n1.dot(n2).abs() > 1e-3 {
+                return None;
+            }
+            let (plane_fp, wall_fp, n_p, n_w) = if plane_choice == 0 {
+                (f1_fp, f2_fp, *n1, *n2)
+            } else {
+                (f2_fp, f1_fp, *n2, *n1)
+            };
+            let (is_fillet, d_plane, d_wall) = match &sp.op {
+                OpParams::Fillet { r1, variable: false, .. } => (true, *r1, *r1),
+                OpParams::Fillet { variable: true, .. } => return None,
+                OpParams::Chamfer { method, d1, d2, angle, ref_face_fp } => {
+                    let (dp, dw) = resolve_chamfer_dists(
+                        *method,
+                        *d1,
+                        *d2,
+                        *angle,
+                        ref_face_fp.as_ref(),
+                        plane_fp,
+                        wall_fp,
+                        PI * 0.5,
+                    )
+                    .ok()?;
+                    (false, dp, dw)
+                }
+            };
+            let ue_v = Vec3::from_dir(u_e);
+            Some(PlanarChainCandidate {
+                plane_fp: plane_fp.clone(),
+                n_p,
+                is_convex: *is_convex,
+                is_fillet,
+                d_plane,
+                d_wall,
+                seg: TangentChainSeg {
+                    spec_idx,
+                    p_start: *p0,
+                    p_end: *p1,
+                    t_start: ue_v,
+                    t_end: ue_v,
+                    n_w_start: n_w,
+                    n_w_end: n_w,
+                    kind: TangentChainSegKind::Line {
+                        p0: *p0,
+                        p1: *p1,
+                        u_e: *u_e,
+                        len: *len,
+                        n_w,
+                    },
+                },
+            })
+        }
+        PreparedGeom::AxisymmetricCircle {
+            center,
+            z_dir,
+            x_dir,
+            y_dir,
+            radius,
+            u0,
+            u1,
+            is_full,
+            n1_rz,
+            n2_rz,
+            f1_type,
+            f2_type,
+            f1_fp,
+            f2_fp,
+            is_convex,
+        } => {
+            if plane_choice != 0
+                || *is_full
+                || *f1_type != SurfaceType::Plane
+                || *f2_type != SurfaceType::Cylinder
+            {
+                return None;
+            }
+            let (is_fillet, d_plane, d_wall) = match &sp.op {
+                OpParams::Fillet { r1, variable: false, .. } => (true, *r1, *r1),
+                OpParams::Fillet { variable: true, .. } => return None,
+                OpParams::Chamfer { method, d1, d2, angle, ref_face_fp } => {
+                    let (dp, dw) = resolve_chamfer_dists(
+                        *method,
+                        *d1,
+                        *d2,
+                        *angle,
+                        ref_face_fp.as_ref(),
+                        f1_fp,
+                        f2_fp,
+                        PI * 0.5,
+                    )
+                    .ok()?;
+                    (false, dp, dw)
+                }
+            };
+            let n_p_sign = if n1_rz.1 >= 0.0 { 1.0 } else { -1.0 };
+            let n_r_sign = if n2_rz.0 >= 0.0 { 1.0 } else { -1.0 };
+            let z_v = Vec3::from_dir(z_dir);
+            let x_v = Vec3::from_dir(x_dir);
+            let y_v = Vec3::from_dir(y_dir);
+            let n_p = z_v.scaled(n_p_sign);
+
+            let a0 = u0.min(*u1);
+            let a1 = u0.max(*u1);
+            let r_hat = |a: f64| x_v.scaled(a.cos()).added(&y_v.scaled(a.sin()));
+            let t_hat = |a: f64| x_v.scaled(-a.sin()).added(&y_v.scaled(a.cos()));
+            let p_start = center.translated(&r_hat(a0).scaled(*radius));
+            let p_end = center.translated(&r_hat(a1).scaled(*radius));
+            Some(PlanarChainCandidate {
+                plane_fp: f1_fp.clone(),
+                n_p,
+                is_convex: *is_convex,
+                is_fillet,
+                d_plane,
+                d_wall,
+                seg: TangentChainSeg {
+                    spec_idx,
+                    p_start,
+                    p_end,
+                    t_start: t_hat(a0),
+                    t_end: t_hat(a1),
+                    n_w_start: r_hat(a0).scaled(n_r_sign),
+                    n_w_end: r_hat(a1).scaled(n_r_sign),
+                    kind: TangentChainSegKind::Arc {
+                        center: *center,
+                        z_dir: *z_dir,
+                        x_dir: *x_dir,
+                        y_dir: *y_dir,
+                        radius: *radius,
+                        a0,
+                        a1,
+                        n_r_sign,
+                        n_p_sign,
+                        reversed_in_chain: false,
+                    },
+                },
+            })
+        }
+        PreparedGeom::RollingBall { .. } => None,
+    }
+}
+
+/// Check if segment `a` smoothly connects head-to-tail into segment `b` (`a.p_end == b.p_start`
+/// with tangent continuity and matching side-wall outward normal).
+fn segments_tangent_connected(a: &TangentChainSeg, b: &TangentChainSeg) -> bool {
+    a.p_end.distance(&b.p_start) < 1e-4
+        && a.t_end.dot(&b.t_start) > 1.0 - 1e-2
+        && a.n_w_end.dot(&b.n_w_start) > 1.0 - 1e-2
+}
+
+/// Execution step planned from the input specs.
+enum ExecutionStep {
+    TangentChain {
+        n_p: Vec3,
+        is_convex: bool,
+        is_fillet: bool,
+        d_plane: f64,
+        d_wall: f64,
+        is_closed: bool,
+        segs: Vec<TangentChainSeg>,
+    },
+    RollingBallChain {
+        spec_indices: Vec<usize>,
+        reversed_flags: Vec<bool>,
+        is_closed: bool,
+        is_convex: bool,
+        r1: f64,
+        r2: f64,
+    },
+    Single(usize),
+}
+
+/// Group specs into tangent chains, rolling-ball chains, and single analytic steps.
+fn plan_execution_steps(prepared: &[PreparedSpec]) -> Vec<ExecutionStep> {
+    let mut consumed = vec![false; prepared.len()];
+    let mut steps = Vec::new();
+
+    // 1. Detect planar tangent chains (seeded from any partial Plane-Cylinder arc so mixed
+    //    straight + circular-arc perimeters on a planar face are always grouped cleanly!).
+    for seed_idx in 0..prepared.len() {
+        if consumed[seed_idx] {
+            continue;
+        }
+        let Some(seed) = extract_planar_chain_candidate(seed_idx, &prepared[seed_idx], 0) else {
+            continue;
+        };
+        if !matches!(seed.seg.kind, TangentChainSegKind::Arc { .. }) {
+            continue;
+        }
+
+        // Gather all unconsumed candidates sharing the exact same planar face, convexity & op.
+        let mut pool: Vec<TangentChainSeg> = Vec::new();
+        for j in 0..prepared.len() {
+            if j == seed_idx || consumed[j] {
+                continue;
+            }
+            for choice in 0..2 {
+                if let Some(cand) = extract_planar_chain_candidate(j, &prepared[j], choice) {
+                    if cand.plane_fp.matches(&seed.plane_fp)
+                        && cand.n_p.dot(&seed.n_p) > 1.0 - 1e-3
+                        && cand.is_convex == seed.is_convex
+                        && cand.is_fillet == seed.is_fillet
+                        && (cand.d_plane - seed.d_plane).abs() < 1e-6
+                        && (cand.d_wall - seed.d_wall).abs() < 1e-6
+                    {
+                        pool.push(cand.seg);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut chain = vec![seed.seg];
+        let mut used_in_pool = vec![false; pool.len()];
+
+        // Extend forward from tail.
+        loop {
+            let tail = chain.last().unwrap();
+            let mut found = None;
+            for (pi, cand) in pool.iter().enumerate() {
+                if used_in_pool[pi] {
+                    continue;
+                }
+                if segments_tangent_connected(tail, cand) {
+                    found = Some((pi, cand.clone()));
+                    break;
+                }
+                let rev = cand.reversed_copy();
+                if segments_tangent_connected(tail, &rev) {
+                    found = Some((pi, rev));
+                    break;
+                }
+            }
+            if let Some((pi, next_seg)) = found {
+                used_in_pool[pi] = true;
+                chain.push(next_seg);
+            } else {
+                break;
+            }
+        }
+
+        // Extend backward from head.
+        loop {
+            let head = chain.first().unwrap();
+            let mut found = None;
+            for (pi, cand) in pool.iter().enumerate() {
+                if used_in_pool[pi] {
+                    continue;
+                }
+                if segments_tangent_connected(cand, head) {
+                    found = Some((pi, cand.clone()));
+                    break;
+                }
+                let rev = cand.reversed_copy();
+                if segments_tangent_connected(&rev, head) {
+                    found = Some((pi, rev));
+                    break;
+                }
+            }
+            if let Some((pi, prev_seg)) = found {
+                used_in_pool[pi] = true;
+                chain.insert(0, prev_seg);
+            } else {
+                break;
+            }
+        }
+
+        if chain.len() >= 2 {
+            let is_closed = segments_tangent_connected(chain.last().unwrap(), chain.first().unwrap());
+            for seg in &chain {
+                consumed[seg.spec_idx] = true;
+            }
+            steps.push(ExecutionStep::TangentChain {
+                n_p: seed.n_p,
+                is_convex: seed.is_convex,
+                is_fillet: seed.is_fillet,
+                d_plane: seed.d_plane,
+                d_wall: seed.d_wall,
+                is_closed,
+                segs: chain,
+            });
+        }
+    }
+
+    // 2. Group RollingBall specs (single self-closed edge, open edge, or multi-edge loop/chain).
+    for seed_idx in 0..prepared.len() {
+        if consumed[seed_idx] {
+            continue;
+        }
+        let PreparedGeom::RollingBall {
+            p_start,
+            p_end,
+            f1_fp,
+            f2_fp,
+            is_convex,
+            is_self_closed,
+            ..
+        } = &prepared[seed_idx].geom
+        else {
+            continue;
+        };
+        let OpParams::Fillet { r1, r2, variable } = prepared[seed_idx].op else {
+            continue;
+        };
+
+        consumed[seed_idx] = true;
+        if *is_self_closed || variable {
+            steps.push(ExecutionStep::RollingBallChain {
+                spec_indices: vec![seed_idx],
+                reversed_flags: vec![false],
+                is_closed: *is_self_closed,
+                is_convex: *is_convex,
+                r1,
+                r2,
+            });
+            continue;
+        }
+
+        let same_face_pair = |a1: &FaceFingerprint, a2: &FaceFingerprint| -> bool {
+            (a1.matches(f1_fp) && a2.matches(f2_fp)) || (a1.matches(f2_fp) && a2.matches(f1_fp))
+        };
+
+        let mut chain_indices = vec![seed_idx];
+        let mut chain_rev = vec![false];
+        let mut head_pt = *p_start;
+        let mut tail_pt = *p_end;
+
+        // Extend forward from tail_pt.
+        loop {
+            let mut found = None;
+            for j in 0..prepared.len() {
+                if consumed[j] {
+                    continue;
+                }
+                if let (
+                    PreparedGeom::RollingBall {
+                        p_start: ps,
+                        p_end: pe,
+                        f1_fp: g1,
+                        f2_fp: g2,
+                        is_convex: ic,
+                        is_self_closed: false,
+                        ..
+                    },
+                    OpParams::Fillet { r1: jr1, variable: false, .. },
+                ) = (&prepared[j].geom, &prepared[j].op)
+                {
+                    if *ic == *is_convex && (*jr1 - r1).abs() < 1e-6 && same_face_pair(g1, g2) {
+                        if tail_pt.distance(ps) < 1e-3 {
+                            found = Some((j, false, *pe));
+                            break;
+                        }
+                        if tail_pt.distance(pe) < 1e-3 {
+                            found = Some((j, true, *ps));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((j, rev, new_tail)) = found {
+                consumed[j] = true;
+                chain_indices.push(j);
+                chain_rev.push(rev);
+                tail_pt = new_tail;
+            } else {
+                break;
+            }
+        }
+
+        // Extend backward from head_pt.
+        loop {
+            let mut found = None;
+            for j in 0..prepared.len() {
+                if consumed[j] {
+                    continue;
+                }
+                if let (
+                    PreparedGeom::RollingBall {
+                        p_start: ps,
+                        p_end: pe,
+                        f1_fp: g1,
+                        f2_fp: g2,
+                        is_convex: ic,
+                        is_self_closed: false,
+                        ..
+                    },
+                    OpParams::Fillet { r1: jr1, variable: false, .. },
+                ) = (&prepared[j].geom, &prepared[j].op)
+                {
+                    if *ic == *is_convex && (*jr1 - r1).abs() < 1e-6 && same_face_pair(g1, g2) {
+                        if head_pt.distance(pe) < 1e-3 {
+                            found = Some((j, false, *ps));
+                            break;
+                        }
+                        if head_pt.distance(ps) < 1e-3 {
+                            found = Some((j, true, *pe));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((j, rev, new_head)) = found {
+                consumed[j] = true;
+                chain_indices.insert(0, j);
+                chain_rev.insert(0, rev);
+                head_pt = new_head;
+            } else {
+                break;
+            }
+        }
+
+        let is_closed = head_pt.distance(&tail_pt) < 1e-3;
+        steps.push(ExecutionStep::RollingBallChain {
+            spec_indices: chain_indices,
+            reversed_flags: chain_rev,
+            is_closed,
+            is_convex: *is_convex,
+            r1,
+            r2,
+        });
+    }
+
+    // 3. Remaining unconsumed specs run individually in original order.
+    for (idx, &done) in consumed.iter().enumerate() {
+        if !done {
+            steps.push(ExecutionStep::Single(idx));
+        }
+    }
+
+    steps
+}
+
+/// Build ONE exact piecewise-analytic ring/ribbon tool solid for a planar tangent chain
+/// (mixed straight `Plane`–`Plane` + `Plane`–`Cylinder` arcs) by sewing all segment lateral
+/// faces from `MakePrism` and `MakeRevol`.
+///
+/// Returns `(tool_solid, per_segment_blend_faces)` where `per_segment_blend_faces[i]` holds
+/// `(spec_idx, sewn_blend_face)`.
+#[allow(clippy::too_many_arguments)]
+fn build_tangent_chain_tool(
+    clf: &mut SolidClassifier,
+    n_p: Vec3,
+    is_convex: bool,
+    is_fillet: bool,
+    d_plane: f64,
+    d_wall: f64,
+    is_closed: bool,
+    segs: &[TangentChainSeg],
+) -> Result<(Shape, Vec<(usize, Shape)>)> {
+    if !d_plane.is_finite() || !d_wall.is_finite() || d_plane <= 1e-9 || d_wall <= 1e-9 {
+        return Err(Error::Domain("fillet/chamfer size must be positive"));
+    }
+
+    // Validate radial clearance & compute ONE common safe `(margin, chord_ext)` across ALL segments.
+    let sin_h = (PI * 0.25).sin();
+    let mut margin = (d_plane.min(d_wall) * 0.25).clamp(1e-2, 0.5) * sin_h;
+    let mut min_arc_r_ref = f64::INFINITY;
+
+    for seg in segs {
+        if let TangentChainSegKind::Arc { radius, n_r_sign, .. } = seg.kind {
+            let wp_r = if is_convex { -n_r_sign } else { n_r_sign };
+            let r_tp = radius + wp_r * d_plane;
+            if r_tp <= 1e-4 {
+                return Err(Error::RadiusTooBig(
+                    "tangent-chain fillet/chamfer radius exceeds corner arc radius",
+                ));
+            }
+            min_arc_r_ref = min_arc_r_ref.min(radius).min(r_tp);
+            let r_shift_sign = if is_convex { n_r_sign } else { -n_r_sign };
+            if r_shift_sign < 0.0 {
+                let r_floor = (min_arc_r_ref * 0.3).max(1e-3);
+                margin = margin.min((min_arc_r_ref - r_floor).max(1e-4));
+            }
+        }
+    }
+
+    // For concave chains, verify all backing points across all segments stay strictly State::In.
+    if !is_convex {
+        let mut d = margin;
+        for _ in 0..10 {
+            let mut all_in = true;
+            for seg in segs {
+                let (anc, nw) = match &seg.kind {
+                    TangentChainSegKind::Line { p0, u_e, len, n_w, .. } => (
+                        p0.translated(&Vec3::from_dir(u_e).scaled(0.5 * len)),
+                        *n_w,
+                    ),
+                    TangentChainSegKind::Arc {
+                        center,
+                        x_dir,
+                        y_dir,
+                        radius,
+                        a0,
+                        a1,
+                        n_r_sign,
+                        ..
+                    } => {
+                        let am = 0.5 * (a0 + a1);
+                        let rh = Vec3::from_dir(x_dir)
+                            .scaled(am.cos())
+                            .added(&Vec3::from_dir(y_dir).scaled(am.sin()));
+                        (center.translated(&rh.scaled(*radius)), rh.scaled(*n_r_sign))
+                    }
+                };
+                let b1 = anc.translated(&nw.scaled(d_plane)).translated(&n_p.scaled(-d));
+                let b2 = anc.translated(&n_p.scaled(d_wall)).translated(&nw.scaled(-d));
+                let bc = anc.translated(&nw.scaled(-d)).translated(&n_p.scaled(-d));
+                if classify_pnt(clf, &b1) != State::In
+                    || classify_pnt(clf, &b2) != State::In
+                    || classify_pnt(clf, &bc) != State::In
+                {
+                    all_in = false;
+                    break;
+                }
+            }
+            if all_in {
+                break;
+            }
+            d *= 0.5;
+            if d < 1e-3 {
+                break;
+            }
+        }
+        margin = d.max(1e-3);
+    }
+
+    let mut chord_ext = (d_plane.min(d_wall) * 0.15).min(margin).max(1e-3);
+    if min_arc_r_ref.is_finite() {
+        let chord_len = d_plane.hypot(d_wall);
+        if chord_len > 1e-9 {
+            let dr_unit = d_plane / chord_len;
+            if dr_unit > 1e-6 {
+                chord_ext = chord_ext.min((min_arc_r_ref * 0.5) / dr_unit);
+            }
+        }
+    }
+
+    // Build each segment's analytic sweep/revolve and collect its outward-oriented lateral faces.
+    let mut sew = Sewing::new(1e-5, true, true, true, false);
+    let mut raw_blend_faces: Vec<(usize, Shape)> = Vec::with_capacity(segs.len());
+
+    for (seg_pos, seg) in segs.iter().enumerate() {
+        let keep_start_cap = !is_closed && seg_pos == 0;
+        let keep_end_cap = !is_closed && seg_pos + 1 == segs.len();
+
+        match &seg.kind {
+            TangentChainSegKind::Line { p0, p1, u_e, len, n_w } => {
+                let ue_v = Vec3::from_dir(u_e);
+                let setback = d_plane.max(d_wall);
+                let b_in = n_p.added(n_w).normalized()?.reversed();
+                let ext0 = if keep_start_cap && is_convex {
+                    safe_convex_end_extension(clf, p0, &ue_v.reversed(), &b_in, setback, *len)
+                } else {
+                    0.0
+                };
+                let ext1 = if keep_end_cap && is_convex {
+                    safe_convex_end_extension(clf, p1, &ue_v, &b_in, setback, *len)
+                } else {
+                    0.0
+                };
+
+                let plane_origin = p0.translated(&ue_v.scaled(-ext0));
+                let pos = Ax3::new(plane_origin, u_e.reversed(), Dir::from_vec(*n_w)?)?;
+                let y_v = Vec3::from_dir(pos.y_direction());
+                let n1_uv = (0.0, n_p.dot(&y_v));
+                let n2_uv = (1.0, 0.0);
+
+                let (face, blend_edge) = build_profile_face(
+                    &pos,
+                    (0.0, 0.0),
+                    n1_uv,
+                    n2_uv,
+                    is_convex,
+                    is_fillet,
+                    d_plane,
+                    d_wall,
+                    margin,
+                    chord_ext,
+                )?;
+
+                let sweep_vec = ue_v.scaled(*len + ext0 + ext1);
+                let mut prism = MakePrism::new(face.as_shape(), &sweep_vec, true, true)
+                    .map_err(|e| Error::Message(e.to_string()))?;
+                let mut seg_solid = prism.shape.clone();
+                let f_first = prism.first_shape().map_err(|e| Error::Message(e.to_string()))?;
+                let f_last = prism.last_shape().map_err(|e| Error::Message(e.to_string()))?;
+                let bf_opt = prism
+                    .generated(blend_edge.as_shape())
+                    .ok()
+                    .and_then(|v| v.into_iter().next());
+
+                let flip = shape_volume(&seg_solid) < 0.0;
+                if flip {
+                    seg_solid = seg_solid.reversed();
+                }
+
+                let mut ex = occt_topo::Explorer::find(&seg_solid, ShapeEnum::Face);
+                while ex.more() {
+                    let f = ex.current().clone();
+                    let is_start = f.is_same(&f_first);
+                    let is_end = f.is_same(&f_last);
+                    if (is_start && !keep_start_cap) || (is_end && !keep_end_cap) {
+                        ex.next();
+                        continue;
+                    }
+                    if let Some(ref bf) = bf_opt {
+                        if f.is_same(bf) {
+                            raw_blend_faces.push((seg.spec_idx, f.clone()));
+                        }
+                    }
+                    sew.add(&f).map_err(|e| Error::Message(e.to_string()))?;
+                    ex.next();
+                }
+            }
+
+            TangentChainSegKind::Arc {
+                center,
+                z_dir,
+                x_dir,
+                y_dir,
+                radius,
+                a0,
+                a1,
+                n_r_sign,
+                n_p_sign,
+                reversed_in_chain,
+            } => {
+                let x_v = Vec3::from_dir(x_dir);
+                let y_v = Vec3::from_dir(y_dir);
+                let z_v = Vec3::from_dir(z_dir);
+                let r_hat_at = |ang: f64| x_v.scaled(ang.cos()).added(&y_v.scaled(ang.sin()));
+
+                let mut ang0 = *a0;
+                let mut ang1 = *a1;
+                let span = ang1 - ang0;
+                let keep_a0_cap = if *reversed_in_chain { keep_end_cap } else { keep_start_cap };
+                let keep_a1_cap = if *reversed_in_chain { keep_start_cap } else { keep_end_cap };
+
+                if is_convex && (keep_a0_cap || keep_a1_cap) {
+                    let setback = d_plane.max(d_wall);
+                    let da_tiny = (0.02 * setback / *radius).min(0.05 * span).max(1e-4);
+                    let da_ext = (0.25 * setback / *radius).clamp(1e-3, 0.15);
+                    let wp_r = -*n_r_sign;
+                    let wc_z = -*n_p_sign;
+                    if keep_a0_cap {
+                        let p_before = center
+                            .translated(&r_hat_at(ang0 - da_tiny).scaled(*radius + wp_r * d_plane * 0.25))
+                            .translated(&z_v.scaled(wc_z * d_wall * 0.25));
+                        if classify_pnt(clf, &p_before) == State::Out {
+                            ang0 -= da_ext;
+                        }
+                    }
+                    if keep_a1_cap {
+                        let p_after = center
+                            .translated(&r_hat_at(ang1 + da_tiny).scaled(*radius + wp_r * d_plane * 0.25))
+                            .translated(&z_v.scaled(wc_z * d_wall * 0.25));
+                        if classify_pnt(clf, &p_after) == State::Out {
+                            ang1 += da_ext;
+                        }
+                    }
+                }
+
+                let r_hat_0 = r_hat_at(ang0);
+                let plane_z = Dir::from_vec(r_hat_0.crossed(&z_v))?;
+                let plane_x = Dir::from_vec(r_hat_0)?;
+                let pos = Ax3::new(*center, plane_z, plane_x)?;
+                let y_sign = Vec3::from_dir(pos.y_direction()).dot(&z_v);
+                let n1_uv = (0.0, *n_p_sign * y_sign);
+                let n2_uv = (*n_r_sign, 0.0);
+
+                let (face, blend_edge) = build_profile_face(
+                    &pos,
+                    (*radius, 0.0),
+                    n1_uv,
+                    n2_uv,
+                    is_convex,
+                    is_fillet,
+                    d_plane,
+                    d_wall,
+                    margin,
+                    chord_ext,
+                )?;
+
+                let ax1 = Ax1::new(*center, *z_dir);
+                let revol = MakeRevol::new(face.as_shape(), &ax1, ang1 - ang0, true)
+                    .map_err(|e| Error::Message(e.to_string()))?;
+                let raw_first = revol.first_shape().cloned();
+                let raw_last = revol.last_shape().cloned();
+                let raw_bf = revol.generated(blend_edge.as_shape()).into_iter().next();
+
+                let (mut seg_solid, fmap) = bake_non_identity_locations(revol.shape())?;
+                let map_f = |opt: Option<Shape>| -> Option<Shape> {
+                    opt.map(|s| {
+                        let mut k = s.clone();
+                        k.set_orientation(Orientation::Forward);
+                        fmap.seek(&k).cloned().unwrap_or(s)
+                    })
+                };
+                let f_first = map_f(raw_first);
+                let f_last = map_f(raw_last);
+                let bf_opt = map_f(raw_bf);
+
+                if shape_volume(&seg_solid) < 0.0 {
+                    seg_solid = seg_solid.reversed();
+                }
+
+                let mut ex = occt_topo::Explorer::find(&seg_solid, ShapeEnum::Face);
+                while ex.more() {
+                    let f = ex.current().clone();
+                    let is_a0 = f_first.as_ref().is_some_and(|ff| f.is_same(ff));
+                    let is_a1 = f_last.as_ref().is_some_and(|fl| f.is_same(fl));
+                    if (is_a0 && !keep_a0_cap) || (is_a1 && !keep_a1_cap) {
+                        ex.next();
+                        continue;
+                    }
+                    if let Some(ref bf) = bf_opt {
+                        if f.is_same(bf) {
+                            raw_blend_faces.push((seg.spec_idx, f.clone()));
+                        }
+                    }
+                    sew.add(&f).map_err(|e| Error::Message(e.to_string()))?;
+                    ex.next();
+                }
+            }
+        }
+    }
+
+    sew.perform().map_err(|e| Error::Message(e.to_string()))?;
+    if sew.nb_free_edges() > 0 {
+        return Err(Error::Construction(
+            "tangent-chain ring tool sewing left free boundary edges",
+        ));
+    }
+
+    let sewed = sew.sewed_shape().clone();
+    let mut sh_map = IndexedMapOfShape::new();
+    top_exp::map_shapes(&sewed, ShapeEnum::Shell, &mut sh_map);
+    if sh_map.extent() == 0 {
+        return Err(Error::Construction("tangent-chain sewing produced no shell"));
+    }
+    let sh = to_shell(sh_map.find_key(1))?;
+    sh.as_shape().set_closed(true);
+    let mut tool = MakeSolid::from_shells(&[sh])?.solid().clone().into_shape();
+    let flipped = shape_volume(&tool) < 0.0;
+    if flipped {
+        tool = tool.reversed();
+    }
+    if shape_volume(&tool) <= 1e-12 {
+        return Err(Error::Construction("degenerate tangent-chain tool solid"));
+    }
+
+    let mut mapped_blends = Vec::with_capacity(raw_blend_faces.len());
+    for (spec_idx, bf) in raw_blend_faces {
+        let mut m = sew.modified_sub_shape(&bf).unwrap_or(bf);
+        if flipped {
+            m = m.reversed();
+        }
+        mapped_blends.push((spec_idx, m));
+    }
+
+    Ok((tool, mapped_blends))
+}
+
+/// Match a `RollingBall` chain's edges and adjacent faces geometrically on `current`, enforcing
+/// consistent `(f1, f2)` ordering across all segments in the chain.
+fn match_rolling_ball_segments(
+    current: &Shape,
+    prepared: &[PreparedSpec],
+    spec_indices: &[usize],
+    reversed_flags: &[bool],
+) -> Result<Vec<RollingBallSegment>> {
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(current, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+
+    let mut em = IndexedMapOfShape::new();
+    top_exp::map_shapes(current, ShapeEnum::Edge, &mut em);
+    let mut cur_edges: Vec<Edge> = Vec::with_capacity(em.extent());
+    for i in 1..=em.extent() {
+        if let Ok(e) = to_edge(em.find_key(i)) {
+            if !brep_tool::degenerated(&e) {
+                cur_edges.push(e);
+            }
+        }
+    }
+
+    let mut segments: Vec<RollingBallSegment> = Vec::with_capacity(spec_indices.len());
+    for (&sp_idx, &want_rev) in spec_indices.iter().zip(reversed_flags.iter()) {
+        let PreparedGeom::RollingBall {
+            p_start,
+            p_mid,
+            p_end,
+            n1_mid_out,
+            n2_mid_out,
+            is_self_closed,
+            ..
+        } = &prepared[sp_idx].geom
+        else {
+            return Err(Error::Construction("expected RollingBall spec"));
+        };
+
+        let mut matched: Option<(Edge, bool)> = None;
+        let mut best_err = 1e-2;
+        for e in &cur_edges {
+            let Ok(bac) = BRepAdaptorCurve::new(e) else { continue };
+            let (u0, u1) = (bac.first_parameter(), bac.last_parameter());
+            let (Ok(qs), Ok(qm), Ok(qe)) = (bac.d0(u0), bac.d0(0.5 * (u0 + u1)), bac.d0(u1)) else {
+                continue;
+            };
+            let d_mid = qm.distance(p_mid);
+            if *is_self_closed {
+                let d_s = qs.distance(p_start).min(qe.distance(p_start));
+                let err = d_mid + d_s;
+                if err < best_err {
+                    best_err = err;
+                    matched = Some((e.clone(), want_rev));
+                }
+            } else {
+                let err_fwd = qs.distance(p_start) + qe.distance(p_end) + d_mid;
+                let err_rev = qs.distance(p_end) + qe.distance(p_start) + d_mid;
+                if err_fwd < best_err && err_fwd <= err_rev {
+                    best_err = err_fwd;
+                    matched = Some((e.clone(), want_rev));
+                } else if err_rev < best_err {
+                    best_err = err_rev;
+                    matched = Some((e.clone(), !want_rev));
+                }
+            }
+        }
+
+        let Some((cur_edge, seg_rev)) = matched else {
+            return Err(Error::NotDone(
+                "rolling-ball curved edge no longer present on solid",
+            ));
+        };
+        let eidx = ef.find_index(cur_edge.as_shape());
+        if eidx == 0 {
+            return Err(Error::NoSuchObject("rolling-ball edge missing from edge-face map"));
+        }
+        let adj = ef.find_from_index(eidx);
+        if adj.len() != 2 || adj[0].is_same(&adj[1]) {
+            return Err(Error::NotImplemented(
+                "rolling-ball edge does not have two distinct adjacent faces",
+            ));
+        }
+        let fa = to_face(&adj[0])?;
+        let fb = to_face(&adj[1])?;
+
+        let (Some(sa), _) = brep_tool::surface(&fa) else {
+            return Err(Error::Construction("missing surface on face A"));
+        };
+        let (Some(sb), _) = brep_tool::surface(&fb) else {
+            return Err(Error::Construction("missing surface on face B"));
+        };
+        let bac_cur = BRepAdaptorCurve::new(&cur_edge)?;
+        let t_mid = 0.5 * (bac_cur.first_parameter() + bac_cur.last_parameter());
+        let (ua, va) =
+            project_pnt_on_surface(sa.as_ref(), Some(&fa), Some(&cur_edge), Some(t_mid), p_mid)
+                .ok_or(Error::NotDone("failed to project midpoint onto face A"))?;
+        let (ub, vb) =
+            project_pnt_on_surface(sb.as_ref(), Some(&fb), Some(&cur_edge), Some(t_mid), p_mid)
+                .ok_or(Error::NotDone("failed to project midpoint onto face B"))?;
+        let da = sa.d1(ua, va)?;
+        let db = sb.d1(ub, vb)?;
+        let na_g = da.d1u.crossed(&da.d1v).normalized()?;
+        let nb_g = db.d1u.crossed(&db.d1v).normalized()?;
+
+        let score_direct = na_g.dot(n1_mid_out).abs() + nb_g.dot(n2_mid_out).abs();
+        let score_swapped = na_g.dot(n2_mid_out).abs() + nb_g.dot(n1_mid_out).abs();
+        let (mut f1, mut f2, mut s1_out, mut s2_out) = if score_direct >= score_swapped {
+            (
+                fa,
+                fb,
+                if na_g.dot(n1_mid_out) >= 0.0 { 1.0 } else { -1.0 },
+                if nb_g.dot(n2_mid_out) >= 0.0 { 1.0 } else { -1.0 },
+            )
+        } else {
+            (
+                fb,
+                fa,
+                if nb_g.dot(n1_mid_out) >= 0.0 { 1.0 } else { -1.0 },
+                if na_g.dot(n2_mid_out) >= 0.0 { 1.0 } else { -1.0 },
+            )
+        };
+
+        // Ensure all segments in a chain align f1/f2 with segment 0's f1/f2!
+        if let Some(first_seg) = segments.first() {
+            if f2.as_shape().is_same(first_seg.f1.as_shape())
+                && f1.as_shape().is_same(first_seg.f2.as_shape())
+            {
+                std::mem::swap(&mut f1, &mut f2);
+                std::mem::swap(&mut s1_out, &mut s2_out);
+            }
+        }
+
+        segments.push(RollingBallSegment {
+            edge: cur_edge,
+            f1,
+            f2,
+            reversed: seg_rev,
+            s1_out,
+            s2_out,
+        });
+    }
+    Ok(segments)
+}
+
+/// Apply direct face modification tracking (`mod_pairs`) across a non-BOP topological rebuild.
+fn apply_direct_mod_tracks(
+    gen_tracks: &mut [(Shape, Vec<Shape>)],
+    mod_tracks: &mut [(Shape, Vec<Shape>)],
+    mod_pairs: &[(Shape, Shape)],
+) {
+    let lookup = |s: &Shape| -> Vec<Shape> {
+        for (old_f, new_f) in mod_pairs {
+            if s.is_same(old_f) {
+                return vec![new_f.clone()];
+            }
+        }
+        Vec::new()
+    };
+    for (_, shapes) in gen_tracks {
+        advance_history_shapes(shapes, lookup, |_| false);
+    }
+    for (_, shapes) in mod_tracks {
+        advance_history_shapes(shapes, lookup, |_| false);
+    }
+}
+
+/// Core sequential analytical & rolling-ball solid fillet/chamfer engine.
 fn run_general_ops(
     input: &Shape,
     raw_specs: Vec<(Edge, OpParams)>,
 ) -> Result<(Shape, FilletHistory)> {
     let prepared = prepare_specs(input, raw_specs)?;
+    let steps = plan_execution_steps(&prepared);
 
     let unwrapped = unwrap_single_solid(input.clone())?;
     let (mut current, baked_faces) = bake_non_identity_locations(&unwrapped)?;
@@ -1626,12 +3083,161 @@ fn run_general_ops(
         }
     }
 
-    for sp in &prepared {
+    for step in &steps {
         let vol_before = shape_volume(&current);
-        let mut clf = SolidClassifier::new(&current).map_err(|e| Error::Message(e.to_string()))?;
-        let (tool, blend_face_opt, is_convex) = build_step_tool(&current, &mut clf, sp)?;
 
-        let (next_raw, new_blend_faces) = if is_convex {
+        // Fast direct topological B-Rep reconstruction for closed rolling-ball loops
+        // (Cylinder-Cylinder saddle curves, Plane-BSpline / Plane-Extrusion curved walls).
+        if let ExecutionStep::RollingBallChain {
+            spec_indices,
+            reversed_flags,
+            is_closed: true,
+            is_convex,
+            r1,
+            r2,
+        } = step
+        {
+            if (r1 - r2).abs() < 1e-12 {
+                let segments = match_rolling_ball_segments(
+                    &current,
+                    &prepared,
+                    spec_indices,
+                    reversed_flags,
+                )?;
+                let (next, blends, mod_pairs) =
+                    apply_closed_rolling_ball_direct(&current, &segments, *is_convex, *r1)?;
+                let vol_after = shape_volume(&next);
+                if !vol_after.is_finite() || vol_after <= 1e-9 {
+                    return Err(Error::NotDone("rolling-ball fillet produced degenerate solid"));
+                }
+                if *is_convex && vol_after >= vol_before - 1e-12 {
+                    return Err(Error::NotDone("convex rolling-ball fillet did not remove material"));
+                }
+                if !*is_convex && vol_after <= vol_before + 1e-12 {
+                    return Err(Error::NotDone("concave rolling-ball fillet did not add material"));
+                }
+                apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                for &sp_idx in spec_indices {
+                    gen_tracks.push((prepared[sp_idx].orig_edge.as_shape().clone(), blends.clone()));
+                }
+                current = next;
+                continue;
+            }
+        }
+
+        // Fast direct topological B-Rep reconstruction for variable-radius Planar-Planar and
+        // full Plane-Cylinder fillets (avoids SolidClassifier non-analytic limitations on BSpline tools).
+        if let ExecutionStep::Single(sp_idx) = step {
+            let sp = &prepared[*sp_idx];
+            if let OpParams::Fillet { r1, r2, variable: true } = &sp.op {
+                let direct_res = match &sp.geom {
+                    PreparedGeom::PlanarPlanar { p0, p1, u_e, len, n1, n2, is_convex, .. } => {
+                        apply_var_rad_planar_direct(
+                            &current, p0, p1, u_e, *len, n1, n2, *is_convex, *r1, *r2,
+                        )?
+                        .map(|r| (r, *is_convex))
+                    }
+                    PreparedGeom::AxisymmetricCircle {
+                        center,
+                        z_dir,
+                        x_dir,
+                        y_dir,
+                        radius,
+                        u0,
+                        u1,
+                        is_full: true,
+                        n1_rz,
+                        n2_rz,
+                        f1_type: SurfaceType::Plane,
+                        f2_type: SurfaceType::Cylinder,
+                        is_convex,
+                        ..
+                    } => {
+                        let n_p_sign = if n1_rz.1 >= 0.0 { 1.0 } else { -1.0 };
+                        let n_r_sign = if n2_rz.0 >= 0.0 { 1.0 } else { -1.0 };
+                        apply_var_rad_plane_cyl_direct(
+                            &current, center, z_dir, x_dir, y_dir, *radius, *u0, *u1, n_p_sign,
+                            n_r_sign, *is_convex, *r1, *r2,
+                        )?
+                        .map(|r| (r, *is_convex))
+                    }
+                    _ => None,
+                };
+                if let Some(((next, blends, mod_pairs), is_convex)) = direct_res {
+                    let vol_after = shape_volume(&next);
+                    if !vol_after.is_finite() || vol_after <= 1e-9 {
+                        return Err(Error::NotDone("variable-radius fillet produced degenerate solid"));
+                    }
+                    if is_convex && vol_after >= vol_before - 1e-12 {
+                        return Err(Error::NotDone("convex variable-radius fillet did not remove material"));
+                    }
+                    if !is_convex && vol_after <= vol_before + 1e-12 {
+                        return Err(Error::NotDone("concave variable-radius fillet did not add material"));
+                    }
+                    apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                    gen_tracks.push((sp.orig_edge.as_shape().clone(), blends));
+                    current = next;
+                    continue;
+                }
+            }
+        }
+
+        let mut clf = SolidClassifier::new(&current).map_err(|e| Error::Message(e.to_string()))?;
+
+        let (tool, step_blends, is_convex): (Shape, Vec<(usize, Shape)>, bool) = match step {
+            ExecutionStep::TangentChain {
+                n_p,
+                is_convex,
+                is_fillet,
+                d_plane,
+                d_wall,
+                is_closed,
+                segs,
+            } => {
+                let (t, blends) = build_tangent_chain_tool(
+                    &mut clf,
+                    *n_p,
+                    *is_convex,
+                    *is_fillet,
+                    *d_plane,
+                    *d_wall,
+                    *is_closed,
+                    segs,
+                )?;
+                (t, blends, *is_convex)
+            }
+            ExecutionStep::RollingBallChain {
+                spec_indices,
+                reversed_flags,
+                is_closed,
+                is_convex,
+                r1,
+                r2,
+            } => {
+                let segments = match_rolling_ball_segments(
+                    &current,
+                    &prepared,
+                    spec_indices,
+                    reversed_flags,
+                )?;
+                let (t, blend_faces) =
+                    build_rolling_ball_tool(&mut clf, &segments, *is_closed, *is_convex, *r1, *r2)?;
+                let mut blends = Vec::new();
+                for &sp_idx in spec_indices {
+                    for bf in &blend_faces {
+                        blends.push((sp_idx, bf.clone()));
+                    }
+                }
+                (t, blends, *is_convex)
+            }
+            ExecutionStep::Single(sp_idx) => {
+                let (t, bfs, ic) = build_step_tool(&current, &mut clf, &prepared[*sp_idx])?;
+                let blends = bfs.into_iter().map(|bf| (*sp_idx, bf)).collect();
+                (t, blends, ic)
+            }
+        };
+
+        let (next_raw, resolved_blends) = if is_convex {
             let bop = Cut::new(current.clone(), tool);
             if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
                 return Err(Error::NotDone("boolean cut failed during fillet/chamfer"));
@@ -1650,20 +3256,23 @@ fn run_general_ops(
                     |s| bop.is_deleted(s),
                 );
             }
-            let new_blend = match blend_face_opt {
-                Some(ref bf) => {
-                    let m = bop.modified(bf);
-                    if !m.is_empty() {
-                        m.to_vec()
-                    } else if !bop.is_deleted(bf) {
-                        vec![bf.clone()]
-                    } else {
-                        Vec::new()
-                    }
+            let mut per_spec: Vec<(usize, Vec<Shape>)> = Vec::new();
+            for (sp_idx, bf) in &step_blends {
+                let m = bop.modified(bf);
+                let out = if !m.is_empty() {
+                    m.to_vec()
+                } else if !bop.is_deleted(bf) {
+                    vec![bf.clone()]
+                } else {
+                    Vec::new()
+                };
+                if let Some((_, existing)) = per_spec.iter_mut().find(|(i, _)| i == sp_idx) {
+                    existing.extend(out);
+                } else {
+                    per_spec.push((*sp_idx, out));
                 }
-                None => Vec::new(),
-            };
-            (bop.shape().clone(), new_blend)
+            }
+            (bop.shape().clone(), per_spec)
         } else {
             let bop = Fuse::new(current.clone(), tool);
             if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
@@ -1683,20 +3292,23 @@ fn run_general_ops(
                     |s| bop.is_deleted(s),
                 );
             }
-            let new_blend = match blend_face_opt {
-                Some(ref bf) => {
-                    let m = bop.modified(bf);
-                    if !m.is_empty() {
-                        m.to_vec()
-                    } else if !bop.is_deleted(bf) {
-                        vec![bf.clone()]
-                    } else {
-                        Vec::new()
-                    }
+            let mut per_spec: Vec<(usize, Vec<Shape>)> = Vec::new();
+            for (sp_idx, bf) in &step_blends {
+                let m = bop.modified(bf);
+                let out = if !m.is_empty() {
+                    m.to_vec()
+                } else if !bop.is_deleted(bf) {
+                    vec![bf.clone()]
+                } else {
+                    Vec::new()
+                };
+                if let Some((_, existing)) = per_spec.iter_mut().find(|(i, _)| i == sp_idx) {
+                    existing.extend(out);
+                } else {
+                    per_spec.push((*sp_idx, out));
                 }
-                None => Vec::new(),
-            };
-            (bop.shape().clone(), new_blend)
+            }
+            (bop.shape().clone(), per_spec)
         };
 
         let next = unwrap_single_solid(next_raw)?;
@@ -1711,15 +3323,25 @@ fn run_general_ops(
             return Err(Error::NotDone("concave fillet/chamfer did not add material"));
         }
 
-        gen_tracks.push((sp.orig_edge.as_shape().clone(), new_blend_faces));
+        for (sp_idx, faces) in resolved_blends {
+            gen_tracks.push((prepared[sp_idx].orig_edge.as_shape().clone(), faces));
+        }
         current = next;
     }
 
     // Final validity verification so we never silently return a corrupted solid.
-    let valid = Analyzer::new(&current, true)
-        .ok()
-        .and_then(|a| a.is_valid(&current).ok())
-        .unwrap_or(false);
+    // Note: `occt_check` returns `NotImplemented` for `Geom2dInt` self-intersection checks on
+    // free-form BSpline pcurves when `geom_controls = true`; in that case fall back to
+    // `geom_controls = false` (which still validates all topology, tolerances, closedness,
+    // orientations, same-parameter, and solid/shell structure).
+    let valid = match Analyzer::new(&current, true) {
+        Ok(a) => a.is_valid(&current).unwrap_or(false),
+        Err(occt_check::Error::NotImplemented(_)) => Analyzer::new(&current, false)
+            .ok()
+            .and_then(|a| a.is_valid(&current).ok())
+            .unwrap_or(false),
+        Err(_) => false,
+    };
     if !valid {
         return Err(Error::NotDone(
             "general fillet/chamfer failed BRepCheck validity",
@@ -1749,19 +3371,21 @@ fn run_general_ops(
     Ok((current, hist))
 }
 
-/// General analytical fallback for `build_fillet`.
+/// General analytical & rolling-ball fallback for `build_fillet`.
 pub(crate) fn build_general_fillet(
     input: &Shape,
     specs: &[FilletEdgeSpec],
 ) -> Result<(Shape, FilletHistory)> {
     let mut raw = Vec::with_capacity(specs.len());
     for sp in specs {
-        if sp.variable {
-            return Err(Error::NotImplemented(
-                "variable-radius fillet on general solid not yet supported",
-            ));
-        }
-        raw.push((sp.edge.clone(), OpParams::Fillet { r: sp.r1 }));
+        raw.push((
+            sp.edge.clone(),
+            OpParams::Fillet {
+                r1: sp.r1,
+                r2: sp.r2,
+                variable: sp.variable,
+            },
+        ));
     }
     run_general_ops(input, raw)
 }

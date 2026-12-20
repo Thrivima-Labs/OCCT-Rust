@@ -4,7 +4,7 @@ A pure-Rust port of **Open CASCADE Technology (OCCT) 8.0.2**, built for exact B-
 
 ## Highlights
 
-- **38 pure-Rust crates** covering foundations, geometry, intersections, topology, primitives (`MakePrism`, `MakeRevol`, `MakeOneAxis`, `MakeBox`, `MakeWedge`), booleans (with multi-tool batching & exact `modified`/`generated`/`is_deleted` history), analytical fillets/chamfers, thick-solid offsets, lofts, healing/sewing, meshing, and HLR.
+- **39 pure-Rust crates** covering foundations, geometry, intersections, topology, primitives (`MakePrism`, `MakeRevol`, `MakeOneAxis`, `MakeBox`, `MakeWedge`), booleans (with cross-range BVH culling, multi-tool batching & exact `modified`/`generated`/`is_deleted` history), analytical & free-form rolling-ball fillets/chamfers, general/self-intersecting thick-solid shells, lofts, healing/sewing, meshing, HLR, and **native STEP AP214/AP242 + Binary/ASCII STL I/O (`occt-io`)**.
 - **17 / 17 (100%) geometric match** against OCCT 8.0.2 on the multi-feature CAD differential suite (`0.00e0`–`1.07e-13` mm Hausdorff distance), **faster than C++ OCCT 8.0.2 on 15 / 17 parts** (`1.01×`–`16.9×` speedup).
 - **30×–90× lower memory footprint** in server workloads (**10–30 MiB** RSS for the Rust sidecar vs **~950 MiB** for C++ OCCT under comparable parametric CAD traffic).
 - **Zero panics / zero crashes** across **617+ real-world parametric CAD branches** (`1,130+` native multi-feature PartStudios).
@@ -56,24 +56,30 @@ Evaluated side-by-side in shadow mode across real-world multi-feature parametric
 
 ---
 
-## Workspace Overview (38 Crates)
+## Workspace Overview (39 Crates)
 
 - **Foundations & Geometry:** `occt-gp`, `occt-math`, `occt-bspl`, `occt-geom`, `occt-convert`, `occt-bnd`, `occt-gprop`
 - **Solvers & Intersections:** `occt-approx`, `occt-approx2`, `occt-extrema`, `occt-extrema2`, `occt-intana`, `occt-int2d`, `occt-intss`, `occt-inttools`, `occt-geomint`, `occt-projapprox`, `occt-geomfill`
-- **Topology & Modeling:** `occt-topo`, `occt-brepadaptor`, `occt-brepbuilder`, `occt-brepbuilder2`, `occt-prim` (`MakeBox`, `MakeWedge`, `MakeOneAxis`, `MakePrism`, `MakeRevol`), `occt-brepfill` (`ThruSections`), `occt-offset` (`MakeOffsetShape`, `MakeThickSolid`)
-- **Booleans & Topology Operations:** `occt-bopds`, `occt-bop` (`Fuse`, `Cut`, `Common` with single-pass multi-tool batching and exact `modified`/`generated`/`is_deleted` history), `occt-classify`, `occt-blend`, `occt-fillet` (`MakeFillet`, `MakeChamfer` including general analytical solid builder)
-- **Healing, Analysis, Meshing & HLR:** `occt-check`, `occt-sewing`, `occt-shapeanalysis`, `occt-shapefix`, `occt-shapeupgrade` (`UnifySameDomain`), `occt-mesh` (`IncrementalMesh`), `occt-hlr`, `occt-shapediff`
-- **Verification & Isolated Sidecar:** `occt-shadow` — 17-part OCCT 8.0.2 differential regression suite + standalone out-of-process HTTP sidecar (`--serve`, `/health`, `/metrics`, `/shadow/rebuild`, `/worker/rebuild` with per-request watchdog and two-level LRU cache)
+- **Topology & Modeling:** `occt-topo`, `occt-brepadaptor`, `occt-brepbuilder`, `occt-brepbuilder2`, `occt-prim` (`MakeBox`, `MakeWedge`, `MakeOneAxis`, `MakePrism`, `MakeRevol`), `occt-brepfill` (`ThruSections`), `occt-offset` (`MakeOffsetShape`, `MakeThickSolid` with 2D/3D self-intersection pinch-off, rounded-corner arc collapse, multi-face openings, and through-hole boss sleeves)
+- **Booleans & Topology Operations:** `occt-bopds` (hierarchical cross-range BVH), `occt-bop` (`Fuse`, `Cut`, `Common` with single-pass multi-tool batching and exact `modified`/`generated`/`is_deleted` history), `occt-classify`, `occt-blend`, `occt-fillet` (`MakeFillet`, `MakeChamfer` including tangent-chain perimeters, axisymmetric cone blends, variable-radius non-box fillets, and free-form rolling-ball C2 B-spline blends)
+- **Healing, Analysis, Meshing, HLR & CAD I/O:** `occt-check`, `occt-sewing`, `occt-shapeanalysis`, `occt-shapefix`, `occt-shapeupgrade` (`UnifySameDomain`), `occt-mesh` (`IncrementalMesh`), `occt-hlr`, `occt-shapediff`, `occt-io` (**ISO 10303-21 STEP AP214/AP242** + **Binary/ASCII STL** reader & writer)
+- **Verification & Isolated Sidecar:** `occt-shadow` — 17-part OCCT 8.0.2 differential regression suite + standalone out-of-process HTTP sidecar (`--serve`, `/health`, `/metrics`, `/shadow/rebuild`, `/worker/rebuild`, `/worker/export`, `/worker/import` with per-request watchdog and two-level LRU cache)
 
 ---
 
-## Current Limitations & Roadmap
+## Current Capabilities & Roadmap
 
-`occt-rs` is actively used in shadow and opt-in canary production workloads, while several areas remain under active development before full standalone replacement of C++ OCCT:
+`occt-rs` is actively used in shadow and opt-in canary production workloads. Recent milestones landed:
 
-- **Data Exchange (I/O):** STEP / IGES / STL readers and writers are not yet implemented.
-- **Complex Fillets & Shelling:** Analytical plane-plane and plane-cylinder fillets/chamfers (convex & concave, holes, tubes, stepped shafts) work cleanly; free-form rolling-ball blends across B-spline / cylinder-cylinder / 4+ edge corners and self-intersecting thick-solid shells are in progress.
-- **Heavy-Tail (`p99`) Boolean Optimization:** Adding BVH face-pair culling in `occt-bopds` to bring the heaviest multi-cut models (`p99`) below C++ OCCT as well.
+- **Native CAD Data Exchange (`occt-io`):** Pure-Rust ISO 10303-21 STEP AP214/AP242 reader/writer (solids, shells, voids, analytic + NURBS surfaces/curves, assembly placements, automatic mm/inch/m unit scaling) and Binary/ASCII STL reader/writer with B-Rep sewing (`stl_to_shape`).
+- **Complex & Free-Form Fillets (`occt-fillet`):** Tangent-chain mixed line+arc perimeters, Plane–Cone / Cylinder–Cone / Cone–Cone fillets & chamfers, variable-radius fillets on non-box solids, and free-form rolling-ball C2 B-spline blends (`Cylinder–Cylinder` 3D saddle T-junctions & `Plane–BSpline` walls).
+- **Complex & Self-Intersecting Shells (`occt-offset`):** General prismatic & revolved `MakeThickSolid`, concave L-brackets, narrow-arm pinch-offs, rounded-corner collapse (`t < R`, `t == R`, `t > R`), through-hole internal boss sleeves, and outward shells.
+- **BVH-Accelerated Booleans (`occt-bopds` / `occt-bop`):** Hierarchical cross-range BVH face-pair culling and linear-time builder optimizations (batched 32-hole + 16-boss benchmark in **24.4 ms**, `4.9×` faster than unbatched).
+
+Next up on the roadmap:
+- IGES & glTF / OBJ data exchange
+- Full multi-sheet free-form rolling-ball corner patches (4+ curved edges meeting at a vertex) and general arbitrary NURBS-surface thickening
+- Complete topological-naming parity for multi-step assembly mate connectors
 
 ---
 

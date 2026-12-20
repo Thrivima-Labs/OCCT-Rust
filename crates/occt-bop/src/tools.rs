@@ -330,45 +330,34 @@ pub fn orient_edges_on_wire(wire: &mut Shape) {
     *wire = new_wire;
 }
 
-fn edge_orientation_in_face(edge: &Shape, face: &Face) -> Orientation {
-    let mut exp = Explorer::find(face.as_shape(), ShapeEnum::Edge);
-    while exp.more() {
-        let cur = exp.current();
-        if cur.is_same(edge) {
-            return cur.orientation();
-        }
-        exp.next();
-    }
-    Orientation::Internal
-}
-
 /// `BOPTools_AlgoTools::OrientFacesOnShell`.
 pub fn orient_faces_on_shell(shell: &mut Shape) {
     let bb = BRepBuilder;
     let new_shell = make_container(ShapeEnum::Shell);
 
-    let mut ef_map: IndexedDataMap<ShapeKey, Vec<Shape>> = IndexedDataMap::new();
-    map_shapes_and_ancestors(shell, ShapeEnum::Edge, ShapeEnum::Face, &mut ef_map);
-
-    // Deduplicate seam edges (same face appears twice).
-    let n_e = ef_map.len();
-    for i in 0..n_e {
-        let (_, lf) = ef_map.get_index_mut(i).unwrap();
-        if lf.len() > 1 {
-            let mut seen: IndexedSet<ShapeKey> = IndexedSet::new();
-            let mut dedup = Vec::with_capacity(lf.len());
-            for f in lf.drain(..) {
-                let k = ShapeKey(f.clone());
-                if !seen.contains(&k) {
-                    seen.add(k);
-                    dedup.push(f);
-                }
+    // Map each edge -> deduplicated list of (face, edge_orientation_in_original_face) in O(E).
+    let mut ef_map: IndexedDataMap<ShapeKey, Vec<(Shape, Orientation)>> = IndexedDataMap::new();
+    let mut exp_f = Explorer::find(shell, ShapeEnum::Face);
+    while exp_f.more() {
+        let f = exp_f.current().clone();
+        exp_f.next();
+        let mut seen_e: HashSet<ShapeKey> = HashSet::new();
+        let mut exp_e = Explorer::find(&f, ShapeEnum::Edge);
+        while exp_e.more() {
+            let es = exp_e.current();
+            let ek = ShapeKey(es.clone());
+            if seen_e.insert(ek.clone()) {
+                ef_map
+                    .entry_or_default(ek)
+                    .push((f.clone(), es.orientation()));
             }
-            *lf = dedup;
+            exp_e.next();
         }
     }
 
+    let n_e = ef_map.len();
     let mut processed: IndexedSet<ShapeKey> = IndexedSet::new();
+    let mut flipped: HashSet<ShapeKey> = HashSet::new();
 
     for i in 0..n_e {
         let (ek, lf) = ef_map.get_index(i).unwrap();
@@ -381,39 +370,33 @@ pub fn orient_faces_on_shell(shell: &mut Shape) {
         if lf.len() != 2 {
             continue;
         }
-        let mut f1 = lf[0].clone();
-        let mut f2 = lf[1].clone();
-        let p1 = processed.contains(&ShapeKey(f1.clone()));
-        let p2 = processed.contains(&ShapeKey(f2.clone()));
+        let (mut f1, raw_or1) = lf[0].clone();
+        let (mut f2, raw_or2) = lf[1].clone();
+        let fk1 = ShapeKey(f1.clone());
+        let fk2 = ShapeKey(f2.clone());
+        let p1 = processed.contains(&fk1);
+        let p2 = processed.contains(&fk2);
         if p1 && p2 {
             continue;
         }
         let p1_now = if !p1 && !p2 {
-            processed.add(ShapeKey(f1.clone()));
+            processed.add(fk1.clone());
             let _ = bb.add(&new_shell, &f1);
             true
         } else {
             p1
         };
 
-        let f1x = if p1_now {
-            let idx = processed.find_index(&ShapeKey(f1.clone())).unwrap();
-            processed.get(idx).0.clone()
+        let or1 = if flipped.contains(&fk1) {
+            raw_or1.reverse()
         } else {
-            f1.clone()
+            raw_or1
         };
-        let f2x = if p2 {
-            let idx = processed.find_index(&ShapeKey(f2.clone())).unwrap();
-            processed.get(idx).0.clone()
+        let or2 = if flipped.contains(&fk2) {
+            raw_or2.reverse()
         } else {
-            f2.clone()
+            raw_or2
         };
-
-        let (Some(ff1x), Some(ff2x)) = (f1x.as_face(), f2x.as_face()) else {
-            continue;
-        };
-        let or1 = edge_orientation_in_face(&ek.0, &ff1x);
-        let or2 = edge_orientation_in_face(&ek.0, &ff2x);
 
         if p1_now && !p2 {
             if or1 == or2 {
@@ -422,10 +405,11 @@ pub fn orient_faces_on_shell(shell: &mut Shape) {
                         && !brep_tool::is_closed_on_face(&e, &ff2)
                     {
                         f2.reverse();
+                        flipped.insert(fk2.clone());
                     }
                 }
             }
-            processed.add(ShapeKey(f2.clone()));
+            processed.add(fk2);
             let _ = bb.add(&new_shell, &f2);
         } else if !p1_now && p2 {
             if or1 == or2 {
@@ -434,10 +418,11 @@ pub fn orient_faces_on_shell(shell: &mut Shape) {
                         && !brep_tool::is_closed_on_face(&e, &ff2)
                     {
                         f1.reverse();
+                        flipped.insert(fk1.clone());
                     }
                 }
             }
-            processed.add(ShapeKey(f1.clone()));
+            processed.add(fk1);
             let _ = bb.add(&new_shell, &f1);
         }
     }
@@ -451,7 +436,7 @@ pub fn orient_faces_on_shell(shell: &mut Shape) {
             continue;
         }
         if lf.len() != 2 {
-            for f in lf {
+            for (f, _) in lf {
                 if !processed.contains(&ShapeKey(f.clone())) {
                     processed.add(ShapeKey(f.clone()));
                     let _ = bb.add(&new_shell, f);
@@ -1192,11 +1177,13 @@ pub fn correct_tolerances(
     _run_parallel: bool,
 ) {
     let bb = BRepBuilder;
+    let mut seen_edges: HashSet<ShapeKey> = HashSet::new();
     let mut exp_e = Explorer::find(shape, ShapeEnum::Edge);
     while exp_e.more() {
         let es = exp_e.current().clone();
         exp_e.next();
-        if map_to_avoid.contains(&ShapeKey(es.clone())) {
+        let ek = ShapeKey(es.clone());
+        if !seen_edges.insert(ek.clone()) || map_to_avoid.contains(&ek) {
             continue;
         }
         if let Some(e) = es.as_edge() {
@@ -1234,6 +1221,7 @@ pub fn correct_tolerances(
         let (Some(surf), _) = brep_tool::surface(&f) else {
             continue;
         };
+        let is_plane = matches!(surf.as_ref(), Surface::Plane(_));
         let mut exp_fe = Explorer::find(&fs, ShapeEnum::Edge);
         while exp_fe.more() {
             let es = exp_fe.current().clone();
@@ -1250,7 +1238,14 @@ pub fn correct_tolerances(
                 if let (Some(c3d), Some(c2d)) = (c3d_opt, c2d_opt) {
                     let tol_e = brep_tool::tolerance_edge(&e);
                     let mut max_d = tol_e;
-                    let n = 11;
+                    let n = if is_plane
+                        && matches!(c3d.as_ref(), occt_geom::Curve::Line(_))
+                        && matches!(c2d.as_ref(), Curve2d::Line(_))
+                    {
+                        1
+                    } else {
+                        11
+                    };
                     for k in 0..=n {
                         let frac = (k as f64) / (n as f64);
                         let t3 = t1 + (t2 - t1) * frac;
@@ -1280,10 +1275,14 @@ pub fn correct_shape_tolerances(
     _run_parallel: bool,
 ) {
     let bb = BRepBuilder;
+    let mut seen_edges: HashSet<ShapeKey> = HashSet::new();
     let mut exp_e = Explorer::find(shape, ShapeEnum::Edge);
     while exp_e.more() {
         let es = exp_e.current().clone();
         exp_e.next();
+        if !seen_edges.insert(ShapeKey(es.clone())) {
+            continue;
+        }
         if let Some(e) = es.as_edge() {
             let tol_e = brep_tool::tolerance_edge(&e);
             let mut it_v = occt_topo::topods::Iterator::new(&es, false, false);
@@ -1381,6 +1380,17 @@ pub fn is_internal_face(
     tol: f64,
     ctx: &mut Context,
 ) -> bool {
+    is_internal_face_with_bounds(face, solid, mef, None, tol, ctx)
+}
+
+fn is_internal_face_with_bounds(
+    face: &Face,
+    solid: &Solid,
+    mef: &IndexedDataMap<ShapeKey, Vec<Shape>>,
+    solid_bounds: Option<&IndexedSet<ShapeKey>>,
+    tol: f64,
+    ctx: &mut Context,
+) -> bool {
     let mut i_ret = 0;
     let mut found_edge = false;
 
@@ -1419,9 +1429,13 @@ pub fn is_internal_face(
         return i_ret == 1;
     }
 
-    let mut bounds = IndexedSet::new();
-    map_shapes_type(solid.as_shape(), ShapeEnum::Edge, &mut bounds);
-    compute_state_face(face, solid, tol, &bounds, ctx) == State::In
+    if let Some(bounds) = solid_bounds {
+        compute_state_face(face, solid, tol, bounds, ctx) == State::In
+    } else {
+        let mut bounds = IndexedSet::new();
+        map_shapes_type(solid.as_shape(), ShapeEnum::Edge, &mut bounds);
+        compute_state_face(face, solid, tol, &bounds, ctx) == State::In
+    }
 }
 
 /// `BOPAlgo_Tools::ClassifyFaces` (sequential).
@@ -1450,6 +1464,7 @@ pub fn classify_faces(
     }
     tree.build();
 
+    let mut indices = Vec::new();
     for sol_s in solids {
         let Some(solid) = sol_s.as_solid() else {
             continue;
@@ -1464,6 +1479,18 @@ pub fn classify_faces(
             }
             b
         };
+
+        // Select candidate faces via BVH before exploring the solid's own sub-shapes.
+        indices.clear();
+        if box_s.is_whole() {
+            indices.extend(0..face_boxes.len() as i32);
+        } else if let Some(bvh) = BvhBox3::from_bnd(&box_s) {
+            tree.select_box(&bvh, &mut indices);
+        }
+        if indices.is_empty() {
+            in_parts.add(ShapeKey(sol_s.clone()), Vec::new());
+            continue;
+        }
 
         let own_if = solids_if
             .get(&ShapeKey(sol_s.clone()))
@@ -1480,19 +1507,11 @@ pub fn classify_faces(
         }
         map_shapes_type(sol_s, ShapeEnum::Edge, &mut solid_edges);
 
-        // Select candidate faces via BVH.
-        let mut indices = Vec::new();
-        if box_s.is_whole() {
-            indices.extend(0..face_boxes.len() as i32);
-        } else if let Some(bvh) = BvhBox3::from_bnd(&box_s) {
-            tree.select_box(&bvh, &mut indices);
-        }
-
         // Build EF map of candidate faces (excluding solid's own faces and own_if).
         let mut own_if_set: HashSet<ShapeKey> = own_if.iter().map(|s| ShapeKey(s.clone())).collect();
         let mut ef_map: IndexedDataMap<ShapeKey, Vec<Shape>> = IndexedDataMap::new();
         let mut cand_faces: Vec<Shape> = Vec::new();
-        for idx in indices {
+        for &idx in &indices {
             let f = &face_boxes[idx as usize].0;
             let fk = ShapeKey(f.clone());
             if own_faces.contains(&fk) || own_if_set.contains(&fk) {
@@ -1593,7 +1612,14 @@ pub fn classify_faces(
             if mef_ds.is_empty() {
                 map_shapes_and_ancestors(sol_s, ShapeEnum::Edge, ShapeEnum::Face, &mut mef_ds);
             }
-            if is_internal_face(&f_cls, &solid, &mef_ds, precision::confusion(), ctx) {
+            if is_internal_face_with_bounds(
+                &f_cls,
+                &solid,
+                &mef_ds,
+                Some(&solid_edges),
+                precision::confusion(),
+                ctx,
+            ) {
                 in_faces.extend(lcb);
             }
         }

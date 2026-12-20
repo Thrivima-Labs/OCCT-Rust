@@ -29,7 +29,9 @@ pub mod make_loops;
 pub mod make_offset;
 pub mod make_simple_offset;
 pub mod offset;
+pub(crate) mod offset2d;
 pub mod shape_maps;
+pub(crate) mod shell_builders;
 pub mod simple_offset;
 pub mod tool;
 

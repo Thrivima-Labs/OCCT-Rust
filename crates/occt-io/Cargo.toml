@@ -1,0 +1,25 @@
+[package]
+name = "occt-io"
+description = "Pure-Rust STEP (ISO 10303-21 AP214/AP242) and STL (binary + ASCII) reader and writer for occt-topo shapes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-geom = { path = "../occt-geom" }
+occt-bspl = { path = "../occt-bspl" }
+occt-topo = { path = "../occt-topo" }
+occt-brepbuilder = { path = "../occt-brepbuilder" }
+occt-sewing = { path = "../occt-sewing" }
+occt-mesh = { path = "../occt-mesh" }
+occt-gprop = { path = "../occt-gprop" }
+occt-extrema = { path = "../occt-extrema" }
+occt-shapeanalysis = { path = "../occt-shapeanalysis" }
+occt-shapefix = { path = "../occt-shapefix" }
+
+[dev-dependencies]
+occt-check = { path = "../occt-check" }
+occt-prim = { path = "../occt-prim" }
+occt-bnd = { path = "../occt-bnd" }

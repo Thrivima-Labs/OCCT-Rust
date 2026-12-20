@@ -913,7 +913,56 @@ fn offset_single_wire(
         return build_wire_from_prims(&final_prims, frame, alt, tol);
     }
 
-    None
+    // Fallback to global 2D arrangement solver for self-intersecting / pinched contours.
+    let frame2 = crate::offset2d::PlaneFrame {
+        origin: frame.origin,
+        xdir: frame.xdir,
+        ydir: frame.ydir,
+        zdir: frame.zdir,
+    };
+    let mut ccw_prims: Vec<crate::offset2d::Prim> = orig_prims
+        .iter()
+        .map(|p| match *p {
+            Prim::Seg { p0, p1, dir } => crate::offset2d::Prim::Seg {
+                p0: crate::offset2d::Pt::new(p0.x, p0.y),
+                p1: crate::offset2d::Pt::new(p1.x, p1.y),
+                dir: crate::offset2d::Pt::new(dir.x, dir.y),
+            },
+            Prim::Arc {
+                center,
+                radius,
+                a0,
+                sweep,
+            } => crate::offset2d::Prim::Arc {
+                center: crate::offset2d::Pt::new(center.x, center.y),
+                radius,
+                a0,
+                sweep,
+            },
+        })
+        .collect();
+    if !loop_ccw {
+        ccw_prims = crate::offset2d::reverse_loop(&ccw_prims);
+    }
+    let inputs: Vec<crate::offset2d::OffsetInput> = ccw_prims
+        .into_iter()
+        .map(|prim| crate::offset2d::OffsetInput {
+            prim,
+            offset,
+            is_closing: false,
+        })
+        .collect();
+    let mut loops = crate::offset2d::offset_ccw_loop(&inputs, join, tol);
+    if loops.is_empty() {
+        return None;
+    }
+    let best = loops.remove(0);
+    let oriented = if loop_ccw {
+        best
+    } else {
+        crate::offset2d::reverse_loop(&best)
+    };
+    crate::offset2d::build_wire_from_prims(&oriented, &frame2, alt, tol)
 }
 
 fn build_wire_from_prims(prims: &[Prim], frame: &PlaneFrame, alt: f64, tol: f64) -> Option<Wire> {

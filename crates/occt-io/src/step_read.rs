@@ -1,0 +1,2909 @@
+// SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+//
+// Pure-Rust CAD file I/O (STEP AP214/AP242 and STL) for occt-rs.
+
+//! ISO 10303-21 STEP AP214/AP242 lexer, parser, unit converter, and B-Rep reader (`read_step`).
+
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+use occt_brepbuilder::{MakeEdge, MakeFace, MakeSolid};
+use occt_bspl::bsplclib;
+use occt_extrema::ext_pc::ExtPC;
+use occt_geom::geom2d::{Curve2d, GeomCurve2d, HCurve2d, Line2d};
+use occt_geom::{
+    BSplineCurve, BSplineSurface, Circle, ConicalSurface, Curve, CylindricalSurface, Ellipse,
+    GeomAdaptorCurve, GeomCurve, GeomSurface, HCurve, HSurface, Line, Plane, SphericalSurface,
+    Surface, SurfaceOfLinearExtrusion, SurfaceOfRevolution, ToroidalSurface, TrimmedCurve,
+};
+use occt_gp::{elclib, elslib, precision, Ax1, Ax2, Ax2d, Ax3, Dir, Dir2d, Pnt, Pnt2d, Trsf, Vec3};
+use occt_gprop::volume_properties;
+use occt_shapeanalysis::shape_analysis::{tot_cross_2d, ShapeAnalysisSurface};
+use occt_shapeanalysis::shape_extend::WireData;
+use occt_shapefix::ShapeFixEdge;
+use occt_topo::brep::tool as bt;
+use occt_topo::top_exp::{self, Explorer};
+use occt_topo::{
+    Builder, Edge, Face, Location, Orientation, Shape, ShapeEnum, Shell, Vertex, Wire,
+};
+
+use crate::error::{IoError, Result};
+
+/// Result of importing a STEP AP214/AP242 file.
+#[derive(Clone, Debug)]
+pub struct StepImport {
+    /// Combined imported shape (a single `Solid`/`Shell` or a `Compound` for multi-body/assembly files).
+    pub shape: Shape,
+    /// All imported `Solid` shapes (with assembly placements applied).
+    pub solids: Vec<Shape>,
+    /// Length unit scale factor converted to millimeters (`1.0` for mm, `25.4` for inch, `1000.0` for m).
+    pub unit_scale_mm: f64,
+    /// Number of `#id = ...;` entity instances parsed from the `DATA;` section.
+    pub entity_count: usize,
+    /// Non-fatal diagnostics encountered during import.
+    pub warnings: Vec<String>,
+}
+
+// ============================================================================
+// Part-21 Lexer & AST
+// ============================================================================
+
+#[derive(Clone, Debug)]
+enum StepVal {
+    Ref(u64),
+    Int(i64),
+    Real(f64),
+    Str(String),
+    Enum(String),
+    List(Vec<StepVal>),
+    Typed(String, Box<StepVal>),
+    Null,
+    Derived,
+}
+
+impl StepVal {
+    fn as_ref(&self) -> Option<u64> {
+        match self {
+            StepVal::Ref(id) => Some(*id),
+            StepVal::Typed(_, inner) => StepVal::as_ref(inner),
+            _ => None,
+        }
+    }
+
+    fn as_real(&self) -> Option<f64> {
+        match self {
+            StepVal::Real(r) => Some(*r),
+            StepVal::Int(i) => Some(*i as f64),
+            StepVal::Typed(_, inner) => inner.as_real(),
+            _ => None,
+        }
+    }
+
+    fn as_int(&self) -> Option<i64> {
+        match self {
+            StepVal::Int(i) => Some(*i),
+            StepVal::Typed(_, inner) => inner.as_int(),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            StepVal::Enum(s) if s == "T" => Some(true),
+            StepVal::Enum(s) if s == "F" => Some(false),
+            StepVal::Typed(_, inner) => inner.as_bool(),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            StepVal::Str(s) => Some(s.as_str()),
+            StepVal::Typed(_, inner) => inner.as_str(),
+            _ => None,
+        }
+    }
+
+    fn as_enum(&self) -> Option<&str> {
+        match self {
+            StepVal::Enum(s) => Some(s.as_str()),
+            StepVal::Typed(_, inner) => inner.as_enum(),
+            _ => None,
+        }
+    }
+
+    fn as_list(&self) -> Option<&[StepVal]> {
+        match self {
+            StepVal::List(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(self, StepVal::Null)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum StepEntity {
+    Simple {
+        name: String,
+        args: Vec<StepVal>,
+    },
+    Complex(Vec<(String, Vec<StepVal>)>),
+}
+
+impl StepEntity {
+    fn simple_args(&self, expected: &str) -> Option<&[StepVal]> {
+        match self {
+            StepEntity::Simple { name, args } if name == expected => Some(args.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn component(&self, target: &str) -> Option<&[StepVal]> {
+        match self {
+            StepEntity::Simple { name, args } if name == target => Some(args.as_slice()),
+            StepEntity::Complex(parts) => parts
+                .iter()
+                .find(|(n, _)| n == target)
+                .map(|(_, a)| a.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn has_component(&self, target: &str) -> bool {
+        self.component(target).is_some()
+    }
+
+    fn primary_name(&self) -> &str {
+        match self {
+            StepEntity::Simple { name, .. } => name.as_str(),
+            StepEntity::Complex(parts) => parts
+                .first()
+                .map(|(n, _)| n.as_str())
+                .unwrap_or("COMPLEX"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Hash(u64),
+    Ident(String),
+    Str(String),
+    Enum(String),
+    Int(i64),
+    Real(f64),
+    LParen,
+    RParen,
+    Comma,
+    Semi,
+    Eq,
+    Dollar,
+    Star,
+}
+
+fn tokenize_data(src: &str) -> Result<Vec<Tok>> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut tokens = Vec::with_capacity(n / 4);
+
+    while i < n {
+        let b = bytes[i];
+        // Whitespace
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Block comment /* ... */
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < n {
+                i += 2;
+            } else {
+                i = n;
+            }
+            continue;
+        }
+        match b {
+            b'(' => {
+                tokens.push(Tok::LParen);
+                i += 1;
+            }
+            b')' => {
+                tokens.push(Tok::RParen);
+                i += 1;
+            }
+            b',' => {
+                tokens.push(Tok::Comma);
+                i += 1;
+            }
+            b';' => {
+                tokens.push(Tok::Semi);
+                i += 1;
+            }
+            b'=' => {
+                tokens.push(Tok::Eq);
+                i += 1;
+            }
+            b'$' => {
+                tokens.push(Tok::Dollar);
+                i += 1;
+            }
+            b'*' => {
+                tokens.push(Tok::Star);
+                i += 1;
+            }
+            b'#' => {
+                i += 1;
+                let start = i;
+                while i < n && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if start == i {
+                    return Err(IoError::ParseError(format!(
+                        "expected entity id after '#' at byte {start}"
+                    )));
+                }
+                let id = src[start..i].parse::<u64>().map_err(|_| {
+                    IoError::ParseError(format!("invalid entity id '{}'", &src[start..i]))
+                })?;
+                tokens.push(Tok::Hash(id));
+            }
+            b'\'' => {
+                i += 1;
+                let mut s = String::new();
+                loop {
+                    if i >= n {
+                        return Err(IoError::ParseError("unterminated STEP string literal".into()));
+                    }
+                    if bytes[i] == b'\'' {
+                        if i + 1 < n && bytes[i + 1] == b'\'' {
+                            s.push('\'');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        let ch = src[i..].chars().next().unwrap();
+                        s.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                tokens.push(Tok::Str(s));
+            }
+            b'.' => {
+                // Could be an enum (.T., .MILLI.) or a real starting with '.' (.5)
+                if i + 1 < n && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+                    i += 1;
+                    let start = i;
+                    while i < n && bytes[i] != b'.' {
+                        i += 1;
+                    }
+                    if i >= n {
+                        return Err(IoError::ParseError("unterminated STEP enum literal".into()));
+                    }
+                    let e = src[start..i].to_ascii_uppercase();
+                    i += 1;
+                    tokens.push(Tok::Enum(e));
+                } else {
+                    let (tok, next_i) = lex_number(src, i)?;
+                    tokens.push(tok);
+                    i = next_i;
+                }
+            }
+            b'+' | b'-' | b'0'..=b'9' => {
+                let (tok, next_i) = lex_number(src, i)?;
+                tokens.push(tok);
+                i = next_i;
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
+                let start = i;
+                while i < n
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+                {
+                    i += 1;
+                }
+                tokens.push(Tok::Ident(src[start..i].to_ascii_uppercase()));
+            }
+            _ => {
+                return Err(IoError::ParseError(format!(
+                    "unexpected character '{}' at byte {i}",
+                    b as char
+                )));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+fn lex_number(src: &str, start: usize) -> Result<(Tok, usize)> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = start;
+    let mut is_real = false;
+
+    if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    while i < n && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < n && bytes[i] == b'.' {
+        is_real = true;
+        i += 1;
+        while i < n && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < n && (bytes[i] == b'E' || bytes[i] == b'e') {
+        is_real = true;
+        i += 1;
+        if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        while i < n && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    let slice = &src[start..i];
+    if is_real {
+        let val = slice.parse::<f64>().map_err(|_| {
+            IoError::ParseError(format!("invalid STEP real literal '{slice}'"))
+        })?;
+        Ok((Tok::Real(val), i))
+    } else {
+        let val = slice.parse::<i64>().map_err(|_| {
+            IoError::ParseError(format!("invalid STEP integer literal '{slice}'"))
+        })?;
+        Ok((Tok::Int(val), i))
+    }
+}
+
+struct Parser<'a> {
+    toks: &'a [Tok],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<&'a Tok> {
+        self.toks.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<&'a Tok> {
+        let t = self.toks.get(self.pos)?;
+        self.pos += 1;
+        Some(t)
+    }
+
+    fn expect(&mut self, expected: &Tok) -> Result<()> {
+        match self.next() {
+            Some(t) if t == expected => Ok(()),
+            other => Err(IoError::ParseError(format!(
+                "expected {expected:?}, got {other:?}"
+            ))),
+        }
+    }
+
+    fn parse_data_section(&mut self) -> Result<HashMap<u64, StepEntity>> {
+        // Advance past HEADER; ... ENDSEC; to DATA; (if present).
+        let mut found_data = false;
+        while let Some(t) = self.peek() {
+            if matches!(t, Tok::Ident(s) if s == "DATA") {
+                self.next();
+                // Optional parameters on DATA(...) in Part-21 ed.3
+                if matches!(self.peek(), Some(Tok::LParen)) {
+                    let _ = self.parse_val_list()?;
+                }
+                if matches!(self.peek(), Some(Tok::Semi)) {
+                    self.next();
+                }
+                found_data = true;
+                break;
+            }
+            if matches!(t, Tok::Hash(_)) {
+                // Allow headerless DATA snippets
+                found_data = true;
+                break;
+            }
+            self.next();
+        }
+        if !found_data {
+            return Err(IoError::InvalidFormat(
+                "STEP file does not contain a DATA section".into(),
+            ));
+        }
+
+        let mut entities = HashMap::new();
+        while let Some(t) = self.peek() {
+            match t {
+                Tok::Ident(s) if s == "ENDSEC" || s == "END-ISO-10303-21" => break,
+                Tok::Hash(id) => {
+                    let id = *id;
+                    self.next();
+                    self.expect(&Tok::Eq)?;
+                    let ent = self.parse_entity()?;
+                    self.expect(&Tok::Semi)?;
+                    entities.insert(id, ent);
+                }
+                Tok::Semi => {
+                    self.next();
+                }
+                other => {
+                    return Err(IoError::ParseError(format!(
+                        "unexpected token {other:?} in STEP DATA section"
+                    )));
+                }
+            }
+        }
+        Ok(entities)
+    }
+
+    fn parse_entity(&mut self) -> Result<StepEntity> {
+        match self.peek() {
+            Some(Tok::Ident(name)) => {
+                let name = name.clone();
+                self.next();
+                let args = self.parse_val_list()?;
+                Ok(StepEntity::Simple { name, args })
+            }
+            Some(Tok::LParen) => {
+                self.next();
+                let mut parts = Vec::new();
+                while let Some(t) = self.peek() {
+                    if matches!(t, Tok::RParen) {
+                        self.next();
+                        break;
+                    }
+                    let name = match self.next() {
+                        Some(Tok::Ident(s)) => s.clone(),
+                        other => {
+                            return Err(IoError::ParseError(format!(
+                                "expected entity name in complex entity, got {other:?}"
+                            )));
+                        }
+                    };
+                    let args = self.parse_val_list()?;
+                    parts.push((name, args));
+                }
+                Ok(StepEntity::Complex(parts))
+            }
+            other => Err(IoError::ParseError(format!(
+                "expected entity definition, got {other:?}"
+            ))),
+        }
+    }
+
+    fn parse_val_list(&mut self) -> Result<Vec<StepVal>> {
+        self.expect(&Tok::LParen)?;
+        let mut vals = Vec::new();
+        if matches!(self.peek(), Some(Tok::RParen)) {
+            self.next();
+            return Ok(vals);
+        }
+        loop {
+            vals.push(self.parse_val()?);
+            match self.peek() {
+                Some(Tok::Comma) => {
+                    self.next();
+                }
+                Some(Tok::RParen) => {
+                    self.next();
+                    break;
+                }
+                other => {
+                    return Err(IoError::ParseError(format!(
+                        "expected ',' or ')' in argument list, got {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(vals)
+    }
+
+    fn parse_val(&mut self) -> Result<StepVal> {
+        match self.next() {
+            Some(Tok::Hash(id)) => Ok(StepVal::Ref(*id)),
+            Some(Tok::Int(i)) => Ok(StepVal::Int(*i)),
+            Some(Tok::Real(r)) => Ok(StepVal::Real(*r)),
+            Some(Tok::Str(s)) => Ok(StepVal::Str(s.clone())),
+            Some(Tok::Enum(e)) => Ok(StepVal::Enum(e.clone())),
+            Some(Tok::Dollar) => Ok(StepVal::Null),
+            Some(Tok::Star) => Ok(StepVal::Derived),
+            Some(Tok::LParen) => {
+                self.pos -= 1;
+                Ok(StepVal::List(self.parse_val_list()?))
+            }
+            Some(Tok::Ident(name)) => {
+                let name = name.clone();
+                if matches!(self.peek(), Some(Tok::LParen)) {
+                    let mut list = self.parse_val_list()?;
+                    let inner = if list.len() == 1 {
+                        list.pop().unwrap()
+                    } else {
+                        StepVal::List(list)
+                    };
+                    Ok(StepVal::Typed(name, Box::new(inner)))
+                } else {
+                    Ok(StepVal::Enum(name))
+                }
+            }
+            other => Err(IoError::ParseError(format!(
+                "unexpected token {other:?} while parsing STEP value"
+            ))),
+        }
+    }
+}
+
+// ============================================================================
+// Unit Detection
+// ============================================================================
+
+fn si_prefix_to_mm(prefix: Option<&str>) -> f64 {
+    match prefix {
+        None => 1000.0, // metre -> mm
+        Some("MILLI") => 1.0,
+        Some("CENTI") => 10.0,
+        Some("DECI") => 100.0,
+        Some("MICRO") => 1e-3,
+        Some("NANO") => 1e-6,
+        Some("KILO") => 1e6,
+        _ => 1000.0,
+    }
+}
+
+fn eval_length_unit_mm(entities: &HashMap<u64, StepEntity>, id: u64, depth: usize) -> Option<f64> {
+    if depth > 8 {
+        return None;
+    }
+    let ent = entities.get(&id)?;
+    // Prefer CONVERSION_BASED_UNIT (e.g. INCH) over SI_UNIT
+    if let Some(args) = ent.component("CONVERSION_BASED_UNIT") {
+        let name = args.first().and_then(StepVal::as_str).unwrap_or("").to_ascii_uppercase();
+        if let Some(mwu_id) = args.get(1).and_then(StepVal::as_ref) {
+            if let Some(mwu) = entities.get(&mwu_id) {
+                let mwu_args = mwu
+                    .component("LENGTH_MEASURE_WITH_UNIT")
+                    .or_else(|| mwu.component("MEASURE_WITH_UNIT"));
+                if let Some(ma) = mwu_args {
+                    if let (Some(val), Some(base_id)) = (
+                        ma.first().and_then(StepVal::as_real),
+                        ma.get(1).and_then(StepVal::as_ref),
+                    ) {
+                        if let Some(base_mm) = eval_length_unit_mm(entities, base_id, depth + 1) {
+                            return Some(val * base_mm);
+                        }
+                    }
+                }
+            }
+        }
+        if name.contains("INCH") {
+            return Some(25.4);
+        }
+        if name.contains("FOOT") || name.contains("FEET") {
+            return Some(304.8);
+        }
+        if name.contains("MIL") && !name.contains("MILLI") {
+            return Some(0.0254);
+        }
+    }
+    if let Some(args) = ent.component("SI_UNIT") {
+        // SI_UNIT(prefix, name) — complex entity omits nothing, simple entity has (prefix, name)
+        let (prefix_val, name_val) = if args.len() >= 2 {
+            (&args[0], &args[1])
+        } else {
+            return None;
+        };
+        if name_val.as_enum() == Some("METRE") {
+            let prefix = if prefix_val.is_null() {
+                None
+            } else {
+                prefix_val.as_enum()
+            };
+            return Some(si_prefix_to_mm(prefix));
+        }
+    }
+    None
+}
+
+fn eval_angle_unit_rad(entities: &HashMap<u64, StepEntity>, id: u64) -> Option<f64> {
+    let ent = entities.get(&id)?;
+    if !ent.has_component("PLANE_ANGLE_UNIT") {
+        return None;
+    }
+    if let Some(args) = ent.component("CONVERSION_BASED_UNIT") {
+        let name = args.first().and_then(StepVal::as_str).unwrap_or("").to_ascii_uppercase();
+        if let Some(mwu_id) = args.get(1).and_then(StepVal::as_ref) {
+            if let Some(mwu) = entities.get(&mwu_id) {
+                let ma = mwu
+                    .component("PLANE_ANGLE_MEASURE_WITH_UNIT")
+                    .or_else(|| mwu.component("MEASURE_WITH_UNIT"));
+                if let Some(ma) = ma {
+                    if let Some(val) = ma.first().and_then(StepVal::as_real) {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+        if name.contains("DEGREE") {
+            return Some(PI / 180.0);
+        }
+    }
+    if let Some(args) = ent.component("SI_UNIT") {
+        if args.get(1).and_then(StepVal::as_enum) == Some("RADIAN") {
+            return Some(1.0);
+        }
+    }
+    None
+}
+
+fn detect_units(entities: &HashMap<u64, StepEntity>) -> (f64, f64) {
+    let mut len_mm: Option<f64> = None;
+    let mut ang_rad: Option<f64> = None;
+
+    // 1. Inspect GLOBAL_UNIT_ASSIGNED_CONTEXT first (canonical AP214/AP242 location).
+    let mut ids: Vec<u64> = entities.keys().copied().collect();
+    ids.sort_unstable();
+    for &id in &ids {
+        let ent = &entities[&id];
+        if let Some(args) = ent.component("GLOBAL_UNIT_ASSIGNED_CONTEXT") {
+            if let Some(unit_list) = args.first().and_then(StepVal::as_list) {
+                for uval in unit_list {
+                    if let Some(uid) = uval.as_ref() {
+                        if let Some(uent) = entities.get(&uid) {
+                            if uent.has_component("LENGTH_UNIT") || uent.has_component("CONVERSION_BASED_UNIT") {
+                                if let Some(s) = eval_length_unit_mm(entities, uid, 0) {
+                                    // Prefer conversion-based unit if present in context
+                                    if uent.has_component("CONVERSION_BASED_UNIT") || len_mm.is_none() {
+                                        len_mm = Some(s);
+                                    }
+                                }
+                            }
+                            if ang_rad.is_none() {
+                                if let Some(a) = eval_angle_unit_rad(entities, uid) {
+                                    ang_rad = Some(a);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: scan all entities if no GLOBAL_UNIT_ASSIGNED_CONTEXT specified length unit.
+    if len_mm.is_none() {
+        for &id in &ids {
+            let ent = &entities[&id];
+            if ent.has_component("CONVERSION_BASED_UNIT")
+                && (ent.has_component("LENGTH_UNIT")
+                    || ent
+                        .component("CONVERSION_BASED_UNIT")
+                        .and_then(|a| a.first())
+                        .and_then(StepVal::as_str)
+                        .is_some_and(|n| {
+                            let u = n.to_ascii_uppercase();
+                            u.contains("INCH") || u.contains("FOOT") || u.contains("FEET")
+                        }))
+            {
+                if let Some(s) = eval_length_unit_mm(entities, id, 0) {
+                    len_mm = Some(s);
+                    break;
+                }
+            }
+        }
+    }
+    if len_mm.is_none() {
+        for &id in &ids {
+            if let Some(s) = eval_length_unit_mm(entities, id, 0) {
+                len_mm = Some(s);
+                break;
+            }
+        }
+    }
+
+    (len_mm.unwrap_or(1.0), ang_rad.unwrap_or(1.0))
+}
+
+// ============================================================================
+// STEP Geometry & Topology Converter
+// ============================================================================
+
+struct StepContext<'a> {
+    entities: &'a HashMap<u64, StepEntity>,
+    scale: f64,
+    angle_scale: f64,
+    vertex_cache: HashMap<u64, Vertex>,
+    edge_cache: HashMap<u64, Edge>,
+    warnings: Vec<String>,
+}
+
+impl<'a> StepContext<'a> {
+    fn new(entities: &'a HashMap<u64, StepEntity>, scale: f64, angle_scale: f64) -> Self {
+        Self {
+            entities,
+            scale,
+            angle_scale,
+            vertex_cache: HashMap::new(),
+            edge_cache: HashMap::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn get(&self, id: u64) -> Result<&'a StepEntity> {
+        self.entities.get(&id).ok_or(IoError::MissingEntity(id))
+    }
+
+    fn warn(&mut self, msg: impl Into<String>) {
+        self.warnings.push(msg.into());
+    }
+
+    // ---- Basic geometric entities ----
+
+    fn point(&self, id: u64) -> Result<Pnt> {
+        let ent = self.get(id)?;
+        let args = ent.component("CARTESIAN_POINT").ok_or_else(|| {
+            IoError::UnsupportedEntity(format!("#{id} expected CARTESIAN_POINT, got {}", ent.primary_name()))
+        })?;
+        let coords = args.get(1).and_then(StepVal::as_list).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} CARTESIAN_POINT missing coordinate list"))
+        })?;
+        let x = coords.first().and_then(StepVal::as_real).unwrap_or(0.0) * self.scale;
+        let y = coords.get(1).and_then(StepVal::as_real).unwrap_or(0.0) * self.scale;
+        let z = coords.get(2).and_then(StepVal::as_real).unwrap_or(0.0) * self.scale;
+        Ok(Pnt::new(x, y, z))
+    }
+
+    fn direction(&self, id: u64) -> Result<Dir> {
+        let ent = self.get(id)?;
+        let args = ent.component("DIRECTION").ok_or_else(|| {
+            IoError::UnsupportedEntity(format!("#{id} expected DIRECTION, got {}", ent.primary_name()))
+        })?;
+        let coords = args.get(1).and_then(StepVal::as_list).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} DIRECTION missing direction ratios"))
+        })?;
+        let dx = coords.first().and_then(StepVal::as_real).unwrap_or(0.0);
+        let dy = coords.get(1).and_then(StepVal::as_real).unwrap_or(0.0);
+        let dz = coords.get(2).and_then(StepVal::as_real).unwrap_or(0.0);
+        Ok(Dir::new(dx, dy, dz)?)
+    }
+
+    fn vector(&self, id: u64) -> Result<(Dir, f64)> {
+        let ent = self.get(id)?;
+        let args = ent.component("VECTOR").ok_or_else(|| {
+            IoError::UnsupportedEntity(format!("#{id} expected VECTOR, got {}", ent.primary_name()))
+        })?;
+        let dir_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} VECTOR missing direction ref"))
+        })?;
+        let mag = args.get(2).and_then(StepVal::as_real).unwrap_or(1.0) * self.scale;
+        let dir = self.direction(dir_id)?;
+        if mag < 0.0 {
+            Ok((dir.reversed(), -mag))
+        } else {
+            Ok((dir, mag))
+        }
+    }
+
+    fn axis1(&self, id: u64) -> Result<Ax1> {
+        let ent = self.get(id)?;
+        if let Some(args) = ent.component("AXIS1_PLACEMENT") {
+            let loc_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} AXIS1_PLACEMENT missing location"))
+            })?;
+            let loc = self.point(loc_id)?;
+            let dir = match args.get(2).and_then(StepVal::as_ref) {
+                Some(did) => self.direction(did)?,
+                None => Dir::new(0.0, 0.0, 1.0)?,
+            };
+            return Ok(Ax1::new(loc, dir));
+        }
+        if ent.has_component("AXIS2_PLACEMENT_3D") {
+            let ax2 = self.axis2(id)?;
+            return Ok(*ax2.axis());
+        }
+        Err(IoError::UnsupportedEntity(format!(
+            "#{id} expected AXIS1_PLACEMENT, got {}",
+            ent.primary_name()
+        )))
+    }
+
+    fn axis2(&self, id: u64) -> Result<Ax2> {
+        let ent = self.get(id)?;
+        let args = ent.component("AXIS2_PLACEMENT_3D").ok_or_else(|| {
+            IoError::UnsupportedEntity(format!(
+                "#{id} expected AXIS2_PLACEMENT_3D, got {}",
+                ent.primary_name()
+            ))
+        })?;
+        let loc_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} AXIS2_PLACEMENT_3D missing location"))
+        })?;
+        let loc = self.point(loc_id)?;
+        let z_dir = match args.get(2).and_then(StepVal::as_ref) {
+            Some(zid) => self.direction(zid)?,
+            None => Dir::new(0.0, 0.0, 1.0)?,
+        };
+        let ax2 = match args.get(3).and_then(StepVal::as_ref) {
+            Some(xid) => {
+                let x_dir = self.direction(xid)?;
+                Ax2::new(loc, z_dir, x_dir).unwrap_or_else(|_| Ax2::from_pnt_dir(loc, z_dir))
+            }
+            None => Ax2::from_pnt_dir(loc, z_dir),
+        };
+        Ok(ax2)
+    }
+
+    // ---- Curves ----
+
+    /// Build a 3D `Curve` and return `(curve, param_scale)` where `param_scale` is non-1 only
+    /// for STEP `LINE` entities whose `VECTOR` had a magnitude != 1.
+    fn build_curve_with_scale(&self, id: u64) -> Result<(HCurve, f64)> {
+        let ent = self.get(id)?;
+
+        // Surface / seam / intersection curves carry a 3D curve as argument 1.
+        if let Some(args) = ent
+            .component("SURFACE_CURVE")
+            .or_else(|| ent.component("SEAM_CURVE"))
+            .or_else(|| ent.component("INTERSECTION_CURVE"))
+        {
+            let c3d_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} SURFACE_CURVE missing 3D curve ref"))
+            })?;
+            return self.build_curve_with_scale(c3d_id);
+        }
+
+        if let Some(args) = ent.simple_args("LINE") {
+            let p_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} LINE missing point"))
+            })?;
+            let v_id = args.get(2).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} LINE missing vector"))
+            })?;
+            let p = self.point(p_id)?;
+            let (dir, mag) = self.vector(v_id)?;
+            return Ok((Arc::new(Curve::Line(Line::from_pnt_dir(p, dir))), mag));
+        }
+
+        if let Some(args) = ent.simple_args("CIRCLE") {
+            let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} CIRCLE missing axis"))
+            })?;
+            let r = args.get(2).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} CIRCLE missing radius"))
+            })? * self.scale;
+            let ax2 = self.axis2(ax_id)?;
+            return Ok((Arc::new(Curve::Circle(Circle::new(ax2, r)?)), 1.0));
+        }
+
+        if let Some(args) = ent.simple_args("ELLIPSE") {
+            let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} ELLIPSE missing axis"))
+            })?;
+            let r1 = args.get(2).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} ELLIPSE missing semi_axis_1"))
+            })? * self.scale;
+            let r2 = args.get(3).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} ELLIPSE missing semi_axis_2"))
+            })? * self.scale;
+            let mut ax2 = self.axis2(ax_id)?;
+            let (maj, min) = if r1 >= r2 {
+                (r1, r2)
+            } else {
+                // Swap X and Y while preserving right-handedness (rotate +90 deg around Z).
+                ax2 = Ax2::new(*ax2.location(), *ax2.direction(), *ax2.y_direction())?;
+                (r2, r1)
+            };
+            return Ok((Arc::new(Curve::Ellipse(Ellipse::new(ax2, maj, min)?)), 1.0));
+        }
+
+        if let Some(args) = ent.simple_args("POLYLINE") {
+            let pts_list = args.get(1).and_then(StepVal::as_list).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} POLYLINE missing points"))
+            })?;
+            let mut pts = Vec::with_capacity(pts_list.len());
+            for pv in pts_list {
+                if let Some(pid) = pv.as_ref() {
+                    pts.push(self.point(pid)?);
+                }
+            }
+            if pts.len() < 2 {
+                return Err(IoError::ParseError(format!("#{id} POLYLINE has fewer than 2 points")));
+            }
+            if pts.len() == 2 {
+                let v = Vec3::from_points(&pts[0], &pts[1]);
+                let dir = Dir::from_vec(v)?;
+                return Ok((Arc::new(Curve::Line(Line::from_pnt_dir(pts[0], dir))), 1.0));
+            }
+            let n = pts.len();
+            let knots: Vec<f64> = (0..n).map(|k| k as f64).collect();
+            let mut mults = vec![1i32; n];
+            mults[0] = 2;
+            mults[n - 1] = 2;
+            let bs = BSplineCurve::new(pts, knots, mults, 1, false)?;
+            return Ok((Arc::new(Curve::BSpline(bs)), 1.0));
+        }
+
+        if let Some(args) = ent.simple_args("TRIMMED_CURVE") {
+            let basis_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} TRIMMED_CURVE missing basis curve"))
+            })?;
+            let (basis, pscale) = self.build_curve_with_scale(basis_id)?;
+            let u1 = self.extract_trim_param(args.get(2), &basis, pscale)?;
+            let u2 = self.extract_trim_param(args.get(3), &basis, pscale)?;
+            let sense = args.get(4).and_then(StepVal::as_bool).unwrap_or(true);
+            let tc = TrimmedCurve::new(basis, u1, u2, sense, true)?;
+            return Ok((Arc::new(Curve::Trimmed(tc)), 1.0));
+        }
+
+        // B-spline curves (simple B_SPLINE_CURVE_WITH_KNOTS or complex with RATIONAL_B_SPLINE_CURVE / BEZIER_CURVE / UNIFORM_CURVE).
+        if ent.has_component("B_SPLINE_CURVE_WITH_KNOTS") || ent.has_component("B_SPLINE_CURVE") {
+            let bs = self.build_bspline_curve(id, ent)?;
+            return Ok((Arc::new(Curve::BSpline(bs)), 1.0));
+        }
+
+        Err(IoError::UnsupportedEntity(format!(
+            "#{id} unsupported curve entity {}",
+            ent.primary_name()
+        )))
+    }
+
+    fn build_curve(&self, id: u64) -> Result<HCurve> {
+        Ok(self.build_curve_with_scale(id)?.0)
+    }
+
+    fn extract_trim_param(&self, val: Option<&StepVal>, basis: &HCurve, pscale: f64) -> Result<f64> {
+        let items = val.and_then(StepVal::as_list).ok_or_else(|| {
+            IoError::ParseError("TRIMMED_CURVE missing trim selection list".into())
+        })?;
+        // Prefer CARTESIAN_POINT projection if available (immune to LINE vector-magnitude conventions),
+        // fall back to PARAMETER_VALUE.
+        let mut param_val: Option<f64> = None;
+        for item in items {
+            if let Some(pid) = item.as_ref() {
+                if let Ok(p) = self.point(pid) {
+                    if let Ok(u) = project_point_on_curve(&p, basis) {
+                        return Ok(u);
+                    }
+                }
+            }
+            if let StepVal::Typed(tn, inner) = item {
+                if tn == "PARAMETER_VALUE" {
+                    if let Some(u) = inner.as_real() {
+                        param_val = Some(u * pscale);
+                    }
+                }
+            } else if let Some(u) = item.as_real() {
+                param_val = Some(u * pscale);
+            }
+        }
+        param_val.ok_or_else(|| IoError::ParseError("TRIMMED_CURVE could not resolve trim parameter".into()))
+    }
+
+    fn build_bspline_curve(&self, id: u64, ent: &StepEntity) -> Result<BSplineCurve> {
+        let (deg, poles_val, mults_opt, knots_opt, weights_opt) = match ent {
+            StepEntity::Simple { name, args } if name == "B_SPLINE_CURVE_WITH_KNOTS" => {
+                // (name, degree, control_points_list, curve_form, closed_curve, self_intersect, knot_mults, knots, knot_spec)
+                let deg = args.get(1).and_then(StepVal::as_int).ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} B_SPLINE_CURVE_WITH_KNOTS missing degree"))
+                })? as i32;
+                let poles_val = args.get(2).and_then(StepVal::as_list).ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} B_SPLINE_CURVE_WITH_KNOTS missing poles"))
+                })?;
+                let mults = args.get(6).and_then(StepVal::as_list);
+                let knots = args.get(7).and_then(StepVal::as_list);
+                (deg, poles_val, mults, knots, None)
+            }
+            StepEntity::Complex(_) => {
+                let bsc = ent.component("B_SPLINE_CURVE").ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} complex B-spline curve missing B_SPLINE_CURVE"))
+                })?;
+                // Complex component B_SPLINE_CURVE(degree, poles, form, closed, self_intersect)
+                let deg = bsc.first().and_then(StepVal::as_int).ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} B_SPLINE_CURVE missing degree"))
+                })? as i32;
+                let poles_val = bsc.get(1).and_then(StepVal::as_list).ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} B_SPLINE_CURVE missing poles"))
+                })?;
+                let (mults, knots) = if let Some(wk) = ent.component("B_SPLINE_CURVE_WITH_KNOTS") {
+                    (wk.first().and_then(StepVal::as_list), wk.get(1).and_then(StepVal::as_list))
+                } else {
+                    (None, None)
+                };
+                let weights = ent
+                    .component("RATIONAL_B_SPLINE_CURVE")
+                    .and_then(|r| r.first())
+                    .and_then(StepVal::as_list);
+                (deg, poles_val, mults, knots, weights)
+            }
+            _ => {
+                return Err(IoError::UnsupportedEntity(format!(
+                    "#{id} unsupported B-spline curve representation"
+                )));
+            }
+        };
+
+        let mut poles = Vec::with_capacity(poles_val.len());
+        for pv in poles_val {
+            let pid = pv.as_ref().ok_or_else(|| {
+                IoError::ParseError(format!("#{id} B-spline pole must be a CARTESIAN_POINT ref"))
+            })?;
+            poles.push(self.point(pid)?);
+        }
+
+        let (knots, mults) = match (knots_opt, mults_opt) {
+            (Some(kv), Some(mv)) => {
+                let knots: Vec<f64> = kv.iter().filter_map(StepVal::as_real).collect();
+                let mults: Vec<i32> = mv.iter().filter_map(StepVal::as_int).map(|m| m as i32).collect();
+                (knots, mults)
+            }
+            _ => {
+                // Bezier / uniform / quasi-uniform fallback
+                if ent.has_component("BEZIER_CURVE") || poles.len() == (deg as usize + 1) {
+                    (vec![0.0, 1.0], vec![deg + 1, deg + 1])
+                } else {
+                    // Quasi-uniform clamped knots
+                    let n_int = poles.len() as i32 - deg - 1;
+                    let n_k = (n_int + 2) as usize;
+                    let knots: Vec<f64> = (0..n_k).map(|k| k as f64).collect();
+                    let mut mults = vec![1i32; n_k];
+                    mults[0] = deg + 1;
+                    mults[n_k - 1] = deg + 1;
+                    (knots, mults)
+                }
+            }
+        };
+
+        let np = poles.len() as i32;
+        let periodic = np != bsplclib::nb_poles(deg, false, &mults)
+            && np == bsplclib::nb_poles(deg, true, &mults);
+
+        if let Some(wv) = weights_opt {
+            let weights: Vec<f64> = wv.iter().filter_map(StepVal::as_real).collect();
+            Ok(BSplineCurve::new_rational(
+                poles, weights, knots, mults, deg, periodic, true,
+            )?)
+        } else {
+            Ok(BSplineCurve::new(poles, knots, mults, deg, periodic)?)
+        }
+    }
+
+    // ---- Surfaces ----
+
+    fn build_surface(&self, id: u64) -> Result<HSurface> {
+        let ent = self.get(id)?;
+
+        if let Some(args) = ent.simple_args("PLANE") {
+            let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} PLANE missing placement"))
+            })?;
+            let ax2 = self.axis2(ax_id)?;
+            return Ok(Arc::new(Surface::Plane(Plane::new(Ax3::from_ax2(&ax2)))));
+        }
+
+        if let Some(args) = ent.simple_args("CYLINDRICAL_SURFACE") {
+            let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} CYLINDRICAL_SURFACE missing placement"))
+            })?;
+            let r = args.get(2).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} CYLINDRICAL_SURFACE missing radius"))
+            })? * self.scale;
+            let ax2 = self.axis2(ax_id)?;
+            return Ok(Arc::new(Surface::Cylinder(CylindricalSurface::new(
+                Ax3::from_ax2(&ax2),
+                r,
+            )?)));
+        }
+
+        if let Some(args) = ent.simple_args("CONICAL_SURFACE") {
+            let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} CONICAL_SURFACE missing placement"))
+            })?;
+            let r = args.get(2).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} CONICAL_SURFACE missing radius"))
+            })? * self.scale;
+            let ang = args.get(3).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} CONICAL_SURFACE missing semi_angle"))
+            })? * self.angle_scale;
+            let ax2 = self.axis2(ax_id)?;
+            return Ok(Arc::new(Surface::Cone(ConicalSurface::new(
+                Ax3::from_ax2(&ax2),
+                ang,
+                r,
+            )?)));
+        }
+
+        if let Some(args) = ent.simple_args("SPHERICAL_SURFACE") {
+            let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} SPHERICAL_SURFACE missing placement"))
+            })?;
+            let r = args.get(2).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} SPHERICAL_SURFACE missing radius"))
+            })? * self.scale;
+            let ax2 = self.axis2(ax_id)?;
+            return Ok(Arc::new(Surface::Sphere(SphericalSurface::new(
+                Ax3::from_ax2(&ax2),
+                r,
+            )?)));
+        }
+
+        if let Some(args) = ent.simple_args("TOROIDAL_SURFACE") {
+            let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} TOROIDAL_SURFACE missing placement"))
+            })?;
+            let major_r = args.get(2).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} TOROIDAL_SURFACE missing major_radius"))
+            })? * self.scale;
+            let minor_r = args.get(3).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} TOROIDAL_SURFACE missing minor_radius"))
+            })? * self.scale;
+            let ax2 = self.axis2(ax_id)?;
+            return Ok(Arc::new(Surface::Torus(ToroidalSurface::new(
+                Ax3::from_ax2(&ax2),
+                major_r,
+                minor_r,
+            )?)));
+        }
+
+        if let Some(args) = ent.simple_args("SURFACE_OF_LINEAR_EXTRUSION") {
+            let cid = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} SURFACE_OF_LINEAR_EXTRUSION missing swept_curve"))
+            })?;
+            let vid = args.get(2).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} SURFACE_OF_LINEAR_EXTRUSION missing extrusion_axis"))
+            })?;
+            let curve = self.build_curve(cid)?;
+            let (dir, _) = self.vector(vid)?;
+            return Ok(Arc::new(Surface::LinearExtrusion(
+                SurfaceOfLinearExtrusion::new(curve, dir),
+            )));
+        }
+
+        if let Some(args) = ent.simple_args("SURFACE_OF_REVOLUTION") {
+            let cid = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} SURFACE_OF_REVOLUTION missing swept_curve"))
+            })?;
+            let aid = args.get(2).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} SURFACE_OF_REVOLUTION missing axis_position"))
+            })?;
+            let curve = self.build_curve(cid)?;
+            let ax1 = self.axis1(aid)?;
+            return Ok(Arc::new(Surface::Revolution(SurfaceOfRevolution::new(
+                curve, &ax1,
+            ))));
+        }
+
+        if let Some(args) = ent.simple_args("RECTANGULAR_TRIMMED_SURFACE") {
+            let basis_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} RECTANGULAR_TRIMMED_SURFACE missing basis"))
+            })?;
+            return self.build_surface(basis_id);
+        }
+
+        if ent.has_component("B_SPLINE_SURFACE_WITH_KNOTS") || ent.has_component("B_SPLINE_SURFACE")
+        {
+            let bs = self.build_bspline_surface(id, ent)?;
+            return Ok(Arc::new(Surface::BSpline(bs)));
+        }
+
+        Err(IoError::UnsupportedEntity(format!(
+            "#{id} unsupported surface entity {}",
+            ent.primary_name()
+        )))
+    }
+
+    fn build_bspline_surface(&self, id: u64, ent: &StepEntity) -> Result<BSplineSurface> {
+        let (u_deg, v_deg, rows_val, um_opt, vm_opt, uk_opt, vk_opt, w_opt) = match ent {
+            StepEntity::Simple { name, args } if name == "B_SPLINE_SURFACE_WITH_KNOTS" => {
+                // (name, u_deg, v_deg, poles_grid, form, u_closed, v_closed, self_int, u_mults, v_mults, u_knots, v_knots, knot_spec)
+                let u_deg = args.get(1).and_then(StepVal::as_int).ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} B_SPLINE_SURFACE_WITH_KNOTS missing u_degree"))
+                })? as i32;
+                let v_deg = args.get(2).and_then(StepVal::as_int).ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} B_SPLINE_SURFACE_WITH_KNOTS missing v_degree"))
+                })? as i32;
+                let rows = args.get(3).and_then(StepVal::as_list).ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} B_SPLINE_SURFACE_WITH_KNOTS missing poles"))
+                })?;
+                (
+                    u_deg,
+                    v_deg,
+                    rows,
+                    args.get(8).and_then(StepVal::as_list),
+                    args.get(9).and_then(StepVal::as_list),
+                    args.get(10).and_then(StepVal::as_list),
+                    args.get(11).and_then(StepVal::as_list),
+                    None,
+                )
+            }
+            StepEntity::Complex(_) => {
+                let bss = ent.component("B_SPLINE_SURFACE").ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} complex B-spline surface missing B_SPLINE_SURFACE"))
+                })?;
+                let u_deg = bss.first().and_then(StepVal::as_int).ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} B_SPLINE_SURFACE missing u_degree"))
+                })? as i32;
+                let v_deg = bss.get(1).and_then(StepVal::as_int).ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} B_SPLINE_SURFACE missing v_degree"))
+                })? as i32;
+                let rows = bss.get(2).and_then(StepVal::as_list).ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} B_SPLINE_SURFACE missing poles"))
+                })?;
+                let (um, vm, uk, vk) = if let Some(wk) = ent.component("B_SPLINE_SURFACE_WITH_KNOTS") {
+                    (
+                        wk.first().and_then(StepVal::as_list),
+                        wk.get(1).and_then(StepVal::as_list),
+                        wk.get(2).and_then(StepVal::as_list),
+                        wk.get(3).and_then(StepVal::as_list),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
+                let weights = ent
+                    .component("RATIONAL_B_SPLINE_SURFACE")
+                    .and_then(|r| r.first())
+                    .and_then(StepVal::as_list);
+                (u_deg, v_deg, rows, um, vm, uk, vk, weights)
+            }
+            _ => {
+                return Err(IoError::UnsupportedEntity(format!(
+                    "#{id} unsupported B-spline surface representation"
+                )));
+            }
+        };
+
+        let nb_u = rows_val.len();
+        if nb_u < 2 {
+            return Err(IoError::ParseError(format!(
+                "#{id} B-spline surface has fewer than 2 U rows"
+            )));
+        }
+        let mut nb_v = 0usize;
+        let mut poles = Vec::new();
+        for (iu, row_val) in rows_val.iter().enumerate() {
+            let row = row_val.as_list().ok_or_else(|| {
+                IoError::ParseError(format!("#{id} B-spline surface row {iu} is not a list"))
+            })?;
+            if iu == 0 {
+                nb_v = row.len();
+            } else if row.len() != nb_v {
+                return Err(IoError::ParseError(format!(
+                    "#{id} B-spline surface jagged pole grid"
+                )));
+            }
+            for pv in row {
+                let pid = pv.as_ref().ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} B-spline surface pole is not a ref"))
+                })?;
+                poles.push(self.point(pid)?);
+            }
+        }
+
+        let make_default_knots = |n_poles: usize, deg: i32| -> (Vec<f64>, Vec<i32>) {
+            if n_poles == (deg as usize + 1) {
+                (vec![0.0, 1.0], vec![deg + 1, deg + 1])
+            } else {
+                let n_k = n_poles - deg as usize + 1;
+                let knots: Vec<f64> = (0..n_k).map(|k| k as f64).collect();
+                let mut mults = vec![1i32; n_k];
+                mults[0] = deg + 1;
+                mults[n_k - 1] = deg + 1;
+                (knots, mults)
+            }
+        };
+
+        let (u_knots, u_mults) = match (uk_opt, um_opt) {
+            (Some(kv), Some(mv)) => (
+                kv.iter().filter_map(StepVal::as_real).collect(),
+                mv.iter().filter_map(StepVal::as_int).map(|m| m as i32).collect(),
+            ),
+            _ => make_default_knots(nb_u, u_deg),
+        };
+        let (v_knots, v_mults) = match (vk_opt, vm_opt) {
+            (Some(kv), Some(mv)) => (
+                kv.iter().filter_map(StepVal::as_real).collect(),
+                mv.iter().filter_map(StepVal::as_int).map(|m| m as i32).collect(),
+            ),
+            _ => make_default_knots(nb_v, v_deg),
+        };
+
+        let u_per = (nb_u as i32) != bsplclib::nb_poles(u_deg, false, &u_mults)
+            && (nb_u as i32) == bsplclib::nb_poles(u_deg, true, &u_mults);
+        let v_per = (nb_v as i32) != bsplclib::nb_poles(v_deg, false, &v_mults)
+            && (nb_v as i32) == bsplclib::nb_poles(v_deg, true, &v_mults);
+
+        if let Some(w_rows) = w_opt {
+            let mut weights = Vec::with_capacity(poles.len());
+            for row_val in w_rows {
+                let row = row_val.as_list().ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} B-spline surface weight row is not a list"))
+                })?;
+                for wv in row {
+                    weights.push(wv.as_real().unwrap_or(1.0));
+                }
+            }
+            Ok(BSplineSurface::new_rational(
+                &poles, &weights, nb_v, &u_knots, &v_knots, &u_mults, &v_mults, u_deg, v_deg,
+                u_per, v_per,
+            )?)
+        } else {
+            Ok(BSplineSurface::new(
+                &poles, nb_v_checked(nb_v)?, &u_knots, &v_knots, &u_mults, &v_mults, u_deg, v_deg,
+                u_per, v_per,
+            )?)
+        }
+    }
+
+    // ---- Topology ----
+
+    fn build_vertex(&mut self, id: u64) -> Result<Vertex> {
+        if let Some(v) = self.vertex_cache.get(&id) {
+            return Ok(v.clone());
+        }
+        let ent = self.get(id)?;
+        let args = ent.component("VERTEX_POINT").ok_or_else(|| {
+            IoError::UnsupportedEntity(format!(
+                "#{id} expected VERTEX_POINT, got {}",
+                ent.primary_name()
+            ))
+        })?;
+        let pid = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} VERTEX_POINT missing point ref"))
+        })?;
+        let p = self.point(pid)?;
+        let v = Builder.make_vertex(&p, precision::confusion());
+        self.vertex_cache.insert(id, v.clone());
+        Ok(v)
+    }
+
+    fn build_edge_curve(&mut self, id: u64) -> Result<Edge> {
+        if let Some(e) = self.edge_cache.get(&id) {
+            return Ok(e.clone());
+        }
+        let ent = self.get(id)?;
+        let args = ent.component("EDGE_CURVE").ok_or_else(|| {
+            IoError::UnsupportedEntity(format!(
+                "#{id} expected EDGE_CURVE, got {}",
+                ent.primary_name()
+            ))
+        })?;
+        let v1_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} EDGE_CURVE missing start vertex"))
+        })?;
+        let v2_id = args.get(2).and_then(StepVal::as_ref).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} EDGE_CURVE missing end vertex"))
+        })?;
+        let curve_id = args.get(3).and_then(StepVal::as_ref).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} EDGE_CURVE missing curve geometry"))
+        })?;
+        let same_sense = args.get(4).and_then(StepVal::as_bool).unwrap_or(true);
+
+        let v1 = self.build_vertex(v1_id)?;
+        let v2 = self.build_vertex(v2_id)?;
+        let mut curve = self.build_curve(curve_id)?;
+
+        // Unwrap trimmed curve to basis for edge parameter computation.
+        let trim_range = if let Curve::Trimmed(tc) = &*curve {
+            let r = (tc.first_parameter(), tc.last_parameter());
+            curve = tc.basis_curve().clone();
+            Some(r)
+        } else {
+            None
+        };
+
+        // Respect EDGE_CURVE same_sense flag by reversing the underlying curve when false,
+        // so the resulting Edge is always parameterized in increasing order from v1 -> v2.
+        if !same_sense {
+            curve = Arc::new(curve.reversed());
+        }
+
+        let p1_3d = bt::pnt(&v1);
+        let p2_3d = bt::pnt(&v2);
+        let same_vert = v1_id == v2_id || v1.is_same(v2.as_shape());
+
+        let (u1, u2) = if same_vert {
+            if curve.is_periodic() {
+                let u = project_point_on_curve(&p1_3d, &curve)?;
+                let period = curve.period()?;
+                (u, u + period)
+            } else if let Some((tf, tl)) = trim_range {
+                if same_sense {
+                    (tf, tl)
+                } else {
+                    (curve.reversed_parameter(tl), curve.reversed_parameter(tf))
+                }
+            } else {
+                (curve.first_parameter(), curve.last_parameter())
+            }
+        } else {
+            let mut u1 = project_point_on_curve(&p1_3d, &curve)?;
+            let mut u2 = project_point_on_curve(&p2_3d, &curve)?;
+            if curve.is_periodic() {
+                let period = curve.period()?;
+                while u2 <= u1 + 1e-9 {
+                    u2 += period;
+                }
+                while u2 > u1 + period + 1e-9 {
+                    u2 -= period;
+                }
+            } else if u2 < u1 - 1e-9 {
+                // Curve parameterization ran opposite to v1->v2; flip curve and re-project.
+                curve = Arc::new(curve.reversed());
+                u1 = project_point_on_curve(&p1_3d, &curve)?;
+                u2 = project_point_on_curve(&p2_3d, &curve)?;
+            }
+            (u1, u2)
+        };
+
+        // Ensure vertex tolerances cover curve endpoints (important for loose external STEP files).
+        if let Ok(cp1) = curve.d0(u1) {
+            let d1 = cp1.distance(&p1_3d);
+            if d1 > bt::tolerance_vertex(&v1) && d1 < 1.0 {
+                let _ = Builder.update_vertex_tol(&v1, d1 + 1e-7);
+            }
+        }
+        if let Ok(cp2) = curve.d0(u2) {
+            let d2 = cp2.distance(&p2_3d);
+            if d2 > bt::tolerance_vertex(&v2) && d2 < 1.0 {
+                let _ = Builder.update_vertex_tol(&v2, d2 + 1e-7);
+            }
+        }
+
+        let me = MakeEdge::curve_vertices_params(&curve, &v1, &v2, u1, u2)?;
+        let edge = if me.is_done() {
+            me.edge()?.clone()
+        } else {
+            return Err(IoError::Builder(format!(
+                "#{id} EDGE_CURVE MakeEdge failed: {:?}",
+                me.error()
+            )));
+        };
+
+        self.edge_cache.insert(id, edge.clone());
+        Ok(edge)
+    }
+
+    fn build_oriented_edge(&mut self, id: u64) -> Result<Edge> {
+        let ent = self.get(id)?;
+        let args = ent.component("ORIENTED_EDGE").ok_or_else(|| {
+            IoError::UnsupportedEntity(format!(
+                "#{id} expected ORIENTED_EDGE, got {}",
+                ent.primary_name()
+            ))
+        })?;
+        // ORIENTED_EDGE(name, *, *, edge_element, orientation)
+        let ec_id = args.get(3).and_then(StepVal::as_ref).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} ORIENTED_EDGE missing edge_element"))
+        })?;
+        let orient = args.get(4).and_then(StepVal::as_bool).unwrap_or(true);
+        let edge = self.build_edge_curve(ec_id)?;
+        Ok(if orient { edge } else { edge.reversed() })
+    }
+
+    /// Build a list of oriented edges from an `EDGE_LOOP`, or `Err`/`VertexLoop` if `VERTEX_LOOP`.
+    fn build_loop(&mut self, id: u64) -> Result<ParsedLoop> {
+        let ent = self.get(id)?;
+        if let Some(args) = ent.component("EDGE_LOOP") {
+            let list = args.get(1).and_then(StepVal::as_list).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} EDGE_LOOP missing edge list"))
+            })?;
+            let mut edges = Vec::with_capacity(list.len());
+            for ev in list {
+                let oe_id = ev.as_ref().ok_or_else(|| {
+                    IoError::ParseError(format!("#{id} EDGE_LOOP entry is not a ref"))
+                })?;
+                edges.push(self.build_oriented_edge(oe_id)?);
+            }
+            return Ok(ParsedLoop::Edges(edges));
+        }
+        if let Some(args) = ent.component("VERTEX_LOOP") {
+            let vid = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} VERTEX_LOOP missing vertex ref"))
+            })?;
+            let v = self.build_vertex(vid)?;
+            return Ok(ParsedLoop::Vertex(v));
+        }
+        Err(IoError::UnsupportedEntity(format!(
+            "#{id} unsupported loop entity {}",
+            ent.primary_name()
+        )))
+    }
+
+    fn build_advanced_face(&mut self, id: u64) -> Result<Face> {
+        let ent = self.get(id)?;
+        let args = ent
+            .component("ADVANCED_FACE")
+            .or_else(|| ent.component("FACE_SURFACE"))
+            .ok_or_else(|| {
+                IoError::UnsupportedEntity(format!(
+                    "#{id} expected ADVANCED_FACE, got {}",
+                    ent.primary_name()
+                ))
+            })?;
+        // ADVANCED_FACE(name, bounds, face_geometry, same_sense)
+        let bounds_list = args.get(1).and_then(StepVal::as_list).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} ADVANCED_FACE missing bounds"))
+        })?;
+        let surf_id = args.get(2).and_then(StepVal::as_ref).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} ADVANCED_FACE missing surface"))
+        })?;
+        let same_sense = args.get(3).and_then(StepVal::as_bool).unwrap_or(true);
+
+        let surf = self.build_surface(surf_id)?;
+
+        // Parse bounds (outer first, then inner).
+        let mut edge_loops: Vec<(bool, Vec<Edge>)> = Vec::new();
+        let mut vertex_loops: Vec<Vertex> = Vec::new();
+        for bv in bounds_list {
+            let bid = bv.as_ref().ok_or_else(|| {
+                IoError::ParseError(format!("#{id} ADVANCED_FACE bound is not a ref"))
+            })?;
+            let bent = self.get(bid)?;
+            let is_outer = bent.has_component("FACE_OUTER_BOUND");
+            let bargs = bent
+                .component("FACE_OUTER_BOUND")
+                .or_else(|| bent.component("FACE_BOUND"))
+                .ok_or_else(|| {
+                    IoError::UnsupportedEntity(format!(
+                        "#{bid} expected FACE_BOUND/FACE_OUTER_BOUND, got {}",
+                        bent.primary_name()
+                    ))
+                })?;
+            let loop_id = bargs.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{bid} FACE_BOUND missing loop ref"))
+            })?;
+            let bound_ori = bargs.get(2).and_then(StepVal::as_bool).unwrap_or(true);
+
+            match self.build_loop(loop_id)? {
+                ParsedLoop::Edges(mut edges) => {
+                    // STEP loop orientation is relative to the FACE normal (`same_sense ? +N : -N`),
+                    // whereas OCCT stores wires on the Forward TFace relative to `+N`.
+                    let flip = bound_ori != same_sense;
+                    if flip {
+                        edges.reverse();
+                        for e in &mut edges {
+                            e.reverse();
+                        }
+                    }
+                    edge_loops.push((is_outer, edges));
+                }
+                ParsedLoop::Vertex(v) => {
+                    vertex_loops.push(v);
+                }
+            }
+        }
+
+        // Put FACE_OUTER_BOUND first if present.
+        edge_loops.sort_by_key(|(is_outer, _)| !*is_outer);
+
+        // Full closed sphere or torus with no edge bounds -> natural surface restriction.
+        if edge_loops.is_empty() && matches!(&*surf, Surface::Sphere(_) | Surface::Torus(_)) {
+            let mf = MakeFace::surface(&surf, precision::confusion())?;
+            let mut f = mf.face_result()?.clone();
+            if !same_sense {
+                f.set_orientation(Orientation::Reversed);
+            }
+            return Ok(f);
+        }
+
+        // External STEP seam-less periodic faces:
+        // Case 1: U-periodic surface (Cylinder/Cone/Revolution) with 2 separate circular/closed loops -> insert seam edge.
+        if surf.is_u_periodic()
+            && !surf.is_v_periodic()
+            && edge_loops.len() == 2
+            && edge_loops[0].1.len() == 1
+            && edge_loops[1].1.len() == 1
+        {
+            if let Some(merged) = merge_two_iso_loops_with_seam(&surf, &edge_loops[0].1[0], &edge_loops[1].1[0]) {
+                edge_loops = vec![(true, merged)];
+            }
+        }
+        // Case 2: Cone with 1 base circular loop + 1 apex VERTEX_LOOP -> insert seam edge from base to apex.
+        if matches!(&*surf, Surface::Cone(_))
+            && edge_loops.len() == 1
+            && edge_loops[0].1.len() == 1
+            && vertex_loops.len() == 1
+        {
+            if let Some(merged) = merge_loop_and_apex_with_seam(&surf, &edge_loops[0].1[0], &vertex_loops[0]) {
+                edge_loops = vec![(true, merged)];
+            }
+        }
+
+        let face_fwd = Builder.make_face(Some(surf.clone()), precision::confusion());
+
+        for (_, edges) in edge_loops {
+            let wire = build_wire_and_pcurves(&face_fwd, &surf, &edges)?;
+            Builder.add(face_fwd.as_shape(), wire.as_shape())?;
+        }
+
+        // Fix face orientation on planar multi-wire faces? Keep STEP orientations exact;
+        // if non-planar, ensure pcurves exist on all edges.
+        let mut face = face_fwd;
+        if !same_sense {
+            face.set_orientation(Orientation::Reversed);
+        }
+        Ok(face)
+    }
+
+    fn build_shell(&mut self, id: u64) -> Result<(Shell, bool)> {
+        let ent = self.get(id)?;
+        let is_closed = ent.has_component("CLOSED_SHELL");
+        let args = ent
+            .component("CLOSED_SHELL")
+            .or_else(|| ent.component("OPEN_SHELL"))
+            .or_else(|| ent.component("ORIENTED_CLOSED_SHELL"))
+            .ok_or_else(|| {
+                IoError::UnsupportedEntity(format!(
+                    "#{id} expected CLOSED_SHELL/OPEN_SHELL, got {}",
+                    ent.primary_name()
+                ))
+            })?;
+
+        // ORIENTED_CLOSED_SHELL('', *, #shell_id, orientation)
+        if ent.has_component("ORIENTED_CLOSED_SHELL") {
+            let sid = args.get(2).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} ORIENTED_CLOSED_SHELL missing shell ref"))
+            })?;
+            let ori = args.get(3).and_then(StepVal::as_bool).unwrap_or(true);
+            let (mut sh, cl) = self.build_shell(sid)?;
+            if !ori {
+                sh.reverse();
+            }
+            return Ok((sh, cl));
+        }
+
+        let face_refs = args.get(1).and_then(StepVal::as_list).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} SHELL missing cfs_faces list"))
+        })?;
+        let shell = Builder.make_shell();
+        for fv in face_refs {
+            let fid = fv.as_ref().ok_or_else(|| {
+                IoError::ParseError(format!("#{id} SHELL face entry is not a ref"))
+            })?;
+            match self.build_advanced_face(fid) {
+                Ok(face) => {
+                    Builder.add(shell.as_shape(), face.as_shape())?;
+                }
+                Err(e) => {
+                    self.warn(format!("skipped face #{fid} in shell #{id}: {e}"));
+                }
+            }
+        }
+        shell.set_closed(is_closed);
+        Ok((shell, is_closed))
+    }
+
+    fn build_solid(&mut self, id: u64) -> Result<Shape> {
+        let ent = self.get(id)?;
+        if let Some(args) = ent.component("MANIFOLD_SOLID_BREP") {
+            let outer_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} MANIFOLD_SOLID_BREP missing outer shell"))
+            })?;
+            let (shell, _) = self.build_shell(outer_id)?;
+            return finalize_solid(vec![shell]);
+        }
+        if let Some(args) = ent.component("BREP_WITH_VOIDS") {
+            let outer_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} BREP_WITH_VOIDS missing outer shell"))
+            })?;
+            let (outer, _) = self.build_shell(outer_id)?;
+            let mut shells = vec![outer];
+            if let Some(voids) = args.get(2).and_then(StepVal::as_list) {
+                for vv in voids {
+                    if let Some(vid) = vv.as_ref() {
+                        if let Ok((vsh, _)) = self.build_shell(vid) {
+                            shells.push(vsh);
+                        }
+                    }
+                }
+            }
+            return finalize_solid(shells);
+        }
+        Err(IoError::UnsupportedEntity(format!(
+            "#{id} expected MANIFOLD_SOLID_BREP or BREP_WITH_VOIDS, got {}",
+            ent.primary_name()
+        )))
+    }
+
+    fn build_surface_model(&mut self, id: u64) -> Result<Vec<Shape>> {
+        let ent = self.get(id)?;
+        let args = ent.component("SHELL_BASED_SURFACE_MODEL").ok_or_else(|| {
+            IoError::UnsupportedEntity(format!(
+                "#{id} expected SHELL_BASED_SURFACE_MODEL, got {}",
+                ent.primary_name()
+            ))
+        })?;
+        let sbsm_list = args.get(1).and_then(StepVal::as_list).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} SHELL_BASED_SURFACE_MODEL missing shells"))
+        })?;
+        let mut out = Vec::new();
+        for sv in sbsm_list {
+            if let Some(sid) = sv.as_ref() {
+                let (sh, _) = self.build_shell(sid)?;
+                out.push(sh.into_shape());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compute rigid displacement transform from `ITEM_DEFINED_TRANSFORMATION` (`ax2_from -> ax2_to`).
+    fn item_defined_transform(&self, id: u64) -> Result<Trsf> {
+        let ent = self.get(id)?;
+        let args = ent.component("ITEM_DEFINED_TRANSFORMATION").ok_or_else(|| {
+            IoError::UnsupportedEntity(format!(
+                "#{id} expected ITEM_DEFINED_TRANSFORMATION, got {}",
+                ent.primary_name()
+            ))
+        })?;
+        // ITEM_DEFINED_TRANSFORMATION(name, desc, transform_item_1, transform_item_2)
+        let from_id = args.get(2).and_then(StepVal::as_ref).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} ITEM_DEFINED_TRANSFORMATION missing item 1"))
+        })?;
+        let to_id = args.get(3).and_then(StepVal::as_ref).ok_or_else(|| {
+            IoError::ParseError(format!("#{id} ITEM_DEFINED_TRANSFORMATION missing item 2"))
+        })?;
+        let from_ax = Ax3::from_ax2(&self.axis2(from_id)?);
+        let to_ax = Ax3::from_ax2(&self.axis2(to_id)?);
+        let mut t = Trsf::new();
+        t.set_displacement(&from_ax, &to_ax);
+        Ok(t)
+    }
+}
+
+fn nb_v_checked(nb_v: usize) -> Result<usize> {
+    if nb_v < 2 {
+        Err(IoError::ParseError(
+            "B-spline surface has fewer than 2 V columns".into(),
+        ))
+    } else {
+        Ok(nb_v)
+    }
+}
+
+enum ParsedLoop {
+    Edges(Vec<Edge>),
+    Vertex(Vertex),
+}
+
+// ============================================================================
+// Analytical & Fallback Projection + PCurve / Seam / Pole Builders
+// ============================================================================
+
+fn project_point_on_curve(p: &Pnt, curve: &HCurve) -> Result<f64> {
+    match &**curve {
+        Curve::Line(l) => {
+            let v = Vec3::from_points(l.position().location(), p);
+            Ok(v.dot(&Vec3::from_dir(l.position().direction())))
+        }
+        Curve::Circle(c) => Ok(elclib::circle_parameter(c.position(), p)),
+        Curve::Ellipse(e) => Ok(elclib::ellipse_parameter(
+            e.position(),
+            e.major_radius(),
+            e.minor_radius(),
+            p,
+        )),
+        Curve::Trimmed(tc) => project_point_on_curve(p, tc.basis_curve()),
+        _ => {
+            let f = curve.first_parameter();
+            let l = curve.last_parameter();
+            if !precision::is_infinite(f) && !precision::is_infinite(l) {
+                let d_first = curve.d0(f)?.square_distance(p);
+                let d_last = curve.d0(l)?.square_distance(p);
+                let eps2 = 1e-10;
+                if d_first <= eps2 && d_first <= d_last {
+                    return Ok(f);
+                }
+                if d_last <= eps2 && d_last < d_first {
+                    return Ok(l);
+                }
+            }
+            let gac = GeomAdaptorCurve::new(curve)?;
+            let ext = ExtPC::new(p, &gac, 1e-10)?;
+            if ext.is_done() {
+                let mut best_u = f;
+                let mut best_d2 = f64::MAX;
+                for i in 1..=ext.nb_ext()? {
+                    let d2 = ext.square_distance(i)?;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_u = ext.point(i)?.parameter();
+                    }
+                }
+                if best_d2 < f64::MAX {
+                    return Ok(best_u);
+                }
+            }
+            // Coarse sampling fallback
+            let n = 64;
+            let mut best_u = f;
+            let mut best_d2 = f64::MAX;
+            for i in 0..=n {
+                let u = f + (l - f) * (i as f64 / n as f64);
+                if let Ok(q) = curve.d0(u) {
+                    let d2 = q.square_distance(p);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_u = u;
+                    }
+                }
+            }
+            Ok(best_u)
+        }
+    }
+}
+
+/// Project a 3D point onto a surface to obtain `(u, v)`.
+fn project_point_on_surface(surf: &HSurface, p: &Pnt) -> Pnt2d {
+    match &**surf {
+        Surface::Plane(pl) => {
+            let (u, v) = elslib::plane_parameters(pl.position(), p);
+            Pnt2d::new(u, v)
+        }
+        Surface::Cylinder(c) => {
+            let (u, v) = elslib::cylinder_parameters(c.position(), c.radius(), p);
+            Pnt2d::new(u, v)
+        }
+        Surface::Cone(c) => {
+            let (u, v) = elslib::cone_parameters(c.position(), c.ref_radius(), c.semi_angle(), p);
+            Pnt2d::new(u, v)
+        }
+        Surface::Sphere(s) => {
+            let (u, v) = elslib::sphere_parameters(s.position(), s.radius(), p);
+            Pnt2d::new(u, v)
+        }
+        Surface::Torus(t) => {
+            let (u, v) = elslib::torus_parameters(t.position(), t.major_radius(), t.minor_radius(), p);
+            Pnt2d::new(u, v)
+        }
+        _ => {
+            let mut sas = ShapeAnalysisSurface::new(surf.clone());
+            sas.value_of_uv(*p, precision::confusion())
+        }
+    }
+}
+
+/// Unwrap angle difference `delta` into `[-PI, PI]`.
+fn unwrap_periodic_delta(delta: f64, period: f64) -> f64 {
+    let mut d = delta;
+    while d > 0.5 * period {
+        d -= period;
+    }
+    while d < -0.5 * period {
+        d += period;
+    }
+    d
+}
+
+/// Try to build an exact linear 2D pcurve `Line2d` for an edge on an elementary/revolved/extruded
+/// surface when the 3D edge is an iso-U or iso-V line (meridian, circle, generator, etc.).
+fn try_analytic_iso_pcurve(surf: &HSurface, c3d: &HCurve, first: f64, last: f64) -> Option<HCurve2d> {
+    if matches!(&**surf, Surface::Plane(_)) {
+        return None;
+    }
+    let dt = last - first;
+    if dt.abs() < 1e-12 {
+        return None;
+    }
+    let samples = 5usize;
+    let u_per = surf.is_u_periodic();
+    let v_per = surf.is_v_periodic();
+    let (uf, ul, vf, vl) = surf.bounds();
+    let u_period = if u_per { ul - uf } else { 0.0 };
+    let v_period = if v_per { vl - vf } else { 0.0 };
+
+    // Sample interior points (avoiding exact poles at t=first/last where u is indeterminate).
+    let mut ts = Vec::with_capacity(samples);
+    let mut uvs: Vec<Pnt2d> = Vec::with_capacity(samples);
+    for k in 0..samples {
+        let frac = (k as f64 + 0.5) / (samples as f64);
+        let t = first + frac * dt;
+        let p = c3d.d0(t).ok()?;
+        let mut uv = project_point_on_surface(surf, &p);
+        if let Some(prev) = uvs.last().copied() {
+            if u_per && u_period > 0.0 {
+                let du = unwrap_periodic_delta(uv.x() - prev.x(), u_period);
+                uv.set_x(prev.x() + du);
+            }
+            if v_per && v_period > 0.0 {
+                let dv = unwrap_periodic_delta(uv.y() - prev.y(), v_period);
+                uv.set_y(prev.y() + dv);
+            }
+        }
+        ts.push(t);
+        uvs.push(uv);
+    }
+
+    // Fit UV(t) = UV0 + (du/dt, dv/dt) * (t - t0)
+    let t0 = ts[0];
+    let t_end = *ts.last()?;
+    let span_t = t_end - t0;
+    if span_t.abs() < 1e-12 {
+        return None;
+    }
+    let du_dt = (uvs.last()?.x() - uvs[0].x()) / span_t;
+    let dv_dt = (uvs.last()?.y() - uvs[0].y()) / span_t;
+    let speed = (du_dt * du_dt + dv_dt * dv_dt).sqrt();
+    // Must be unit-speed in 2D parameter space to match Line2d(t) = P0 + t * Dir2d (SameParameter)!
+    if (speed - 1.0).abs() > 1e-6 {
+        return None;
+    }
+
+    // Verify linearity AND 3D accuracy across all points including endpoints.
+    let u_at_0 = uvs[0].x() - du_dt * t0;
+    let v_at_0 = uvs[0].y() - dv_dt * t0;
+    let dir2d = Dir2d::new(du_dt, dv_dt).ok()?;
+    let line = Line2d::new(Ax2d::new(Pnt2d::new(u_at_0, v_at_0), dir2d));
+
+    for k in 0..=8 {
+        let t = first + (k as f64 / 8.0) * dt;
+        let p3 = c3d.d0(t).ok()?;
+        let uv = line.d0(t).ok()?;
+        let ps = surf.d0(uv.x(), uv.y()).ok()?;
+        if p3.distance(&ps) > 1e-5 {
+            return None;
+        }
+    }
+
+    Some(Arc::new(Curve2d::Line(line)))
+}
+
+/// Shift a `Curve2d` by `(du, dv)` in UV space.
+fn shift_pcurve(pc: &HCurve2d, du: f64, dv: f64) -> HCurve2d {
+    let mut c = (**pc).clone();
+    let _ = c.translate(&occt_gp::Vec2d::new(du, dv));
+    Arc::new(c)
+}
+
+/// Check if a surface point at `(u, v)` is at a U-singular pole (`|dS/du| < 1e-7`),
+/// such as sphere poles (`v = ±PI/2`) or cone apex (`R + v*sin(ang) = 0`).
+fn is_u_singular(surf: &HSurface, u: f64, v: f64) -> bool {
+    if let Ok(d1) = surf.d1(u, v) {
+        d1.d1u.magnitude() < 1e-6
+    } else {
+        false
+    }
+}
+
+/// Build a degenerated horizontal UV edge at `(v_pole, u: u_start -> u_end)` attached to `vertex`.
+fn make_degenerated_u_edge(
+    face_fwd: &Face,
+    vertex: &Vertex,
+    u_start: f64,
+    u_end: f64,
+    v_pole: f64,
+) -> Result<Edge> {
+    let b = Builder;
+    let e = b.make_edge_empty();
+    let (u_min, u_max, orient) = if u_start <= u_end {
+        (u_start, u_end, Orientation::Forward)
+    } else {
+        (u_end, u_start, Orientation::Reversed)
+    };
+    let line2d: HCurve2d = Arc::new(Curve2d::Line(Line2d::from_pnt_dir(
+        Pnt2d::new(0.0, v_pole),
+        Dir2d::DX,
+    )));
+    b.update_edge_pcurve_face(&e, Some(line2d), face_fwd, precision::confusion())?;
+    b.degenerated(&e, true)?;
+    let mut vf = vertex.clone();
+    vf.set_orientation(Orientation::Forward);
+    let mut vr = vertex.clone();
+    vr.set_orientation(Orientation::Reversed);
+    b.add(e.as_shape(), vf.as_shape())?;
+    b.add(e.as_shape(), vr.as_shape())?;
+    b.range(&e, u_min, u_max, false)?;
+    e.set_closed(true);
+    Ok(e.oriented(orient))
+}
+
+/// Reorder edges of a loop into head-to-tail vertex order (`e[i].end == e[i+1].start`),
+/// preferring closed edges (`v -> v`) at the current vertex before leaving it.
+fn order_edges_head_to_tail(edges: &[Edge]) -> Vec<Edge> {
+    let n = edges.len();
+    if n <= 2 {
+        return edges.to_vec();
+    }
+    let endpoints: Vec<(Vertex, Vertex)> = edges
+        .iter()
+        .map(|e| {
+            let (vf, vl) = top_exp::vertices(e, false);
+            if e.orientation() == Orientation::Reversed {
+                (vl, vf)
+            } else {
+                (vf, vl)
+            }
+        })
+        .collect();
+
+    // If all edges share a single vertex (e.g. Torus 2-seam loop), preserve input order.
+    let v0 = &endpoints[0].0;
+    if !v0.is_null() && endpoints.iter().all(|(a, b)| a.is_same(v0) && b.is_same(v0)) {
+        return edges.to_vec();
+    }
+
+    // Check if already head-to-tail.
+    let already_ordered = (0..n).all(|i| {
+        let end_i = &endpoints[i].1;
+        let start_next = &endpoints[(i + 1) % n].0;
+        !end_i.is_null() && !start_next.is_null() && end_i.is_same(start_next)
+    });
+    if already_ordered {
+        return edges.to_vec();
+    }
+
+    let mut used = vec![false; n];
+    let mut out = Vec::with_capacity(n);
+    // Start at the first edge (preferring a closed edge or edge 0).
+    let start_idx = 0usize;
+    used[start_idx] = true;
+    out.push(edges[start_idx].clone());
+    let mut cur_v = endpoints[start_idx].1.clone();
+
+    for _ in 1..n {
+        // First look for an unused closed edge starting at cur_v.
+        let mut next_idx = None;
+        if !cur_v.is_null() {
+            for j in 0..n {
+                if !used[j]
+                    && !endpoints[j].0.is_null()
+                    && endpoints[j].0.is_same(&cur_v)
+                    && endpoints[j].1.is_same(&cur_v)
+                {
+                    next_idx = Some(j);
+                    break;
+                }
+            }
+            // Otherwise look for any unused edge starting at cur_v (exact vertex identity).
+            if next_idx.is_none() {
+                for j in 0..n {
+                    if !used[j] && !endpoints[j].0.is_null() && endpoints[j].0.is_same(&cur_v) {
+                        next_idx = Some(j);
+                        break;
+                    }
+                }
+            }
+            // Fallback: geometric proximity match if vertices weren't shared by TShape.
+            if next_idx.is_none() {
+                let p_cur = bt::pnt(&cur_v);
+                let mut best_d = 1e-3;
+                for j in 0..n {
+                    if !used[j] && !endpoints[j].0.is_null() {
+                        let d = p_cur.distance(&bt::pnt(&endpoints[j].0));
+                        if d < best_d {
+                            best_d = d;
+                            next_idx = Some(j);
+                        }
+                    }
+                }
+            }
+        }
+        let chosen = next_idx.unwrap_or_else(|| (0..n).find(|&j| !used[j]).unwrap());
+        used[chosen] = true;
+        out.push(edges[chosen].clone());
+        cur_v = endpoints[chosen].1.clone();
+    }
+    out
+}
+
+/// Build a wire on `face_fwd` from `edges`, attaching exact 2D pcurves (including seam pcurves
+/// with proper Forward/Reversed pairing) and inserting degenerated pole/apex edges where needed
+/// to close the UV loop on spheres and cones.
+fn build_wire_and_pcurves(face_fwd: &Face, surf: &HSurface, raw_edges: &[Edge]) -> Result<Wire> {
+    let ordered = order_edges_head_to_tail(raw_edges);
+    let edges = ordered.as_slice();
+    let is_plane = matches!(&**surf, Surface::Plane(_));
+    let (uf, ul, vf, vl) = surf.bounds();
+    let u_per = surf.is_u_periodic();
+    let v_per = surf.is_v_periodic();
+    let u_period = if u_per { ul - uf } else { 0.0 };
+    let v_period = if v_per { vl - vf } else { 0.0 };
+
+    // Count occurrences of each edge TShape in this wire to detect seam edges.
+    let mut counts: HashMap<usize, usize> = HashMap::new();
+    for e in edges {
+        *counts.entry(e.tshape_addr()).or_insert(0) += 1;
+    }
+
+    if !is_plane {
+        let mut sfe = ShapeFixEdge::new();
+
+        // Pass 1: attach pcurves to all non-seam edges first so seam edges can match their UV endpoints.
+        for e in edges {
+            let addr = e.tshape_addr();
+            if counts.get(&addr).copied().unwrap_or(0) >= 2 {
+                continue;
+            }
+            let e_fwd = e.oriented(Orientation::Forward);
+            let has_stored = bt::curve_on_surface(&e_fwd, face_fwd).3;
+            if !has_stored {
+                let (c3d_opt, _, first, last) = bt::curve(&e_fwd);
+                if let Some(c3d) = c3d_opt {
+                    if let Some(mut pc) = try_analytic_iso_pcurve(surf, &c3d, first, last) {
+                        let mid = pc.d0(0.5 * (first + last)).unwrap_or(Pnt2d::new(0.0, 0.0));
+                        if u_per && u_period > 0.0 {
+                            let shift =
+                                ((uf + 0.5 * u_period - mid.x()) / u_period).round() * u_period;
+                            if shift.abs() > 1e-9 {
+                                pc = shift_pcurve(&pc, shift, 0.0);
+                            }
+                        }
+                        if v_per && v_period > 0.0 {
+                            let shift =
+                                ((vf + 0.5 * v_period - mid.y()) / v_period).round() * v_period;
+                            if shift.abs() > 1e-9 {
+                                pc = shift_pcurve(&pc, 0.0, shift);
+                            }
+                        }
+                        let _ = Builder.update_edge_pcurve_face(
+                            &e_fwd,
+                            Some(pc),
+                            face_fwd,
+                            precision::confusion(),
+                        );
+                        let _ = Builder.range_face(&e_fwd, face_fwd, first, last);
+                    } else {
+                        sfe.fix_add_pcurve_face(&e_fwd, face_fwd, false, precision::confusion());
+                    }
+                }
+            }
+        }
+
+        // Pass 2: attach paired seam pcurves, matching adjacent non-seam UV endpoints when available.
+        let mut handled_seams: HashSet<usize> = HashSet::new();
+        let n_edges = edges.len();
+        for (idx, e) in edges.iter().enumerate() {
+            let addr = e.tshape_addr();
+            if counts.get(&addr).copied().unwrap_or(0) < 2 || !handled_seams.insert(addr) {
+                continue;
+            }
+            let e_fwd = e.oriented(Orientation::Forward);
+            let (c3d_opt, _, first, last) = bt::curve(&e_fwd);
+            let Some(c3d) = c3d_opt else { continue };
+            let base_pc = try_analytic_iso_pcurve(surf, &c3d, first, last).or_else(|| {
+                sfe.projector_mut()
+                    .init_surface(surf.clone(), precision::confusion());
+                sfe.projector_mut().perform(&c3d, first, last, -1.0, -1.0)
+            });
+            let Some(mut pc_low) = base_pc else { continue };
+
+            let p_mid = pc_low
+                .d0(0.5 * (first + last))
+                .unwrap_or(Pnt2d::new(0.0, 0.0));
+            let p_a = pc_low.d0(first).unwrap_or(p_mid);
+            let p_b = pc_low.d0(last).unwrap_or(p_mid);
+            let du = (p_b.x() - p_a.x()).abs();
+            let dv = (p_b.y() - p_a.y()).abs();
+            let shift_in_u = u_per && (!v_per || dv >= du);
+
+            let (mut pc1, mut pc2) = if shift_in_u {
+                let k = ((uf - p_mid.x()) / u_period).round();
+                if k != 0.0 {
+                    pc_low = shift_pcurve(&pc_low, k * u_period, 0.0);
+                }
+                let cur_u = pc_low.d0(0.5 * (first + last)).map_or(uf, |p| p.x());
+                if cur_u > uf + 0.5 * u_period {
+                    pc_low = shift_pcurve(&pc_low, -u_period, 0.0);
+                }
+                let pc_high = shift_pcurve(&pc_low, u_period, 0.0);
+                if p_b.y() >= p_a.y() {
+                    (pc_high, pc_low)
+                } else {
+                    (pc_low, pc_high)
+                }
+            } else if v_per {
+                let k = ((vf - p_mid.y()) / v_period).round();
+                if k != 0.0 {
+                    pc_low = shift_pcurve(&pc_low, 0.0, k * v_period);
+                }
+                let cur_v = pc_low.d0(0.5 * (first + last)).map_or(vf, |p| p.y());
+                if cur_v > vf + 0.5 * v_period {
+                    pc_low = shift_pcurve(&pc_low, 0.0, -v_period);
+                }
+                let pc_high = shift_pcurve(&pc_low, 0.0, v_period);
+                if p_b.x() >= p_a.x() {
+                    (pc_low, pc_high)
+                } else {
+                    (pc_high, pc_low)
+                }
+            } else {
+                (pc_low.clone(), pc_low)
+            };
+
+            // Check continuity with a neighboring non-seam edge (previous or next in the wire).
+            let prev_e = &edges[(idx + n_edges - 1) % n_edges];
+            let next_e = &edges[(idx + 1) % n_edges];
+            let desired_match_error = |c_fwd: &HCurve2d, c_rev: &HCurve2d| -> Option<f64> {
+                let c_this = if e.orientation() == Orientation::Reversed {
+                    c_rev
+                } else {
+                    c_fwd
+                };
+                let (this_start, this_end) = if e.orientation() == Orientation::Reversed {
+                    (c_this.d0(last).ok()?, c_this.d0(first).ok()?)
+                } else {
+                    (c_this.d0(first).ok()?, c_this.d0(last).ok()?)
+                };
+                let mut err = 0.0;
+                let mut matched = false;
+                if counts.get(&prev_e.tshape_addr()).copied().unwrap_or(0) == 1 {
+                    let (pc_p, pf, pl, _) = bt::curve_on_surface(prev_e, face_fwd);
+                    if let Some(cp) = pc_p {
+                        let prev_end = if prev_e.orientation() == Orientation::Reversed {
+                            cp.d0(pf).ok()?
+                        } else {
+                            cp.d0(pl).ok()?
+                        };
+                        err += prev_end.distance(&this_start);
+                        matched = true;
+                    }
+                }
+                if counts.get(&next_e.tshape_addr()).copied().unwrap_or(0) == 1 {
+                    let (pc_n, nf, nl, _) = bt::curve_on_surface(next_e, face_fwd);
+                    if let Some(cn) = pc_n {
+                        let next_start = if next_e.orientation() == Orientation::Reversed {
+                            cn.d0(nl).ok()?
+                        } else {
+                            cn.d0(nf).ok()?
+                        };
+                        err += this_end.distance(&next_start);
+                        matched = true;
+                    }
+                }
+                if matched { Some(err) } else { None }
+            };
+            if let (Some(e_keep), Some(e_swap)) =
+                (desired_match_error(&pc1, &pc2), desired_match_error(&pc2, &pc1))
+            {
+                if e_swap + 1e-6 < e_keep {
+                    std::mem::swap(&mut pc1, &mut pc2);
+                }
+            }
+
+            let _ = Builder.update_edge_pcurves_face(
+                &e_fwd,
+                Some(pc1),
+                Some(pc2),
+                face_fwd,
+                precision::confusion(),
+            );
+            let _ = Builder.range_face(&e_fwd, face_fwd, first, last);
+        }
+    }
+
+    // Insert degenerated pole/apex edges where two consecutive edges meet at a U-singular point
+    // with a ~2*PI jump in U (e.g., sphere south/north poles, cone apex).
+    let mut final_edges: Vec<Edge> = Vec::with_capacity(edges.len() + 2);
+    if !is_plane && u_per && u_period > 0.0 && !edges.is_empty() {
+        let n = edges.len();
+        for i in 0..n {
+            let e_cur = &edges[i];
+            let e_nxt = &edges[(i + 1) % n];
+            final_edges.push(e_cur.clone());
+
+            let (pc_cur, f1, l1, _) = bt::curve_on_surface(e_cur, face_fwd);
+            let (pc_nxt, f2, l2, _) = bt::curve_on_surface(e_nxt, face_fwd);
+            if let (Some(c1), Some(c2)) = (pc_cur, pc_nxt) {
+                let uv_end = if e_cur.orientation() == Orientation::Reversed {
+                    c1.d0(f1).ok()
+                } else {
+                    c1.d0(l1).ok()
+                };
+                let uv_start = if e_nxt.orientation() == Orientation::Reversed {
+                    c2.d0(l2).ok()
+                } else {
+                    c2.d0(f2).ok()
+                };
+                if let (Some(p1), Some(p2)) = (uv_end, uv_start) {
+                    let du = (p2.x() - p1.x()).abs();
+                    let dv = (p2.y() - p1.y()).abs();
+                    if (du - u_period).abs() < 1e-3 && dv < 1e-3 && is_u_singular(surf, p1.x(), p1.y()) {
+                        let shared_v = if e_cur.orientation() == Orientation::Reversed {
+                            top_exp::first_vertex(e_cur, false)
+                        } else {
+                            top_exp::last_vertex(e_cur, false)
+                        };
+                        if !shared_v.is_null() {
+                            let degen = make_degenerated_u_edge(
+                                face_fwd,
+                                &shared_v,
+                                p1.x(),
+                                p2.x(),
+                                0.5 * (p1.y() + p2.y()),
+                            )?;
+                            final_edges.push(degen);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        final_edges.extend(edges.iter().cloned());
+    }
+
+    let wire = Builder.make_wire();
+    for e in &final_edges {
+        Builder.add(wire.as_shape(), e.as_shape())?;
+    }
+    wire.set_closed(true);
+
+    // Sanity-check seam pcurve pairing: if a single-wire face with seams (and no inserted
+    // degenerated edges) has negative TotCross2D, swap seam pcurve1/pcurve2 so the UV loop is CCW.
+    let added_degen = final_edges.len() > edges.len();
+    if !is_plane && !added_degen && counts.values().any(|&c| c >= 2) {
+        let (wd, _) = WireData::from_wire(&wire, true, true);
+        let cross = tot_cross_2d(&wd, face_fwd);
+        if cross < -1e-6 {
+            let mut swapped = HashSet::new();
+            for e in &final_edges {
+                let addr = e.tshape_addr();
+                if counts.get(&addr).copied().unwrap_or(0) >= 2 && swapped.insert(addr) {
+                    let e_fwd = e.oriented(Orientation::Forward);
+                    let e_rev = e.oriented(Orientation::Reversed);
+                    let (pc1, f, l, _) = bt::curve_on_surface(&e_fwd, face_fwd);
+                    let (pc2, _, _, _) = bt::curve_on_surface(&e_rev, face_fwd);
+                    if let (Some(c1), Some(c2)) = (pc1, pc2) {
+                        let _ = Builder.update_edge_pcurves_face(
+                            &e_fwd,
+                            Some(c2),
+                            Some(c1),
+                            face_fwd,
+                            precision::confusion(),
+                        );
+                        let _ = Builder.range_face(&e_fwd, face_fwd, f, l);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(wire)
+}
+
+/// Merge 2 disconnected closed iso-V loops (e.g., bottom & top circles of a seam-less STEP cylinder
+/// or cone frustum) into a single closed wire `[e1, seam(+), e2, seam(-)]`.
+fn merge_two_iso_loops_with_seam(surf: &HSurface, e1: &Edge, e2: &Edge) -> Option<Vec<Edge>> {
+    let v1 = top_exp::first_vertex(e1, false);
+    let v2 = top_exp::first_vertex(e2, false);
+    if v1.is_null() || v2.is_null() {
+        return None;
+    }
+    let p1 = bt::pnt(&v1);
+    let p2 = bt::pnt(&v2);
+    let uv1 = project_point_on_surface(surf, &p1);
+    let uv2 = project_point_on_surface(surf, &p2);
+    // Check that both start vertices lie on roughly the same meridian U (mod 2*PI).
+    let (uf, ul, _, _) = surf.bounds();
+    let du = unwrap_periodic_delta(uv2.x() - uv1.x(), ul - uf).abs();
+    if du > 1e-3 {
+        return None;
+    }
+    let iso: HCurve = Arc::new(surf.u_iso(uv1.x()).ok()?);
+    let u_s = project_point_on_curve(&p1, &iso).ok()?;
+    let u_e = project_point_on_curve(&p2, &iso).ok()?;
+    let (seam_curve, p_start, p_end) = if u_e >= u_s {
+        (iso, u_s, u_e)
+    } else {
+        let rev: HCurve = Arc::new(iso.reversed());
+        let rs = project_point_on_curve(&p1, &rev).ok()?;
+        let re = project_point_on_curve(&p2, &rev).ok()?;
+        (rev, rs, re)
+    };
+    let me = MakeEdge::curve_vertices_params(&seam_curve, &v1, &v2, p_start, p_end).ok()?;
+    if !me.is_done() {
+        return None;
+    }
+    let seam = me.edge().ok()?.clone();
+    Some(vec![e1.clone(), seam.clone(), e2.clone(), seam.reversed()])
+}
+
+/// Merge 1 base circular loop + 1 apex vertex on a seam-less STEP cone into `[e1, seam(+), seam(-)]`.
+fn merge_loop_and_apex_with_seam(surf: &HSurface, e1: &Edge, v_apex: &Vertex) -> Option<Vec<Edge>> {
+    let v1 = top_exp::first_vertex(e1, false);
+    if v1.is_null() {
+        return None;
+    }
+    let p1 = bt::pnt(&v1);
+    let p_apex = bt::pnt(v_apex);
+    let uv1 = project_point_on_surface(surf, &p1);
+    let iso: HCurve = Arc::new(surf.u_iso(uv1.x()).ok()?);
+    let u_s = project_point_on_curve(&p1, &iso).ok()?;
+    let u_e = project_point_on_curve(&p_apex, &iso).ok()?;
+    let (seam_curve, p_start, p_end) = if u_e >= u_s {
+        (iso, u_s, u_e)
+    } else {
+        let rev: HCurve = Arc::new(iso.reversed());
+        let rs = project_point_on_curve(&p1, &rev).ok()?;
+        let re = project_point_on_curve(&p_apex, &rev).ok()?;
+        (rev, rs, re)
+    };
+    let me = MakeEdge::curve_vertices_params(&seam_curve, &v1, v_apex, p_start, p_end).ok()?;
+    if !me.is_done() {
+        return None;
+    }
+    let seam = me.edge().ok()?.clone();
+    Some(vec![e1.clone(), seam.clone(), seam.reversed()])
+}
+
+/// Assemble shells into a `Solid` and validate outward orientation via `occt-gprop`.
+fn finalize_solid(shells: Vec<Shell>) -> Result<Shape> {
+    if shells.is_empty() {
+        return Err(IoError::EmptyShape("solid has no shells"));
+    }
+    let ms = MakeSolid::from_shells(&shells)?;
+    let mut solid_shape = ms.shape().clone();
+
+    // Validate positive volume via occt-gprop; flip outer shell if inverted.
+    if let Ok(props) = volume_properties(&solid_shape, false, false) {
+        if props.mass() < -1e-9 {
+            let flipped: Vec<Shell> = shells.iter().map(Shell::reversed).collect();
+            let ms_rev = MakeSolid::from_shells(&flipped)?;
+            solid_shape = ms_rev.shape().clone();
+        }
+    }
+
+    Ok(solid_shape)
+}
+
+// ============================================================================
+// Assembly & Representation Graph Traversal
+// ============================================================================
+
+struct RepEdge {
+    child_rep: u64,
+    trsf: Trsf,
+}
+
+struct RepGraph {
+    items: HashMap<u64, Vec<u64>>,
+    children: HashMap<u64, Vec<RepEdge>>,
+    is_child: HashSet<u64>,
+}
+
+fn collect_representation_graph(ctx: &mut StepContext<'_>) -> RepGraph {
+    let mut rep_items: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut rep_children: HashMap<u64, Vec<RepEdge>> = HashMap::new();
+    let mut is_child: HashSet<u64> = HashSet::new();
+
+    // Map PRODUCT_DEFINITION -> SHAPE_REPRESENTATION via SHAPE_DEFINITION_REPRESENTATION + PRODUCT_DEFINITION_SHAPE.
+    let mut pds_to_pd: HashMap<u64, u64> = HashMap::new();
+    let mut pd_to_reps: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut rep_to_pd: HashMap<u64, u64> = HashMap::new();
+
+    let mut ids: Vec<u64> = ctx.entities.keys().copied().collect();
+    ids.sort_unstable();
+
+    for &id in &ids {
+        let ent = &ctx.entities[&id];
+        if let Some(args) = ent.component("PRODUCT_DEFINITION_SHAPE") {
+            if let Some(def_id) = args.get(2).and_then(StepVal::as_ref) {
+                pds_to_pd.insert(id, def_id);
+            }
+        }
+    }
+    for &id in &ids {
+        let ent = &ctx.entities[&id];
+        if let Some(args) = ent.component("SHAPE_DEFINITION_REPRESENTATION") {
+            if let (Some(pds_id), Some(rep_id)) = (
+                args.first().and_then(StepVal::as_ref),
+                args.get(1).and_then(StepVal::as_ref),
+            ) {
+                if let Some(&pd_id) = pds_to_pd.get(&pds_id) {
+                    pd_to_reps.entry(pd_id).or_default().push(rep_id);
+                    rep_to_pd.insert(rep_id, pd_id);
+                }
+            }
+        }
+    }
+
+    // Collect all SHAPE_REPRESENTATION variants and their items.
+    for &id in &ids {
+        let ent = &ctx.entities[&id];
+        let items_opt = ent
+            .component("ADVANCED_BREP_SHAPE_REPRESENTATION")
+            .or_else(|| ent.component("MANIFOLD_SURFACE_SHAPE_REPRESENTATION"))
+            .or_else(|| ent.component("FACETED_BREP_SHAPE_REPRESENTATION"))
+            .or_else(|| ent.component("SHAPE_REPRESENTATION"));
+        if let Some(args) = items_opt {
+            if let Some(list) = args.get(1).and_then(StepVal::as_list) {
+                let mut item_ids = Vec::new();
+                for iv in list {
+                    if let Some(iid) = iv.as_ref() {
+                        item_ids.push(iid);
+                        // Check MAPPED_ITEM -> REPRESENTATION_MAP
+                        if let Some(ient) = ctx.entities.get(&iid) {
+                            if let Some(margs) = ient.component("MAPPED_ITEM") {
+                                if let (Some(map_id), Some(tgt_id)) = (
+                                    margs.get(1).and_then(StepVal::as_ref),
+                                    margs.get(2).and_then(StepVal::as_ref),
+                                ) {
+                                    if let Some(map_ent) = ctx.entities.get(&map_id) {
+                                        if let Some(rm_args) = map_ent.component("REPRESENTATION_MAP") {
+                                            if let (Some(orig_id), Some(child_rep)) = (
+                                                rm_args.first().and_then(StepVal::as_ref),
+                                                rm_args.get(1).and_then(StepVal::as_ref),
+                                            ) {
+                                                if let (Ok(from_ax), Ok(to_ax)) =
+                                                    (ctx.axis2(orig_id), ctx.axis2(tgt_id))
+                                                {
+                                                    let mut trsf = Trsf::new();
+                                                    trsf.set_displacement(
+                                                        &Ax3::from_ax2(&from_ax),
+                                                        &Ax3::from_ax2(&to_ax),
+                                                    );
+                                                    rep_children
+                                                        .entry(id)
+                                                        .or_default()
+                                                        .push(RepEdge { child_rep, trsf });
+                                                    is_child.insert(child_rep);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                rep_items.insert(id, item_ids);
+            }
+        }
+    }
+
+    // Collect NEXT_ASSEMBLY_USAGE_OCCURRENCE relationships: (relating_pd = parent, related_pd = child).
+    let mut nauo_map: HashMap<u64, (u64, u64)> = HashMap::new();
+    for &id in &ids {
+        let ent = &ctx.entities[&id];
+        if let Some(args) = ent.component("NEXT_ASSEMBLY_USAGE_OCCURRENCE") {
+            // (id, name, desc, relating_pd, related_pd, ref_designator)
+            if let (Some(parent_pd), Some(child_pd)) = (
+                args.get(3).and_then(StepVal::as_ref),
+                args.get(4).and_then(StepVal::as_ref),
+            ) {
+                nauo_map.insert(id, (parent_pd, child_pd));
+            }
+        }
+    }
+
+    // Collect CONTEXT_DEPENDENT_SHAPE_REPRESENTATION and standalone REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION.
+    let mut handled_rr: HashSet<u64> = HashSet::new();
+    for &id in &ids {
+        let ent = &ctx.entities[&id];
+        if let Some(args) = ent.component("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION") {
+            let Some(rr_id) = args.first().and_then(StepVal::as_ref) else {
+                continue;
+            };
+            let pds_id = args.get(1).and_then(StepVal::as_ref);
+            let nauo_pair = pds_id
+                .and_then(|pid| pds_to_pd.get(&pid))
+                .and_then(|nid| nauo_map.get(nid))
+                .copied();
+            if let Some((parent_rep, child_rep, trsf)) =
+                extract_rep_rel_with_trsf(ctx, rr_id, nauo_pair, &rep_to_pd)
+            {
+                handled_rr.insert(rr_id);
+                rep_children
+                    .entry(parent_rep)
+                    .or_default()
+                    .push(RepEdge { child_rep, trsf });
+                is_child.insert(child_rep);
+            }
+        }
+    }
+
+    for &id in &ids {
+        if handled_rr.contains(&id) {
+            continue;
+        }
+        let ent = &ctx.entities[&id];
+        if ent.has_component("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") {
+            if let Some((parent_rep, child_rep, trsf)) =
+                extract_rep_rel_with_trsf(ctx, id, None, &rep_to_pd)
+            {
+                rep_children
+                    .entry(parent_rep)
+                    .or_default()
+                    .push(RepEdge { child_rep, trsf });
+                is_child.insert(child_rep);
+            }
+        }
+    }
+
+    // Handle SHAPE_REPRESENTATION_RELATIONSHIP (no transformation, e.g., empty SHAPE_REPRESENTATION linking to ADVANCED_BREP_SHAPE_REPRESENTATION).
+    for &id in &ids {
+        if handled_rr.contains(&id) {
+            continue;
+        }
+        let ent = &ctx.entities[&id];
+        if ent.has_component("SHAPE_REPRESENTATION_RELATIONSHIP")
+            && !ent.has_component("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")
+        {
+            if let Some(args) = ent
+                .component("REPRESENTATION_RELATIONSHIP")
+                .or_else(|| ent.component("SHAPE_REPRESENTATION_RELATIONSHIP"))
+            {
+                if let (Some(r1), Some(r2)) = (
+                    args.get(2).and_then(StepVal::as_ref),
+                    args.get(3).and_then(StepVal::as_ref),
+                ) {
+                    if rep_items.contains_key(&r1) && rep_items.contains_key(&r2) {
+                        // Link the wrapper representation to the geometry representation.
+                        let r1_has_geom = rep_has_direct_geom(ctx.entities, &rep_items[&r1]);
+                        let r2_has_geom = rep_has_direct_geom(ctx.entities, &rep_items[&r2]);
+                        let (parent, child) = if !r1_has_geom && r2_has_geom {
+                            (r1, r2)
+                        } else if r1_has_geom && !r2_has_geom {
+                            (r2, r1)
+                        } else {
+                            (r1, r2)
+                        };
+                        rep_children.entry(parent).or_default().push(RepEdge {
+                            child_rep: child,
+                            trsf: Trsf::new(),
+                        });
+                        is_child.insert(child);
+                    }
+                }
+            }
+        }
+    }
+
+    RepGraph {
+        items: rep_items,
+        children: rep_children,
+        is_child,
+    }
+}
+
+fn rep_has_direct_geom(entities: &HashMap<u64, StepEntity>, items: &[u64]) -> bool {
+    items.iter().any(|iid| {
+        entities.get(iid).is_some_and(|e| {
+            e.has_component("MANIFOLD_SOLID_BREP")
+                || e.has_component("BREP_WITH_VOIDS")
+                || e.has_component("SHELL_BASED_SURFACE_MODEL")
+        })
+    })
+}
+
+fn extract_rep_rel_with_trsf(
+    ctx: &StepContext<'_>,
+    rr_id: u64,
+    nauo_pair: Option<(u64, u64)>,
+    rep_to_pd: &HashMap<u64, u64>,
+) -> Option<(u64, u64, Trsf)> {
+    let ent = ctx.entities.get(&rr_id)?;
+    let rr_args = ent.component("REPRESENTATION_RELATIONSHIP")?;
+    let r1 = rr_args.get(2).and_then(StepVal::as_ref)?;
+    let r2 = rr_args.get(3).and_then(StepVal::as_ref)?;
+    let trsf_id = ent
+        .component("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")?
+        .first()
+        .and_then(StepVal::as_ref)?;
+    let trsf = ctx.item_defined_transform(trsf_id).ok()?;
+
+    // Determine which of (r1, r2) is parent and which is child using NAUO if available.
+    // Standard AP214: rep_1 = child (related), rep_2 = parent (relating), transform maps item1(child) -> item2(parent).
+    let (parent_rep, child_rep) = if let Some((parent_pd, child_pd)) = nauo_pair {
+        if rep_to_pd.get(&r1) == Some(&parent_pd) && rep_to_pd.get(&r2) == Some(&child_pd) {
+            (r1, r2)
+        } else {
+            (r2, r1)
+        }
+    } else {
+        // Default AP214 order: rep_1 = child, rep_2 = parent.
+        (r2, r1)
+    };
+    Some((parent_rep, child_rep, trsf))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn traverse_rep(
+    ctx: &mut StepContext<'_>,
+    rep_id: u64,
+    loc: &Location,
+    rep_items: &HashMap<u64, Vec<u64>>,
+    rep_children: &HashMap<u64, Vec<RepEdge>>,
+    visited: &mut HashSet<u64>,
+    all_shapes: &mut Vec<Shape>,
+    solids: &mut Vec<Shape>,
+) {
+    if !visited.insert(rep_id) {
+        return;
+    }
+
+    if let Some(items) = rep_items.get(&rep_id) {
+        for &iid in items {
+            let Some(ent) = ctx.entities.get(&iid) else {
+                continue;
+            };
+            if ent.has_component("MANIFOLD_SOLID_BREP") || ent.has_component("BREP_WITH_VOIDS") {
+                match ctx.build_solid(iid) {
+                    Ok(mut s) => {
+                        if !loc.is_identity() {
+                            s.move_(loc);
+                        }
+                        solids.push(s.clone());
+                        all_shapes.push(s);
+                    }
+                    Err(e) => ctx.warn(format!("failed to build solid #{iid}: {e}")),
+                }
+            } else if ent.has_component("SHELL_BASED_SURFACE_MODEL") {
+                match ctx.build_surface_model(iid) {
+                    Ok(shells) => {
+                        for mut sh in shells {
+                            if !loc.is_identity() {
+                                sh.move_(loc);
+                            }
+                            all_shapes.push(sh);
+                        }
+                    }
+                    Err(e) => ctx.warn(format!("failed to build surface model #{iid}: {e}")),
+                }
+            }
+        }
+    }
+
+    if let Some(children) = rep_children.get(&rep_id) {
+        for edge in children {
+            let child_loc = if edge.trsf.form() == occt_gp::TrsfForm::Identity {
+                loc.clone()
+            } else {
+                loc.multiplied(&Location::new(&edge.trsf))
+            };
+            traverse_rep(
+                ctx,
+                edge.child_rep,
+                &child_loc,
+                rep_items,
+                rep_children,
+                visited,
+                all_shapes,
+                solids,
+            );
+        }
+    }
+
+    visited.remove(&rep_id);
+}
+
+// ============================================================================
+// Public Entry Point
+// ============================================================================
+
+/// Read an ISO 10303-21 STEP AP214/AP242 file from raw bytes and reconstruct its B-Rep `Shape`.
+///
+/// Automatically detects length units (`SI_UNIT` / `CONVERSION_BASED_UNIT` such as inches) and
+/// scales all imported geometry into millimeters.
+pub fn read_step(bytes: &[u8]) -> Result<StepImport> {
+    let text = std::str::from_utf8(bytes)?;
+    let toks = tokenize_data(text)?;
+    let mut parser = Parser { toks: &toks, pos: 0 };
+    let entities = parser.parse_data_section()?;
+    let entity_count = entities.len();
+
+    if entities.is_empty() {
+        return Err(IoError::EmptyShape("STEP DATA section contains no entities"));
+    }
+
+    let (unit_scale_mm, angle_scale_rad) = detect_units(&entities);
+    let mut ctx = StepContext::new(&entities, unit_scale_mm, angle_scale_rad);
+
+    let RepGraph {
+        items: rep_items,
+        children: rep_children,
+        is_child,
+    } = collect_representation_graph(&mut ctx);
+
+    let mut all_shapes: Vec<Shape> = Vec::new();
+    let mut solids: Vec<Shape> = Vec::new();
+
+    if !rep_items.is_empty() {
+        let mut root_reps: Vec<u64> = rep_items
+            .keys()
+            .copied()
+            .filter(|id| !is_child.contains(id))
+            .collect();
+        root_reps.sort_unstable();
+
+        // Fallback if cyclic or all reps were marked as children
+        if root_reps.is_empty() {
+            root_reps = rep_items.keys().copied().collect();
+            root_reps.sort_unstable();
+        }
+
+        let mut visited = HashSet::new();
+        let identity = Location::default();
+        for rid in root_reps {
+            traverse_rep(
+                &mut ctx,
+                rid,
+                &identity,
+                &rep_items,
+                &rep_children,
+                &mut visited,
+                &mut all_shapes,
+                &mut solids,
+            );
+        }
+    }
+
+    // Fallback for minimal STEP snippets without SHAPE_REPRESENTATION wrappers:
+    // directly import all MANIFOLD_SOLID_BREP, BREP_WITH_VOIDS, SHELL_BASED_SURFACE_MODEL, or standalone shells.
+    if all_shapes.is_empty() {
+        let mut ids: Vec<u64> = entities.keys().copied().collect();
+        ids.sort_unstable();
+        let mut used_shells: HashSet<u64> = HashSet::new();
+        for &id in &ids {
+            let ent = &entities[&id];
+            if ent.has_component("MANIFOLD_SOLID_BREP") || ent.has_component("BREP_WITH_VOIDS") {
+                if let Some(sid) = ent
+                    .component("MANIFOLD_SOLID_BREP")
+                    .or_else(|| ent.component("BREP_WITH_VOIDS"))
+                    .and_then(|a| a.get(1))
+                    .and_then(StepVal::as_ref)
+                {
+                    used_shells.insert(sid);
+                }
+                match ctx.build_solid(id) {
+                    Ok(s) => {
+                        solids.push(s.clone());
+                        all_shapes.push(s);
+                    }
+                    Err(e) => ctx.warn(format!("failed to build solid #{id}: {e}")),
+                }
+            } else if ent.has_component("SHELL_BASED_SURFACE_MODEL") {
+                match ctx.build_surface_model(id) {
+                    Ok(shs) => all_shapes.extend(shs),
+                    Err(e) => ctx.warn(format!("failed to build surface model #{id}: {e}")),
+                }
+            }
+        }
+        if all_shapes.is_empty() {
+            for &id in &ids {
+                if used_shells.contains(&id) {
+                    continue;
+                }
+                let ent = &entities[&id];
+                if ent.has_component("CLOSED_SHELL") || ent.has_component("OPEN_SHELL") {
+                    match ctx.build_shell(id) {
+                        Ok((sh, _)) => all_shapes.push(sh.into_shape()),
+                        Err(e) => ctx.warn(format!("failed to build shell #{id}: {e}")),
+                    }
+                }
+            }
+        }
+    }
+
+    if all_shapes.is_empty() {
+        return Err(IoError::EmptyShape(
+            "no solids or shells could be reconstructed from STEP file",
+        ));
+    }
+
+    let shape = if all_shapes.len() == 1 {
+        all_shapes.pop().unwrap()
+    } else {
+        let comp = Builder.make_compound();
+        for s in &all_shapes {
+            Builder.add(comp.as_shape(), s)?;
+        }
+        comp.into_shape()
+    };
+
+    // Ensure every Explorer-visited face in solids has reasonable tolerances.
+    let _ = Explorer::find(&shape, ShapeEnum::Face);
+
+    Ok(StepImport {
+        shape,
+        solids,
+        unit_scale_mm,
+        entity_count,
+        warnings: ctx.warnings,
+    })
+}

@@ -130,7 +130,12 @@ impl BuilderSolid {
             mef.clear();
             for f in &self.base.shapes {
                 if !self.base.shapes_to_avoid.contains(&ShapeKey(f.clone())) {
-                    map_shapes_and_ancestors(f, ShapeEnum::Edge, ShapeEnum::Face, &mut mef);
+                    let mut exp = Explorer::find(f, ShapeEnum::Edge);
+                    while exp.more() {
+                        mef.entry_or_default(ShapeKey(exp.current().clone()))
+                            .push(f.clone());
+                        exp.next();
+                    }
                 }
             }
             for i in 0..mef.len() {
@@ -174,7 +179,7 @@ impl BuilderSolid {
         let mut ssp = ShellSplitter::new();
         ssp.set_run_parallel(self.base.run_parallel);
 
-        let ctx = self.base.context.as_mut().unwrap();
+        let mut ctx = self.base.context.take().unwrap();
         for f_s in &self.base.shapes {
             if let Some(f) = f_s.as_face() {
                 if ctx.is_infinite_face(&f).unwrap_or(false) {
@@ -189,7 +194,10 @@ impl BuilderSolid {
             }
         }
 
+        ssp.set_context(ctx);
         ssp.perform();
+        self.base.context = ssp.take_context();
+        let ctx = self.base.context.as_mut().unwrap();
         if ssp.has_errors() {
             let faces_sp = bb.make_compound().into_shape();
             for f in ssp.start_elements() {
@@ -316,6 +324,7 @@ impl BuilderSolid {
         let ctx = self.base.context.as_mut().unwrap();
         let mut hole_solid_map: IndexedDataMap<ShapeKey, Shape> = IndexedDataMap::new();
         let mut indices = Vec::new();
+        let mut solid_bounds: IndexedSet<ShapeKey> = IndexedSet::new();
 
         for sol_s in &new_solids {
             let mut bx = BndBox::new();
@@ -326,9 +335,14 @@ impl BuilderSolid {
             if let Some(bvh) = BvhBox3::from_bnd(&bx) {
                 tree.select_box(&bvh, &mut indices);
             }
+            if indices.is_empty() {
+                continue;
+            }
+            solid_bounds.clear();
+            map_shapes_type(sol_s, ShapeEnum::Edge, &mut solid_bounds);
             for &k in &indices {
                 let hole = &hole_shells.get(k as usize).0;
-                if !is_inside_solid(hole, sol_s, ctx) {
+                if !is_inside_solid_with_bounds(hole, sol_s, &solid_bounds, ctx) {
                     continue;
                 }
                 let hk = ShapeKey(hole.clone());
@@ -499,6 +513,17 @@ fn is_hole_shell(shell: &Shape) -> bool {
 }
 
 fn is_inside_solid(s1: &Shape, s2: &Shape, ctx: &mut Context) -> bool {
+    let mut bounds = IndexedSet::new();
+    map_shapes_type(s2, ShapeEnum::Edge, &mut bounds);
+    is_inside_solid_with_bounds(s1, s2, &bounds, ctx)
+}
+
+fn is_inside_solid_with_bounds(
+    s1: &Shape,
+    s2: &Shape,
+    bounds: &IndexedSet<ShapeKey>,
+    ctx: &mut Context,
+) -> bool {
     let Some(sd2) = s2.as_solid() else {
         return false;
     };
@@ -514,14 +539,10 @@ fn is_inside_solid(s1: &Shape, s2: &Shape, ctx: &mut Context) -> bool {
             }
             Err(_) => State::Unknown,
         }
+    } else if let Some(f) = exp.current().as_face() {
+        tools::compute_state_face(&f, &sd2, precision::confusion(), bounds, ctx)
     } else {
-        let mut bounds = IndexedSet::new();
-        map_shapes_type(s2, ShapeEnum::Edge, &mut bounds);
-        if let Some(f) = exp.current().as_face() {
-            tools::compute_state_face(&f, &sd2, precision::confusion(), &bounds, ctx)
-        } else {
-            State::Unknown
-        }
+        State::Unknown
     };
     state == State::In
 }

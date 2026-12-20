@@ -34,6 +34,7 @@ use crate::error::OffsetError;
 use crate::inter3d::Inter3d;
 use crate::offset::Offset;
 use crate::shape_maps::{oriented_clone, AsDes, Image};
+use crate::shell_builders;
 
 /// Port of `BRepOffset_MakeOffset`.
 pub struct MakeOffset {
@@ -268,18 +269,85 @@ impl MakeOffset {
             }
         }
 
+        // Try general prismatic solid offset (extruded polygons, holes, rounded corners).
+        if let Some(info) = shell_builders::detect_prism(&self.shape_in, self.tol) {
+            if let Ok(res) = shell_builders::offset_prism(
+                &info,
+                self.offset,
+                &self.face_offset,
+                self.join,
+                self.tol,
+            ) {
+                self.offset_shape = res;
+                self.done = true;
+                return;
+            }
+        }
+
+        // Try axisymmetric / revolved solid offset (stepped shafts, cones, frustums).
+        if let Some(info) = shell_builders::detect_revolved(&self.shape_in, self.tol) {
+            if let Ok(res) = shell_builders::offset_revolved(
+                &info,
+                self.offset,
+                &self.face_offset,
+                self.join,
+                self.tol,
+            ) {
+                self.offset_shape = res;
+                self.done = true;
+                return;
+            }
+        }
+
+        // Try convex planar polyhedron offset (exact 3D half-space clipping, handles degree > 3 & collapsed chamfers).
+        if shell_builders::is_convex_polyhedron(&self.shape_in, self.tol) {
+            if let Ok(res) = shell_builders::offset_convex_polyhedron(
+                &self.shape_in,
+                self.offset,
+                &HashSet::new(),
+                &self.face_offset,
+                0.0,
+                self.tol,
+            ) {
+                self.offset_shape = res;
+                self.done = true;
+                return;
+            }
+        }
+
         // Try general planar polyhedron offset (degree-3 vertices, exact 3-plane intersections).
         if is_all_planar(&self.shape_in) {
-            match offset_polyhedron(&self.shape_in, self.offset, &HashSet::new(), &self.face_offset, 0.0, self.tol) {
-                Ok(res) => {
+            if let Ok(res) = offset_polyhedron(
+                &self.shape_in,
+                self.offset,
+                &HashSet::new(),
+                &self.face_offset,
+                0.0,
+                self.tol,
+            ) {
+                if shell_builders::is_valid_positive_solid(&res, self.tol) {
                     self.offset_shape = res;
                     self.done = true;
                     return;
                 }
-                Err(err) => {
-                    self.error = err;
-                    return;
-                }
+            }
+            self.error = OffsetError::UnknownError;
+            return;
+        }
+
+        // Try general mixed analytic solid offset via BOP General Fuse + BuilderSolid.
+        if let Ok(res) = shell_builders::offset_general_bop(
+            &self.shape_in,
+            self.offset,
+            &HashSet::new(),
+            &self.face_offset,
+            0.0,
+            self.tol,
+        ) {
+            if shell_builders::is_valid_positive_solid(&res, self.tol) {
+                self.offset_shape = res;
+                self.done = true;
+                return;
             }
         }
 
@@ -380,7 +448,90 @@ impl MakeOffset {
             }
         }
 
-        // 3. General planar polyhedron thick solid (e.g. L-bracket, prism, stepped solid).
+        // 3. General prismatic solid thick solid (L-brackets, concave/self-intersecting
+        //    polygons, plates with through-holes, rounded-corner plates with t < R and
+        //    t >= R, open-ended frames, multi-face openings, outward shells).
+        if let Some(info) = shell_builders::detect_prism(&self.shape_in, self.tol) {
+            if let Ok(res) = shell_builders::thick_solid_prism(
+                &self.shape_in,
+                &info,
+                &closing_set,
+                self.offset,
+                &self.face_offset,
+                self.join,
+                self.tol,
+            ) {
+                self.offset_shape = res;
+                self.done = true;
+                return;
+            }
+        }
+
+        // 4. Axisymmetric / revolved solid thick solid (stepped shafts, cones, frustums,
+        //    filleted cylinders, hemispheres).
+        if let Some(info) = shell_builders::detect_revolved(&self.shape_in, self.tol) {
+            if let Ok(res) = shell_builders::thick_solid_revolved(
+                &self.shape_in,
+                &info,
+                &closing_set,
+                self.offset,
+                &self.face_offset,
+                self.join,
+                self.tol,
+            ) {
+                self.offset_shape = res;
+                self.done = true;
+                return;
+            }
+        }
+
+        // 5. Convex planar polyhedron thick solid via exact 3D half-space clipping + Cut.
+        if shell_builders::is_convex_polyhedron(&self.shape_in, self.tol) {
+            let ext = self.offset.abs().max(1.0);
+            let cut_pair = if self.offset < 0.0 {
+                shell_builders::offset_convex_polyhedron(
+                    &self.shape_in,
+                    self.offset,
+                    &closing_set,
+                    &self.face_offset,
+                    ext,
+                    self.tol,
+                )
+                .map(|cavity| (self.shape_in.clone(), cavity))
+            } else {
+                let outer = shell_builders::offset_convex_polyhedron(
+                    &self.shape_in,
+                    self.offset,
+                    &closing_set,
+                    &self.face_offset,
+                    0.0,
+                    self.tol,
+                );
+                let inner = shell_builders::offset_convex_polyhedron(
+                    &self.shape_in,
+                    0.0,
+                    &closing_set,
+                    &HashMap::new(),
+                    ext,
+                    self.tol,
+                );
+                outer.and_then(|o| inner.map(|i| (o, i)))
+            };
+            if let Ok((tool_a, tool_b)) = cut_pair {
+                let mut cut = Cut::new(tool_a, tool_b);
+                cut.build();
+                if cut.is_done() && !cut.has_errors() && !cut.shape().is_null() {
+                    let res = cut.shape().clone();
+                    if shell_builders::is_valid_positive_solid(&res, self.tol) {
+                        self.offset_shape = res;
+                        self.done = true;
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 6. General non-prismatic planar polyhedron thick solid (e.g. 3D stepped solid).
         if is_all_planar(&self.shape_in) {
             let ext = self.offset.abs().max(1.0);
             let cut_pair = if self.offset < 0.0 {
@@ -412,23 +563,33 @@ impl MakeOffset {
                 );
                 outer.and_then(|o| inner.map(|i| (o, i)))
             };
-            match cut_pair {
-                Ok((tool_a, tool_b)) => {
-                    let mut cut = Cut::new(tool_a, tool_b);
-                    cut.build();
-                    if cut.is_done() && !cut.has_errors() && !cut.shape().is_null() {
-                        self.offset_shape = cut.shape().clone();
+            if let Ok((tool_a, tool_b)) = cut_pair {
+                let mut cut = Cut::new(tool_a, tool_b);
+                cut.build();
+                if cut.is_done() && !cut.has_errors() && !cut.shape().is_null() {
+                    let res = cut.shape().clone();
+                    if shell_builders::is_valid_positive_solid(&res, self.tol) {
+                        self.offset_shape = res;
                         self.done = true;
                         return;
                     }
-                    self.error = OffsetError::UnknownError;
-                    return;
-                }
-                Err(err) => {
-                    self.error = err;
-                    return;
                 }
             }
+        }
+
+        // 7. General mixed analytic solid thick solid fallback (e.g. 3D filleted box,
+        //    arbitrary planar/cylindrical/conical/spherical/toroidal solids) via
+        //    offset surfaces + occt-bop General Fuse & BuilderSolid + Cut.
+        if let Ok(res) = shell_builders::thick_solid_general_bop(
+            &self.shape_in,
+            &closing_set,
+            self.offset,
+            &self.face_offset,
+            self.tol,
+        ) {
+            self.offset_shape = res;
+            self.done = true;
+            return;
         }
 
         self.error = OffsetError::UnknownError;
@@ -787,9 +948,7 @@ fn detect_cylinder(shape: &Shape) -> Option<CylinderInfo> {
     let mut exp = Explorer::find(shape, ShapeEnum::Face);
     while exp.more() {
         let f = Face::try_from(exp.current().clone()).ok()?;
-        let (Some(surf), _) = bt::surface(&f) else {
-            return None;
-        };
+        let surf = bt::surface_transformed(&f).ok().flatten()?;
         match surf.as_ref() {
             Surface::Cylinder(c) => {
                 if cyl_face.is_some() {
@@ -1066,9 +1225,7 @@ fn detect_sphere(shape: &Shape) -> Option<SphereInfo> {
     while exp.more() {
         count += 1;
         let f = Face::try_from(exp.current().clone()).ok()?;
-        let (Some(surf), _) = bt::surface(&f) else {
-            return None;
-        };
+        let surf = bt::surface_transformed(&f).ok().flatten()?;
         match surf.as_ref() {
             Surface::Sphere(s) => sph = Some(SphereInfo {
                 center: *s.position().location(),

@@ -83,6 +83,54 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Zero-dependency RFC 4648 standard Base64 decoder (ignores ASCII whitespace).
+pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            if pad > 2 {
+                return Err("invalid base64 padding".to_string());
+            }
+            vals.push(0);
+            continue;
+        }
+        if pad > 0 {
+            return Err("unexpected base64 data after padding".to_string());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(format!("invalid base64 byte 0x{b:02x}")),
+        };
+        vals.push(v);
+    }
+    if !vals.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity(vals.len() / 4 * 3);
+    for chunk in vals.as_chunks::<4>().0 {
+        let n = ((chunk[0] as u32) << 18)
+            | ((chunk[1] as u32) << 12)
+            | ((chunk[2] as u32) << 6)
+            | (chunk[3] as u32);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+    }
+    if pad > 0 {
+        out.truncate(out.len().saturating_sub(pad));
+    }
+    Ok(out)
+}
+
 fn f32_slice_le_bytes(v: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(v.len() * 4);
     for &x in v {

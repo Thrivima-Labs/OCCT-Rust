@@ -139,35 +139,123 @@ impl Iterator {
     }
 
     fn intersect(&mut self, ds: &DS, _check_obb: bool, _fuzzy_value: f64) {
-        let nb = ds.nb_source_shapes();
-        let mut box_tree = BoxTree::with_capacity(nb);
-        for i in 0..nb as i32 {
-            let si = ds.shape_info(i);
-            if !si.has_brep() {
-                continue;
-            }
-            box_tree.add_bnd(i, si.bnd_box());
-        }
-        box_tree.build();
-
-        let mut raw_pairs = Vec::new();
-        BoxTree::select_pairs(&box_tree, &box_tree, true, &mut raw_pairs);
-
-        let nb_pairs = raw_pairs.len();
-        let mut i_pair = 0usize;
         let nb_r = ds.nb_ranges();
+        if nb_r < 2 {
+            return;
+        }
 
+        // Collect (shape_index, BvhBox3) per argument range along with each range's union bbox.
+        let mut range_items: Vec<Vec<(i32, BvhBox3)>> = Vec::with_capacity(nb_r);
+        let mut range_boxes: Vec<BvhBox3> = Vec::with_capacity(nb_r);
         for i_r in 0..nb_r {
             let range = ds.range(i_r);
-            while i_pair < nb_pairs {
-                let (id1, id2) = raw_pairs[i_pair];
-                if !range.contains(id1) {
-                    break;
-                }
-                i_pair += 1;
-                if range.contains(id2) {
+            let first = range.first();
+            let last = range.last();
+            let cap = (last - first + 1).max(0) as usize;
+            let mut items = Vec::with_capacity(cap);
+            let mut rbox = BvhBox3::invalid();
+            for i in first..=last {
+                let si = ds.shape_info(i);
+                if !si.has_brep() {
                     continue;
                 }
+                if let Some(bvh) = BvhBox3::from_bnd(si.bnd_box()) {
+                    rbox.combine(&bvh);
+                    items.push((i, bvh));
+                }
+            }
+            range_items.push(items);
+            range_boxes.push(rbox);
+        }
+
+        // Coarse argument-level BVH filter: only inspect range pairs (r1 < r2) whose union boxes overlap.
+        let mut arg_pairs: Vec<(i32, i32)> = Vec::new();
+        if nb_r == 2 {
+            if !range_boxes[0].is_out(&range_boxes[1]) {
+                arg_pairs.push((0, 1));
+            }
+        } else {
+            let mut arg_tree = BoxTree::with_capacity(nb_r);
+            for (r, rbox) in range_boxes.iter().enumerate() {
+                if rbox.is_valid {
+                    arg_tree.add(r as i32, *rbox);
+                }
+            }
+            arg_tree.build();
+            BoxTree::select_pairs(&arg_tree, &arg_tree, true, &mut arg_pairs);
+        }
+
+        if arg_pairs.is_empty() {
+            return;
+        }
+
+        // Lazily build per-range sub-shape BVH trees only when queried or paired against large ranges.
+        let mut trees: Vec<Option<BoxTree>> = (0..nb_r).map(|_| None).collect();
+        let build_tree = |r: usize,
+                          trees: &mut [Option<BoxTree>],
+                          range_items: &[Vec<(i32, BvhBox3)>]| {
+            if trees[r].is_none() {
+                let items = &range_items[r];
+                let mut tree = BoxTree::with_capacity(items.len());
+                for &(id, bvh) in items {
+                    tree.add(id, bvh);
+                }
+                tree.build();
+                trees[r] = Some(tree);
+            }
+        };
+
+        let mut raw_pairs: Vec<(i32, i32)> = Vec::new();
+        let mut selected: Vec<i32> = Vec::new();
+
+        for (r1_i, r2_i) in arg_pairs {
+            let r1 = r1_i as usize;
+            let r2 = r2_i as usize;
+            let n1 = range_items[r1].len();
+            let n2 = range_items[r2].len();
+            if n1 == 0 || n2 == 0 {
+                continue;
+            }
+
+            raw_pairs.clear();
+            const DIRECT_THRESHOLD: usize = 16;
+            if n1 <= DIRECT_THRESHOLD && n2 <= DIRECT_THRESHOLD {
+                for &(id1, b1) in &range_items[r1] {
+                    for &(id2, b2) in &range_items[r2] {
+                        if !b1.is_out(&b2) {
+                            raw_pairs.push((id1, id2));
+                        }
+                    }
+                }
+            } else if n2 <= DIRECT_THRESHOLD && n1 > n2 {
+                build_tree(r1, &mut trees, &range_items);
+                let t1 = trees[r1].as_ref().unwrap();
+                for &(id2, b2) in &range_items[r2] {
+                    selected.clear();
+                    t1.select_box(&b2, &mut selected);
+                    for &id1 in &selected {
+                        raw_pairs.push((id1, id2));
+                    }
+                }
+            } else if n1 <= DIRECT_THRESHOLD && n2 > n1 {
+                build_tree(r2, &mut trees, &range_items);
+                let t2 = trees[r2].as_ref().unwrap();
+                for &(id1, b1) in &range_items[r1] {
+                    selected.clear();
+                    t2.select_box(&b1, &mut selected);
+                    for &id2 in &selected {
+                        raw_pairs.push((id1, id2));
+                    }
+                }
+            } else {
+                build_tree(r1, &mut trees, &range_items);
+                build_tree(r2, &mut trees, &range_items);
+                let t1 = trees[r1].as_ref().unwrap();
+                let t2 = trees[r2].as_ref().unwrap();
+                BoxTree::select_pairs(t1, t2, false, &mut raw_pairs);
+            }
+
+            for &(id1, id2) in &raw_pairs {
                 let si1 = ds.shape_info(id1);
                 let si2 = ds.shape_info(id2);
                 let t1 = si1.shape_type();

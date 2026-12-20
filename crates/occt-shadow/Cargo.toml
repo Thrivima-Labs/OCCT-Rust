@@ -23,6 +23,7 @@ occt-fillet = { path = "../occt-fillet" }
 occt-geom = { path = "../occt-geom" }
 occt-gp = { path = "../occt-gp" }
 occt-gprop = { path = "../occt-gprop" }
+occt-io = { path = "../occt-io" }
 occt-mesh = { path = "../occt-mesh" }
 occt-offset = { path = "../occt-offset" }
 occt-prim = { path = "../occt-prim" }

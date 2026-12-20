@@ -299,6 +299,10 @@ impl BuilderFace {
             return;
         }
 
+        let is_plane = surf_opt
+            .as_ref()
+            .is_some_and(|s| matches!(s.as_ref(), occt_geom::Surface::Plane(_)));
+
         let mut new_faces: Vec<Face> = Vec::new();
         let mut hole_faces: IndexedSet<ShapeKey> = IndexedSet::new();
         let mut mhe: IndexedSet<ShapeKey> = IndexedSet::new();
@@ -312,10 +316,21 @@ impl BuilderFace {
 
             let mut is_growth = is_growth_wire(wire, &mhe);
             if !is_growth {
-                is_growth = match ctx.fclass2d(&f) {
-                    Ok(fc) => !fc.is_hole(),
-                    Err(_) => true,
-                };
+                if is_plane {
+                    if let Some(g) = fast_planar_wire_is_growth(wire, &f) {
+                        is_growth = g;
+                    } else {
+                        is_growth = match ctx.fclass2d(&f) {
+                            Ok(fc) => !fc.is_hole(),
+                            Err(_) => true,
+                        };
+                    }
+                } else {
+                    is_growth = match ctx.fclass2d(&f) {
+                        Ok(fc) => !fc.is_hole(),
+                        Err(_) => true,
+                    };
+                }
             }
             if is_growth {
                 new_faces.push(f);
@@ -348,6 +363,7 @@ impl BuilderFace {
         // Map each hole to its innermost enclosing growth face.
         let mut hole_face_map: IndexedDataMap<ShapeKey, Face> = IndexedDataMap::new();
         let mut indices = Vec::new();
+        let mut face_edges_cache: HashSet<ShapeKey> = HashSet::new();
         for face in &new_faces {
             let mut b2 = BndBox2d::new();
             add_uv_bounds(face, &mut b2);
@@ -357,9 +373,18 @@ impl BuilderFace {
             } else {
                 continue;
             }
+            if indices.is_empty() {
+                continue;
+            }
+            face_edges_cache.clear();
+            let mut exp_fe = Explorer::find(face.as_shape(), ShapeEnum::Edge);
+            while exp_fe.more() {
+                face_edges_cache.insert(ShapeKey(exp_fe.current().clone()));
+                exp_fe.next();
+            }
             for &k in &indices {
                 let hole_s = &hole_faces.get(k as usize).0;
-                if !is_inside_face(hole_s, face, ctx) {
+                if !is_inside_face_with_edges(hole_s, face, &face_edges_cache, ctx) {
                     continue;
                 }
                 let hk = ShapeKey(hole_s.clone());
@@ -457,6 +482,12 @@ impl BuilderFace {
             if indices.is_empty() {
                 continue;
             }
+            let mut face_edges_cache: HashSet<ShapeKey> = HashSet::new();
+            let mut exp_fe = Explorer::find(f.as_shape(), ShapeEnum::Edge);
+            while exp_fe.more() {
+                face_edges_cache.insert(ShapeKey(exp_fe.current().clone()));
+                exp_fe.next();
+            }
             let mut edges_inside: IndexedSet<ShapeKey> = IndexedSet::new();
             for &ne in &indices {
                 let idx = ne as usize;
@@ -464,7 +495,7 @@ impl BuilderFace {
                     continue;
                 }
                 let es = &edges_map.get(idx).0;
-                if is_inside_face(es, &f, ctx) {
+                if is_inside_face_with_edges(es, &f, &face_edges_cache, ctx) {
                     edges_inside.add(ShapeKey(es.clone()));
                     me_done.insert(idx);
                 }
@@ -529,6 +560,15 @@ fn add_edge_uv_bounds(face: &Face, edge: &Edge, b: &mut BndBox2d) {
     let (Some(c2d), t1, t2, _) = brep_tool::curve_on_surface(edge, face) else {
         return;
     };
+    if matches!(c2d.as_ref(), occt_geom::geom2d::Curve2d::Line(_)) {
+        if let Ok(p) = c2d.value(t1) {
+            b.add_pnt(&p);
+        }
+        if let Ok(p) = c2d.value(t2) {
+            b.add_pnt(&p);
+        }
+        return;
+    }
     let n = 8;
     for i in 0..=n {
         let t = t1 + (t2 - t1) * (i as f64) / (n as f64);
@@ -581,9 +621,21 @@ fn make_internal_wires(me: &IndexedSet<ShapeKey>) -> Vec<Shape> {
 }
 
 fn is_inside_face(wire_or_edge: &Shape, f: &Face, ctx: &mut Context) -> bool {
-    let mut face_edges: IndexedSet<ShapeKey> = IndexedSet::new();
-    map_shapes_type(f.as_shape(), ShapeEnum::Edge, &mut face_edges);
+    let mut face_edges: HashSet<ShapeKey> = HashSet::new();
+    let mut exp = Explorer::find(f.as_shape(), ShapeEnum::Edge);
+    while exp.more() {
+        face_edges.insert(ShapeKey(exp.current().clone()));
+        exp.next();
+    }
+    is_inside_face_with_edges(wire_or_edge, f, &face_edges, ctx)
+}
 
+fn is_inside_face_with_edges(
+    wire_or_edge: &Shape,
+    f: &Face,
+    face_edges: &HashSet<ShapeKey>,
+    ctx: &mut Context,
+) -> bool {
     let Ok(fclass) = ctx.fclass2d(f) else {
         return false;
     };
@@ -611,6 +663,93 @@ fn is_inside_face(wire_or_edge: &Shape, f: &Face, ctx: &mut Context) -> bool {
         exp.next();
     }
     false
+}
+
+/// Exact analytical signed-area check for simple closed planar wires (full circle or
+/// line-only polygon), avoiding full `FClass2d` discretization on every hole wire.
+/// Returns `None` to fall back to `ctx.fclass2d` for curved/degenerate/ambiguous wires.
+fn fast_planar_wire_is_growth(wire: &Shape, face: &Face) -> Option<bool> {
+    use occt_geom::geom2d::Curve2d;
+
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut exp = Explorer::find(wire, ShapeEnum::Edge);
+    while exp.more() {
+        let es = exp.current();
+        let ori = es.orientation();
+        if ori == Orientation::Forward || ori == Orientation::Reversed {
+            if let Some(e) = es.as_edge() {
+                if brep_tool::degenerated(&e) {
+                    return None;
+                }
+                edges.push(e);
+            }
+        }
+        exp.next();
+    }
+    if edges.is_empty() {
+        return None;
+    }
+
+    // Single-edge full circle (the common case for cylindrical holes/bosses on planar faces).
+    if edges.len() == 1 {
+        let e = &edges[0];
+        let (Some(c2d), t1, t2, _) = brep_tool::curve_on_surface(e, face) else {
+            return None;
+        };
+        let base_c = match c2d.as_ref() {
+            Curve2d::Circle(c) => Some(c),
+            Curve2d::Trimmed(tc) => match tc.basis_curve().as_ref() {
+                Curve2d::Circle(c) => Some(c),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(circ) = base_c {
+            let span = t2 - t1;
+            if span.abs() >= std::f64::consts::TAU - 1.0e-5 && circ.radius() > 1.0e-6 {
+                let pos = circ.position();
+                let xd = pos.x_direction();
+                let yd = pos.y_direction();
+                let sense_ccw = (xd.x() * yd.y() - xd.y() * yd.x()) > 0.0;
+                let fwd = e.as_shape().orientation() == Orientation::Forward;
+                let param_inc = span > 0.0;
+                let ccw = sense_ccw ^ !fwd ^ !param_inc;
+                return Some(ccw);
+            }
+        }
+        return None;
+    }
+
+    // Multi-edge all-line closed polygon: exact Green's theorem signed area.
+    if edges.len() >= 3 {
+        let mut area2 = 0.0_f64;
+        for e in &edges {
+            let (Some(c2d), t1, t2, _) = brep_tool::curve_on_surface(e, face) else {
+                return None;
+            };
+            let is_line = match c2d.as_ref() {
+                Curve2d::Line(_) => true,
+                Curve2d::Trimmed(tc) => matches!(tc.basis_curve().as_ref(), Curve2d::Line(_)),
+                _ => false,
+            };
+            if !is_line {
+                return None;
+            }
+            let (ta, tb) = if e.as_shape().orientation() == Orientation::Reversed {
+                (t2, t1)
+            } else {
+                (t1, t2)
+            };
+            let pa = c2d.value(ta).ok()?;
+            let pb = c2d.value(tb).ok()?;
+            area2 += pa.x() * pb.y() - pb.x() * pa.y();
+        }
+        if area2.abs() > 1.0e-6 {
+            return Some(area2 > 0.0);
+        }
+    }
+
+    None
 }
 
 fn is_growth_wire(wire: &Shape, mhe: &IndexedSet<ShapeKey>) -> bool {

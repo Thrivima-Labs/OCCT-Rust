@@ -366,3 +366,82 @@ fn topological_history_box_cut_by_cylinder() {
     assert_eq!(untouched_count, 1, "far face must survive untouched");
     assert_eq!(modified_count, 4, "4 side faces must be trimmed/modified");
 }
+
+#[test]
+fn plate_32_holes_16_bosses_benchmark() {
+    // 200x200x10 plate with 16 fused cylindrical bosses (outer ring) and 32 cut through-holes
+    // (inner grid / ring): tests high-face-count multi-boolean scaling (batched & sequential).
+    let plate = mk_box(-100.0, -100.0, 0.0, 100.0, 100.0, 10.0);
+    let n_bosses = 16usize;
+    let boss_ring = 80.0_f64;
+    let boss_r = 5.0_f64;
+    let boss_h = 12.0_f64; // z = 8..20, overlaps plate by 2mm
+    let bosses: Vec<Shape> = (0..n_bosses)
+        .map(|i| {
+            let ang = 2.0 * PI * (i as f64) / (n_bosses as f64);
+            mk_cyl(
+                boss_ring * ang.cos(),
+                boss_ring * ang.sin(),
+                8.0,
+                boss_r,
+                boss_h,
+            )
+        })
+        .collect();
+
+    let n_holes = 32usize;
+    let hole_r = 3.0_f64;
+    let holes: Vec<Shape> = (0..n_holes)
+        .map(|i| {
+            let row = i / 8;
+            let col = i % 8;
+            let x = -52.5 + (col as f64) * 15.0;
+            let y = -22.5 + (row as f64) * 15.0;
+            mk_cyl(x, y, -2.0, hole_r, 14.0)
+        })
+        .collect();
+
+    let expected_vol = 200.0 * 200.0 * 10.0
+        + (n_bosses as f64) * PI * boss_r * boss_r * 10.0
+        - (n_holes as f64) * PI * hole_r * hole_r * 10.0;
+
+    // 1. Batched: Fuse::new_multi + Cut::new_multi
+    let t_batch = Instant::now();
+    let fused = Fuse::new_multi(vec![plate.clone()], bosses.clone());
+    assert!(fused.is_done() && !fused.has_errors(), "batch fuse failed");
+    let cut = Cut::new_multi(vec![fused.shape().clone()], holes.clone());
+    assert!(cut.is_done() && !cut.has_errors(), "batch cut failed");
+    let batch_ms = t_batch.elapsed().as_secs_f64() * 1e3;
+
+    let batch_vol = volume_properties(cut.shape(), false, false).unwrap().mass();
+    assert!(
+        (batch_vol - expected_vol).abs() < 1e-3,
+        "batch_vol={batch_vol} expected={expected_vol}"
+    );
+    assert_eq!(count_shapes(cut.shape(), ShapeEnum::Solid), 1);
+
+    // 2. Sequential: 16 Fuses then 32 Cuts (high-face-count sequential booleans)
+    let t_seq = Instant::now();
+    let mut acc = plate;
+    for b in &bosses {
+        let f = Fuse::new(acc, b.clone());
+        assert!(f.is_done() && !f.has_errors(), "seq fuse failed");
+        acc = f.shape().clone();
+    }
+    for h in &holes {
+        let c = Cut::new(acc, h.clone());
+        assert!(c.is_done() && !c.has_errors(), "seq cut failed");
+        acc = c.shape().clone();
+    }
+    let seq_ms = t_seq.elapsed().as_secs_f64() * 1e3;
+    let seq_vol = volume_properties(&acc, false, false).unwrap().mass();
+    assert!(
+        (seq_vol - expected_vol).abs() < 1e-3,
+        "seq_vol={seq_vol} expected={expected_vol}"
+    );
+
+    println!(
+        "32-hole + 16-boss plate: batch={batch_ms:.2}ms seq={seq_ms:.2}ms speedup={:.2}x",
+        seq_ms / batch_ms.max(1e-6)
+    );
+}
