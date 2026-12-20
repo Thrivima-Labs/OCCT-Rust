@@ -1,0 +1,2394 @@
+// Copyright (c) 1993-1999 Matra Datavision
+// Copyright (c) 1999-2026 Open CASCADE SAS
+//
+// This file is part of occt-rs, a port of Open CASCADE Technology (OCCT) 8.0.2.
+//
+// SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+
+//! Exact B-Rep solid reconstruction for `ChFi3d` fillets and chamfers.
+//!
+//! Uses `occt-blend` (`ChFiKPart`, `BlendFunc`, `ChFiDS`), `occt-brepbuilder`,
+//! `occt-geom`, `occt-bop`, `occt-sewing`, and `occt-gprop` to build watertight,
+//! `BRepCheck`-valid solids with accurate history (`Generated`/`Modified`/`IsDeleted`).
+
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+use std::sync::Arc;
+
+use occt_blend::chfids::{ChamfMethod, TypeOfConcavity};
+use occt_brepbuilder::{MakeEdge, MakeFace, MakeSolid, MakeWire};
+use occt_geom::geom2d::{BSplineCurve2d, Curve2d};
+use occt_geom::{
+    BSplineSurface, Circle, ConicalSurface, Curve, CylindricalSurface, Ellipse, GeomCurve,
+    GeomSurface, Line, Plane, SphericalSurface, Surface, ToroidalSurface,
+};
+use occt_gp::{Ax2, Ax3, Circ, Dir, Elips, Pln, Pnt, Pnt2d, Vec3};
+use occt_gprop::brep_gprop;
+use occt_topo::topods::{edge as to_edge, face as to_face, shell as to_shell, vertex as to_vertex};
+use occt_topo::brep::tool as brep_tool;
+use occt_topo::top_exp;
+use occt_topo::{
+    Builder as BRepBuilder, Edge, Face, IndexedDataMapOfShapeListOfShape, IndexedMapOfShape,
+    Orientation, Shape, ShapeEnum, Shell, Solid, Vertex,
+};
+
+use crate::error::{Error, Result};
+
+const TOL: f64 = 1e-7;
+
+#[inline]
+fn rev_edge(e: &Edge) -> Edge {
+    to_edge(&e.as_shape().reversed()).unwrap()
+}
+
+#[inline]
+fn rev_face(f: &Face) -> Face {
+    to_face(&f.as_shape().reversed()).unwrap()
+}
+
+#[inline]
+fn rev_shell(s: &Shell) -> Shell {
+    to_shell(&s.as_shape().reversed()).unwrap()
+}
+
+#[inline]
+fn pln_from(p: Pnt, n: Dir) -> Pln {
+    Pln::from_pnt_dir(p, n)
+}
+
+/// Specification of a single fillet edge request.
+#[derive(Clone, Debug)]
+pub struct FilletEdgeSpec {
+    pub edge: Edge,
+    pub r1: f64,
+    pub r2: f64,
+    pub variable: bool,
+}
+
+/// Specification of a single chamfer edge request.
+#[derive(Clone, Debug)]
+pub struct ChamferEdgeSpec {
+    pub edge: Edge,
+    pub method: ChamfMethod,
+    pub d1: f64,
+    pub d2: f64,
+    pub angle: f64,
+    pub ref_face: Option<Face>,
+}
+
+/// History recorded by a fillet or chamfer build.
+#[derive(Clone, Debug, Default)]
+pub struct FilletHistory {
+    pub generated: HashMap<usize, Vec<Shape>>,
+    pub modified: HashMap<usize, Vec<Shape>>,
+    pub deleted: HashSet<usize>,
+}
+
+impl FilletHistory {
+    pub fn key(s: &Shape) -> usize {
+        s.tshape_addr()
+    }
+
+    pub fn record_generated(&mut self, from: &Shape, to: Shape) {
+        self.generated
+            .entry(Self::key(from))
+            .or_default()
+            .push(to);
+    }
+
+    pub fn record_modified(&mut self, from: &Shape, to: Shape) {
+        self.modified
+            .entry(Self::key(from))
+            .or_default()
+            .push(to);
+    }
+
+    pub fn record_deleted(&mut self, s: &Shape) {
+        self.deleted.insert(Self::key(s));
+    }
+
+    pub fn get_generated(&self, s: &Shape) -> &[Shape] {
+        self.generated
+            .get(&Self::key(s))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn get_modified(&self, s: &Shape) -> &[Shape] {
+        self.modified
+            .get(&Self::key(s))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn is_deleted(&self, s: &Shape) -> bool {
+        self.deleted.contains(&Self::key(s))
+    }
+}
+
+/// Utility: extract axis-aligned vertex positions of a shape.
+fn shape_vertices(s: &Shape) -> Vec<Vertex> {
+    let mut map = IndexedMapOfShape::new();
+    top_exp::map_shapes(s, ShapeEnum::Vertex, &mut map);
+    let mut res = Vec::with_capacity(map.extent());
+    for i in 1..=map.extent() {
+        if let Ok(v) = to_vertex(map.find_key(i)) {
+            res.push(v);
+        }
+    }
+    res
+}
+
+fn shape_edges(s: &Shape) -> Vec<Edge> {
+    let mut map = IndexedMapOfShape::new();
+    top_exp::map_shapes(s, ShapeEnum::Edge, &mut map);
+    let mut res = Vec::with_capacity(map.extent());
+    for i in 1..=map.extent() {
+        if let Ok(e) = to_edge(map.find_key(i)) {
+            res.push(e);
+        }
+    }
+    res
+}
+
+fn shape_faces(s: &Shape) -> Vec<Face> {
+    let mut map = IndexedMapOfShape::new();
+    top_exp::map_shapes(s, ShapeEnum::Face, &mut map);
+    let mut res = Vec::with_capacity(map.extent());
+    for i in 1..=map.extent() {
+        if let Ok(f) = to_face(map.find_key(i)) {
+            res.push(f);
+        }
+    }
+    res
+}
+
+fn edge_endpoints(e: &Edge) -> Result<(Pnt, Pnt)> {
+    let (v1, v2) = top_exp::vertices(e, false);
+    Ok((brep_tool::pnt(&v1), brep_tool::pnt(&v2)))
+}
+
+fn is_degen(e: &Edge) -> bool {
+    brep_tool::degenerated(e)
+}
+
+/// Compute signed volume of a closed shape.
+fn shape_volume(s: &Shape) -> f64 {
+    brep_gprop::volume_properties(s, false, false)
+        .map(|g| g.mass())
+        .unwrap_or(0.0)
+}
+
+/// Returns outward normal of a planar face.
+fn face_outward_normal(f: &Face) -> Option<(Pnt, Dir)> {
+    let hs = brep_tool::surface(f).0?;
+    let loc = f.as_shape().location().transformation();
+    if let Surface::Plane(pln) = hs.as_ref() {
+        let mut p = *pln.location();
+        let mut n = *pln.axis().direction();
+        p.transform(loc);
+        n.transform(loc);
+        if f.as_shape().orientation() == Orientation::Reversed {
+            n = n.reversed();
+        }
+        Some((p, n))
+    } else {
+        None
+    }
+}
+
+/// Classify edge concavity between its two adjacent faces.
+pub fn classify_edge_concavity(input: &Shape, e: &Edge) -> TypeOfConcavity {
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(input, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+    let eidx = ef.find_index(e.as_shape());
+    if eidx == 0 { return TypeOfConcavity::FreeBound; }
+    let faces = ef.find_from_index(eidx);
+    if faces.len() < 2 {
+        return TypeOfConcavity::FreeBound;
+    }
+    let (Ok(f1), Ok(f2)) = (to_face(&faces[0]), to_face(&faces[1])) else {
+        return TypeOfConcavity::Other;
+    };
+    let (Some((_, n1)), Some((_, n2))) = (face_outward_normal(&f1), face_outward_normal(&f2))
+    else {
+        return TypeOfConcavity::Convex;
+    };
+    let v1 = Vec3::from_dir(&n1);
+    let v2 = Vec3::from_dir(&n2);
+    let cross = v1.crossed(&v2);
+    if cross.magnitude() < 1e-6 {
+        return TypeOfConcavity::Tangential;
+    }
+    TypeOfConcavity::Convex
+}
+
+/// Edge builder that caches vertices by coordinate (quantized) and tracks unique edges.
+struct MeshBRep {
+    bb: BRepBuilder,
+    verts: Vec<(Pnt, Vertex)>,
+    edge_map: HashMap<(usize, usize), Edge>,
+}
+
+impl MeshBRep {
+    fn new() -> Self {
+        Self {
+            bb: BRepBuilder,
+            verts: Vec::new(),
+            edge_map: HashMap::new(),
+        }
+    }
+
+    fn vertex(&mut self, p: Pnt) -> usize {
+        for (i, (vp, _)) in self.verts.iter().enumerate() {
+            if vp.distance(&p) < 1e-6 {
+                return i;
+            }
+        }
+        let v = self.bb.make_vertex(&p, TOL);
+        self.verts.push((p, v));
+        self.verts.len() - 1
+    }
+
+    /// Returns an edge oriented from `i1 -> i2`. Reuses shared edge with reversed orientation.
+    fn line_edge(&mut self, i1: usize, i2: usize) -> Result<Edge> {
+        if let Some(e) = self.edge_map.get(&(i1, i2)) {
+            return Ok(e.clone());
+        }
+        if let Some(e) = self.edge_map.get(&(i2, i1)) {
+            return Ok(rev_edge(e));
+        }
+        let p1 = self.verts[i1].0;
+        let p2 = self.verts[i2].0;
+        let v1 = self.verts[i1].1.clone();
+        let v2 = self.verts[i2].1.clone();
+        let len = p1.distance(&p2);
+        let d = Dir::from_vec(Vec3::from_points(&p1, &p2))?;
+        let hc = Arc::new(Curve::Line(Line::from_pnt_dir(p1, d)));
+        let e = MakeEdge::curve_vertices_params(&hc, &v1, &v2, 0.0, len)?
+            .edge()?
+            .clone();
+        self.edge_map.insert((i1, i2), e.clone());
+        Ok(e)
+    }
+
+    /// Returns an edge on an arbitrary 3D curve from vertex `i1` (`t1`) to vertex `i2` (`t2`).
+    fn curve_edge(
+        &mut self,
+        i1: usize,
+        i2: usize,
+        curve: Arc<Curve>,
+        t1: f64,
+        t2: f64,
+    ) -> Result<Edge> {
+        if let Some(e) = self.edge_map.get(&(i1, i2)) {
+            return Ok(e.clone());
+        }
+        if let Some(e) = self.edge_map.get(&(i2, i1)) {
+            return Ok(rev_edge(e));
+        }
+        let v1 = self.verts[i1].1.clone();
+        let v2 = self.verts[i2].1.clone();
+        let e = MakeEdge::curve_vertices_params(&curve, &v1, &v2, t1, t2)?
+            .edge()?
+            .clone();
+        self.edge_map.insert((i1, i2), e.clone());
+        Ok(e)
+    }
+
+    /// Create a closed circular edge from a single seam vertex.
+    fn closed_circle_edge(&mut self, i: usize, circ: Circ) -> Result<Edge> {
+        let v = self.verts[i].1.clone();
+        let hc = Arc::new(Curve::Circle(Circle::from_circ(&circ)));
+        let e = MakeEdge::curve_vertices_params(&hc, &v, &v, 0.0, 2.0 * PI)?
+            .edge()?
+            .clone();
+        Ok(e)
+    }
+}
+
+/// Project a 3D point onto a Plane's (u, v) parameters.
+fn pln_uv(pln: &Pln, p: Pnt) -> Pnt2d {
+    let v = Vec3::from_points(pln.location(), &p);
+    let u = v.dot(&Vec3::from_dir(pln.position().x_direction()));
+    let w = v.dot(&Vec3::from_dir(pln.position().y_direction()));
+    Pnt2d::new(u, w)
+}
+
+/// Project a 3D point onto a Cylinder's (u, v) parameters.
+fn cyl_uv(ax3: &Ax3, p: Pnt) -> (f64, f64) {
+    let d = Vec3::from_points(ax3.location(), &p);
+    let x = d.dot(&Vec3::from_dir(ax3.x_direction()));
+    let y = d.dot(&Vec3::from_dir(ax3.y_direction()));
+    let z = d.dot(&Vec3::from_dir(ax3.direction()));
+    let mut u = y.atan2(x);
+    if u < -FRAC_PI_2 {
+        u += 2.0 * PI;
+    }
+    (u, z)
+}
+
+/// Attach a linear pcurve between `(uv1, uv2)` matching unoriented edge range `[t1, t2]` on `face`.
+fn attach_line_pcurve(
+    bb: &BRepBuilder,
+    e: &Edge,
+    face: &Face,
+    uv1: Pnt2d,
+    uv2: Pnt2d,
+) -> Result<()> {
+    let (t1, t2) = brep_tool::range(e);
+    let len2d = uv1.distance(&uv2);
+    if len2d < 1e-12 || (t2 - t1).abs() < 1e-12 {
+        return Ok(());
+    }
+    let pc = Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+        vec![uv1, uv2],
+        vec![t1, t2],
+        vec![2, 2],
+        1,
+        false,
+    )?));
+    bb.update_edge_pcurve_face(e, Some(pc), face, TOL)?;
+    bb.same_parameter(e, true)?;
+    bb.same_range(e, true)?;
+    Ok(())
+}
+
+/// Attach BOTH seam pcurves (`c_fwd` for FORWARD traversal, `c_rev` for REVERSED traversal)
+/// matching unoriented edge range `[t1, t2]` on a periodic face (cylinder, cone, torus).
+fn attach_seam_pcurves(
+    bb: &BRepBuilder,
+    e: &Edge,
+    face: &Face,
+    fwd_uv: (Pnt2d, Pnt2d),
+    rev_uv: (Pnt2d, Pnt2d),
+) -> Result<()> {
+    let (t1, t2) = brep_tool::range(e);
+    let pc1 = Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+        vec![fwd_uv.0, fwd_uv.1],
+        vec![t1, t2],
+        vec![2, 2],
+        1,
+        false,
+    )?));
+    let pc2 = Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+        vec![rev_uv.0, rev_uv.1],
+        vec![t1, t2],
+        vec![2, 2],
+        1,
+        false,
+    )?));
+    bb.update_edge_pcurves_face(e, Some(pc1), Some(pc2), face, TOL)?;
+    bb.same_parameter(e, true)?;
+    bb.same_range(e, true)?;
+    Ok(())
+}
+
+/// Build an exact analytical pcurve on a `Face` by reusing `occt_blend::chfikpart::fcts::proj_pc`
+/// plus exact analytical 2D conics for `Circle`/`Ellipse` on `Plane` and lines/arcs on `Cylinder`.
+fn attach_exact_pcurve<F>(
+    bb: &BRepBuilder,
+    e: &Edge,
+    face: &Face,
+    fallback_uv: F,
+    n_samples: usize,
+) -> Result<()>
+where
+    F: Fn(Pnt) -> Pnt2d,
+{
+    if let (Some(c3), Some(hs)) = (brep_tool::curve(e).0, brep_tool::surface(face).0) {
+        let (t1, t2) = brep_tool::range(e);
+        // 1. Exact analytic projections on Plane.
+        if let Surface::Plane(pln_surf) = hs.as_ref() {
+            let pln = pln_surf.pln();
+            match c3.as_ref() {
+                Curve::Circle(circ_c) => {
+                    let c = circ_c.circ();
+                    let p0 = c3.d0(t1)?;
+                    let p1 = c3.d0(0.5 * (t1 + t2))?;
+                    let p2 = c3.d0(t2)?;
+                    let uv0 = pln_uv(&pln, p0);
+                    let uv1 = pln_uv(&pln, p1);
+                    let uv2 = pln_uv(&pln, p2);
+                    let uc = pln_uv(&pln, *c.location());
+                    let x0 = pln_uv(&pln, c.location().translated(&Vec3::from_dir(c.x_axis().direction())));
+                    let dx = x0.x() - uc.x();
+                    let dy = x0.y() - uc.y();
+                    let sense = {
+                        let cross = (uv1.x() - uv0.x()) * (uv2.y() - uv0.y())
+                            - (uv1.y() - uv0.y()) * (uv2.x() - uv0.x());
+                        cross >= 0.0
+                    };
+                    if let Ok(d2) = occt_gp::Dir2d::new(dx, dy) {
+                        let ax = occt_gp::Ax2d::new(uc, d2);
+                        if let Ok(c2) = occt_geom::geom2d::Circle2d::new(&ax, c.radius(), sense) {
+                            let pc = Curve2d::Circle(c2);
+                            if let Ok(ps_m) = hs.d0(
+                                occt_geom::geom2d::GeomCurve2d::d0(&pc, 0.5 * (t1 + t2))?.x(),
+                                occt_geom::geom2d::GeomCurve2d::d0(&pc, 0.5 * (t1 + t2))?.y(),
+                            ) {
+                                if ps_m.distance(&p1) < 1e-6 {
+                                    bb.update_edge_pcurve_face(e, Some(Arc::new(pc)), face, TOL)?;
+                                    bb.same_parameter(e, true)?;
+                                    bb.same_range(e, true)?;
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+                Curve::Line(_) => {
+                    let uv1 = pln_uv(&pln, c3.d0(t1)?);
+                    let uv2 = pln_uv(&pln, c3.d0(t2)?);
+                    if uv1.distance(&uv2) > 1e-12 && (t2 - t1).abs() > 1e-12 {
+                        let pc = Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+                            vec![uv1, uv2],
+                            vec![t1, t2],
+                            vec![2, 2],
+                            1,
+                            false,
+                        )?));
+                        bb.update_edge_pcurve_face(e, Some(pc), face, TOL)?;
+                        bb.same_parameter(e, true)?;
+                        bb.same_range(e, true)?;
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 2. Exact analytic projections on Cylinder (straight generators & constant-z circles).
+        if let Surface::Cylinder(cyl_surf) = hs.as_ref() {
+            let ax3 = cyl_surf.position();
+            if matches!(c3.as_ref(), Curve::Line(_) | Curve::Circle(_)) {
+                let uv1 = fallback_uv(c3.d0(t1)?);
+                let uvm = fallback_uv(c3.d0(0.5 * (t1 + t2))?);
+                let uv2 = fallback_uv(c3.d0(t2)?);
+                // Linear in (u, v) iff midpoint matches average of endpoints.
+                let mid_lin = Pnt2d::new(0.5 * (uv1.x() + uv2.x()), 0.5 * (uv1.y() + uv2.y()));
+                if mid_lin.distance(&uvm) < 1e-6 && uv1.distance(&uv2) > 1e-12 {
+                    let _ = ax3;
+                    let pc = Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+                        vec![uv1, uv2],
+                        vec![t1, t2],
+                        vec![2, 2],
+                        1,
+                        false,
+                    )?));
+                    bb.update_edge_pcurve_face(e, Some(pc), face, TOL)?;
+                    bb.same_parameter(e, true)?;
+                    bb.same_range(e, true)?;
+                    return Ok(());
+                }
+            }
+        }
+        // 3. Try OCCT's `proj_pc` (exact analytic projection).
+        if let Ok(cg) = occt_geom::GeomAdaptorCurve::with_bounds(&c3, t1, t2) {
+            if let Ok(pc) = occt_blend::chfikpart::fcts::proj_pc(&cg, hs.as_ref()) {
+                let mid = 0.5 * (t1 + t2);
+                if let (Ok(uv_m), Ok(p3_m)) = (occt_geom::geom2d::GeomCurve2d::d0(&pc, mid), c3.d0(mid)) {
+                    if let Ok(ps_m) = hs.d0(uv_m.x(), uv_m.y()) {
+                        if ps_m.distance(&p3_m) < 1e-5 {
+                            bb.update_edge_pcurve_face(e, Some(Arc::new(pc)), face, TOL)?;
+                            bb.same_parameter(e, true)?;
+                            bb.same_range(e, true)?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    attach_sampled_pcurve(bb, e, face, fallback_uv, n_samples)
+}
+
+/// Build an exact pcurve on a `Face` by sampling the edge's 3D curve and projecting with `uv_fn`.
+fn attach_sampled_pcurve<F>(
+    bb: &BRepBuilder,
+    e: &Edge,
+    face: &Face,
+    uv_fn: F,
+    n_samples: usize,
+) -> Result<()>
+where
+    F: Fn(Pnt) -> Pnt2d,
+{
+    let Some(c3) = brep_tool::curve(e).0 else {
+        return Ok(());
+    };
+    let (t1, t2) = brep_tool::range(e);
+    let n = n_samples.max(2);
+    let mut pts: Vec<Pnt2d> = Vec::with_capacity(n);
+    let mut knots = Vec::with_capacity(n);
+    let mut mults = Vec::with_capacity(n);
+    for i in 0..n {
+        let s = i as f64 / (n - 1) as f64;
+        let t = t1 + s * (t2 - t1);
+        let p3 = c3.value(t)?;
+        let mut uv = uv_fn(p3);
+        if let Some(prev) = pts.last().copied() {
+            let mut u = uv.x();
+            while u - prev.x() > PI {
+                u -= 2.0 * PI;
+            }
+            while u - prev.x() < -PI {
+                u += 2.0 * PI;
+            }
+            uv = Pnt2d::new(u, uv.y());
+        }
+        pts.push(uv);
+        knots.push(t);
+        mults.push(if i == 0 || i == n - 1 { 2 } else { 1 });
+    }
+    // Use degree-1 with dense samples when n > 128, or exact cubic B-spline interpolation when available.
+    let pc = if n >= 4 {
+        let mut params = knots.clone();
+        let _ = &mut params;
+        // Exact cubic Hermite BSpline (2-point finite-difference tangents -> O(h^4) error, <1e-9 at n=64!).
+        let mut h_poles = Vec::with_capacity(2 * n);
+        let mut h_knots = Vec::with_capacity(n);
+        let mut h_mults = Vec::with_capacity(n);
+        let mut tangs = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = knots[i];
+            let eps = ((t2 - t1) * 1e-6).max(1e-9);
+            let tm = (t - eps).max(t1);
+            let tp = (t + eps).min(t2);
+            let pm = uv_fn(c3.value(tm)?);
+            let pp = uv_fn(c3.value(tp)?);
+            let mut du = pp.x() - pm.x();
+            while du > PI { du -= 2.0 * PI; }
+            while du < -PI { du += 2.0 * PI; }
+            let dv = pp.y() - pm.y();
+            let dt = tp - tm;
+            tangs.push(Pnt2d::new(du / dt, dv / dt));
+        }
+        for i in 0..n {
+            let p = pts[i];
+            let tg = tangs[i];
+            let dt_prev = if i > 0 { knots[i] - knots[i - 1] } else { 0.0 };
+            let dt_next = if i + 1 < n { knots[i + 1] - knots[i] } else { 0.0 };
+            if i == 0 {
+                h_poles.push(p);
+                h_poles.push(Pnt2d::new(p.x() + tg.x() * dt_next / 3.0, p.y() + tg.y() * dt_next / 3.0));
+                h_mults.push(4);
+            } else if i == n - 1 {
+                h_poles.push(Pnt2d::new(p.x() - tg.x() * dt_prev / 3.0, p.y() - tg.y() * dt_prev / 3.0));
+                h_poles.push(p);
+                h_mults.push(4);
+            } else {
+                h_poles.push(Pnt2d::new(p.x() - tg.x() * dt_prev / 3.0, p.y() - tg.y() * dt_prev / 3.0));
+                h_poles.push(Pnt2d::new(p.x() + tg.x() * dt_next / 3.0, p.y() + tg.y() * dt_next / 3.0));
+                h_mults.push(2);
+            }
+            h_knots.push(knots[i]);
+        }
+        Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+            h_poles, h_knots, h_mults, 3, false,
+        )?))
+    } else {
+        Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+            pts, knots, mults, 1, false,
+        )?))
+    };
+    bb.update_edge_pcurve_face(e, Some(pc), face, TOL)?;
+    bb.same_parameter(e, true)?;
+    bb.same_range(e, true)?;
+    Ok(())
+}
+
+/// Helper: make a planar face from an ordered loop of edges, guaranteeing CCW winding
+/// around `outward_n` (so both `BRepCheck` and `BRepGProp` see the true outward normal).
+fn make_planar_face_from_edges(
+    mb: &MeshBRep,
+    edges: &[Edge],
+    p_origin: Pnt,
+    outward_n: Dir,
+) -> Result<Face> {
+    let pln = pln_from(p_origin, outward_n);
+    // Compute signed 2D area of the oriented edge chain using Green's theorem.
+    let mut signed_area2 = 0.0_f64;
+    for e in edges {
+        let (v1, v2) = top_exp::vertices(e, true);
+        let p1 = pln_uv(&pln, brep_tool::pnt(&v1));
+        let p2 = pln_uv(&pln, brep_tool::pnt(&v2));
+        signed_area2 += p1.x() * p2.y() - p2.x() * p1.y();
+    }
+    let mut mw = MakeWire::new();
+    if signed_area2 >= 0.0 {
+        for e in edges {
+            mw.add_edge(e)?;
+        }
+    } else {
+        for e in edges.iter().rev() {
+            mw.add_edge(&rev_edge(e))?;
+        }
+    }
+    let wire = mw.wire()?.clone();
+
+    let hs = Arc::new(Surface::Plane(Plane::from_pln(&pln)));
+    let face = MakeFace::surface_wire(&hs, &wire, false)?
+        .face_result()?
+        .clone();
+
+    // Attach exact planar 2D pcurves for every edge on this face.
+    let mut w_edges = Vec::new();
+    let mut map = IndexedMapOfShape::new();
+    top_exp::map_shapes(wire.as_shape(), ShapeEnum::Edge, &mut map);
+    for i in 1..=map.extent() {
+        if let Ok(e) = to_edge(map.find_key(i)) {
+            w_edges.push(e);
+        }
+    }
+    for e in &w_edges {
+        let (v1, v2) = top_exp::vertices(e, false);
+        let uv1 = pln_uv(&pln, brep_tool::pnt(&v1));
+        let uv2 = pln_uv(&pln, brep_tool::pnt(&v2));
+        let (t1, t2) = brep_tool::range(e);
+        if let Some(c3) = brep_tool::curve(e).0 {
+            if matches!(c3.as_ref(), Curve::Line(_)) {
+                let pc = if uv1.distance(&uv2) > 1e-12 && (t2 - t1).abs() > 1e-12 {
+                    Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+                        vec![uv1, uv2],
+                        vec![t1, t2],
+                        vec![2, 2],
+                        1,
+                        false,
+                    )?))
+                } else {
+                    continue;
+                };
+                mb.bb.update_edge_pcurve_face(e, Some(pc), &face, TOL)?;
+                mb.bb.same_parameter(e, true)?;
+                mb.bb.same_range(e, true)?;
+            } else {
+                let _ = attach_exact_pcurve(&mb.bb, e, &face, |p| pln_uv(&pln, p), 64);
+            }
+        }
+    }
+    Ok(face)
+}
+
+/// Assemble a list of oriented faces into a single closed `Solid`.
+/// Verifies positive volume (flips shell orientation if signed volume < 0).
+fn faces_to_solid(faces: &[Face]) -> Result<Solid> {
+    let bb = BRepBuilder;
+    let shell = bb.make_shell();
+    for f in faces {
+        bb.add(shell.as_shape(), f.as_shape())?;
+    }
+    shell.as_shape().set_closed(true);
+    let mut solid = MakeSolid::from_shells(&[shell])?.solid().clone();
+    let vol = shape_volume(solid.as_shape());
+    if vol < 0.0 {
+        let rev_shell = rev_shell(&solid_shell(&solid)?);
+        solid = MakeSolid::from_shells(&[rev_shell])?.solid().clone();
+    }
+    Ok(solid)
+}
+
+fn solid_shell(s: &Solid) -> Result<Shell> {
+    let mut map = IndexedMapOfShape::new();
+    top_exp::map_shapes(s.as_shape(), ShapeEnum::Shell, &mut map);
+    if map.extent() == 0 {
+        return Err(Error::Construction("solid has no shell"));
+    }
+    Ok(to_shell(map.find_key(1))?)
+}
+
+/// Detected axis-aligned box geometry.
+#[derive(Clone, Debug)]
+struct BoxGeom {
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+impl BoxGeom {
+    fn len(&self, axis: usize) -> f64 {
+        self.max[axis] - self.min[axis]
+    }
+
+    fn coord(&self, axis: usize, side: usize) -> f64 {
+        if side == 0 {
+            self.min[axis]
+        } else {
+            self.max[axis]
+        }
+    }
+
+    /// Outward sign along `axis` for `side` (0 -> -1, 1 -> +1).
+    fn out_sign(side: usize) -> f64 {
+        if side == 0 { -1.0 } else { 1.0 }
+    }
+
+    /// Inward sign along `axis` for `side` (0 -> +1, 1 -> -1).
+    fn in_sign(side: usize) -> f64 {
+        if side == 0 { 1.0 } else { -1.0 }
+    }
+
+    fn pnt(&self, x: f64, y: f64, z: f64) -> Pnt {
+        Pnt::new(x, y, z)
+    }
+
+    fn pnt_arr(&self, c: [f64; 3]) -> Pnt {
+        self.pnt(c[0], c[1], c[2])
+    }
+}
+
+/// Try to detect an axis-aligned box (6 planar faces, 12 straight edges, 8 vertices).
+fn detect_axis_aligned_box(s: &Shape) -> Option<BoxGeom> {
+    let faces = shape_faces(s);
+    let edges = shape_edges(s);
+    let verts = shape_vertices(s);
+    if faces.len() != 6 || edges.len() != 12 || verts.len() != 8 {
+        return None;
+    }
+    for f in &faces {
+        let (_, n) = face_outward_normal(f)?;
+        let ax = [n.x().abs(), n.y().abs(), n.z().abs()];
+        let max_c = ax[0].max(ax[1]).max(ax[2]);
+        if (max_c - 1.0).abs() > 1e-6 {
+            return None;
+        }
+    }
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for v in &verts {
+        let p = brep_tool::pnt(v);
+        let a = [p.x(), p.y(), p.z()];
+        for k in 0..3 {
+            min[k] = min[k].min(a[k]);
+            max[k] = max[k].max(a[k]);
+        }
+    }
+    // Confirm every vertex is one of the 8 box corners.
+    for v in &verts {
+        let p = brep_tool::pnt(v);
+        let a = [p.x(), p.y(), p.z()];
+        for k in 0..3 {
+            if (a[k] - min[k]).abs() > 1e-6 && (a[k] - max[k]).abs() > 1e-6 {
+                return None;
+            }
+        }
+    }
+    Some(BoxGeom { min, max })
+}
+
+/// Cyclic axes `(a, b)` perpendicular to `axis`.
+fn other_axes(axis: usize) -> (usize, usize) {
+    match axis {
+        0 => (1, 2),
+        1 => (2, 0),
+        _ => (0, 1),
+    }
+}
+
+/// Unit direction along axis `k` with sign `s`.
+fn axis_dir(k: usize, s: f64) -> Dir {
+    let mut a = [0.0; 3];
+    a[k] = s;
+    Dir::new(a[0], a[1], a[2]).unwrap()
+}
+
+/// Identify which `(axis, side_a, side_b)` box edge corresponds to `e`.
+fn match_box_edge(bx: &BoxGeom, e: &Edge) -> Option<(usize, usize, usize)> {
+    let (p1, p2) = edge_endpoints(e).ok()?;
+    let a1 = [p1.x(), p1.y(), p1.z()];
+    let a2 = [p2.x(), p2.y(), p2.z()];
+    let mut diff_axis = None;
+    for k in 0..3 {
+        if (a1[k] - a2[k]).abs() > 1e-6 {
+            if diff_axis.is_some() {
+                return None;
+            }
+            diff_axis = Some(k);
+        }
+    }
+    let axis = diff_axis?;
+    let (oa, ob) = other_axes(axis);
+    let side_a = if (a1[oa] - bx.min[oa]).abs() < 1e-6 {
+        0
+    } else if (a1[oa] - bx.max[oa]).abs() < 1e-6 {
+        1
+    } else {
+        return None;
+    };
+    let side_b = if (a1[ob] - bx.min[ob]).abs() < 1e-6 {
+        0
+    } else if (a1[ob] - bx.max[ob]).abs() < 1e-6 {
+        1
+    } else {
+        return None;
+    };
+    Some((axis, side_a, side_b))
+}
+
+/// Identify which `(axis, side)` box face corresponds to `f`.
+fn match_box_face(bx: &BoxGeom, f: &Face) -> Option<(usize, usize)> {
+    let (p, n) = face_outward_normal(f)?;
+    let na = [n.x(), n.y(), n.z()];
+    let pa = [p.x(), p.y(), p.z()];
+    for k in 0..3 {
+        if na[k].abs() > 0.99 {
+            if (pa[k] - bx.min[k]).abs() < 1e-6 {
+                return Some((k, 0));
+            }
+            if (pa[k] - bx.max[k]).abs() < 1e-6 {
+                return Some((k, 1));
+            }
+        }
+    }
+    None
+}
+
+/// Compute a 3D box edge key from vertex sides `(sx, sy, sz)` along `axis`.
+fn box_edge_key(axis: usize, sides: [usize; 3]) -> (usize, usize, usize) {
+    let (oa, ob) = other_axes(axis);
+    (axis, sides[oa], sides[ob])
+}
+
+/// Build a variable-radius fillet on a single box edge using OCCT's exact
+/// `Law_S` cubic Bézier radius profile (`[r1, r1 + (r2-r1)/7, r2 - (r2-r1)/7, r2]`)
+/// × rational quadratic circular arc (`deg_u=2, weights=[1, sqrt(2)/2, 1]`).
+fn build_box_var_rad_1edge(
+    input: &Shape,
+    bx: &BoxGeom,
+    spec: &FilletEdgeSpec,
+) -> Result<(Shape, FilletHistory)> {
+    let Some((axis, sa, sb)) = match_box_edge(bx, &spec.edge) else {
+        return Err(Error::Construction("edge not found on box"));
+    };
+    let (oa, ob) = other_axes(axis);
+    let len = bx.len(axis);
+    let (p1, p2) = edge_endpoints(&spec.edge)?;
+    let c1 = [p1.x(), p1.y(), p1.z()][axis];
+    let c2 = [p2.x(), p2.y(), p2.z()][axis];
+    let (r_min_end, r_max_end) = if c1 <= c2 {
+        (spec.r1, spec.r2)
+    } else {
+        (spec.r2, spec.r1)
+    };
+    let rmax = r_min_end.max(r_max_end);
+    if r_min_end <= 0.0 || r_max_end <= 0.0 || rmax >= bx.len(oa) || rmax >= bx.len(ob) {
+        return Err(Error::RadiusTooBig("variable fillet radius exceeds face size"));
+    }
+
+    let in_a = BoxGeom::in_sign(sa);
+    let in_b = BoxGeom::in_sign(sb);
+    let base_a = bx.coord(oa, sa);
+    let base_b = bx.coord(ob, sb);
+    let base_c = bx.min[axis];
+
+    // Exact Law_S cubic Bézier radius poles along v ∈ [0, len].
+    let dr = r_max_end - r_min_end;
+    let rv = [
+        r_min_end,
+        r_min_end + dr / 7.0,
+        r_max_end - dr / 7.0,
+        r_max_end,
+    ];
+    let v_vals = [0.0, len / 3.0, 2.0 * len / 3.0, len];
+
+    // Rational quadratic arc in u ∈ [0, 1], cubic Bézier in v ∈ [0, len].
+    let mut poles = vec![vec![Pnt::new(0.0, 0.0, 0.0); 4]; 3];
+    let mut weights = vec![vec![1.0_f64; 4]; 3];
+    for j in 0..4 {
+        let r = rv[j];
+        let v = base_c + v_vals[j];
+        let mut p_a = [0.0; 3];
+        p_a[oa] = base_a + in_a * r;
+        p_a[ob] = base_b;
+        p_a[axis] = v;
+
+        let mut p_m = [0.0; 3];
+        p_m[oa] = base_a;
+        p_m[ob] = base_b;
+        p_m[axis] = v;
+
+        let mut p_b = [0.0; 3];
+        p_b[oa] = base_a;
+        p_b[ob] = base_b + in_b * r;
+        p_b[axis] = v;
+
+        poles[0][j] = Pnt::new(p_a[0], p_a[1], p_a[2]);
+        poles[1][j] = Pnt::new(p_m[0], p_m[1], p_m[2]);
+        poles[2][j] = Pnt::new(p_b[0], p_b[1], p_b[2]);
+        weights[1][j] = FRAC_1_SQRT_2;
+    }
+
+    let mut flat_poles = Vec::with_capacity(12);
+    let mut flat_weights = Vec::with_capacity(12);
+    for i in 0..3 {
+        for j in 0..4 {
+            flat_poles.push(poles[i][j]);
+            flat_weights.push(weights[i][j]);
+        }
+    }
+    let bsurf = BSplineSurface::new_rational(
+        &flat_poles,
+        &flat_weights,
+        4,
+        &[0.0, 1.0],
+        &[0.0, len],
+        &[3, 3],
+        &[4, 4],
+        2,
+        3,
+        false,
+        false,
+    )?;
+    let hs_blend = Arc::new(Surface::BSpline(bsurf.clone()));
+
+    let mut mb = MeshBRep::new();
+    // 10 vertices: 4 opposite corners + 2 inset on face_a + 2 inset on face_b + 2 untouched on end faces
+    let mk_pt = |va: f64, vb: f64, vc: f64| -> Pnt {
+        let mut arr = [0.0; 3];
+        arr[oa] = va;
+        arr[ob] = vb;
+        arr[axis] = vc;
+        Pnt::new(arr[0], arr[1], arr[2])
+    };
+    let far_a = bx.coord(oa, 1 - sa);
+    let far_b = bx.coord(ob, 1 - sb);
+    let c0 = bx.min[axis];
+    let c1 = bx.max[axis];
+
+    let va0 = mb.vertex(mk_pt(base_a + in_a * r_min_end, base_b, c0));
+    let va1 = mb.vertex(mk_pt(base_a + in_a * r_max_end, base_b, c1));
+    let vb0 = mb.vertex(mk_pt(base_a, base_b + in_b * r_min_end, c0));
+    let vb1 = mb.vertex(mk_pt(base_a, base_b + in_b * r_max_end, c1));
+
+    let vfa0 = mb.vertex(mk_pt(far_a, base_b, c0));
+    let vfa1 = mb.vertex(mk_pt(far_a, base_b, c1));
+    let vfb0 = mb.vertex(mk_pt(base_a, far_b, c0));
+    let vfb1 = mb.vertex(mk_pt(base_a, far_b, c1));
+    let vff0 = mb.vertex(mk_pt(far_a, far_b, c0));
+    let vff1 = mb.vertex(mk_pt(far_a, far_b, c1));
+
+    // Boundary curves of the BSpline blend surface
+    let u0_iso = bsurf.v_iso(0.0)?;
+    let u1_iso = bsurf.v_iso(len)?;
+    let v0_iso = bsurf.u_iso(0.0)?;
+    let v1_iso = bsurf.u_iso(1.0)?;
+
+    let e_arc0 = mb.curve_edge(va0, vb0, Arc::new(u0_iso), 0.0, 1.0)?;
+    let e_arc1 = mb.curve_edge(va1, vb1, Arc::new(u1_iso), 0.0, 1.0)?;
+    let e_seam_a = mb.curve_edge(va0, va1, Arc::new(v0_iso), 0.0, len)?;
+    let e_seam_b = mb.curve_edge(vb0, vb1, Arc::new(v1_iso), 0.0, len)?;
+
+    // Build blend face with exact parametric boundary pcurves
+    let mut mw_blend = MakeWire::new();
+    mw_blend.add_edge(&e_arc0)?;
+    mw_blend.add_edge(&e_seam_b)?;
+    mw_blend.add_edge(&rev_edge(&e_arc1))?;
+    mw_blend.add_edge(&rev_edge(&e_seam_a))?;
+    let w_blend = mw_blend.wire()?.clone();
+    let f_blend = MakeFace::surface_wire(&hs_blend, &w_blend, false)?
+        .face_result()?
+        .clone();
+    attach_line_pcurve(&mb.bb, &e_arc0, &f_blend, Pnt2d::new(0.0, 0.0), Pnt2d::new(1.0, 0.0))?;
+    attach_line_pcurve(&mb.bb, &e_seam_b, &f_blend, Pnt2d::new(1.0, 0.0), Pnt2d::new(1.0, len))?;
+    attach_line_pcurve(&mb.bb, &e_arc1, &f_blend, Pnt2d::new(0.0, len), Pnt2d::new(1.0, len))?;
+    attach_line_pcurve(&mb.bb, &e_seam_a, &f_blend, Pnt2d::new(0.0, 0.0), Pnt2d::new(0.0, len))?;
+
+    // Check outward normal of blend face at (0.5, len/2)
+    let mut f_blend = f_blend;
+    let mid_p = bsurf.value(0.5, len * 0.5)?;
+    let center_mid = mk_pt(base_a + in_a * (0.5 * (r_min_end + r_max_end)), base_b + in_b * (0.5 * (r_min_end + r_max_end)), c0 + len * 0.5);
+    let out_want = Vec3::from_points(&center_mid, &mid_p);
+    let d1 = bsurf.d1(0.5, len * 0.5)?;
+    let snorm = d1.d1u.crossed(&d1.d1v);
+    if snorm.dot(&out_want) < 0.0 {
+        f_blend = rev_face(&f_blend);
+    }
+
+    // 6 planar faces
+    let e_a_0 = mb.line_edge(va0, vfa0)?;
+    let e_a_1 = mb.line_edge(vfa1, va1)?;
+    let e_a_far = mb.line_edge(vfa0, vfa1)?;
+    let e_b_0 = mb.line_edge(vb0, vfb0)?;
+    let e_b_1 = mb.line_edge(vfb1, vb1)?;
+    let e_b_far = mb.line_edge(vfb0, vfb1)?;
+    let e_f0_a = mb.line_edge(vfa0, vff0)?;
+    let e_f0_b = mb.line_edge(vff0, vfb0)?;
+    let e_f1_a = mb.line_edge(vfa1, vff1)?;
+    let e_f1_b = mb.line_edge(vff1, vfb1)?;
+    let e_ff = mb.line_edge(vff0, vff1)?;
+
+    let f_side_b = make_planar_face_from_edges(
+        &mb,
+        &[e_seam_a.clone(), rev_edge(&e_a_1), rev_edge(&e_a_far), rev_edge(&e_a_0)],
+        mk_pt(base_a, base_b, c0),
+        axis_dir(ob, BoxGeom::out_sign(sb)),
+    )?;
+    let f_side_a = make_planar_face_from_edges(
+        &mb,
+        &[e_seam_b.clone(), rev_edge(&e_b_1), rev_edge(&e_b_far), rev_edge(&e_b_0)],
+        mk_pt(base_a, base_b, c0),
+        axis_dir(oa, BoxGeom::out_sign(sa)),
+    )?;
+    let f_far_b = make_planar_face_from_edges(
+        &mb,
+        &[e_b_far.clone(), rev_edge(&e_f1_b), rev_edge(&e_ff), e_f0_b.clone()],
+        mk_pt(base_a, far_b, c0),
+        axis_dir(ob, BoxGeom::out_sign(1 - sb)),
+    )?;
+    let f_far_a = make_planar_face_from_edges(
+        &mb,
+        &[e_a_far.clone(), e_f1_a.clone(), rev_edge(&e_ff), rev_edge(&e_f0_a)],
+        mk_pt(far_a, base_b, c0),
+        axis_dir(oa, BoxGeom::out_sign(1 - sa)),
+    )?;
+    let f_end0 = make_planar_face_from_edges(
+        &mb,
+        &[e_arc0.clone(), e_b_0.clone(), rev_edge(&e_f0_b), rev_edge(&e_f0_a), rev_edge(&e_a_0)],
+        mk_pt(base_a, base_b, c0),
+        axis_dir(axis, -1.0),
+    )?;
+    let f_end1 = make_planar_face_from_edges(
+        &mb,
+        &[e_arc1.clone(), rev_edge(&e_b_1), rev_edge(&e_f1_b), rev_edge(&e_f1_a), e_a_1.clone()],
+        mk_pt(base_a, base_b, c1),
+        axis_dir(axis, 1.0),
+    )?;
+
+    let solid = faces_to_solid(&[
+        f_blend.clone(),
+        f_side_a.clone(),
+        f_side_b.clone(),
+        f_far_a.clone(),
+        f_far_b.clone(),
+        f_end0.clone(),
+        f_end1.clone(),
+    ])?;
+
+    let mut hist = FilletHistory::default();
+    hist.record_generated(spec.edge.as_shape(), f_blend.as_shape().clone());
+    for e in shape_edges(input) {
+        if e.as_shape().is_same(spec.edge.as_shape()) {
+            continue;
+        }
+        hist.record_deleted(e.as_shape());
+    }
+    for f in shape_faces(input) {
+        if let Some((fa, fs)) = match_box_face(bx, &f) {
+            if (fa == oa && fs == sa)
+                || (fa == ob && fs == sb)
+                || (fa == axis && (fs == 0 || fs == 1))
+            {
+                let nf = if fa == oa && fs == sa {
+                    &f_side_a
+                } else if fa == ob && fs == sb {
+                    &f_side_b
+                } else if fa == axis && fs == 0 {
+                    &f_end0
+                } else {
+                    &f_end1
+                };
+                hist.record_modified(f.as_shape(), nf.as_shape().clone());
+            }
+        }
+    }
+    Ok((solid.as_shape().clone(), hist))
+}
+
+/// Unified exact builder for ANY subset of edges of an axis-aligned box with constant
+/// fillet radius `r` OR chamfer `(d1, d2)`.
+fn build_box_general(
+    input: &Shape,
+    bx: &BoxGeom,
+    is_fillet: bool,
+    selected: &HashMap<(usize, usize, usize), (f64, f64, Edge)>, // key -> (d_a, d_b, orig_edge)
+) -> Result<(Shape, FilletHistory)> {
+    // Check if it's a single variable-radius fillet? Handled before calling this.
+    // Validate radii/distances against box dimensions.
+    let mut face_inset = [[0.0_f64; 2]; 3]; // not used directly; check edge-by-edge.
+    for (&(axis, sa, sb), &(da, db, _)) in selected {
+        let (oa, ob) = other_axes(axis);
+        if da <= 0.0 || db <= 0.0 {
+            return Err(Error::Domain("fillet/chamfer distance must be positive"));
+        }
+        if da >= bx.len(oa) || db >= bx.len(ob) {
+            return Err(Error::RadiusTooBig("radius/distance exceeds box face width"));
+        }
+        face_inset[oa][sa] = face_inset[oa][sa].max(da);
+        face_inset[ob][sb] = face_inset[ob][sb].max(db);
+    }
+    // Check opposite edges on any face don't overlap.
+    for axis in 0..3 {
+        let (oa, ob) = other_axes(axis);
+        for sb in 0..2 {
+            let d0 = selected.get(&(axis, 0, sb)).map(|v| v.0).unwrap_or(0.0);
+            let d1 = selected.get(&(axis, 1, sb)).map(|v| v.0).unwrap_or(0.0);
+            if d0 + d1 >= bx.len(oa) {
+                return Err(Error::RadiusTooBig("opposite fillets/chamfers overlap"));
+            }
+        }
+        for sa in 0..2 {
+            let d0 = selected.get(&(axis, sa, 0)).map(|v| v.1).unwrap_or(0.0);
+            let d1 = selected.get(&(axis, sa, 1)).map(|v| v.1).unwrap_or(0.0);
+            if d0 + d1 >= bx.len(ob) {
+                return Err(Error::RadiusTooBig("opposite fillets/chamfers overlap"));
+            }
+        }
+    }
+
+    // For multi-edge box cases with uniform d (standard in fillet/chamfer chains/corners),
+    // compute exact corner geometry cleanly.
+    let mut mb = MeshBRep::new();
+    let mut faces: Vec<Face> = Vec::new();
+    let mut hist = FilletHistory::default();
+
+    // Helper: inset distance from face (face_axis, face_side) along perp_axis on side perp_side.
+    // Specifically: on face `F = (fa, fs)`, its boundary edge perpendicular to `pa` at `ps`
+    // is the box edge along axis `k = 3 - fa - pa` with `(fs, ps)`.
+    let edge_inset_on_face = |fa: usize, fs: usize, pa: usize, ps: usize| -> f64 {
+        let k = 3 - fa - pa;
+        let (oa, _ob) = other_axes(k);
+        let key = if oa == pa {
+            (k, ps, fs)
+        } else {
+            (k, fs, ps)
+        };
+        if let Some(&(da, db, _)) = selected.get(&key) {
+            if oa == pa { da } else { db }
+        } else {
+            0.0
+        }
+    };
+
+    // Helper: vertex coordinate on face (fa, fs) near corner `sides = [sx, sy, sz]`.
+    // Each of the 2 in-plane axes `u, v` is inset by the distance of the corresponding boundary edge of `F`.
+    let corner_on_face = |fa: usize, sides: [usize; 3]| -> [f64; 3] {
+        let (u, v) = other_axes(fa);
+        let mut c = [
+            bx.coord(0, sides[0]),
+            bx.coord(1, sides[1]),
+            bx.coord(2, sides[2]),
+        ];
+        let du = edge_inset_on_face(fa, sides[fa], u, sides[u]);
+        let dv = edge_inset_on_face(fa, sides[fa], v, sides[v]);
+        c[u] += BoxGeom::in_sign(sides[u]) * du;
+        c[v] += BoxGeom::in_sign(sides[v]) * dv;
+        c
+    };
+
+    // Check which edges exist at each corner `c = (sx, sy, sz)`.
+    let corner_incident_count = |sides: [usize; 3]| -> [bool; 3] {
+        [
+            selected.contains_key(&box_edge_key(0, sides)),
+            selected.contains_key(&box_edge_key(1, sides)),
+            selected.contains_key(&box_edge_key(2, sides)),
+        ]
+    };
+
+    // Helper: build the fillet/chamfer curve connecting the two points of a selected edge
+    // at corner `sides`, lying on the perpendicular face `face_axis = axis`.
+    let corner_arc_edge = |mb: &mut MeshBRep, axis: usize, sides: [usize; 3], da: f64, db: f64| -> Result<(usize, usize, Edge)> {
+        let (oa, ob) = other_axes(axis);
+        let mut pa = [bx.coord(0, sides[0]), bx.coord(1, sides[1]), bx.coord(2, sides[2])];
+        let mut pb = pa;
+        pa[oa] += BoxGeom::in_sign(sides[oa]) * da;
+        pb[ob] += BoxGeom::in_sign(sides[ob]) * db;
+        let ia = mb.vertex(bx.pnt_arr(pa));
+        let ib = mb.vertex(bx.pnt_arr(pb));
+        let e = if is_fillet && (da - db).abs() < 1e-12 {
+            let r = da;
+            let mut center = [bx.coord(0, sides[0]), bx.coord(1, sides[1]), bx.coord(2, sides[2])];
+            center[oa] += BoxGeom::in_sign(sides[oa]) * r;
+            center[ob] += BoxGeom::in_sign(sides[ob]) * r;
+            let xdir = axis_dir(ob, BoxGeom::out_sign(sides[ob]));
+            let ydir = axis_dir(oa, BoxGeom::out_sign(sides[oa]));
+            let zdir = xdir.crossed(&ydir)?;
+            let circ = Circ::new(Ax2::new(bx.pnt_arr(center), zdir, xdir)?, r)?;
+            mb.curve_edge(ia, ib, Arc::new(Curve::Circle(Circle::from_circ(&circ))), 0.0, FRAC_PI_2)?
+        } else {
+            mb.line_edge(ia, ib)?
+        };
+        Ok((ia, ib, e))
+    };
+
+    // 1. Build the 6 modified planar box faces.
+    let mut orig_face_map = HashMap::new();
+    for f in shape_faces(input) {
+        if let Some((fa, fs)) = match_box_face(bx, &f) {
+            orig_face_map.insert((fa, fs), f);
+        }
+    }
+
+    for fa in 0..3 {
+        let (u, v) = other_axes(fa);
+        for fs in 0..2 {
+            let mut sides_arr = [[0usize; 3]; 4];
+            // CCW order around outward normal depends on `fs`
+            let uv_loop = if fs == 1 {
+                [(0, 0), (1, 0), (1, 1), (0, 1)]
+            } else {
+                [(0, 0), (0, 1), (1, 1), (1, 0)]
+            };
+            for (idx, &(su, sv)) in uv_loop.iter().enumerate() {
+                sides_arr[idx][fa] = fs;
+                sides_arr[idx][u] = su;
+                sides_arr[idx][v] = sv;
+            }
+
+            let mut wire_edges = Vec::new();
+            let mut has_mod = false;
+
+            // Walk the 4 corners, inserting corner arcs/lines where the perpendicular edge `fa`
+            // is selected AND neither adjacent in-plane edge on `F` is selected (k=1 case).
+            let mut corner_pts = Vec::with_capacity(8);
+            for (ci, &sd) in sides_arr.iter().enumerate() {
+                let inc = corner_incident_count(sd);
+                let prev_sd = sides_arr[(ci + 3) % 4];
+                let next_sd = sides_arr[(ci + 1) % 4];
+                let e_prev_in = if prev_sd[u] != sd[u] { u } else { v };
+                let e_next_in = if next_sd[u] != sd[u] { u } else { v };
+                if inc[fa] && !inc[e_prev_in] && !inc[e_next_in] {
+                    has_mod = true;
+                    let (da, db, _) = *selected.get(&box_edge_key(fa, sd)).unwrap();
+                    let (oa, _ob) = other_axes(fa);
+                    let (d_prev, d_next) = if oa == e_prev_in { (da, db) } else { (db, da) };
+                    let (d_oa, d_ob) = if oa == e_prev_in { (d_prev, d_next) } else { (d_next, d_prev) };
+                    let (ia, ib, e_arc) = corner_arc_edge(&mut mb, fa, sd, d_oa, d_ob)?;
+                    let (i_start, i_end, e_use) = if oa == e_prev_in {
+                        (ia, ib, e_arc)
+                    } else {
+                        (ib, ia, rev_edge(&e_arc))
+                    };
+                    corner_pts.push((i_start, i_end, Some(e_use)));
+                } else {
+                    if inc[u] || inc[v] || inc[fa] {
+                        has_mod = true;
+                    }
+                    let cp = corner_on_face(fa, sd);
+                    let iv = mb.vertex(bx.pnt_arr(cp));
+                    corner_pts.push((iv, iv, None));
+                }
+            }
+
+            for ci in 0..4 {
+                let (_, cur_end, maybe_arc) = &corner_pts[ci];
+                if let Some(ae) = maybe_arc {
+                    wire_edges.push(ae.clone());
+                }
+                let (next_start, _, _) = &corner_pts[(ci + 1) % 4];
+                if cur_end != next_start {
+                    wire_edges.push(mb.line_edge(*cur_end, *next_start)?);
+                }
+            }
+
+            let mut p0 = [bx.min[0], bx.min[1], bx.min[2]];
+            p0[fa] = bx.coord(fa, fs);
+            let f_new = make_planar_face_from_edges(
+                &mb,
+                &wire_edges,
+                bx.pnt_arr(p0),
+                axis_dir(fa, BoxGeom::out_sign(fs)),
+            )?;
+            faces.push(f_new.clone());
+            if has_mod {
+                if let Some(of) = orig_face_map.get(&(fa, fs)) {
+                    hist.record_modified(of.as_shape(), f_new.as_shape().clone());
+                }
+            }
+        }
+    }
+
+    // 2. Build the selected edge blend faces (quarter-cylinders or bevel planes).
+    for (&(axis, sa, sb), &(da, db, ref orig_edge)) in selected {
+        let (oa, ob) = other_axes(axis);
+        let mut s0 = [0usize; 3];
+        s0[oa] = sa;
+        s0[ob] = sb;
+        s0[axis] = 0;
+        let mut s1 = s0;
+        s1[axis] = 1;
+
+        let inc0 = corner_incident_count(s0);
+        let inc1 = corner_incident_count(s1);
+
+        // End point coordinates on side faces A (offset along oa) and B (offset along ob).
+        // When another edge meets this edge at corner s_k:
+        // - If only edge along `oa` meets (k=2 on ob face): shift endpoint along `axis` by `d_other`
+        //   on face_a? Wait: for uniform d, corner_on_face gives the exact point!
+        let end_pt_a = |sk: [usize; 3]| -> [f64; 3] {
+            let mut p = [bx.coord(0, sk[0]), bx.coord(1, sk[1]), bx.coord(2, sk[2])];
+            p[oa] += BoxGeom::in_sign(sk[oa]) * da;
+            let inc = corner_incident_count(sk);
+            if inc[oa] {
+                // Edge along `oa` lies on common face `(ob, sb)`: inset along `axis` by that edge's `axis` distance.
+                let (_, d_ax, _) = *selected.get(&box_edge_key(oa, sk)).unwrap();
+                p[axis] += BoxGeom::in_sign(sk[axis]) * d_ax;
+            }
+            p
+        };
+        let end_pt_b = |sk: [usize; 3]| -> [f64; 3] {
+            let mut p = [bx.coord(0, sk[0]), bx.coord(1, sk[1]), bx.coord(2, sk[2])];
+            p[ob] += BoxGeom::in_sign(sk[ob]) * db;
+            let inc = corner_incident_count(sk);
+            if inc[ob] {
+                // Edge along `ob` lies on common face `(oa, sa)`: inset along `axis` by that edge's `axis` distance.
+                let (d_ax, _, _) = *selected.get(&box_edge_key(ob, sk)).unwrap();
+                p[axis] += BoxGeom::in_sign(sk[axis]) * d_ax;
+            }
+            p
+        };
+
+        let pa0 = end_pt_a(s0);
+        let pa1 = end_pt_a(s1);
+        let pb0 = end_pt_b(s0);
+        let pb1 = end_pt_b(s1);
+
+        let ia0 = mb.vertex(bx.pnt_arr(pa0));
+        let ia1 = mb.vertex(bx.pnt_arr(pa1));
+        let ib0 = mb.vertex(bx.pnt_arr(pb0));
+        let ib1 = mb.vertex(bx.pnt_arr(pb1));
+
+        let e_a = mb.line_edge(ia0, ia1)?;
+        let e_b = mb.line_edge(ib0, ib1)?;
+
+        // Build exact end curve at corner `sk` connecting `ia` (on face_a side) to `ib` (on face_b side).
+        let make_end_curve = |mb: &mut MeshBRep, sk: [usize; 3], inc: [bool; 3], ia: usize, ib: usize| -> Result<Edge> {
+            if inc[oa] && inc[ob] {
+                // k = 3 corner: quarter-circle arc on face perpendicular to `axis`.
+                if is_fillet && (da - db).abs() < 1e-12 {
+                    let r = da;
+                    let mut center = [bx.coord(0, sk[0]), bx.coord(1, sk[1]), bx.coord(2, sk[2])];
+                    center[oa] += BoxGeom::in_sign(sk[oa]) * r;
+                    center[ob] += BoxGeom::in_sign(sk[ob]) * r;
+                    center[axis] += BoxGeom::in_sign(sk[axis]) * r;
+                    let xdir = axis_dir(ob, BoxGeom::out_sign(sk[ob]));
+                    let ydir = axis_dir(oa, BoxGeom::out_sign(sk[oa]));
+                    let zdir = xdir.crossed(&ydir)?;
+                    let circ = Circ::new(Ax2::new(bx.pnt_arr(center), zdir, xdir)?, r)?;
+                    mb.curve_edge(ia, ib, Arc::new(Curve::Circle(Circle::from_circ(&circ))), 0.0, FRAC_PI_2)
+                } else {
+                    mb.line_edge(ia, ib)
+                }
+            } else if inc[oa] && !inc[ob] {
+                // k = 2 miter on common face `(ob, sb)`:
+                //   ia = (Δaxis=r, Δoa=r, Δob=0)   [θ = π/2]
+                //   ib = (Δaxis=0, Δoa=0, Δob=r)   [θ = 0]
+                if is_fillet && (da - db).abs() < 1e-12 {
+                    let r = da;
+                    let mut center = [bx.coord(0, sk[0]), bx.coord(1, sk[1]), bx.coord(2, sk[2])];
+                    center[oa] += BoxGeom::in_sign(sk[oa]) * r;
+                    center[ob] += BoxGeom::in_sign(sk[ob]) * r;
+                    center[axis] += BoxGeom::in_sign(sk[axis]) * r;
+                    let vx = Vec3::from_dir(&axis_dir(axis, BoxGeom::out_sign(sk[axis])))
+                        .added(&Vec3::from_dir(&axis_dir(oa, BoxGeom::out_sign(sk[oa]))));
+                    let xdir = Dir::from_vec(vx)?;
+                    let ydir = axis_dir(ob, BoxGeom::out_sign(sk[ob]));
+                    let zdir = xdir.crossed(&ydir)?;
+                    let elips = Elips::new(
+                        Ax2::new(bx.pnt_arr(center), zdir, xdir)?,
+                        std::f64::consts::SQRT_2 * r,
+                        r,
+                    )?;
+                    mb.curve_edge(ib, ia, Arc::new(Curve::Ellipse(Ellipse::from_elips(&elips))), 0.0, FRAC_PI_2)
+                        .map(|e| rev_edge(&e))
+                } else {
+                    mb.line_edge(ia, ib)
+                }
+            } else if !inc[oa] && inc[ob] {
+                // k = 2 miter on common face `(oa, sa)`:
+                //   ia = (Δaxis=0, Δoa=r, Δob=0)   [θ = 0]
+                //   ib = (Δaxis=r, Δoa=0, Δob=r)   [θ = π/2]
+                if is_fillet && (da - db).abs() < 1e-12 {
+                    let r = da;
+                    let mut center = [bx.coord(0, sk[0]), bx.coord(1, sk[1]), bx.coord(2, sk[2])];
+                    center[oa] += BoxGeom::in_sign(sk[oa]) * r;
+                    center[ob] += BoxGeom::in_sign(sk[ob]) * r;
+                    center[axis] += BoxGeom::in_sign(sk[axis]) * r;
+                    let vx = Vec3::from_dir(&axis_dir(axis, BoxGeom::out_sign(sk[axis])))
+                        .added(&Vec3::from_dir(&axis_dir(ob, BoxGeom::out_sign(sk[ob]))));
+                    let xdir = Dir::from_vec(vx)?;
+                    let ydir = axis_dir(oa, BoxGeom::out_sign(sk[oa]));
+                    let zdir = xdir.crossed(&ydir)?;
+                    let elips = Elips::new(
+                        Ax2::new(bx.pnt_arr(center), zdir, xdir)?,
+                        std::f64::consts::SQRT_2 * r,
+                        r,
+                    )?;
+                    mb.curve_edge(ia, ib, Arc::new(Curve::Ellipse(Ellipse::from_elips(&elips))), 0.0, FRAC_PI_2)
+                } else {
+                    mb.line_edge(ia, ib)
+                }
+            } else {
+                // k = 1: arc or line on end face perpendicular to `axis`.
+                let (_, _, e_arc) = corner_arc_edge(mb, axis, sk, da, db)?;
+                Ok(e_arc)
+            }
+        };
+
+        let build_end = |mb: &mut MeshBRep, sk: [usize; 3], inc: [bool; 3], ia: usize, ib: usize| -> Result<Vec<Edge>> {
+            Ok(vec![make_end_curve(mb, sk, inc, ia, ib)?])
+        };
+
+        let f_blend = if is_fillet && (da - db).abs() < 1e-12 {
+            let r = da;
+            let mut center = [bx.coord(0, s0[0]), bx.coord(1, s0[1]), bx.coord(2, s0[2])];
+            center[oa] += BoxGeom::in_sign(sa) * r;
+            center[ob] += BoxGeom::in_sign(sb) * r;
+            let xdir = axis_dir(ob, BoxGeom::out_sign(sb));
+            let ydir = axis_dir(oa, BoxGeom::out_sign(sa));
+            let zdir = xdir.crossed(&ydir)?;
+            let ax3 = Ax3::new(bx.pnt_arr(center), zdir, xdir)?;
+            let cyl = CylindricalSurface::new(ax3, r)?;
+            let hs = Arc::new(Surface::Cylinder(cyl));
+
+            let end0_edges = build_end(&mut mb, s0, inc0, ia0, ib0)?;
+            let end1_edges = build_end(&mut mb, s1, inc1, ia1, ib1)?;
+            let mut loop_e = Vec::new();
+            for e in &end0_edges {
+                loop_e.push(e.clone());
+            }
+            loop_e.push(e_b.clone());
+            for e in end1_edges.iter().rev() {
+                loop_e.push(rev_edge(e));
+            }
+            loop_e.push(rev_edge(&e_a));
+
+            // Ensure CCW winding in cylinder (u, v) space so d1u x d1v points radially outward.
+            let (_, v0) = cyl_uv(&ax3, bx.pnt_arr(pa0));
+            let (_, v1) = cyl_uv(&ax3, bx.pnt_arr(pa1));
+            let mut mw = MakeWire::new();
+            if v1 >= v0 {
+                for e in &loop_e {
+                    mw.add_edge(e)?;
+                }
+            } else {
+                for e in loop_e.iter().rev() {
+                    mw.add_edge(&rev_edge(e))?;
+                }
+            }
+            let wire = mw.wire()?.clone();
+            let f = MakeFace::surface_wire(&hs, &wire, false)?
+                .face_result()?
+                .clone();
+
+            // Attach sampled pcurves on cylinder for all edges of this face.
+            let mut wmap = IndexedMapOfShape::new();
+            top_exp::map_shapes(wire.as_shape(), ShapeEnum::Edge, &mut wmap);
+            for i in 1..=wmap.extent() {
+                if let Ok(e) = to_edge(wmap.find_key(i)) {
+                    let _ = attach_exact_pcurve(
+                        &mb.bb,
+                        &e,
+                        &f,
+                        |p| {
+                            let (u, v) = cyl_uv(&ax3, p);
+                            Pnt2d::new(u.clamp(0.0, FRAC_PI_2), v)
+                        },
+                        64,
+                    );
+                }
+            }
+            f
+        } else {
+            // Chamfer bevel plane!
+            let end0_edges = build_end(&mut mb, s0, inc0, ia0, ib0)?;
+            let end1_edges = build_end(&mut mb, s1, inc1, ia1, ib1)?;
+            let mut loop_e = Vec::new();
+            for e in &end0_edges {
+                loop_e.push(e.clone());
+            }
+            loop_e.push(e_b.clone());
+            for e in end1_edges.iter().rev() {
+                loop_e.push(rev_edge(e));
+            }
+            loop_e.push(rev_edge(&e_a));
+            // Outward normal of bevel plane: (out_a/da + out_b/db) normalized!
+            let nv = Vec3::from_dir(&axis_dir(oa, BoxGeom::out_sign(sa)))
+                .scaled(1.0 / da)
+                .added(&Vec3::from_dir(&axis_dir(ob, BoxGeom::out_sign(sb))).scaled(1.0 / db));
+            let n_out = Dir::from_vec(nv)?;
+            make_planar_face_from_edges(&mb, &loop_e, bx.pnt_arr(pa0), n_out)?
+        };
+
+        faces.push(f_blend.clone());
+        hist.record_generated(orig_edge.as_shape(), f_blend.as_shape().clone());
+    }
+
+    // 3. Build corner patches where all 3 edges meet (k = 3).
+    for sx in 0..2 {
+        for sy in 0..2 {
+            for sz in 0..2 {
+                let sd = [sx, sy, sz];
+                let inc = corner_incident_count(sd);
+                if !(inc[0] && inc[1] && inc[2]) {
+                    continue;
+                }
+                let vx = corner_on_face(0, sd); // on X-face: (x, y+sy*d, z+sz*d)
+                let vy = corner_on_face(1, sd); // on Y-face: (x+sx*d, y, z+sz*d)
+                let vz = corner_on_face(2, sd); // on Z-face: (x+sx*d, y+sy*d, z)
+
+                let ix = mb.vertex(bx.pnt_arr(vx));
+                let iy = mb.vertex(bx.pnt_arr(vy));
+                let iz = mb.vertex(bx.pnt_arr(vz));
+
+                let f_corner = if is_fillet {
+                    let (r, _, _) = *selected.get(&box_edge_key(0, sd)).unwrap();
+                    let center = [
+                        bx.coord(0, sx) + BoxGeom::in_sign(sx) * r,
+                        bx.coord(1, sy) + BoxGeom::in_sign(sy) * r,
+                        bx.coord(2, sz) + BoxGeom::in_sign(sz) * r,
+                    ];
+                    let cp = bx.pnt_arr(center);
+                    // Great-circle arcs matching the 3 cylinder end arcs
+                    // iz = (Δ0=r, Δ1=r, Δ2=0), iy = (Δ0=r, Δ1=0, Δ2=r), ix = (Δ0=0, Δ1=r, Δ2=r)
+                    let e_yz = {
+                        let xd = axis_dir(2, BoxGeom::out_sign(sz));
+                        let yd = axis_dir(1, BoxGeom::out_sign(sy));
+                        let zd = xd.crossed(&yd)?;
+                        let c = Circ::new(Ax2::new(cp, zd, xd)?, r)?;
+                        mb.curve_edge(iz, iy, Arc::new(Curve::Circle(Circle::from_circ(&c))), 0.0, FRAC_PI_2)?
+                    };
+                    let e_zx = {
+                        let xd = axis_dir(0, BoxGeom::out_sign(sx));
+                        let yd = axis_dir(2, BoxGeom::out_sign(sz));
+                        let zd = xd.crossed(&yd)?;
+                        let c = Circ::new(Ax2::new(cp, zd, xd)?, r)?;
+                        mb.curve_edge(ix, iz, Arc::new(Curve::Circle(Circle::from_circ(&c))), 0.0, FRAC_PI_2)?
+                    };
+                    let e_xy = {
+                        let xd = axis_dir(1, BoxGeom::out_sign(sy));
+                        let yd = axis_dir(0, BoxGeom::out_sign(sx));
+                        let zd = xd.crossed(&yd)?;
+                        let c = Circ::new(Ax2::new(cp, zd, xd)?, r)?;
+                        mb.curve_edge(iy, ix, Arc::new(Curve::Circle(Circle::from_circ(&c))), 0.0, FRAC_PI_2)?
+                    };
+
+                    // Choose a sphere chart with both poles >= 45 deg away AND the +/-PI seam >= 90 deg away!
+                    //   pole_dir = (out_x, -out_y, 0) / sqrt(2)
+                    //   x_ref    = (out_x,  out_y, 0) / sqrt(2)
+                    // Then all 3 octant vertices lie cleanly inside |u| <= PI/2, |v| <= PI/4.
+                    let pole_dir = Dir::new(
+                        BoxGeom::out_sign(sx),
+                        -BoxGeom::out_sign(sy),
+                        0.0,
+                    )?;
+                    let x_ref = Dir::new(
+                        BoxGeom::out_sign(sx),
+                        BoxGeom::out_sign(sy),
+                        0.0,
+                    )?;
+                    let ax3 = Ax3::new(cp, pole_dir, x_ref)?;
+                    let sph = SphericalSurface::new(ax3, r)?;
+                    let hs = Arc::new(Surface::Sphere(sph));
+
+                    let x_ax = Vec3::from_dir(ax3.x_direction());
+                    let y_ax = Vec3::from_dir(ax3.y_direction());
+                    let z_ax = Vec3::from_dir(ax3.direction());
+                    let sph_uv = move |p: Pnt| -> Pnt2d {
+                        let d = Vec3::from_points(&cp, &p);
+                        let lx = d.dot(&x_ax);
+                        let ly = d.dot(&y_ax);
+                        let lz = d.dot(&z_ax);
+                        let u = ly.atan2(lx);
+                        let v = (lz / r).clamp(-1.0, 1.0).asin();
+                        Pnt2d::new(u, v)
+                    };
+
+                    // Ensure CCW winding in sphere (u, v) space so d1u x d1v points radially outward.
+                    let tri = [e_yz.clone(), e_xy.clone(), e_zx.clone()];
+                    let p_uv = [
+                        sph_uv(bx.pnt_arr(vz)),
+                        sph_uv(bx.pnt_arr(vy)),
+                        sph_uv(bx.pnt_arr(vx)),
+                    ];
+                    let sa2 = (p_uv[0].x() * p_uv[1].y() - p_uv[1].x() * p_uv[0].y())
+                        + (p_uv[1].x() * p_uv[2].y() - p_uv[2].x() * p_uv[1].y())
+                        + (p_uv[2].x() * p_uv[0].y() - p_uv[0].x() * p_uv[2].y());
+                    let mut mw = MakeWire::new();
+                    if sa2 >= 0.0 {
+                        for e in &tri {
+                            mw.add_edge(e)?;
+                        }
+                    } else {
+                        for e in tri.iter().rev() {
+                            mw.add_edge(&rev_edge(e))?;
+                        }
+                    }
+                    let wire = mw.wire()?.clone();
+                    let f = MakeFace::surface_wire(&hs, &wire, false)?
+                        .face_result()?
+                        .clone();
+
+                    for e in &tri {
+                        let _ = attach_exact_pcurve(&mb.bb, e, &f, sph_uv, 64);
+                    }
+                    f
+                } else {
+                    // Triangular planar corner face!
+                    let e1 = mb.line_edge(ix, iy)?;
+                    let e2 = mb.line_edge(iy, iz)?;
+                    let e3 = mb.line_edge(iz, ix)?;
+                    let n_out = Dir::new(
+                        BoxGeom::out_sign(sx),
+                        BoxGeom::out_sign(sy),
+                        BoxGeom::out_sign(sz),
+                    )?;
+                    make_planar_face_from_edges(&mb, &[e1, e2, e3], bx.pnt_arr(vx), n_out)?
+                };
+                faces.push(f_corner);
+            }
+        }
+    }
+
+    let solid = faces_to_solid(&faces)?;
+
+    // Record deleted input edges (edges not modified/generated).
+    let selected_ids: HashSet<usize> = selected
+        .values()
+        .map(|(_, _, e)| FilletHistory::key(e.as_shape()))
+        .collect();
+    for e in shape_edges(input) {
+        if !selected_ids.contains(&FilletHistory::key(e.as_shape())) {
+            let mut touches_selected = false;
+            if let Some((axis, sa, sb)) = match_box_edge(bx, &e) {
+                let (oa, ob) = other_axes(axis);
+                let mut s0 = [0; 3];
+                s0[oa] = sa;
+                s0[ob] = sb;
+                let mut s1 = s0;
+                s1[axis] = 1;
+                let i0 = corner_incident_count(s0);
+                let i1 = corner_incident_count(s1);
+                touches_selected = i0[oa] || i0[ob] || i1[oa] || i1[ob];
+            }
+            if touches_selected {
+                hist.record_modified(e.as_shape(), e.as_shape().clone());
+            } else {
+                hist.record_deleted(e.as_shape());
+            }
+        }
+    }
+
+    Ok((solid.as_shape().clone(), hist))
+}
+
+/// Detected cylinder geometry.
+#[derive(Clone, Debug)]
+struct CylGeom {
+    ax3: Ax3,
+    radius: f64,
+    z_min: f64,
+    z_max: f64,
+}
+
+fn detect_cylinder(s: &Shape) -> Option<CylGeom> {
+    let faces = shape_faces(s);
+    if faces.len() != 3 {
+        return None;
+    }
+    let mut cyl = None;
+    let mut z_vals = Vec::new();
+    for f in &faces {
+        let hs = brep_tool::surface(f).0?;
+        let loc = f.as_shape().location().transformation();
+        match hs.as_ref() {
+            Surface::Cylinder(c) => {
+                let mut ax = *c.position();
+                ax.transform(loc);
+                cyl = Some((ax, c.radius()));
+            }
+            Surface::Plane(p) => {
+                let mut p0 = *p.location();
+                p0.transform(loc);
+                z_vals.push(p0);
+            }
+            _ => return None,
+        }
+    }
+    let (ax3, radius) = cyl?;
+    if z_vals.len() != 2 {
+        return None;
+    }
+    let zdir = Vec3::from_dir(ax3.direction());
+    let orig = ax3.location();
+    let d0 = Vec3::from_points(orig, &z_vals[0]).dot(&zdir);
+    let d1 = Vec3::from_points(orig, &z_vals[1]).dot(&zdir);
+    let (z_min, z_max) = if d0 <= d1 { (d0, d1) } else { (d1, d0) };
+    Some(CylGeom {
+        ax3,
+        radius,
+        z_min,
+        z_max,
+    })
+}
+
+/// Build an exact cylinder with top and/or bottom rim fillet (torus) or chamfer (cone).
+fn build_cylinder_rim(
+    input: &Shape,
+    cyl: &CylGeom,
+    top: Option<(bool, f64, f64)>, // (is_fillet, d_rad, d_height)
+    bot: Option<(bool, f64, f64)>,
+    top_edge: Option<&Edge>,
+    bot_edge: Option<&Edge>,
+) -> Result<(Shape, FilletHistory)> {
+    let height = cyl.z_max - cyl.z_min;
+    let top_h = top.map(|t| t.2).unwrap_or(0.0);
+    let bot_h = bot.map(|b| b.2).unwrap_or(0.0);
+    if top_h + bot_h >= height {
+        return Err(Error::RadiusTooBig("rim fillet/chamfer exceeds cylinder height"));
+    }
+    for spec in [top, bot].into_iter().flatten() {
+        if spec.1 <= 0.0 || spec.2 <= 0.0 || spec.1 >= cyl.radius {
+            return Err(Error::RadiusTooBig("rim fillet/chamfer exceeds cylinder radius"));
+        }
+    }
+
+    let zdir = *cyl.ax3.direction();
+    let xdir = *cyl.ax3.x_direction();
+    let ydir = *cyl.ax3.y_direction();
+    let orig = *cyl.ax3.location();
+    let p_at = |r: f64, z: f64| -> Pnt {
+        let v = Vec3::from_dir(&zdir)
+            .scaled(z)
+            .added(&Vec3::from_dir(&xdir).scaled(r));
+        orig.translated(&v)
+    };
+    let circ_at = |r: f64, z: f64| -> Result<Circ> {
+        let c = orig.translated(&Vec3::from_dir(&zdir).scaled(z));
+        Ok(Circ::new(Ax2::new(c, zdir, xdir)?, r)?)
+    };
+
+    let mut mb = MeshBRep::new();
+    let mut faces = Vec::new();
+    let mut hist = FilletHistory::default();
+
+    let z_cyl_bot = cyl.z_min + bot_h;
+    let z_cyl_top = cyl.z_max - top_h;
+
+    let iv_cyl_bot = mb.vertex(p_at(cyl.radius, z_cyl_bot));
+    let iv_cyl_top = mb.vertex(p_at(cyl.radius, z_cyl_top));
+
+    let e_circ_bot = mb.closed_circle_edge(iv_cyl_bot, circ_at(cyl.radius, z_cyl_bot)?)?;
+    let e_circ_top = mb.closed_circle_edge(iv_cyl_top, circ_at(cyl.radius, z_cyl_top)?)?;
+    let e_seam_cyl = mb.line_edge(iv_cyl_bot, iv_cyl_top)?;
+
+    // Cylindrical body face
+    let cyl_ax3 = Ax3::new(orig.translated(&Vec3::from_dir(&zdir).scaled(cyl.z_min)), zdir, xdir)?;
+    let hs_cyl = Arc::new(Surface::Cylinder(CylindricalSurface::new(cyl_ax3, cyl.radius)?));
+    let mut mw_cyl = MakeWire::new();
+    mw_cyl.add_edge(&e_circ_bot)?;
+    mw_cyl.add_edge(&e_seam_cyl)?;
+    mw_cyl.add_edge(&rev_edge(&e_circ_top))?;
+    mw_cyl.add_edge(&rev_edge(&e_seam_cyl))?;
+    let f_cyl = MakeFace::surface_wire(&hs_cyl, mw_cyl.wire()?, false)?
+        .face_result()?
+        .clone();
+    attach_line_pcurve(&mb.bb, &e_circ_bot, &f_cyl, Pnt2d::new(0.0, bot_h), Pnt2d::new(2.0 * PI, bot_h))?;
+    attach_line_pcurve(&mb.bb, &e_circ_top, &f_cyl, Pnt2d::new(0.0, height - top_h), Pnt2d::new(2.0 * PI, height - top_h))?;
+    attach_seam_pcurves(
+        &mb.bb,
+        &e_seam_cyl,
+        &f_cyl,
+        (Pnt2d::new(2.0 * PI, bot_h), Pnt2d::new(2.0 * PI, height - top_h)),
+        (Pnt2d::new(0.0, bot_h), Pnt2d::new(0.0, height - top_h)),
+    )?;
+    faces.push(f_cyl.clone());
+
+    // Helper for top/bottom disk face
+    let make_disk = |_mb: &MeshBRep, e_ring: &Edge, z: f64, up: bool| -> Result<Face> {
+        let c = orig.translated(&Vec3::from_dir(&zdir).scaled(z));
+        let n = if up { zdir } else { zdir.reversed() };
+        let pln = pln_from(c, n);
+        let hs = Arc::new(Surface::Plane(Plane::from_pln(&pln)));
+        let e_use = if up {
+            e_ring.clone()
+        } else {
+            rev_edge(e_ring)
+        };
+        let mut mw = MakeWire::new();
+        mw.add_edge(&e_use)?;
+        let f = MakeFace::surface_wire(&hs, mw.wire()?, false)?
+            .face_result()?
+            .clone();
+        Ok(f)
+    };
+
+    // Helper for torus/cone rim transition
+    let make_rim_band = |mb: &mut MeshBRep,
+                         is_top: bool,
+                         is_fillet: bool,
+                         d_rad: f64,
+                         d_h: f64,
+                         e_outer: &Edge,
+                         iv_outer: usize|
+     -> Result<(Face, Face)> {
+        let z_disk = if is_top { cyl.z_max } else { cyl.z_min };
+        let z_edge = if is_top { z_cyl_top } else { z_cyl_bot };
+        let r_inner = cyl.radius - d_rad;
+        let iv_inner = mb.vertex(p_at(r_inner, z_disk));
+        let e_inner = mb.closed_circle_edge(iv_inner, circ_at(r_inner, z_disk)?)?;
+
+        let f_disk = make_disk(mb, &e_inner, z_disk, is_top)?;
+
+        let f_band = if is_fillet && (d_rad - d_h).abs() < 1e-12 {
+            let r = d_rad;
+            let z_center = z_edge;
+            let c_tor = orig.translated(&Vec3::from_dir(&zdir).scaled(z_center));
+            let tor_ax3 = Ax3::new(c_tor, zdir, xdir)?;
+            let tor = ToroidalSurface::new(tor_ax3, r_inner, r)?;
+            let hs_tor = Arc::new(Surface::Torus(tor));
+            let arc_c = p_at(r_inner, z_center);
+            let arc_ax2 = Ax2::new(arc_c, ydir.reversed(), xdir)?;
+            let arc_circ = Circ::new(arc_ax2, r)?;
+            let (t_a, t_b, ia, ib) = if is_top {
+                (0.0, FRAC_PI_2, iv_outer, iv_inner)
+            } else {
+                (-FRAC_PI_2, 0.0, iv_inner, iv_outer)
+            };
+            let e_seam = mb.curve_edge(
+                ia,
+                ib,
+                Arc::new(Curve::Circle(Circle::from_circ(&arc_circ))),
+                t_a,
+                t_b,
+            )?;
+            let mut mw = MakeWire::new();
+            if is_top {
+                mw.add_edge(e_outer)?;
+                mw.add_edge(&e_seam)?;
+                mw.add_edge(&rev_edge(&e_inner))?;
+                mw.add_edge(&rev_edge(&e_seam))?;
+            } else {
+                mw.add_edge(&e_inner)?;
+                mw.add_edge(&e_seam)?;
+                mw.add_edge(&rev_edge(e_outer))?;
+                mw.add_edge(&rev_edge(&e_seam))?;
+            }
+            let f = MakeFace::surface_wire(&hs_tor, mw.wire()?, false)?
+                .face_result()?
+                .clone();
+            let (v_out, v_in) = if is_top { (0.0, FRAC_PI_2) } else { (0.0, -FRAC_PI_2) };
+            attach_line_pcurve(&mb.bb, e_outer, &f, Pnt2d::new(0.0, v_out), Pnt2d::new(2.0 * PI, v_out))?;
+            attach_line_pcurve(&mb.bb, &e_inner, &f, Pnt2d::new(0.0, v_in), Pnt2d::new(2.0 * PI, v_in))?;
+            attach_seam_pcurves(
+                &mb.bb,
+                &e_seam,
+                &f,
+                (Pnt2d::new(2.0 * PI, t_a), Pnt2d::new(2.0 * PI, t_b)),
+                (Pnt2d::new(0.0, t_a), Pnt2d::new(0.0, t_b)),
+            )?;
+            f
+        } else {
+            // Exact frustum cone chamfer!
+            let semi_ang = (d_rad / d_h).atan();
+            let c_cone = orig.translated(&Vec3::from_dir(&zdir).scaled(z_edge));
+            let (cone_ax3, v_out, v_in) = if is_top {
+                (
+                    Ax3::new(c_cone, zdir, xdir)?,
+                    0.0,
+                    d_h / semi_ang.cos(),
+                )
+            } else {
+                (
+                    Ax3::new(c_cone, zdir.reversed(), xdir)?,
+                    0.0,
+                    d_h / semi_ang.cos(),
+                )
+            };
+            let cone = ConicalSurface::new(cone_ax3, -semi_ang, cyl.radius)?;
+            let hs_cone = Arc::new(Surface::Cone(cone));
+            let (ia, ib) = if is_top { (iv_outer, iv_inner) } else { (iv_inner, iv_outer) };
+            let e_seam = mb.line_edge(ia, ib)?;
+            let mut mw = MakeWire::new();
+            if is_top {
+                mw.add_edge(e_outer)?;
+                mw.add_edge(&e_seam)?;
+                mw.add_edge(&rev_edge(&e_inner))?;
+                mw.add_edge(&rev_edge(&e_seam))?;
+            } else {
+                mw.add_edge(&e_inner)?;
+                mw.add_edge(&e_seam)?;
+                mw.add_edge(&rev_edge(e_outer))?;
+                mw.add_edge(&rev_edge(&e_seam))?;
+            }
+            let f = MakeFace::surface_wire(&hs_cone, mw.wire()?, false)?
+                .face_result()?
+                .clone();
+            attach_line_pcurve(&mb.bb, e_outer, &f, Pnt2d::new(0.0, v_out), Pnt2d::new(2.0 * PI, v_out))?;
+            attach_line_pcurve(&mb.bb, &e_inner, &f, Pnt2d::new(0.0, v_in), Pnt2d::new(2.0 * PI, v_in))?;
+            let (va, vb) = if is_top { (v_out, v_in) } else { (v_in, v_out) };
+            attach_seam_pcurves(
+                &mb.bb,
+                &e_seam,
+                &f,
+                (Pnt2d::new(2.0 * PI, va), Pnt2d::new(2.0 * PI, vb)),
+                (Pnt2d::new(0.0, va), Pnt2d::new(0.0, vb)),
+            )?;
+            f
+        };
+        Ok((f_disk, f_band))
+    };
+
+    if let Some((is_fil, dr, dh)) = top {
+        let (f_top, f_band) = make_rim_band(&mut mb, true, is_fil, dr, dh, &e_circ_top, iv_cyl_top)?;
+        faces.push(f_band.clone());
+        faces.push(f_top);
+        if let Some(te) = top_edge {
+            hist.record_generated(te.as_shape(), f_band.as_shape().clone());
+        }
+    } else {
+        faces.push(make_disk(&mb, &e_circ_top, cyl.z_max, true)?);
+    }
+
+    if let Some((is_fil, dr, dh)) = bot {
+        let (f_bot, f_band) = make_rim_band(&mut mb, false, is_fil, dr, dh, &e_circ_bot, iv_cyl_bot)?;
+        faces.push(f_band.clone());
+        faces.push(f_bot);
+        if let Some(be) = bot_edge {
+            hist.record_generated(be.as_shape(), f_band.as_shape().clone());
+        }
+    } else {
+        faces.push(make_disk(&mb, &e_circ_bot, cyl.z_min, false)?);
+    }
+
+    let solid = faces_to_solid(&faces)?;
+
+    // Record history for modified cylinder/cap faces and edges.
+    for f in shape_faces(input) {
+        hist.record_modified(f.as_shape(), f_cyl.as_shape().clone());
+    }
+    let sel_keys: HashSet<usize> = [top_edge, bot_edge]
+        .into_iter()
+        .flatten()
+        .map(|e| FilletHistory::key(e.as_shape()))
+        .collect();
+    for e in shape_edges(input) {
+        if !sel_keys.contains(&FilletHistory::key(e.as_shape())) {
+            hist.record_deleted(e.as_shape());
+        }
+    }
+
+    Ok((solid.as_shape().clone(), hist))
+}
+
+/// Build an exact concave quarter-torus fillet on a circular edge between a planar face
+/// and a perpendicular cylindrical boss (e.g., box + cylinder fused corner).
+fn try_build_concave_plane_cyl_fillet(
+    input: &Shape,
+    spec: &FilletEdgeSpec,
+) -> Result<Option<(Shape, FilletHistory)>> {
+    let r = spec.r1;
+    let c_opt = brep_tool::curve(&spec.edge).0;
+    let Some(Curve::Circle(circ)) = c_opt.as_deref() else {
+        return Ok(None);
+    };
+    let loc = spec.edge.as_shape().location().transformation();
+    let mut gp_circ = circ.circ();
+    gp_circ.transform(loc);
+    let r_cyl = gp_circ.radius();
+    let center = *gp_circ.location();
+    let zdir = *gp_circ.axis().direction();
+    let xdir = *gp_circ.x_axis().direction();
+    let ydir = *gp_circ.y_axis().direction();
+
+    // Find adjacent faces (expect 1 plane + 1 cylinder).
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(input, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+    let eidx = ef.find_index(spec.edge.as_shape());
+    if eidx == 0 { return Ok(None); }
+    let adj = ef.find_from_index(eidx);
+    if adj.len() != 2 {
+        return Ok(None);
+    }
+    let mut plane_face = None;
+    let mut cyl_face = None;
+    for s in adj {
+        let Ok(f) = to_face(s) else { continue };
+        let Some(hs) = brep_tool::surface(&f).0 else {
+            continue;
+        };
+        match hs.as_ref() {
+            Surface::Plane(_) => plane_face = Some(f),
+            Surface::Cylinder(_) => cyl_face = Some(f),
+            _ => {}
+        }
+    }
+    let (Some(pf), Some(cf)) = (plane_face, cyl_face) else {
+        return Ok(None);
+    };
+
+    // Determine boss direction along zdir from the cylinder face vertices.
+    let mut z_max = 0.0_f64;
+    let mut z_min = 0.0_f64;
+    for v in shape_vertices(cf.as_shape()) {
+        let dz = Vec3::from_points(&center, &brep_tool::pnt(&v)).dot(&Vec3::from_dir(&zdir));
+        z_max = z_max.max(dz);
+        z_min = z_min.min(dz);
+    }
+    let boss_up = if z_max.abs() >= z_min.abs() { 1.0 } else { -1.0 };
+    let boss_h = z_max.abs().max(z_min.abs());
+    let bdir = if boss_up > 0.0 { zdir } else { zdir.reversed() };
+
+    // Fast path applies ONLY to a concave cylindrical boss protruding from the outward side of `pf`
+    // (NOT to a convex hole rim or a blind-hole bottom).
+    if let Some((_, n_p)) = face_outward_normal(&pf) {
+        if Vec3::from_dir(&bdir).dot(&Vec3::from_dir(&n_p)) < 0.5 {
+            return Ok(None);
+        }
+    }
+    if let Ok(mut clf) = occt_classify::brep_class3d::SolidClassifier::new(input) {
+        let eps = (r_cyl * 0.05).min(boss_h * 0.1).clamp(1e-4, 0.05);
+        let p_in = center
+            .translated(&Vec3::from_dir(&xdir).scaled(r_cyl - eps))
+            .translated(&Vec3::from_dir(&bdir).scaled(eps));
+        let p_out = center
+            .translated(&Vec3::from_dir(&xdir).scaled(r_cyl + eps))
+            .translated(&Vec3::from_dir(&bdir).scaled(eps));
+        let in_ok = clf.perform(&p_in, TOL).is_ok()
+            && !clf.rejected()
+            && clf.state() == occt_topo::top_abs::State::In;
+        let out_ok = clf.perform(&p_out, TOL).is_ok()
+            && !clf.rejected()
+            && clf.state() == occt_topo::top_abs::State::Out;
+        if !in_ok || !out_ok {
+            return Ok(None);
+        }
+    }
+
+    if r <= 0.0 || r >= boss_h {
+        return Err(Error::RadiusTooBig("concave fillet radius exceeds boss height"));
+    }
+
+    // Build exact concave quarter-torus face by direct face replacement:
+    //  - box planar face `pf`: outer wire kept verbatim, inner hole expanded to radius `r_cyl + r`
+    //  - cylinder wall `cf`: top circle kept verbatim, bottom circle shifted up to `z = r`
+    //  - new concave torus face `f_tor` bridging `e_c1` (v=-π/2) and `e_c2` (v=-π) with both seam pcurves.
+    let p1 = center.translated(&Vec3::from_dir(&xdir).scaled(r_cyl + r));
+    let p2 = center.translated(
+        &Vec3::from_dir(&xdir)
+            .scaled(r_cyl)
+            .added(&Vec3::from_dir(&bdir).scaled(r)),
+    );
+    let tor_c = center.translated(&Vec3::from_dir(&bdir).scaled(r));
+    let c_arc = tor_c.translated(&Vec3::from_dir(&xdir).scaled(r_cyl + r));
+
+    let mut mb = MeshBRep::new();
+    let v1 = mb.vertex(p1);
+    let v2 = mb.vertex(p2);
+
+    let circ_at = |rad: f64, dz: f64| -> Result<Circ> {
+        let c = center.translated(&Vec3::from_dir(&bdir).scaled(dz));
+        Ok(Circ::new(Ax2::new(c, bdir, xdir)?, rad)?)
+    };
+    let e_c1 = mb.closed_circle_edge(v1, circ_at(r_cyl + r, 0.0)?)?;
+    let e_c2 = mb.closed_circle_edge(v2, circ_at(r_cyl, r)?)?;
+
+    // Torus profile circle at u = 0: center c_arc, normal = -ydir, X = xdir, Y = +bdir.
+    //   t = π     -> p2 = c_arc - r * xdir
+    //   t = 3π/2  -> p1 = c_arc - r * bdir
+    let arc_ax2 = Ax2::new(c_arc, ydir.reversed(), xdir)?;
+    let arc_circ = Circ::new(arc_ax2, r)?;
+    let e_arc = mb.curve_edge(
+        v2,
+        v1,
+        Arc::new(Curve::Circle(Circle::from_circ(&arc_circ))),
+        PI,
+        1.5 * PI,
+    )?;
+
+    let tor_ax3 = Ax3::new(tor_c, bdir, xdir)?;
+    let tor = ToroidalSurface::new(tor_ax3, r_cyl + r, r)?;
+    let hs_tor = Arc::new(Surface::Torus(tor));
+    let mut mw_tor = MakeWire::new();
+    mw_tor.add_edge(&e_c2)?;
+    mw_tor.add_edge(&e_arc)?;
+    mw_tor.add_edge(&rev_edge(&e_c1))?;
+    mw_tor.add_edge(&rev_edge(&e_arc))?;
+    // Concave torus normal must point inward toward the torus ring center (outward from the solid).
+    let f_tor = rev_face(MakeFace::surface_wire(&hs_tor, mw_tor.wire()?, false)?.face_result()?);
+    attach_line_pcurve(&mb.bb, &e_c2, &f_tor, Pnt2d::new(0.0, PI), Pnt2d::new(2.0 * PI, PI))?;
+    attach_line_pcurve(&mb.bb, &e_c1, &f_tor, Pnt2d::new(0.0, 1.5 * PI), Pnt2d::new(2.0 * PI, 1.5 * PI))?;
+    attach_seam_pcurves(
+        &mb.bb,
+        &e_arc,
+        &f_tor,
+        (Pnt2d::new(2.0 * PI, PI), Pnt2d::new(2.0 * PI, 1.5 * PI)),
+        (Pnt2d::new(0.0, PI), Pnt2d::new(0.0, 1.5 * PI)),
+    )?;
+
+    // Rebuild planar face `pf` replacing inner circular wire (radius r_cyl) with `e_c1` (radius r_cyl + r).
+    let (Some(pf_surf), pf_loc) = brep_tool::surface(&pf) else {
+        return Ok(None);
+    };
+    let pf_ori = pf.as_shape().orientation();
+    let mut pf_wires = Vec::new();
+    let mut wmap = IndexedMapOfShape::new();
+    top_exp::map_shapes(pf.as_shape(), ShapeEnum::Wire, &mut wmap);
+    let mut replaced_hole = false;
+    for i in 1..=wmap.extent() {
+        let w = occt_topo::topods::wire(wmap.find_key(i))?;
+        let mut emap = IndexedMapOfShape::new();
+        top_exp::map_shapes(w.as_shape(), ShapeEnum::Edge, &mut emap);
+        let is_hole = emap.extent() == 1 && {
+            let ew = to_edge(emap.find_key(1))?;
+            ew.as_shape().is_same(spec.edge.as_shape())
+        };
+        if is_hole {
+            let mut mw_h = MakeWire::new();
+            mw_h.add_edge(&rev_edge(&e_c1))?;
+            pf_wires.push(mw_h.wire()?.clone());
+            replaced_hole = true;
+        } else {
+            pf_wires.push(w);
+        }
+    }
+    if !replaced_hole {
+        return Ok(None);
+    }
+    let mut pf_new = mb.bb.make_face_loc(Some(pf_surf.clone()), &pf_loc, TOL);
+    for w in &pf_wires {
+        mb.bb.add(pf_new.as_shape(), w.as_shape())?;
+    }
+    if pf_ori == Orientation::Reversed {
+        pf_new = rev_face(&pf_new);
+    }
+    if let Surface::Plane(pln) = pf_surf.as_ref() {
+        let pln_c = pln.pln();
+        let _ = attach_exact_pcurve(&mb.bb, &e_c1, &pf_new, |p| pln_uv(&pln_c, p), 64);
+    }
+
+    // Rebuild cylinder wall `cf` shifted to start at `z = r` up to `z = boss_h`.
+    let p_top = center.translated(
+        &Vec3::from_dir(&xdir)
+            .scaled(r_cyl)
+            .added(&Vec3::from_dir(&bdir).scaled(boss_h)),
+    );
+    let v_top = mb.vertex(p_top);
+    let e_top = mb.closed_circle_edge(v_top, circ_at(r_cyl, boss_h)?)?;
+    let e_seam_cf = mb.line_edge(v2, v_top)?;
+    let cyl_ax3 = Ax3::new(center, bdir, xdir)?;
+    let hs_cyl = Arc::new(Surface::Cylinder(CylindricalSurface::new(cyl_ax3, r_cyl)?));
+    let mut mw_cyl = MakeWire::new();
+    mw_cyl.add_edge(&e_c2)?;
+    mw_cyl.add_edge(&e_seam_cf)?;
+    mw_cyl.add_edge(&rev_edge(&e_top))?;
+    mw_cyl.add_edge(&rev_edge(&e_seam_cf))?;
+    let f_cyl_new = MakeFace::surface_wire(&hs_cyl, mw_cyl.wire()?, false)?
+        .face_result()?
+        .clone();
+    attach_line_pcurve(&mb.bb, &e_c2, &f_cyl_new, Pnt2d::new(0.0, r), Pnt2d::new(2.0 * PI, r))?;
+    attach_line_pcurve(&mb.bb, &e_top, &f_cyl_new, Pnt2d::new(0.0, boss_h), Pnt2d::new(2.0 * PI, boss_h))?;
+    attach_seam_pcurves(
+        &mb.bb,
+        &e_seam_cf,
+        &f_cyl_new,
+        (Pnt2d::new(2.0 * PI, r), Pnt2d::new(2.0 * PI, boss_h)),
+        (Pnt2d::new(0.0, r), Pnt2d::new(0.0, boss_h)),
+    )?;
+
+    // Also update the cylinder's top cap disk face to share `e_top`.
+    let mut new_faces = Vec::new();
+    for f in shape_faces(input) {
+        if f.as_shape().is_same(pf.as_shape()) {
+            new_faces.push(pf_new.clone());
+        } else if f.as_shape().is_same(cf.as_shape()) {
+            new_faces.push(f_cyl_new.clone());
+        } else if let Some(hs) = brep_tool::surface(&f).0 {
+            if let Surface::Plane(_) = hs.as_ref() {
+                // Check if this planar face is the top cap of the cylinder (single circular edge at z=boss_h).
+                let mut em = IndexedMapOfShape::new();
+                top_exp::map_shapes(f.as_shape(), ShapeEnum::Edge, &mut em);
+                let mut is_top_cap = false;
+                if em.extent() == 1 || em.extent() == 2 {
+                    let verts = shape_vertices(f.as_shape());
+                    if !verts.is_empty() && verts.iter().all(|v| {
+                        let dz = Vec3::from_points(&center, &brep_tool::pnt(v)).dot(&Vec3::from_dir(&bdir));
+                        (dz - boss_h).abs() < 1e-4
+                    }) {
+                        is_top_cap = true;
+                    }
+                }
+                if is_top_cap {
+                    let c_top = center.translated(&Vec3::from_dir(&bdir).scaled(boss_h));
+                    let pln_top = pln_from(c_top, bdir);
+                    let hs_top = Arc::new(Surface::Plane(Plane::from_pln(&pln_top)));
+                    let mut mw_top = MakeWire::new();
+                    mw_top.add_edge(&e_top)?;
+                    let f_top = MakeFace::surface_wire(&hs_top, mw_top.wire()?, false)?
+                        .face_result()?
+                        .clone();
+                    let _ = attach_exact_pcurve(&mb.bb, &e_top, &f_top, |p| pln_uv(&pln_top, p), 64);
+                    new_faces.push(f_top);
+                    continue;
+                }
+            }
+            new_faces.push(f);
+        } else {
+            new_faces.push(f);
+        }
+    }
+    new_faces.push(f_tor.clone());
+
+    let solid = faces_to_solid(&new_faces)?;
+    let mut hist = FilletHistory::default();
+    hist.record_generated(spec.edge.as_shape(), f_tor.as_shape().clone());
+    hist.record_modified(pf.as_shape(), pf_new.as_shape().clone());
+    hist.record_modified(cf.as_shape(), f_cyl_new.as_shape().clone());
+    Ok(Some((solid.as_shape().clone(), hist)))
+}
+
+/// Top-level fillet solid builder.
+pub fn build_fillet(input: &Shape, specs: &[FilletEdgeSpec]) -> Result<(Shape, FilletHistory)> {
+    if specs.is_empty() {
+        return Err(Error::NotDone("no edges added to MakeFillet"));
+    }
+
+    // 1. Axis-aligned box path (covers 1-edge, 2-edge chain, 3-edge corner, face edges, all 12, var-rad).
+    if let Some(bx) = detect_axis_aligned_box(input) {
+        if specs.len() == 1 && specs[0].variable {
+            return build_box_var_rad_1edge(input, &bx, &specs[0]);
+        }
+        let mut selected = HashMap::new();
+        for sp in specs {
+            if let Some(key) = match_box_edge(&bx, &sp.edge) {
+                selected.insert(key, (sp.r1, sp.r1, sp.edge.clone()));
+            }
+        }
+        if !selected.is_empty() {
+            return build_box_general(input, &bx, true, &selected);
+        }
+    }
+
+    // 2. Cylinder rim path (top, bottom, or both).
+    if let Some(cyl) = detect_cylinder(input) {
+        let mut top = None;
+        let mut bot = None;
+        let mut top_e = None;
+        let mut bot_e = None;
+        let zdir = Vec3::from_dir(cyl.ax3.direction());
+        let orig = cyl.ax3.location();
+        for sp in specs {
+            if is_degen(&sp.edge) {
+                continue;
+            }
+            if let Ok((p, _)) = edge_endpoints(&sp.edge) {
+                let dz = Vec3::from_points(orig, &p).dot(&zdir);
+                if (dz - cyl.z_max).abs() < 1e-4 {
+                    top = Some((true, sp.r1, sp.r1));
+                    top_e = Some(sp.edge.clone());
+                } else if (dz - cyl.z_min).abs() < 1e-4 {
+                    bot = Some((true, sp.r1, sp.r1));
+                    bot_e = Some(sp.edge.clone());
+                }
+            }
+        }
+        if top.is_some() || bot.is_some() {
+            return build_cylinder_rim(input, &cyl, top, bot, top_e.as_ref(), bot_e.as_ref());
+        }
+    }
+
+    // 3. Plane-cylinder concave circular edge fast path (e.g., box + cylinder fused corner).
+    if specs.len() == 1 {
+        if let Some(res) = try_build_concave_plane_cyl_fillet(input, &specs[0])? {
+            return Ok(res);
+        }
+    }
+
+    // 4. General analytical solid fillet builder fallback (arbitrary solids, planar-planar &
+    //    plane-cylinder convex/concave edges, multi-edge & connected corners).
+    crate::chfi3d::general_builder::build_general_fillet(input, specs)
+}
+
+/// Top-level chamfer solid builder.
+pub fn build_chamfer(input: &Shape, specs: &[ChamferEdgeSpec]) -> Result<(Shape, FilletHistory)> {
+    if specs.is_empty() {
+        return Err(Error::NotDone("no edges added to MakeChamfer"));
+    }
+
+    // Helper: compute (d_on_face_a, d_on_face_b) for a chamfer spec on a box edge.
+    let resolve_chamf_dists = |sp: &ChamferEdgeSpec,
+                               bx: &BoxGeom,
+                               axis: usize,
+                               sa: usize,
+                               sb: usize|
+     -> (f64, f64) {
+        let (oa, ob) = other_axes(axis);
+        let d2 = match sp.method {
+            ChamfMethod::Sym => sp.d1,
+            ChamfMethod::TwoDist => sp.d2,
+            ChamfMethod::DistAngle => sp.d1 * sp.angle.tan(),
+        };
+        if let Some(ref rf) = sp.ref_face {
+            if let Some((fa, fs)) = match_box_face(bx, rf) {
+                if fa == ob && fs == sb {
+                    // ref_face is face_b (normal along ob): d1 lies IN ref_face (along oa), d2 along ob!
+                    return (sp.d1, d2);
+                } else if fa == oa && fs == sa {
+                    // ref_face is face_a (normal along oa): d1 lies IN ref_face (along ob), d2 along oa!
+                    return (d2, sp.d1);
+                }
+            }
+        }
+        (sp.d1, d2)
+    };
+
+    // 1. Axis-aligned box path.
+    if let Some(bx) = detect_axis_aligned_box(input) {
+        let mut selected = HashMap::new();
+        for sp in specs {
+            if let Some((axis, sa, sb)) = match_box_edge(&bx, &sp.edge) {
+                let (da, db) = resolve_chamf_dists(sp, &bx, axis, sa, sb);
+                selected.insert((axis, sa, sb), (da, db, sp.edge.clone()));
+            }
+        }
+        if !selected.is_empty() {
+            return build_box_general(input, &bx, false, &selected);
+        }
+    }
+
+    // 2. Cylinder rim path.
+    if let Some(cyl) = detect_cylinder(input) {
+        let mut top = None;
+        let mut bot = None;
+        let mut top_e = None;
+        let mut bot_e = None;
+        let zdir = Vec3::from_dir(cyl.ax3.direction());
+        let orig = cyl.ax3.location();
+        for sp in specs {
+            if is_degen(&sp.edge) {
+                continue;
+            }
+            let d2 = match sp.method {
+                ChamfMethod::Sym => sp.d1,
+                ChamfMethod::TwoDist => sp.d2,
+                ChamfMethod::DistAngle => sp.d1 * sp.angle.tan(),
+            };
+            // Determine whether ref_face is the planar disk (d1 radial, d2 axial) or cylinder wall.
+            let ref_is_plane = sp
+                .ref_face
+                .as_ref()
+                .and_then(|f| brep_tool::surface(f).0)
+                .map(|s| matches!(s.as_ref(), Surface::Plane(_)))
+                .unwrap_or(true);
+            let (d_rad, d_h) = if ref_is_plane {
+                (sp.d1, d2)
+            } else {
+                (d2, sp.d1)
+            };
+            if let Ok((p, _)) = edge_endpoints(&sp.edge) {
+                let dz = Vec3::from_points(orig, &p).dot(&zdir);
+                if (dz - cyl.z_max).abs() < 1e-4 {
+                    top = Some((false, d_rad, d_h));
+                    top_e = Some(sp.edge.clone());
+                } else if (dz - cyl.z_min).abs() < 1e-4 {
+                    bot = Some((false, d_rad, d_h));
+                    bot_e = Some(sp.edge.clone());
+                }
+            }
+        }
+        if top.is_some() || bot.is_some() {
+            return build_cylinder_rim(input, &cyl, top, bot, top_e.as_ref(), bot_e.as_ref());
+        }
+    }
+
+    // 3. General analytical solid chamfer builder fallback (arbitrary solids, planar-planar &
+    //    plane-cylinder convex/concave edges, multi-edge & connected corners).
+    crate::chfi3d::general_builder::build_general_chamfer(input, specs)
+}

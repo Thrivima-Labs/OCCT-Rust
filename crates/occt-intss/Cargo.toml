@@ -1,0 +1,24 @@
+[package]
+name = "occt-intss"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 surface/surface intersection without approximation: IntSurf, IntPatch (data model, ImpImp, PrmPrm), IntImp, IntWalk, IntPolyh, IntStart"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-bspl = { path = "../occt-bspl" }
+occt-geom = { path = "../occt-geom" }
+occt-bnd = { path = "../occt-bnd" }
+occt-intana = { path = "../occt-intana" }
+occt-int2d = { path = "../occt-int2d" }
+occt-extrema = { path = "../occt-extrema" }
+occt-extrema2 = { path = "../occt-extrema2" }
+occt-topo = { path = "../occt-topo" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

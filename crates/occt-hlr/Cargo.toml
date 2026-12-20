@@ -1,0 +1,30 @@
+[package]
+name = "occt-hlr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-bspl = { path = "../occt-bspl" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+occt-bnd = { path = "../occt-bnd" }
+occt-extrema = { path = "../occt-extrema" }
+occt-extrema2 = { path = "../occt-extrema2" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-brepbuilder = { path = "../occt-brepbuilder" }
+occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
+occt-classify = { path = "../occt-classify" }
+occt-int2d = { path = "../occt-int2d" }
+occt-intana = { path = "../occt-intana" }
+occt-intss = { path = "../occt-intss" }
+occt-mesh = { path = "../occt-mesh" }
+
+[dev-dependencies]
+occt-prim = { path = "../occt-prim" }
+occt-shapediff = { path = "../occt-shapediff" }
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

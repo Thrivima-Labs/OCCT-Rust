@@ -1,0 +1,18 @@
+[package]
+name = "occt-int2d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 2D curve/curve intersection: IntRes2d, IntCurve, IntImpParGen, Geom2dInt, Geom2dAPI_InterCurveCurve"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-geom = { path = "../occt-geom" }
+occt-intana = { path = "../occt-intana" }
+occt-bnd = { path = "../occt-bnd" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

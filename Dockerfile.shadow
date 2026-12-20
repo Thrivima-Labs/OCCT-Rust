@@ -1,0 +1,20 @@
+# Out-of-process LGPL-2.1 shadow-mode geometry kernel sidecar (occt-rs).
+FROM rust:1-bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release -p occt-shadow --bin occt-shadow
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tini \
+  && rm -rf /var/lib/apt/lists/* \
+  && useradd --system --uid 10002 --no-create-home --shell /usr/sbin/nologin occtshadow \
+  && mkdir -p /data/shadow /usr/share/doc/occt-rs \
+  && chown -R occtshadow:occtshadow /data/shadow
+COPY --from=builder /src/target/release/occt-shadow /usr/local/bin/occt-shadow
+COPY LICENSE-LGPL-2.1.txt /usr/share/doc/occt-rs/LICENSE-LGPL-2.1.txt
+USER occtshadow
+EXPOSE 8090
+VOLUME ["/data/shadow"]
+HEALTHCHECK --interval=30s --timeout=3s CMD curl -fsS http://127.0.0.1:8090/health || exit 1
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/occt-shadow", "--serve", "0.0.0.0:8090", "--log-dir", "/data/shadow"]

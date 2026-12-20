@@ -1,0 +1,36 @@
+[package]
+name = "occt-shadow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Out-of-process LGPL shadow-mode corpus rebuild and OCCT 8.0.2 comparison harness"
+
+[features]
+default = []
+# Stub hooks ready to be wired once sibling agents land occt-fillet and occt-shapeupgrade:
+# fillet = ["dep:occt-fillet"]
+# unify = ["dep:occt-shapeupgrade"]
+
+[dependencies]
+occt-approx = { path = "../occt-approx" }
+occt-bnd = { path = "../occt-bnd" }
+occt-bop = { path = "../occt-bop" }
+occt-brepbuilder = { path = "../occt-brepbuilder" }
+occt-brepfill = { path = "../occt-brepfill" }
+occt-check = { path = "../occt-check" }
+occt-fillet = { path = "../occt-fillet" }
+occt-geom = { path = "../occt-geom" }
+occt-gp = { path = "../occt-gp" }
+occt-gprop = { path = "../occt-gprop" }
+occt-mesh = { path = "../occt-mesh" }
+occt-offset = { path = "../occt-offset" }
+occt-prim = { path = "../occt-prim" }
+occt-shapediff = { path = "../occt-shapediff" }
+occt-shapeupgrade = { path = "../occt-shapeupgrade" }
+occt-topo = { path = "../occt-topo" }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[[bin]]
+name = "occt-shadow"
+path = "src/main.rs"

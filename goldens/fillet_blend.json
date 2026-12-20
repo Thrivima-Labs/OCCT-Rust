@@ -1,0 +1,6 @@
+{"oracle":"fillet_blend","occt":"8.0.2","cases":[
+{"op":"ext_line","nb_pts":1,"u":1.5,"v":2.5,"p":[1,2,3],"t":[0,1,0],"tol":0.0001,"param":1.5},
+{"op":"curv_point_rad_inv","vok":true,"dok":true,"x":[4,5],"f":[1,1],"d":[-1,0,-1,1]},
+{"op":"surf_point_const_rad_inv","vok":true,"dok":true,"x":[4.5,1.5,4],"f":[0.5,-3,48.25],"d":[-1,0,0,-1,1,0,-0,-7,12]},
+{"op":"walking_first","ok":true,"pos1":0,"pos2":0,"sol":[2,0.5,0.5,2]}
+]}

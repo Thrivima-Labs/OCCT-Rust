@@ -1,0 +1,45 @@
+[package]
+name = "occt-fillet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 ModelingAlgorithms/TKFillet/{BRepBlend, ChFi3d, BRepFilletAPI}"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-bspl = { path = "../occt-bspl" }
+occt-geom = { path = "../occt-geom" }
+occt-convert = { path = "../occt-convert" }
+occt-bnd = { path = "../occt-bnd" }
+occt-gprop = { path = "../occt-gprop" }
+occt-topo = { path = "../occt-topo" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-brepbuilder = { path = "../occt-brepbuilder" }
+occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
+occt-extrema = { path = "../occt-extrema" }
+occt-extrema2 = { path = "../occt-extrema2" }
+occt-approx = { path = "../occt-approx" }
+occt-approx2 = { path = "../occt-approx2" }
+occt-projapprox = { path = "../occt-projapprox" }
+occt-int2d = { path = "../occt-int2d" }
+occt-intana = { path = "../occt-intana" }
+occt-intss = { path = "../occt-intss" }
+occt-geomint = { path = "../occt-geomint" }
+occt-geomfill = { path = "../occt-geomfill" }
+occt-classify = { path = "../occt-classify" }
+occt-check = { path = "../occt-check" }
+occt-prim = { path = "../occt-prim" }
+occt-sewing = { path = "../occt-sewing" }
+occt-shapeanalysis = { path = "../occt-shapeanalysis" }
+occt-shapefix = { path = "../occt-shapefix" }
+occt-inttools = { path = "../occt-inttools" }
+occt-bopds = { path = "../occt-bopds" }
+occt-bop = { path = "../occt-bop" }
+occt-blend = { path = "../occt-blend" }
+
+[dev-dependencies]
+occt-shapediff = { path = "../occt-shapediff" }
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

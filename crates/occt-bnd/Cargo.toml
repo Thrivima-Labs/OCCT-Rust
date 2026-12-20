@@ -1,0 +1,18 @@
+[package]
+name = "occt-bnd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 Bnd, BndLib/GeomBndLib and BRepBndLib: bounding boxes"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-bspl = { path = "../occt-bspl" }
+occt-math = { path = "../occt-math" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

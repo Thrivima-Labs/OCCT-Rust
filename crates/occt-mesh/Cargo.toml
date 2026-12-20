@@ -1,0 +1,28 @@
+[package]
+name = "occt-mesh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 TKMesh: IMeshData, IMeshTools, BRepMeshData, BRepMesh"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-bspl = { path = "../occt-bspl" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+occt-bnd = { path = "../occt-bnd" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
+occt-extrema = { path = "../occt-extrema" }
+occt-extrema2 = { path = "../occt-extrema2" }
+occt-classify = { path = "../occt-classify" }
+occt-sewing = { path = "../occt-sewing" }
+occt-shapeanalysis = { path = "../occt-shapeanalysis" }
+
+[dev-dependencies]
+occt-prim = { path = "../occt-prim" }
+occt-brepbuilder = { path = "../occt-brepbuilder" }
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

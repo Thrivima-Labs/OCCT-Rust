@@ -1,0 +1,28 @@
+[package]
+name = "occt-shapeanalysis"
+description = "OCCT 8.0.2 TKShHealing ShapeExtend, ShapeBuild and ShapeAnalysis ported to Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-bspl = { path = "../occt-bspl" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-brepbuilder = { path = "../occt-brepbuilder" }
+occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
+occt-extrema = { path = "../occt-extrema" }
+occt-extrema2 = { path = "../occt-extrema2" }
+occt-int2d = { path = "../occt-int2d" }
+occt-bnd = { path = "../occt-bnd" }
+occt-gprop = { path = "../occt-gprop" }
+occt-convert = { path = "../occt-convert" }
+occt-shapediff = { path = "../occt-shapediff" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

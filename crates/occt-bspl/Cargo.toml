@@ -1,0 +1,15 @@
+[package]
+name = "occt-bspl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 PLib, BSplCLib and BSplSLib (polynomials, B-spline curves and surfaces)"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+# float_roundtrip: exact parsing of the %.17g goldens (the default parser can be 1 ulp off).
+serde_json = { version = "1", features = ["float_roundtrip"] }

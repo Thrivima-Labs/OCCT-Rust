@@ -1,0 +1,17 @@
+[package]
+name = "occt-geom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 Geom and Geom2d (TKG3d/TKG2d): curves and surfaces"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-bspl = { path = "../occt-bspl" }
+# CSLib::Normal (singular offset-surface normals) finds polynomial roots with math_FunctionRoots.
+occt-math = { path = "../occt-math" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

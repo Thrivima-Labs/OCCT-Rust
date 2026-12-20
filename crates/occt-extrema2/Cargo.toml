@@ -1,0 +1,24 @@
+[package]
+name = "occt-extrema2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 Extrema (GenExtPS, ExtPExtS/ExtPRevS, curve/curve, curve/surface, surface/surface), GeomGridEval, IntCurveSurface polyhedral path and BRepExtrema_DistShapeShape"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-bspl = { path = "../occt-bspl" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+occt-bnd = { path = "../occt-bnd" }
+occt-extrema = { path = "../occt-extrema" }
+occt-intana = { path = "../occt-intana" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-classify = { path = "../occt-classify" }
+occt-brepbuilder = { path = "../occt-brepbuilder" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

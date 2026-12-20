@@ -1,0 +1,7 @@
+.git
+target
+oracle
+docs
+**/goldens
+!crates/occt-shadow/goldens
+!crates/occt-shadow/goldens/shadow_suite.json

@@ -1,0 +1,26 @@
+[package]
+name = "occt-geomfill"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 TKGeomAlgo/{Law, AppBlend, GeomFill}: Law functions, AppBlend_Approx/AppSurf, GeomFill trihedron/location/section laws, Sweep, Pipe, BSplineCurves, Filling (Stretch/Coons/Curved), Profiler, Generator"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-bspl = { path = "../occt-bspl" }
+occt-geom = { path = "../occt-geom" }
+occt-convert = { path = "../occt-convert" }
+occt-approx = { path = "../occt-approx" }
+occt-approx2 = { path = "../occt-approx2" }
+occt-extrema = { path = "../occt-extrema" }
+occt-extrema2 = { path = "../occt-extrema2" }
+occt-bnd = { path = "../occt-bnd" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
+occt-projapprox = { path = "../occt-projapprox" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

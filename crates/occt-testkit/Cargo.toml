@@ -1,0 +1,10 @@
+[package]
+name = "occt-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Golden loading and float comparison for differential tests against OCCT 8.0.2"
+
+[dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }

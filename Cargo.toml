@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-2.1-only WITH OCCT-exception-1.0"
+publish = false
+
+[profile.release]
+debug = 1
+codegen-units = 4
+
+[profile.bench]
+inherits = "release"

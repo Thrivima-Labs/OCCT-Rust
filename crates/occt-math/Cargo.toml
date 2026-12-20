@@ -1,0 +1,13 @@
+[package]
+name = "occt-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 TKMath/math: vectors, matrices, linear algebra, root finding, minimisation, Gauss/Kronrod integration"
+
+[dependencies]
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = "1"

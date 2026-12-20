@@ -1,0 +1,25 @@
+[package]
+name = "occt-projapprox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 ProjLib approximations (ComputeApprox, ComputeApproxOnPolarSurface, CompProjectedCurve, ProjectOnSurface, ProjectOnPlane::PerformApprox), AppCont, Approx_ComputeCLine, GeomProjLib, GeomLib_CheckCurveOnSurface, C0->C1 B-spline conversion, Geom(2d)Convert_ApproxCurve/ApproxSurface, Approx_CurvlinFunc/CurvilinearParameter"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-bspl = { path = "../occt-bspl" }
+occt-geom = { path = "../occt-geom" }
+occt-convert = { path = "../occt-convert" }
+occt-extrema = { path = "../occt-extrema" }
+occt-extrema2 = { path = "../occt-extrema2" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-approx = { path = "../occt-approx" }
+occt-approx2 = { path = "../occt-approx2" }
+occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+occt-topo = { path = "../occt-topo" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

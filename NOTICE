@@ -1,0 +1,8 @@
+occt-rs: a research port of Open CASCADE Technology 8.0.2 (https://github.com/Open-Cascade-SAS/OCCT, tag V8_0_2,
+tarball sha256 4b3ecaa559cd4f772a8a763668ca692bf79a36b05c41e8871139eb8d4625de9c) to Rust.
+
+It is a derivative work of OCCT, Copyright (c) 1999-2026 OPEN CASCADE SAS and contributors, and is distributed under
+the same terms: GNU LGPL version 2.1 with the Open CASCADE exception (LICENSE-LGPL-2.1.txt, OCCT_LGPL_EXCEPTION.txt).
+Each ported file names the OCCT files it was ported from.
+
+It is kept apart from Thrivima/GraphiCAD (Apache-2.0) and is not a dependency of it.

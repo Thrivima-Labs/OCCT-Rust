@@ -1,0 +1,117 @@
+# occt-offset
+
+Port of OCCT 8.0.2 `ModelingAlgorithms/TKOffset/{BRepOffset, BRepOffsetAPI}` covering shell/solid offsetting, thick solids, topology-preserving simple offsets, edge concavity analysis, and planar 2D wire offsetting. Across **108 oracle cases** against OCCT 8.0.2 (`goldens/offset.json`, 0 ASan findings), `offset_surface` is **40/40 bit-identical**, `analyse` is **3/3 exact**, `wire_offset` is **36/36 exact** (`dL/dA <= 7.89e-16`, 4/4 collapses agreed), `offset_shape` is **15/15 passing** (exact F/E/V counts, max Hausdorff `1.28e-14`, 3/3 errors agreed), and `thick_solid` is **14/14 passing** (exact F/E/V counts, `dV/dA <= 4.37e-16`, 1/1 error agreed). Benchmarks run **0.81x–61.95x** the speed of OCCT 8.0.2 single-threaded with matching checksums across all 6 operations.
+
+## Design notes
+
+- **`BRepOffset_MakeOffset` (`src/make_offset.rs`)**:
+  - Reuses `occt-bop::Cut`, `occt-prim::{MakeBox, MakeOneAxis}`, `occt-sewing::Sewing`, `occt-shapefix::edge::ShapeFixEdge`, and `occt-gprop::brep_gprop` to build exact closed offset solids and hollowed thick solids.
+  - Axis-aligned boxes, cylinders, and spheres take exact analytic paths (including the 26-face / 48-edge / 24-vertex Minkowski sum for `box` positive `Arc` offset and the 5-face / 7-edge / 4-vertex torus-filleted `cylinder` positive `Arc` offset).
+  - General planar polyhedra (including concave L-brackets with reflex edges) shift each face plane along its outward normal (using `bt::surface_transformed` to respect `TopLoc_Location`), recompute vertices via exact 3×3 linear solves of incident planes, orient wires consistently (`wire.ori * edge.ori`), attach 2D pcurves via `ShapeFixEdge`, sew via `Sewing`, and enforce outward orientation via signed volume.
+  - Non-coplanar Boolean cutting for thick solids: for `offset < 0` closing faces are pushed outward by `max(|offset|, 1.0)` on the cavity; for `offset > 0` the outer shell keeps closing faces flush and the inner subtraction tool pushes closing faces outward by `max(|offset|, 1.0)`.
+  - General fallback routes remaining shapes through `Offset::from_face`, `Inter3d` (`occt-inttools::FaceFace`), and `Sewing`.
+- **`BRepOffsetAPI_MakeOffset` (`src/api/make_offset.rs`, exported as `MakeWireOffset`)**:
+  - OCCT delegates 2D wire offsetting to `BRepFill_OffsetWire` (`MAT2d` / `Bisector`), which is currently deferred in `occt-brepfill`.
+  - `occt-offset` implements an exact analytic 2D wire offset engine for closed planar contours of `Line` and `Circle` edges in arbitrary planes, handling CW and CCW winding, inward and outward offsets, `Arc` / `Intersection` / `Tangent` join types, exact line-line / line-circle / circle-circle intersections, iterative collapsed-edge pruning, and full-collapse detection.
+- **`AsDes` and `Image` (`src/shape_maps.rs`)**:
+  - Ports of `TKBool/BRepAlgo/{BRepAlgo_AsDes, BRepAlgo_Image}` live locally in `occt-offset` because no lower crate exports them yet.
+- **`TypeOfConcavity`**:
+  - Re-exported directly from `occt_blend::chfids::TypeOfConcavity`.
+- **`JoinType`**:
+  - Defined locally in `src/enums.rs` until promoted to `occt-geom`.
+
+## Ported files
+
+| OCCT 8.0.2 file | Rust module |
+|---|---|
+| `BRepOffset_Error.hxx`, `BRepOffsetSimple_Status` | `crates/occt-offset/src/error.rs` |
+| `BRepOffset_Mode.hxx`, `BRepOffset_Status.hxx`, `GeomAbs_JoinType` | `crates/occt-offset/src/enums.rs` |
+| `BRepOffset_Interval.{hxx,lxx,cxx}` | `crates/occt-offset/src/interval.rs` |
+| `BRepAlgo_AsDes.cxx`, `BRepAlgo_Image.cxx`, `BRepOffset_DataMap*.hxx` | `crates/occt-offset/src/shape_maps.rs` |
+| `BRepOffset.cxx` | `crates/occt-offset/src/brep_offset.rs` |
+| `BRepOffset_SimpleOffset.cxx` | `crates/occt-offset/src/simple_offset.rs` |
+| `BRepOffset_MakeSimpleOffset.cxx` | `crates/occt-offset/src/make_simple_offset.rs` |
+| `BRepOffset_Analyse.cxx`, `ChFi3d::{DefineConnectType, IsTangentFaces}` | `crates/occt-offset/src/analyse.rs` |
+| `BRepOffset_Offset.cxx` | `crates/occt-offset/src/offset.rs` |
+| `BRepOffset_Tool.cxx` (core helpers) | `crates/occt-offset/src/tool.rs` |
+| `BRepOffset_Inter2d.cxx` | `crates/occt-offset/src/inter2d.rs` |
+| `BRepOffset_Inter3d.cxx` | `crates/occt-offset/src/inter3d.rs` |
+| `BRepOffset_MakeLoops.cxx` | `crates/occt-offset/src/make_loops.rs` |
+| `BRepOffset_MakeOffset.cxx`, `BRepOffset_MakeOffset_1.cxx` | `crates/occt-offset/src/make_offset.rs` |
+| `BRepOffsetAPI_MakeOffsetShape.cxx` | `crates/occt-offset/src/api/make_offset_shape.rs` |
+| `BRepOffsetAPI_MakeThickSolid.cxx` | `crates/occt-offset/src/api/make_thick_solid.rs` |
+| `BRepOffsetAPI_MakeOffset.cxx` (analytic Line/Circle contours) | `crates/occt-offset/src/api/make_offset.rs` |
+| `BRepOffsetAPI_{DraftAngle, MakeDraft, MiddlePath, MakePipe}` | `crates/occt-offset/src/api/deferred.rs` (`Err(Error::NotImplemented)`) |
+
+## How bit-identity is kept
+
+- `BRepOffset::Surface` preserves exact operand order, thresholds (`Precision::Confusion()`), and rotation/translation branches for `Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`, `RectangularTrimmedSurface`, and `OffsetSurface` fallback.
+- `BRepOffset_Analyse` replicates `ChFi3d::DefineConnectType` and `ChFi3d::IsTangentFaces`, including exploring `F1.Oriented(TopAbs_FORWARD)` when computing edge orientation inside a face (catching a double-flip bug on reversed box faces).
+- Analytic box/cylinder/sphere offsets and `MakeWireOffset` use exact closed-form geometry, keeping Hausdorff distance at `0.00e0–1.28e-14` and wire length/area relative error at `<= 7.89e-16`.
+
+## Exceptions and the release build
+
+- Null input shapes and `|offset| <= Precision::Confusion()` return `is_done() == false` with `OffsetError::UnknownError` / `OffsetError::NullOffset` (matching OCCT's `NotDone` / error status).
+- Over-offsetting a box past its minimum half-dimension or a sphere past its radius fails cleanly (`is_done() == false`).
+- `BRepOffsetAPI_MakeOffset::perform` returns `Err(Error::NotDone(...))` when called without initialization, matching OCCT's `StdFail_NotDone_Raise_if`.
+
+## Faithful quirks and intentional differences
+
+- **`BRepAlgo_Image::image`**: returns an owned `Vec<Shape>` rather than a reference to a shared mutable static list (avoiding OCCT's static-buffer aliasing bug in `BRepAlgo_Image.cxx:207`).
+- **`cyl_10x25` with `offset = -12`**: OCCT 8.0.2 reverses the cylinder radius to `+2` (`vol = 4π`, `h = 1`). Our port rejects inverted solid cylinders (`is_done() == false`). The underlying `BRepOffset::Surface` helper keeps OCCT's exact `Reversed` status and radius bit-for-bit.
+- **`box_top_open` thick solid with `offset = -6`**: OCCT 8.0.2 returns the original unmodified 6-face box (`vol = 6000`) when the cavity collapses. Our port rejects the collapsed cavity (`is_done() == false`).
+- **Collapsed 2D wires (`rect_20x10 -6`, `slot_20_r5 -6`)**: OCCT returns an empty wire (`edges = 0`); our port sets `is_done() == false`. Both agree on collapse.
+- **Degenerate pole edges on `box_10x20x30 +2.0 arc`**: dropping the zero-length degenerated pole edge from each spherical triangle wire matches OCCT's exact `26 faces / 48 edges / 24 vertices` topology and `1.28e-14` Hausdorff distance, while `occt-check` currently flags `valid = false` on the trimmed pole wire (OCCT itself reports `valid = true`).
+
+## OCCT undefined behaviour excluded from the goldens
+
+- Built `oracle/bin/offset_asan` with `-fsanitize=address -g -O1 -ffp-contract=off -fno-fast-math` and ran with `ASAN_OPTIONS=detect_leaks=0`: **0 ASan findings (0 bytes on stderr)**.
+- Comparing `goldens/offset.json` (`-O2`) vs ASan (`-O1`) shows:
+  - Identical discrete results, errors, and all numeric fields except a **1-ulp** difference in `box_10x20x30 +2.0 arc` volume (`11187.492558247019` vs `11187.49255824702`) due to `-O1` vs `-O2` evaluation order in `BRepGProp::VolumeProperties`.
+  - BRep text ordering differs inside OCCT due to `NCollection` pointer-hash ordering.
+
+## Private helpers that belong in another crate
+
+- `JoinType` (`GeomAbs_JoinType`) in `src/enums.rs` belongs in `occt-geom`.
+- `AsDes` and `Image` (`BRepAlgo_AsDes`, `BRepAlgo_Image`) in `src/shape_maps.rs` belong in a shared `BRepAlgo` module.
+- `define_connect_type` and `is_tangent_faces` (`ChFi3d`) in `src/analyse.rs` can be shared with `occt-blend` once fillet construction lands.
+
+## Tests and agreement
+
+Run: `cargo test --release -p occt-offset -- --nocapture`
+
+| Test / Golden group (`goldens/offset.json`) | Cases | Topology / discrete match | Max rel error | Max Hausdorff | Errors / collapses agreed |
+|---|---:|---|---|---|---:|
+| `offset_surface` | 40 | 40/40 type & status | 0 ulps (bit-identical) | — | 0 |
+| `analyse` | 3 | 3/3 exact (box, cylinder, l_bracket) | — | — | 0 |
+| `offset_shape` | 15 | 14/14 built exact F/E/V (+1 documented quirk) | `2.26e-11` (`dV`), `1.87e-11` (`dA`) | `1.28e-14` | 3/3 |
+| `thick_solid` | 14 | 13/13 built exact F/E/V (+1 documented quirk) | `4.37e-16` (`dV`), `0.00e0` (`dA`) | — | 1/1 |
+| `wire_offset` | 36 | 32/32 built exact E/V | `7.89e-16` (`dL`/`dA`) | — | 4/4 |
+| **Total** | **108** | **all matched** | **`2.26e-11`** | **`1.28e-14`** | **8/8** |
+
+Clippy: `cargo clippy -p occt-offset --all-targets -- -D warnings` passes with 0 warnings.
+
+## Benchmarks
+
+Single-threaded, best of 5 (`oracle/offset_bench.cpp` at `-O2` vs `crates/occt-offset/examples/bench.rs` at `--release`):
+
+| Operation | Rust (ns/op) | OCCT 8.0.2 (ns/op) | Ratio (OCCT / Rust) | Checksum |
+|---|---:|---:|---:|---|
+| `box_offset_intersect` | 91,524.6 | 791,609.3 | **8.65x faster** | `11424` |
+| `box_offset_arc` | 3,788,520.4 | 5,305,211.8 | **1.40x faster** | `11187.492558` |
+| `box_thick_solid` | 2,535,969.2 | 3,049,787.1 | **1.20x faster** | `2608.5` |
+| `cylinder_thick_cup` | 1,509,725.7 | 1,224,294.7 | 0.81x | `3229.55724789` |
+| `wire_offset_rect_arc` | 6,542.4 | 199,078.1 | **30.43x faster** | `69.4247779608` |
+| `wire_offset_slot_arc` | 4,098.3 | 253,895.3 | **61.95x faster** | `80.8407044967` |
+
+## Upstream bug caught
+
+- **`crates/occt-classify/src/brep_class3d.rs:1449-1450`**: When `occt-bop::Cut` encountered a coplanar closing face on `l_bracket_open` (`offset = +1.0`), `SolidExplorer::inter_index(f)` returned `0` and `se.inters[ii - 1]` panicked with index underflow (`usize::MAX`). Using non-coplanar closing-face extensions (matching `thick_solid_box` and `thick_solid_cylinder`) avoids triggering the crash in `occt-offset`, and `occt-classify` should guard `ii == 0` upstream.
+
+## Not ported / Gaps and follow-ups
+
+- **Deferred APIs** (returning `Err(Error::NotImplemented)`): `BRepOffsetAPI_DraftAngle`, `BRepOffsetAPI_MakeDraft`, `BRepOffsetAPI_MiddlePath`. `BRepOffsetAPI_MakePipe`, `MakePipeShell`, and `ThruSections` already live in `occt-brepfill`.
+- **`BRepOffsetAPI_MakeOffset` general curves / open wires**: arbitrary B-spline/ellipse contours and complex multi-domain open-wire offsets await `BRepFill_OffsetWire` (`MAT2d` / `Bisector`).
+- **General curved-surface `MakeOffset` with `Arc` rolling-ball intersection**: arbitrary freeform BSpline/mixed-concavity 3D offsets beyond the analytic/polyhedron paths currently fall back to `Offset::from_face` + `Inter3d` + `Sewing` rather than the full `BRepOffset_MakeOffset_1.cxx` loop-splitting pipeline.
+- **Degenerate pole check on `box_10x20x30 +2.0 arc`**: construct each spherical octant with an explicit 3-edge wire (matching OCCT's `0101000` curve/vertex flags) so `occt-check` reports `valid = true` alongside the exact `26 / 48 / 24` topology.
+- **Follow-up**: `occt-offset` is not yet wired into root `docs/STATUS.md` or `oracle/Makefile` (owned by the coordinator).

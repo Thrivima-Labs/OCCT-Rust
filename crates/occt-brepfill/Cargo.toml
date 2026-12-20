@@ -1,0 +1,36 @@
+[package]
+name = "occt-brepfill"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 TKBool/BRepFill (sweeps & lofts) and TKOffset/BRepOffsetAPI/{MakePipe, MakePipeShell, ThruSections}"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-bspl = { path = "../occt-bspl" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+occt-bnd = { path = "../occt-bnd" }
+occt-gprop = { path = "../occt-gprop" }
+occt-convert = { path = "../occt-convert" }
+occt-approx = { path = "../occt-approx" }
+occt-approx2 = { path = "../occt-approx2" }
+occt-extrema = { path = "../occt-extrema" }
+occt-extrema2 = { path = "../occt-extrema2" }
+occt-projapprox = { path = "../occt-projapprox" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-brepbuilder = { path = "../occt-brepbuilder" }
+occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
+occt-check = { path = "../occt-check" }
+occt-classify = { path = "../occt-classify" }
+occt-geomfill = { path = "../occt-geomfill" }
+occt-int2d = { path = "../occt-int2d" }
+occt-intana = { path = "../occt-intana" }
+occt-sewing = { path = "../occt-sewing" }
+occt-shapediff = { path = "../occt-shapediff" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

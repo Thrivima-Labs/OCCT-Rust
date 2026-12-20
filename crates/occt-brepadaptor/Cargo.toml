@@ -1,0 +1,18 @@
+[package]
+name = "occt-brepadaptor"
+description = "OCCT 8.0.2 adaptors: Adaptor2d_Line2d, Adaptor3d_CurveOnSurface, GeomAdaptor_Transformed*, GeomAdaptor_SurfaceOf*, BRepAdaptor_* ported to Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+occt-bnd = { path = "../occt-bnd" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

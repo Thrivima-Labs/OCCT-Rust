@@ -1,0 +1,19 @@
+[package]
+name = "occt-prim"
+description = "OCCT 8.0.2 TKPrim (BRepPrim, BRepPrimAPI, BRepSweep, Sweep) ported to Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+occt-gprop = { path = "../occt-gprop" }
+occt-extrema = { path = "../occt-extrema" }
+
+[dev-dependencies]
+occt-check = { path = "../occt-check" }
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

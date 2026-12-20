@@ -1,0 +1,27 @@
+[package]
+name = "occt-brepbuilder2"
+description = "OCCT 8.0.2 GCPnts, BRepLib SameParameter/SameRange/BuildCurves3d/FindSurface, BRepTools_Modifier family, ReShape and BRepBuilderAPI_Sewing ported to Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-bspl = { path = "../occt-bspl" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+occt-bnd = { path = "../occt-bnd" }
+occt-extrema = { path = "../occt-extrema" }
+occt-convert = { path = "../occt-convert" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-classify = { path = "../occt-classify" }
+occt-brepbuilder = { path = "../occt-brepbuilder" }
+occt-shapediff = { path = "../occt-shapediff" }
+occt-approx2 = { path = "../occt-approx2" }
+occt-check = { path = "../occt-check" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

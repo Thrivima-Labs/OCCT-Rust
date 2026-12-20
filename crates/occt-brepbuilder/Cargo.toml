@@ -1,0 +1,24 @@
+[package]
+name = "occt-brepbuilder"
+description = "OCCT 8.0.2 BRepLib / BRepBuilderAPI shape construction (vertices, edges, polygons, wires, faces, shells, solids) and BRepTools helpers ported to Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-math = { path = "../occt-math" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+occt-bnd = { path = "../occt-bnd" }
+occt-extrema = { path = "../occt-extrema" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-classify = { path = "../occt-classify" }
+occt-shapediff = { path = "../occt-shapediff" }
+
+[dev-dependencies]
+occt-bnd = { path = "../occt-bnd" }
+occt-testkit = { path = "../occt-testkit" }
+occt-shapediff = { path = "../occt-shapediff" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

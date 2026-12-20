@@ -1,0 +1,18 @@
+[package]
+name = "occt-approx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 approximation: AppParCurves, AppDef, Approx, AdvApprox, GeomLib, GeomAPI/Geom2dAPI interpolation and points-to-B-spline"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-bspl = { path = "../occt-bspl" }
+occt-math = { path = "../occt-math" }
+occt-geom = { path = "../occt-geom" }
+occt-convert = { path = "../occt-convert" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

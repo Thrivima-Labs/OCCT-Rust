@@ -1,0 +1,17 @@
+[package]
+name = "occt-extrema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Port of OCCT 8.0.2 Extrema (point-curve, point-surface), ProjLib and GeomProjLib/GeomAPI projections"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-bspl = { path = "../occt-bspl" }
+occt-math = { path = "../occt-math" }
+occt-geom = { path = "../occt-geom" }
+
+[dev-dependencies]
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

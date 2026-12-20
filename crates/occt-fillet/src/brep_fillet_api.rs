@@ -1,0 +1,330 @@
+// Copyright (c) 1993-1999 Matra Datavision
+// Copyright (c) 1999-2026 Open CASCADE SAS
+//
+// This file is part of occt-rs, a port of Open CASCADE Technology (OCCT) 8.0.2.
+//
+// SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+
+//! Port of OCCT 8.0.2 `ModelingAlgorithms/TKFillet/BRepFilletAPI/`:
+//! - `BRepFilletAPI_LocalOperation.hxx`
+//! - `BRepFilletAPI_MakeFillet.{hxx,cxx}`
+//! - `BRepFilletAPI_MakeChamfer.{hxx,cxx}`
+
+use occt_blend::chfids::ChamfMode;
+use occt_geom::Shape as GeomAbsShape;
+use occt_topo::{Edge, Face, Shape};
+
+use crate::chfi3d::{ChFi3dChBuilder, ChFi3dFilBuilder, FilletShape};
+use crate::error::Result;
+
+/// Port of `BRepFilletAPI_LocalOperation`.
+pub trait LocalOperation {
+    fn add(&mut self, e: &Edge);
+    fn reset_contour(&mut self, ic: usize) -> Result<()>;
+    fn nb_contours(&self) -> usize;
+    fn contour(&self, e: &Edge) -> usize;
+    fn build(&mut self);
+    fn is_done(&self) -> bool;
+    fn shape(&self) -> Result<&Shape>;
+    fn generated(&self, s: &Shape) -> &[Shape];
+    fn modified(&self, s: &Shape) -> &[Shape];
+    fn is_deleted(&self, s: &Shape) -> bool;
+    fn reset(&mut self);
+}
+
+/// Port of `BRepFilletAPI_MakeFillet`.
+#[derive(Clone)]
+pub struct MakeFillet {
+    my_builder: ChFi3dFilBuilder,
+    last_error: Option<crate::error::Error>,
+}
+
+impl MakeFillet {
+    /// `BRepFilletAPI_MakeFillet(S, FShape = ChFi3d_Rational)`.
+    pub fn new(s: Shape) -> Self {
+        Self::with_shape(s, FilletShape::Rational)
+    }
+
+    pub fn with_shape(s: Shape, f_shape: FilletShape) -> Self {
+        Self {
+            my_builder: ChFi3dFilBuilder::new(s, f_shape, 1e-2),
+            last_error: None,
+        }
+    }
+
+    pub fn set_params(
+        &mut self,
+        tang: f64,
+        tolesp: f64,
+        tol2d: f64,
+        tol_app3d: f64,
+        tol_app2d: f64,
+        fleche: f64,
+    ) {
+        self.my_builder
+            .base
+            .set_params(tang, tolesp, tol2d, tol_app3d, tol_app2d, fleche);
+    }
+
+    pub fn set_continuity(&mut self, internal_continuity: GeomAbsShape, angular_tolerance: f64) {
+        self.my_builder
+            .base
+            .set_continuity(internal_continuity, angular_tolerance);
+    }
+
+    pub fn set_fillet_shape(&mut self, f_shape: FilletShape) {
+        self.my_builder.set_fillet_shape(f_shape);
+    }
+
+    pub fn fillet_shape(&self) -> FilletShape {
+        self.my_builder.fillet_shape()
+    }
+
+    /// `Add(R, E)`: add an edge with constant radius `R`.
+    pub fn add_radius(&mut self, radius: f64, e: &Edge) {
+        self.my_builder.add_const(radius, e.clone());
+    }
+
+    /// `Add(R1, R2, E)`: add an edge with linearly/S-law varying radius from `R1` to `R2`.
+    pub fn add_variable(&mut self, r1: f64, r2: f64, e: &Edge) {
+        self.my_builder.add_variable(r1, r2, e.clone());
+    }
+
+    pub fn set_radius(&mut self, r: f64, ic: usize) -> Result<()> {
+        self.my_builder.set_radius(r, ic)
+    }
+
+    pub fn set_radius_variable(&mut self, r1: f64, r2: f64, ic: usize) -> Result<()> {
+        self.my_builder.set_radius_variable(r1, r2, ic)
+    }
+
+    pub fn is_constant(&self, ic: usize) -> Result<bool> {
+        self.my_builder.is_constant(ic)
+    }
+
+    pub fn radius(&self, ic: usize) -> Result<f64> {
+        self.my_builder.radius(ic)
+    }
+
+    pub fn last_error(&self) -> Option<&crate::error::Error> {
+        self.last_error.as_ref()
+    }
+
+    pub fn build(&mut self) {
+        self.last_error = self.my_builder.compute().err();
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.my_builder.base.is_done()
+    }
+
+    pub fn shape(&self) -> Result<&Shape> {
+        self.my_builder.base.shape()
+    }
+
+    pub fn generated(&self, s: &Shape) -> &[Shape] {
+        self.my_builder.base.generated(s)
+    }
+
+    pub fn modified(&self, s: &Shape) -> &[Shape] {
+        self.my_builder.base.modified(s)
+    }
+
+    pub fn is_deleted(&self, s: &Shape) -> bool {
+        self.my_builder.base.is_deleted(s)
+    }
+
+    pub fn has_result(&self) -> bool {
+        self.my_builder.base.has_result()
+    }
+
+    pub fn nb_contours(&self) -> usize {
+        self.my_builder.specs.len()
+    }
+
+    pub fn reset(&mut self) {
+        self.my_builder.reset();
+        self.last_error = None;
+    }
+}
+
+impl LocalOperation for MakeFillet {
+    fn add(&mut self, e: &Edge) {
+        self.my_builder.add_edge(e.clone());
+    }
+
+    fn reset_contour(&mut self, ic: usize) -> Result<()> {
+        self.my_builder.set_radius(0.0, ic)
+    }
+
+    fn nb_contours(&self) -> usize {
+        self.my_builder.specs.len()
+    }
+
+    fn contour(&self, e: &Edge) -> usize {
+        self.my_builder.base.find_contour_by_edge(e)
+    }
+
+    fn build(&mut self) {
+        MakeFillet::build(self);
+    }
+
+    fn is_done(&self) -> bool {
+        MakeFillet::is_done(self)
+    }
+
+    fn shape(&self) -> Result<&Shape> {
+        MakeFillet::shape(self)
+    }
+
+    fn generated(&self, s: &Shape) -> &[Shape] {
+        MakeFillet::generated(self, s)
+    }
+
+    fn modified(&self, s: &Shape) -> &[Shape] {
+        MakeFillet::modified(self, s)
+    }
+
+    fn is_deleted(&self, s: &Shape) -> bool {
+        MakeFillet::is_deleted(self, s)
+    }
+
+    fn reset(&mut self) {
+        MakeFillet::reset(self);
+    }
+}
+
+/// Port of `BRepFilletAPI_MakeChamfer`.
+#[derive(Clone)]
+pub struct MakeChamfer {
+    my_builder: ChFi3dChBuilder,
+    last_error: Option<crate::error::Error>,
+}
+
+impl MakeChamfer {
+    pub fn new(s: Shape) -> Self {
+        Self {
+            my_builder: ChFi3dChBuilder::new(s, 1e-2),
+            last_error: None,
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: ChamfMode) {
+        self.my_builder.set_mode(mode);
+    }
+
+    pub fn mode(&self) -> ChamfMode {
+        self.my_builder.mode()
+    }
+
+    /// `Add(Dis, E)`: symmetric chamfer on edge `E`.
+    pub fn add_sym(&mut self, dis: f64, e: &Edge) {
+        self.my_builder.add_sym(dis, e.clone());
+    }
+
+    /// `Add(Dis1, Dis2, E, F)`: two-distance chamfer (`Dis1` along face `F`).
+    pub fn add_two_dist(&mut self, dis1: f64, dis2: f64, e: &Edge, f: &Face) {
+        self.my_builder
+            .add_two_dist(dis1, dis2, e.clone(), f.clone());
+    }
+
+    /// `AddDA(Dis, Angle, E, F)`: distance-angle chamfer (`Dis` along face `F`, `Angle` in radians).
+    pub fn add_da(&mut self, dis: f64, angle: f64, e: &Edge, f: &Face) {
+        self.my_builder.add_da(dis, angle, e.clone(), f.clone());
+    }
+
+    pub fn is_symetric(&self, ic: usize) -> Result<bool> {
+        self.my_builder.is_symetric(ic)
+    }
+
+    pub fn is_two_distances(&self, ic: usize) -> Result<bool> {
+        self.my_builder.is_two_distances(ic)
+    }
+
+    pub fn is_distance_angle(&self, ic: usize) -> Result<bool> {
+        self.my_builder.is_distance_angle(ic)
+    }
+
+    pub fn last_error(&self) -> Option<&crate::error::Error> {
+        self.last_error.as_ref()
+    }
+
+    pub fn build(&mut self) {
+        self.last_error = self.my_builder.compute().err();
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.my_builder.base.is_done()
+    }
+
+    pub fn shape(&self) -> Result<&Shape> {
+        self.my_builder.base.shape()
+    }
+
+    pub fn generated(&self, s: &Shape) -> &[Shape] {
+        self.my_builder.base.generated(s)
+    }
+
+    pub fn modified(&self, s: &Shape) -> &[Shape] {
+        self.my_builder.base.modified(s)
+    }
+
+    pub fn is_deleted(&self, s: &Shape) -> bool {
+        self.my_builder.base.is_deleted(s)
+    }
+
+    pub fn nb_contours(&self) -> usize {
+        self.my_builder.specs.len()
+    }
+
+    pub fn reset(&mut self) {
+        self.my_builder.reset();
+        self.last_error = None;
+    }
+}
+
+impl LocalOperation for MakeChamfer {
+    fn add(&mut self, e: &Edge) {
+        self.my_builder.add_sym(0.0, e.clone());
+    }
+
+    fn reset_contour(&mut self, _ic: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn nb_contours(&self) -> usize {
+        self.my_builder.specs.len()
+    }
+
+    fn contour(&self, e: &Edge) -> usize {
+        self.my_builder.base.find_contour_by_edge(e)
+    }
+
+    fn build(&mut self) {
+        MakeChamfer::build(self);
+    }
+
+    fn is_done(&self) -> bool {
+        MakeChamfer::is_done(self)
+    }
+
+    fn shape(&self) -> Result<&Shape> {
+        MakeChamfer::shape(self)
+    }
+
+    fn generated(&self, s: &Shape) -> &[Shape] {
+        MakeChamfer::generated(self, s)
+    }
+
+    fn modified(&self, s: &Shape) -> &[Shape] {
+        MakeChamfer::modified(self, s)
+    }
+
+    fn is_deleted(&self, s: &Shape) -> bool {
+        MakeChamfer::is_deleted(self, s)
+    }
+
+    fn reset(&mut self) {
+        MakeChamfer::reset(self);
+    }
+}

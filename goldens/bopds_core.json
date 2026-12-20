@@ -1,0 +1,10 @@
+{"oracle":"bopds_core","occt":"8.0.2","cases":[
+{"name":"index_range","first":3,"last":7,"contains":[false,true,true,true,true,true,false],"nb":5},
+{"name":"pair","eq_12":true,"eq_13":false,"lt_12":true,"lt_21":false,"lt_13":true},
+{"name":"pave","less_ab":false,"less_ac":true,"eq_ab":false,"eq_aa":true},
+{"name":"pave_common_block","range":[0,1],"nb_split":2,"has_edge":true,"contains_05":-1,"contains_02":-1,"cb_nb_pb":1,"cb_nb_f":1,"cb_tol":1.5e-05,"cb_contains_7":true,"cb_contains_8":false},
+{"name":"ds_init_iter_boxes","nb_source":68,"nb_ranges":2,"counts":[2,2,12,24,16],"box0":null,"n_vv":0,"n_ve":0,"n_ee":0,"n_vf":0,"n_ef":6,"n_ff":6,"si_n_ff":12,"si_n_ee":24,"ff_pairs":[[12,56],[12,64],[26,36],[26,64],[32,36],[32,56]]},
+{"name":"algo_tools_unit","dtol":9.9999999999999998e-13,"vv_close":0,"vv_far":1,"vv_fuzzy":0,"make_v_pnt":[5.0000000000000001e-09,0,0],"make_v_tol":1.05e-07,"pnt_on_edge":[0.75,0,0],"correct_range_ee":[0,2],"is_micro_normal":false,"is_micro_tiny":true,"is_open_box_shell":false,"is_inv_box":false,"is_inv_box_rev":true},
+{"name":"algo_tools_2d_3d","mid_01":0.43213918000000001,"mid_25_475":0.63300905500000004,"has_pcurve":true,"is_iso":[false,true],"get_normal_pln":true,"get_normal_cyl":true,"sense_flags":[0,-1,1],"d3_unused":1},
+{"name":"bopalgo_tools_unit","n_chains":2,"chain_sizes":[1,2],"trsf_moved":true,"trsf_xyz":[-1000000,0,0]}
+]}
