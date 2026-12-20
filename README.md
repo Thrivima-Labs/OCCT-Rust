@@ -53,8 +53,8 @@ Evaluated side-by-side in shadow mode across real-world multi-feature parametric
 | **Max paired studio rebuild** | 4,372.68 ms | **3,357.95 ms** | **1.30× faster** |
 | **Warm worker cache hit (L1)** | — | **0.05 ms** | Two-level LRU studio + per-body mesh cache |
 | **Server memory footprint (RSS)** | ~950 MiB (live) / ~177 MiB (batch) | **~10 MiB (live) / ~24.6 MiB (batch)** | **~7×–95× lower RAM** |
-| **Body-count parity** | baseline | **98.7%–99.2%** | Exact 31/31 body match on 51-feature assemblies |
-| **Volume parity (comparable studios)** | baseline | **82.4%** within `1e-6`, **85.3%** within `0.01%` | 51-feature 31-body model matches to `2.25e-6` (`0.00022%`) |
+| **Body-count parity** | baseline | **100.0% (`81/81`)** | Exact body match across 81 paired multi-feature studios (incl. 31-body, 51-feature assemblies) |
+| **Volume parity (comparable studios)** | baseline | **87.5%** within `1e-6`, **90.3%** within `0.01%` | 51-feature 31-body model matches to `2.25e-6` (`0.00022%`) |
 | **Stability** | 0 panics | **0 panics / 0 crashes** | Verified with per-request watchdog |
 
 ---
