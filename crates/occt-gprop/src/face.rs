@@ -4,7 +4,7 @@
 //! oriented surface normal `D1U ^ D1V`.
 
 use occt_geom::geom2d::{Curve2d, GeomCurve2d, HCurve2d, Line2d};
-use occt_geom::{GeomAdaptorCurve, HSurface};
+use occt_geom::{Curve, GeomAdaptorCurve, HSurface, Surface};
 use occt_gp::{Ax2d, Dir2d, Pnt, Pnt2d, Vec2d, Vec3, XY};
 use occt_math::integration::gauss_points_max;
 use occt_math::poly::epsilon;
@@ -123,6 +123,59 @@ fn get_real_knots(tmin: f64, tmax: f64, knots: &[f64]) -> Vec<f64> {
         j += 1;
     }
     r
+}
+
+fn unwrap_basis_curve(mut c: &Curve) -> &Curve {
+    while let Curve::Trimmed(t) = c {
+        c = t.basis_curve();
+    }
+    c
+}
+
+fn basis_curve_int_order(c: &Curve) -> i32 {
+    match unwrap_basis_curve(c) {
+        Curve::Line(_) => 4,
+        Curve::Bezier(b) => 4.max(b.degree() + 1),
+        Curve::BSpline(b) => 4.max((b.degree() + 1) * (b.nb_knots() - 1)),
+        _ => 9,
+    }
+}
+
+fn basis_curve_s_degree(c: &Curve) -> i32 {
+    match unwrap_basis_curve(c) {
+        Curve::Line(_) => 1,
+        Curve::Bezier(b) => b.degree(),
+        Curve::BSpline(b) => b.degree(),
+        _ => 2,
+    }
+}
+
+fn basis_curve_subs(c: &Curve) -> i32 {
+    match unwrap_basis_curve(c) {
+        Curve::Circle(_) | Curve::Ellipse(_) => 4,
+        Curve::BSpline(b) => b.nb_knots(),
+        _ => 2,
+    }
+}
+
+fn fill_basis_curve_knots(c: &Curve, first: f64, last: f64, knots: &mut [f64]) {
+    match unwrap_basis_curve(c) {
+        Curve::Circle(_) | Curve::Ellipse(_) => {
+            knots[0] = 0.0;
+            knots[1] = PI * 2.0 / 3.0;
+            knots[2] = PI * 4.0 / 3.0;
+            knots[3] = PI * 6.0 / 3.0;
+        }
+        Curve::BSpline(b) => {
+            let src = b.knots();
+            let n = knots.len();
+            knots.copy_from_slice(&src[..n]);
+        }
+        _ => {
+            knots[0] = first;
+            knots[1] = last;
+        }
+    }
 }
 
 impl GFace {
@@ -284,6 +337,13 @@ impl GFace {
                 let b = s.bspline().expect("B-spline");
                 4.max((b.u_degree() + 1) * (b.nb_u_knots() - 1))
             }
+            SurfaceType::SurfaceOfExtrusion => {
+                if let Surface::LinearExtrusion(e) = &**s.surface() {
+                    basis_curve_int_order(e.basis_curve())
+                } else {
+                    9
+                }
+            }
             _ => 9,
         };
         8.max(2 * nu)
@@ -298,6 +358,13 @@ impl GFace {
             SurfaceType::BSplineSurface => {
                 let b = s.bspline().expect("B-spline");
                 4.max((b.v_degree() + 1) * (b.nb_v_knots() - 1))
+            }
+            SurfaceType::SurfaceOfRevolution => {
+                if let Surface::Revolution(r) = &**s.surface() {
+                    basis_curve_int_order(r.basis_curve())
+                } else {
+                    9
+                }
             }
             _ => 9,
         };
@@ -339,6 +406,22 @@ impl GFace {
                 let b = s.bspline().expect("B-spline");
                 (b.u_degree(), b.v_degree())
             }
+            SurfaceType::SurfaceOfRevolution => {
+                let nv = if let Surface::Revolution(r) = &**s.surface() {
+                    basis_curve_s_degree(r.basis_curve())
+                } else {
+                    2
+                };
+                (2, nv)
+            }
+            SurfaceType::SurfaceOfExtrusion => {
+                let nu = if let Surface::LinearExtrusion(e) = &**s.surface() {
+                    basis_curve_s_degree(e.basis_curve())
+                } else {
+                    2
+                };
+                (nu, 1)
+            }
             _ => (2, 2),
         };
         real_to_int((s_coeff(eps) * (nu + 1).max(nv + 1) as f64).ceil()).min(gauss_points_max())
@@ -352,9 +435,17 @@ impl GFace {
             SurfaceType::Cylinder
             | SurfaceType::Cone
             | SurfaceType::Sphere
-            | SurfaceType::Torus => 4,
+            | SurfaceType::Torus
+            | SurfaceType::SurfaceOfRevolution => 4,
             SurfaceType::BezierSurface => 2,
             SurfaceType::BSplineSurface => s.bspline().expect("B-spline").nb_u_knots(),
+            SurfaceType::SurfaceOfExtrusion => {
+                if let Surface::LinearExtrusion(e) = &**s.surface() {
+                    basis_curve_subs(e.basis_curve())
+                } else {
+                    2
+                }
+            }
             _ => 2,
         };
         n - 1
@@ -365,11 +456,18 @@ impl GFace {
         let s = self.s();
         let n = match s.get_type() {
             SurfaceType::Plane => 2,
-            SurfaceType::Cylinder | SurfaceType::Cone => 2,
+            SurfaceType::Cylinder | SurfaceType::Cone | SurfaceType::SurfaceOfExtrusion => 2,
             SurfaceType::Sphere => 3,
             SurfaceType::Torus => 4,
             SurfaceType::BezierSurface => 2,
             SurfaceType::BSplineSurface => s.bspline().expect("B-spline").nb_v_knots(),
+            SurfaceType::SurfaceOfRevolution => {
+                if let Surface::Revolution(r) = &**s.surface() {
+                    basis_curve_subs(r.basis_curve())
+                } else {
+                    2
+                }
+            }
             _ => 2,
         };
         n - 1
@@ -382,7 +480,8 @@ impl GFace {
             SurfaceType::Cylinder
             | SurfaceType::Cone
             | SurfaceType::Sphere
-            | SurfaceType::Torus => {
+            | SurfaceType::Torus
+            | SurfaceType::SurfaceOfRevolution => {
                 knots[0] = 0.0;
                 knots[1] = PI * 2.0 / 3.0;
                 knots[2] = PI * 4.0 / 3.0;
@@ -393,6 +492,19 @@ impl GFace {
                 let n = knots.len();
                 knots.copy_from_slice(&src[..n]);
             }
+            SurfaceType::SurfaceOfExtrusion => {
+                if let Surface::LinearExtrusion(e) = &**s.surface() {
+                    fill_basis_curve_knots(
+                        e.basis_curve(),
+                        s.first_u_parameter(),
+                        s.last_u_parameter(),
+                        knots,
+                    );
+                } else {
+                    knots[0] = s.first_u_parameter();
+                    knots[1] = s.last_u_parameter();
+                }
+            }
             _ => {
                 knots[0] = s.first_u_parameter();
                 knots[1] = s.last_u_parameter();
@@ -400,8 +512,7 @@ impl GFace {
         }
     }
 
-    /// VKnots(Knots): `knots` has SVIntSubs() + 1 entries. (OCCT fills plane, cylinder, cone and the default case
-    /// with the *U* bounds; kept.)
+    /// VKnots(Knots): `knots` has SVIntSubs() + 1 entries.
     pub fn v_knots(&self, knots: &mut [f64]) {
         let s = self.s();
         match s.get_type() {
@@ -421,9 +532,22 @@ impl GFace {
                 let n = knots.len();
                 knots.copy_from_slice(&src[..n]);
             }
+            SurfaceType::SurfaceOfRevolution => {
+                if let Surface::Revolution(r) = &**s.surface() {
+                    fill_basis_curve_knots(
+                        r.basis_curve(),
+                        s.first_v_parameter(),
+                        s.last_v_parameter(),
+                        knots,
+                    );
+                } else {
+                    knots[0] = s.first_v_parameter();
+                    knots[1] = s.last_v_parameter();
+                }
+            }
             _ => {
-                knots[0] = s.first_u_parameter();
-                knots[1] = s.last_u_parameter();
+                knots[0] = s.first_v_parameter();
+                knots[1] = s.last_v_parameter();
             }
         }
     }

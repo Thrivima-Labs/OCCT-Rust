@@ -23,3 +23,4 @@ occt-shapefix = { path = "../occt-shapefix" }
 occt-check = { path = "../occt-check" }
 occt-prim = { path = "../occt-prim" }
 occt-bnd = { path = "../occt-bnd" }
+occt-bop = { path = "../occt-bop" }

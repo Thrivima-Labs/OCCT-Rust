@@ -533,3 +533,204 @@ fn test_8_stepped_shaft_and_offset_shape_non_box() {
     let exp_off_vol = (40.0 - 10.0) * (30.0 - 10.0) * (12.0 - 10.0);
     assert_valid_shell("offset_shape_rounded_plate_collapse", mo.shape(), exp_off_vol, 1e-4);
 }
+
+#[test]
+fn occt_issue_1910_thick_solid_over_offset_fails_cleanly() {
+    // 40 x 30 x 2 box with top face (+Z) removed.
+    let bx = MakeBox::new(40.0, 30.0, 2.0)
+        .solid()
+        .unwrap()
+        .as_shape()
+        .clone();
+    let top = find_plane_face_by_normal_and_coord(&bx, Dir::DZ, Some(2.0));
+
+    // d = -1.9 must succeed with exact volume 40*30*2 - (40-3.8)*(30-3.8)*(2-1.9) = 2305.156.
+    let mut ts_ok = MakeThickSolid::new();
+    ts_ok.make_thick_solid_by_join(
+        &bx,
+        std::slice::from_ref(&top),
+        -1.9,
+        1e-4,
+        OffsetMode::Skin,
+        false,
+        false,
+        JoinType::Intersection,
+        false,
+    );
+    assert!(ts_ok.is_done(), "d=-1.9 should succeed cleanly");
+    let expected_vol: f64 = 40.0 * 30.0 * 2.0 - (40.0 - 3.8) * (30.0 - 3.8) * (2.0 - 1.9);
+    assert!((expected_vol - 2305.156).abs() < 1e-9);
+    assert_valid_shell("occt_1910_box_d_-1.9", ts_ok.shape(), expected_vol, 1e-6);
+
+    // d = -2.0 and d = -2.5 consume the entire height (2.0): MUST cleanly fail, never return
+    // the unmodified 2400 mm^3 input box with is_done() == true!
+    for &bad_d in &[-2.0, -2.5, -5.0] {
+        let mut ts_bad = MakeThickSolid::new();
+        ts_bad.make_thick_solid_by_join(
+            &bx,
+            std::slice::from_ref(&top),
+            bad_d,
+            1e-4,
+            OffsetMode::Skin,
+            false,
+            false,
+            JoinType::Intersection,
+            false,
+        );
+        assert!(
+            !ts_bad.is_done(),
+            "OCCT #1910: MakeThickSolid with d={bad_d} on 40x30x2 box must fail cleanly, not return unmodified solid (vol={})",
+            volume(ts_bad.shape())
+        );
+    }
+
+    // Also verify the same boundary condition on a thin cylinder (R=10, H=2, top removed).
+    let cyl = MakeOneAxis::cylinder(10.0, 2.0)
+        .solid()
+        .unwrap()
+        .as_shape()
+        .clone();
+    let cyl_top = find_plane_face_by_normal_and_coord(&cyl, Dir::DZ, Some(2.0));
+    let mut ts_cyl_ok = MakeThickSolid::new();
+    ts_cyl_ok.make_thick_solid_by_join(
+        &cyl,
+        std::slice::from_ref(&cyl_top),
+        -1.9,
+        1e-4,
+        OffsetMode::Skin,
+        false,
+        false,
+        JoinType::Intersection,
+        false,
+    );
+    assert!(ts_cyl_ok.is_done(), "cylinder d=-1.9 should succeed");
+    let exp_cyl_vol = PI * 10.0 * 10.0 * 2.0 - PI * 8.1 * 8.1 * 0.1;
+    assert_valid_shell("occt_1910_cyl_d_-1.9", ts_cyl_ok.shape(), exp_cyl_vol, 1e-5);
+
+    let mut ts_cyl_bad = MakeThickSolid::new();
+    ts_cyl_bad.make_thick_solid_by_join(
+        &cyl,
+        std::slice::from_ref(&cyl_top),
+        -2.0,
+        1e-4,
+        OffsetMode::Skin,
+        false,
+        false,
+        JoinType::Intersection,
+        false,
+    );
+    assert!(
+        !ts_cyl_bad.is_done(),
+        "OCCT #1910: cylinder MakeThickSolid with d=-2.0 on H=2 must fail cleanly"
+    );
+}
+
+#[test]
+fn occt_issue_1905_offset_and_thick_solid_with_internal_void() {
+    // 20 mm cube [0,20]^3 minus centered 10 mm cube [5,15]^3 via BOP Cut -> volume = 7000.
+    let outer = MakeBox::new(20.0, 20.0, 20.0)
+        .solid()
+        .unwrap()
+        .as_shape()
+        .clone();
+    let inner = MakeBox::from_corners(&Pnt::new(5.0, 5.0, 5.0), &Pnt::new(15.0, 15.0, 15.0))
+        .solid()
+        .unwrap()
+        .as_shape()
+        .clone();
+    let mut cut = Cut::new(outer, inner);
+    cut.build();
+    assert!(cut.is_done() && !cut.has_errors(), "BOP Cut for void cube failed");
+    let hollow = cut.shape().clone();
+    assert_valid_shell("occt_1905_input_hollow_cube", &hollow, 7000.0, 1e-6);
+
+    // 1. MakeOffsetShape (Intersection): +1.0 -> 22^3 - 8^3 = 10136.0; -1.0 -> 18^3 - 12^3 = 4104.0.
+    for &(off, exp_vol, label) in &[
+        (1.0, 22.0_f64.powi(3) - 8.0_f64.powi(3), "occt_1905_offset_inter_+1"),
+        (-1.0, 18.0_f64.powi(3) - 12.0_f64.powi(3), "occt_1905_offset_inter_-1"),
+    ] {
+        let mut mo = MakeOffsetShape::new();
+        mo.perform_by_join(
+            &hollow,
+            off,
+            1e-4,
+            OffsetMode::Skin,
+            false,
+            false,
+            JoinType::Intersection,
+            false,
+        );
+        assert!(mo.is_done(), "{label}: MakeOffsetShape must succeed");
+        assert_valid_shell(label, mo.shape(), exp_vol, 1e-5);
+    }
+
+    // 2. MakeThickSolid with empty closing faces list (Intersection): identical exact volumes.
+    for &(off, exp_vol, label) in &[
+        (1.0, 10136.0, "occt_1905_thick_empty_+1"),
+        (-1.0, 4104.0, "occt_1905_thick_empty_-1"),
+    ] {
+        let mut ts = MakeThickSolid::new();
+        ts.make_thick_solid_by_join(
+            &hollow,
+            &[],
+            off,
+            1e-4,
+            OffsetMode::Skin,
+            false,
+            false,
+            JoinType::Intersection,
+            false,
+        );
+        assert!(ts.is_done(), "{label}: MakeThickSolid(empty closing) must succeed");
+        assert_valid_shell(label, ts.shape(), exp_vol, 1e-5);
+    }
+
+    // 3. MakeOffsetShape with JoinType::Arc on hollow cube (+1.0 and -1.0).
+    // +1.0: Minkowski sum of 20mm cube + ball(1) minus 8mm cube void.
+    let exp_arc_pos = (20.0_f64.powi(3)
+        + 6.0 * 400.0 * 1.0
+        + 3.0 * PI * 20.0 * 1.0
+        + (4.0 / 3.0) * PI * 1.0)
+        - 8.0_f64.powi(3);
+    let mut mo_arc_pos = MakeOffsetShape::new();
+    mo_arc_pos.perform_by_join(
+        &hollow,
+        1.0,
+        1e-4,
+        OffsetMode::Skin,
+        false,
+        false,
+        JoinType::Arc,
+        false,
+    );
+    assert!(mo_arc_pos.is_done(), "occt_1905_offset_arc_+1 must succeed");
+    let got_arc_pos = volume(mo_arc_pos.shape());
+    assert!(
+        (got_arc_pos - exp_arc_pos).abs() / exp_arc_pos < 1e-4,
+        "occt_1905_offset_arc_+1 vol mismatch: {got_arc_pos} vs {exp_arc_pos}"
+    );
+
+    // -1.0: 18mm cube minus Minkowski sum of 10mm void + ball(1).
+    let exp_arc_neg = 18.0_f64.powi(3)
+        - (10.0_f64.powi(3)
+            + 6.0 * 100.0 * 1.0
+            + 3.0 * PI * 10.0 * 1.0
+            + (4.0 / 3.0) * PI * 1.0);
+    let mut mo_arc_neg = MakeOffsetShape::new();
+    mo_arc_neg.perform_by_join(
+        &hollow,
+        -1.0,
+        1e-4,
+        OffsetMode::Skin,
+        false,
+        false,
+        JoinType::Arc,
+        false,
+    );
+    assert!(mo_arc_neg.is_done(), "occt_1905_offset_arc_-1 must succeed");
+    let got_arc_neg = volume(mo_arc_neg.shape());
+    assert!(
+        (got_arc_neg - exp_arc_neg).abs() / exp_arc_neg < 1e-4,
+        "occt_1905_offset_arc_-1 vol mismatch: {got_arc_neg} vs {exp_arc_neg}"
+    );
+}

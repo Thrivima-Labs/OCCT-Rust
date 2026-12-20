@@ -92,31 +92,76 @@ fn project_point_on_curve(init: f64, a_point: &Pnt, tolerance: f64, num_iteratio
     Ok((status, param))
 }
 
-/// ComputeTolReached (static): 1.05 * the largest deviation on nbp + 1 samples, at least Precision::Confusion().
-/// An exception during evaluation, or an infinite point on the curve on surface, gives Precision::Infinite().
+#[inline]
+fn is_finite_pnt(p: &Pnt) -> bool {
+    p.x().is_finite()
+        && p.y().is_finite()
+        && p.z().is_finite()
+        && !precision::is_infinite(p.x())
+        && !precision::is_infinite(p.y())
+        && !precision::is_infinite(p.z())
+}
+
+#[inline]
+fn is_finite_pnt2d(p: &occt_gp::Pnt2d) -> bool {
+    p.x().is_finite()
+        && p.y().is_finite()
+        && !precision::is_infinite(p.x())
+        && !precision::is_infinite(p.y())
+}
+
+#[inline]
+fn is_valid_tol(tol: f64) -> bool {
+    tol.is_finite() && !precision::is_infinite(tol)
+}
+
+/// ComputeTolReached (static): 1.05 * the largest deviation on nbp + 1 samples (including the exact
+/// `first` and `last` endpoints), at least Precision::Confusion().
+/// An evaluation failure or any non-finite (NaN / Inf / Precision::Infinite) 3D point, 2D UV point,
+/// or surface evaluation returns Precision::Infinite() (never silently ignored by `f64::max` / `<`).
 pub fn compute_tol_reached(c3d: &CurveAdaptor, cons: &CurveOnSurface, nbp: i32) -> f64 {
     let mut d2 = 0.0f64;
     let first = c3d.first_parameter();
     let last = c3d.last_parameter();
+    if nbp <= 0 || !first.is_finite() || !last.is_finite() {
+        return precision::infinite();
+    }
+    let c2d_opt = cons.get_curve();
     for i in 0..=nbp {
-        let t = i as f64 / nbp as f64;
-        let u = first * (1.0 - t) + last * t;
+        let u = if i == 0 {
+            first
+        } else if i == nbp {
+            last
+        } else {
+            let t = i as f64 / nbp as f64;
+            first * (1.0 - t) + last * t
+        };
+        if let Some(c2d) = c2d_opt {
+            match c2d.value(u) {
+                Ok(uv) if is_finite_pnt2d(&uv) => {}
+                _ => return precision::infinite(),
+            }
+        }
         let (pc3d, pcons) = match (c3d.value(u), cons.value(u)) {
             (Ok(a), Ok(b)) => (a, b),
-            _ => {
-                d2 = precision::infinite();
-                break;
-            }
+            _ => return precision::infinite(),
         };
-        if precision::is_infinite(pcons.x()) || precision::is_infinite(pcons.y()) || precision::is_infinite(pcons.z()) {
-            d2 = precision::infinite();
-            break;
+        if !is_finite_pnt(&pc3d) || !is_finite_pnt(&pcons) {
+            return precision::infinite();
         }
         let s = pc3d.square_distance(&pcons);
-        d2 = if d2 < s { s } else { d2 };
+        if !s.is_finite() || precision::is_infinite(s) {
+            return precision::infinite();
+        }
+        if d2 < s {
+            d2 = s;
+        }
     }
     let mult = 1. + 0.05;
     let dev = mult * d2.sqrt();
+    if !dev.is_finite() || precision::is_infinite(dev) {
+        return precision::infinite();
+    }
     let conf = precision::confusion();
     if dev < conf {
         conf
@@ -146,18 +191,43 @@ fn check(flat_knots: &[f64], poles: &[f64], nbp: usize, pc3d: &[f64], c3d: &Curv
     let mut tprev = param_first;
     for i in 0..=nn {
         let t = unsurnn * i as f64;
-        let tc3d = pc3d[0] * (1.0 - t) + pc3d[nbp - 1] * t;
+        let tc3d = if i == 0 {
+            pc3d[0]
+        } else if i == nn {
+            pc3d[nbp - 1]
+        } else {
+            pc3d[0] * (1.0 - t) + pc3d[nbp - 1] * t
+        };
         let p3 = c3d.value(tc3d)?;
+        if !is_finite_pnt(&p3) {
+            *tol = precision::infinite();
+            return Ok(false);
+        }
         let mut tcons = [0.0];
         bsplclib::eval_extrap(tc3d, false, 0, [degree, degree], degree, flat_knots, 1, poles, &mut tcons)?;
         let tcons = tcons[0];
-        if tcons < tprev || tcons > param_last {
+        if !tcons.is_finite() || tcons < tprev || tcons > param_last {
             *tol = precision::infinite();
             return Ok(false);
         }
         tprev = tcons;
+        if let Some(c2d) = cons.get_curve() {
+            let uv = c2d.value(tcons)?;
+            if !is_finite_pnt2d(&uv) {
+                *tol = precision::infinite();
+                return Ok(false);
+            }
+        }
         let pc = cons.value(tcons)?;
+        if !is_finite_pnt(&pc) {
+            *tol = precision::infinite();
+            return Ok(false);
+        }
         let temp = p3.square_distance(&pc);
+        if !temp.is_finite() || precision::is_infinite(temp) {
+            *tol = precision::infinite();
+            return Ok(false);
+        }
         if temp > d2 {
             d2 = temp;
         }
@@ -317,10 +387,25 @@ impl SameParameter {
         }
         let percent_of_bad_proj = 0.3;
         let nb_pnt = data.nb_pnt as i32 - real_to_int(percent_of_bad_proj * data.nb_pnt as f64);
-        self.same_parameter = self.check_same_parameter(&mut data)?;
+        self.same_parameter = match self.check_same_parameter(&mut data)? {
+            Some(sp) => sp,
+            None => {
+                self.same_parameter = false;
+                self.done = false;
+                self.tol_reached = precision::infinite();
+                self.trace.exit = 1;
+                return Ok(());
+            }
+        };
         self.trace.nb_pnt_initial = data.nb_pnt;
         if self.same_parameter {
             self.tol_reached = self.compute_tol(&data.cons);
+            if !is_valid_tol(self.tol_reached) {
+                self.same_parameter = false;
+                self.done = false;
+                self.trace.exit = 1;
+                return Ok(());
+            }
             self.done = true;
             self.trace.exit = 0;
             return Ok(());
@@ -435,13 +520,13 @@ impl SameParameter {
             data.cons.load_curve(Some(ha.clone()))?;
             let approx_tol = self.compute_tol(&data.cons);
             self.trace.exit = 5;
-            if approx_tol < self.tol_reached {
+            if is_valid_tol(approx_tol) && approx_tol < self.tol_reached {
                 self.tol_reached = approx_tol;
                 self.curve2d = Some(hc2d);
                 self.hcurve2d = ha;
                 self.trace.exit = 6;
             }
-            self.done = true;
+            self.done = is_valid_tol(self.tol_reached);
         }
         self.curve_on_surface = Some(data.cons);
         Ok(())
@@ -515,16 +600,31 @@ impl SameParameter {
         Ok(true)
     }
 
-    fn check_same_parameter(&self, data: &mut Data) -> Result<bool> {
+    /// Returns `Ok(None)` if any sampled 3D point, 2D UV point, or surface evaluation is non-finite (NaN / Inf).
+    fn check_same_parameter(&self, data: &mut Data) -> Result<Option<bool>> {
         let tol2 = data.tol * data.tol;
         let mut is_same_param = true;
+        let uv_f = self.hcurve2d.value(data.c2d_pf)?;
         let pcons = data.cons.value(data.c2d_pf)?;
         let pc3d = self.c3d.value(data.c3d_pf)?;
+        if !is_finite_pnt2d(&uv_f) || !is_finite_pnt(&pcons) || !is_finite_pnt(&pc3d) {
+            return Ok(None);
+        }
         let mut dist2 = pcons.square_distance(&pc3d);
+        if !dist2.is_finite() || precision::is_infinite(dist2) {
+            return Ok(None);
+        }
         let mut dmax2 = dist2;
+        let uv_l = self.hcurve2d.value(data.c2d_pl)?;
         let pcons = data.cons.value(data.c2d_pl)?;
         let pc3d = self.c3d.value(data.c3d_pl)?;
+        if !is_finite_pnt2d(&uv_l) || !is_finite_pnt(&pcons) || !is_finite_pnt(&pc3d) {
+            return Ok(None);
+        }
         dist2 = pcons.square_distance(&pc3d);
+        if !dist2.is_finite() || precision::is_infinite(dist2) {
+            return Ok(None);
+        }
         dmax2 = if dmax2 < dist2 { dist2 } else { dmax2 };
 
         let mut projector = LocateExtPC::new(&self.c3d, data.c3d_pf, data.c3d_pl, data.tol)?;
@@ -535,9 +635,16 @@ impl SameParameter {
         let bornesup = data.c3d_pl - self.delta_min;
         let mut is_proj_ok = false;
         for ii in 1..data.nb_pnt {
+            let uv = self.hcurve2d.value(data.pc2d[ii])?;
             let pcons = data.cons.value(data.pc2d[ii])?;
             let pc3d = self.c3d.value(data.pc3d[ii])?;
+            if !is_finite_pnt2d(&uv) || !is_finite_pnt(&pcons) || !is_finite_pnt(&pc3d) {
+                return Ok(None);
+            }
             dist2 = pcons.square_distance(&pc3d);
+            if !dist2.is_finite() || precision::is_infinite(dist2) {
+                return Ok(None);
+            }
             let is_use_param = dist2 <= tol2 && data.pc3d[ii] > data.pc3d[count - 1] + self.delta_min;
             if is_use_param {
                 if dmax2 < dist2 {
@@ -602,7 +709,7 @@ impl SameParameter {
         data.pc2d[count] = data.c2d_pl;
         data.pc3d[count] = data.c3d_pl;
         let _ = (dmax2, curp);
-        Ok(is_same_param)
+        Ok(Some(is_same_param))
     }
 
     fn compute_tangents(&self, cons: &CurveOnSurface) -> Result<Option<[f64; 2]>> {

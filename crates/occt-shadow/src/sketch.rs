@@ -357,6 +357,17 @@ pub enum SolvedSeg {
     },
 }
 
+impl SolvedSeg {
+    pub fn entity(&self) -> &str {
+        match self {
+            SolvedSeg::Line { entity, .. }
+            | SolvedSeg::Arc { entity, .. }
+            | SolvedSeg::Ellipse { entity, .. }
+            | SolvedSeg::Spline { entity, .. } => entity.as_str(),
+        }
+    }
+}
+
 /// Pre-solved closed 2D sketch region from `gc-sketch::regions::Region`.
 #[derive(Clone, Debug)]
 pub struct SolvedRegion {
@@ -1043,31 +1054,9 @@ impl SketchData {
         region_spec: &str,
         frame: PlaneFrame,
     ) -> Result<TaggedFace, String> {
-        if let Some(reg) = self.solved_regions.iter().find(|r| r.id == region_spec) {
+        if let Some(reg) = self.find_solved_region(region_spec) {
             if let Ok(tf) = self.build_solved_region_on_frame(reg, frame) {
                 return Ok(tf);
-            }
-        } else if !self.solved_regions.is_empty() {
-            // Fallback: match solved region by normalized sorted outer+hole entity set
-            // (handles cases where entity ID order differs between feature ref and solver output).
-            let norm_key = |spec: &str| -> (Vec<String>, Vec<String>) {
-                let (o, h) = parse_region_spec(spec);
-                let mut ov: Vec<String> = o.into_iter().map(str::to_string).collect();
-                let mut hv: Vec<String> = h.into_iter().map(str::to_string).collect();
-                ov.sort();
-                hv.sort();
-                (ov, hv)
-            };
-            let want = norm_key(region_spec);
-            let matches: Vec<&SolvedRegion> = self
-                .solved_regions
-                .iter()
-                .filter(|r| norm_key(&r.id) == want)
-                .collect();
-            if matches.len() == 1 {
-                if let Ok(tf) = self.build_solved_region_on_frame(matches[0], frame) {
-                    return Ok(tf);
-                }
             }
         }
 
@@ -1136,18 +1125,96 @@ impl SketchData {
         Ok((face, actual_tags))
     }
 
+    /// Resolve a region spec against pre-solved `gc-sketch` regions, matching:
+    /// 1. Exact `id` match
+    /// 2. Normalized `(sorted outer, sorted hole, disambiguator)` match
+    /// 3. Unique normalized `(sorted outer, sorted hole)` match
+    /// 4. Unique closest Jaccard >= 0.6 entity-set match (matching `gc-features::sketch::closest_region`)
+    fn find_solved_region(&self, region_spec: &str) -> Option<&SolvedRegion> {
+        if self.solved_regions.is_empty() {
+            return None;
+        }
+        if let Some(reg) = self.solved_regions.iter().find(|r| r.id == region_spec) {
+            return Some(reg);
+        }
+        fn split_disambig(s: &str) -> (&str, Option<&str>) {
+            match s.rsplit_once('#') {
+                Some((base, suf)) if !suf.is_empty() && suf.chars().all(|c| c.is_ascii_digit()) => {
+                    (base, Some(suf))
+                }
+                _ => (s, None),
+            }
+        }
+        let norm_key = |spec: &str| -> (Vec<String>, Vec<String>) {
+            let (o, h) = parse_region_spec(spec);
+            let mut ov: Vec<String> = o.into_iter().map(str::to_string).collect();
+            let mut hv: Vec<String> = h.into_iter().map(str::to_string).collect();
+            ov.sort();
+            hv.sort();
+            (ov, hv)
+        };
+        let (_, want_dis) = split_disambig(region_spec);
+        let want_key = norm_key(region_spec);
+        if want_dis.is_some() {
+            let exact_dis: Vec<&SolvedRegion> = self
+                .solved_regions
+                .iter()
+                .filter(|r| {
+                    let (_, rd) = split_disambig(&r.id);
+                    rd == want_dis && norm_key(&r.id) == want_key
+                })
+                .collect();
+            if exact_dis.len() == 1 {
+                return Some(exact_dis[0]);
+            }
+        }
+        let key_matches: Vec<&SolvedRegion> = self
+            .solved_regions
+            .iter()
+            .filter(|r| norm_key(&r.id) == want_key)
+            .collect();
+        if key_matches.len() == 1 {
+            return Some(key_matches[0]);
+        }
+
+        // Jaccard >= 0.6 fallback matching `gc-features::sketch::closest_region`.
+        let entity_set = |spec: &str| -> HashSet<String> {
+            let (o, h) = parse_region_spec(spec);
+            o.into_iter().chain(h).map(str::to_string).collect()
+        };
+        let want_set = entity_set(region_spec);
+        if want_set.is_empty() {
+            return None;
+        }
+        let mut scored: Vec<(f64, &SolvedRegion)> = self
+            .solved_regions
+            .iter()
+            .map(|r| {
+                let rset = entity_set(&r.id);
+                let common = want_set.intersection(&rset).count() as f64;
+                let total = want_set.union(&rset).count() as f64;
+                let score = if total > 0.0 { common / total } else { 0.0 };
+                (score, r)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        match scored.as_slice() {
+            [(best, r), rest @ ..]
+                if *best >= 0.6 && rest.first().is_none_or(|(next, _)| best - next > 1e-9) =>
+            {
+                Some(*r)
+            }
+            _ => None,
+        }
+    }
+
     /// Build a planar face directly from a pre-solved `SolvedRegion` (`outer` + `holes` segments).
     fn build_solved_region_on_frame(
         &self,
         reg: &SolvedRegion,
         frame: PlaneFrame,
     ) -> Result<TaggedFace, String> {
-        let mut outer_pairs: Vec<(Edge, String)> = Vec::with_capacity(reg.outer.len());
-        for seg in &reg.outer {
-            if let Some(pair) = build_solved_seg_edge(seg, &frame)? {
-                outer_pairs.push(pair);
-            }
-        }
+        let outer_pairs = build_solved_loop_edges(&reg.outer, &frame, true)?;
         if outer_pairs.is_empty() {
             return Err(format!(
                 "sketch `{}` solved region `{}` has no valid outer edges",
@@ -1156,24 +1223,21 @@ impl SketchData {
         }
 
         let outer_edges: Vec<Edge> = outer_pairs.iter().map(|(e, _)| e.clone()).collect();
-        let outer_wire = build_closed_wire(&outer_edges)?;
+        let outer_wire = build_ordered_closed_wire(&outer_edges)?;
         let surf = frame.plane_surface()?;
         let mut mf = MakeFace::surface_wire(&surf, &outer_wire, true)
             .map_err(|e| format!("MakeFace on solved region `{}`: {e}", reg.id))?;
 
         let mut tagged_edges = outer_pairs;
         for hole_segs in &reg.holes {
-            let mut hpairs: Vec<(Edge, String)> = Vec::with_capacity(hole_segs.len());
-            for seg in hole_segs {
-                if let Some(pair) = build_solved_seg_edge(seg, &frame)? {
-                    hpairs.push(pair);
-                }
-            }
+            // Keep 2-half-arc hole loops split so downstream `occt-offset` prismatic shell
+            // builders avoid single-edge periodic cylinder seams on inner cavities.
+            let hpairs = build_solved_loop_edges(hole_segs, &frame, false)?;
             if hpairs.is_empty() {
                 continue;
             }
             let hedges: Vec<Edge> = hpairs.iter().map(|(e, _)| e.clone()).collect();
-            let hwire = build_closed_wire(&hedges)?;
+            let hwire = build_ordered_closed_wire(&hedges)?;
             let cw_hole = orient_hole_wire(&surf, &hwire)?;
             mf.add(&cw_hole)
                 .map_err(|e| format!("MakeFace add hole on solved region `{}`: {e}", reg.id))?;
@@ -1407,6 +1471,141 @@ pub fn parse_region_spec(spec: &str) -> (Vec<&str>, Vec<&str>) {
     } else {
         (collect_unique(spec, &['+']), Vec::new())
     }
+}
+
+/// Convert a closed loop of pre-solved `SolvedSeg` segments into 3D edges on `frame`.
+///
+/// Matches `gc-features/src/regen.rs::region_face`: full circles and ellipses come out of
+/// `gc-sketch` region detection as two half-segments of the same entity; merge them back into
+/// a single clean closed curve so downstream extrudes, drafts, and shells get a single face.
+fn build_solved_loop_edges(
+    segs: &[SolvedSeg],
+    frame: &PlaneFrame,
+    merge_full_conics: bool,
+) -> Result<Vec<(Edge, String)>, String> {
+    if merge_full_conics && segs.len() == 2 && segs[0].entity() == segs[1].entity() {
+        match (&segs[0], &segs[1]) {
+            (
+                SolvedSeg::Arc {
+                    center: c0,
+                    r: r0,
+                    ccw: ccw0,
+                    entity,
+                    ..
+                },
+                SolvedSeg::Arc {
+                    center: c1, r: r1, ..
+                },
+            ) if dist2(*c0, *c1) <= 1e-5 && (r0 - r1).abs() <= 1e-5 && *r0 >= 1e-7 => {
+                let ax2 = frame.ax2_at(*c0)?;
+                let circ = Circ::new(ax2, *r0)
+                    .map_err(|err| format!("solved merged circle `{entity}`: {err:?}"))?;
+                let hc = MakeEdge::circle(&circ);
+                let me = MakeEdge::curve(&hc)
+                    .map_err(|err| format!("solved merged circle `{entity}`: {err}"))?;
+                let mut edge = me
+                    .edge()
+                    .map_err(|err| format!("solved merged circle `{entity}`: {err}"))?
+                    .clone();
+                if !*ccw0 {
+                    edge = edge.reversed();
+                }
+                return Ok(vec![(edge, entity.clone())]);
+            }
+            (
+                SolvedSeg::Ellipse {
+                    center: c0,
+                    major: m0,
+                    ratio: rat0,
+                    ccw: ccw0,
+                    entity,
+                    ..
+                },
+                SolvedSeg::Ellipse {
+                    center: c1,
+                    ratio: rat1,
+                    ..
+                },
+            ) if dist2(*c0, *c1) <= 1e-5 && (rat0 - rat1).abs() <= 1e-5 => {
+                let m2 = [c0[0] + m0[0], c0[1] + m0[1]];
+                let (elips, _, _, _, _) = build_gp_elips(frame, *c0, m2, *rat0)
+                    .map_err(|err| format!("solved merged ellipse `{entity}`: {err}"))?;
+                let hc = MakeEdge::ellipse(&elips);
+                let me = MakeEdge::curve(&hc)
+                    .map_err(|err| format!("solved merged ellipse `{entity}`: {err}"))?;
+                let mut edge = me
+                    .edge()
+                    .map_err(|err| format!("solved merged ellipse `{entity}`: {err}"))?
+                    .clone();
+                if !*ccw0 {
+                    edge = edge.reversed();
+                }
+                return Ok(vec![(edge, entity.clone())]);
+            }
+            _ => {}
+        }
+    }
+    let mut pairs = Vec::with_capacity(segs.len());
+    for seg in segs {
+        if let Some(pair) = build_solved_seg_edge(seg, frame)? {
+            pairs.push(pair);
+        }
+    }
+    Ok(pairs)
+}
+
+/// Build a closed `Wire` from edges already in sequential cyclic order (e.g. `gc-sketch`
+/// half-edge walk output), falling back to unordered `build_closed_wire` if any consecutive
+/// junction exceeds `SNAP`.
+fn build_ordered_closed_wire(edges: &[Edge]) -> Result<Wire, String> {
+    if edges.len() <= 1 {
+        return build_closed_wire(edges);
+    }
+    let n = edges.len();
+    let mut consecutive_ok = true;
+    for i in 0..n {
+        let (_, v_end) = top_exp::vertices(&edges[i], true);
+        let (v_start, _) = top_exp::vertices(&edges[(i + 1) % n], true);
+        if !v_end.is_same(&v_start) && bt::pnt(&v_end).distance(&bt::pnt(&v_start)) > SNAP {
+            consecutive_ok = false;
+            break;
+        }
+    }
+    if !consecutive_ok {
+        return build_closed_wire(edges);
+    }
+
+    let builder = Builder;
+    for i in 0..n {
+        let (_, v_end) = top_exp::vertices(&edges[i], true);
+        let (v_start, _) = top_exp::vertices(&edges[(i + 1) % n], true);
+        if !v_end.is_same(&v_start) {
+            let d = bt::pnt(&v_end).distance(&bt::pnt(&v_start));
+            let max_tol = bt::tolerance_vertex(&v_end).max(bt::tolerance_vertex(&v_start));
+            if d >= max_tol && d <= SNAP {
+                let needed = d * 1.1 + 1e-6;
+                let _ = builder.update_vertex_tol(&v_end, needed);
+                let _ = builder.update_vertex_tol(&v_start, needed);
+            }
+        }
+    }
+    let mut mw = MakeWire::new();
+    for e in edges {
+        if mw.add_edge(e).is_err() || !mw.is_done() {
+            return build_closed_wire(edges);
+        }
+    }
+    let w = mw
+        .wire()
+        .map_err(|e| format!("MakeWire ordered wire: {e}"))?
+        .clone();
+    if !bt::is_closed(w.as_shape()) {
+        let (v_start, v_end) = top_exp::wire_vertices(&w);
+        if v_start.is_same(&v_end) || bt::pnt(&v_start).distance(&bt::pnt(&v_end)) <= SNAP {
+            w.as_shape().set_closed(true);
+        }
+    }
+    Ok(w)
 }
 
 /// Convert a single pre-solved 2D `SolvedSeg` into a 3D `Edge` on `frame`, paired with its
@@ -2012,22 +2211,52 @@ fn wire_ordered_edges(wire: &Wire) -> Vec<Edge> {
     ordered
 }
 
-/// If `wire` consists of a single full circle on `frame`, returns `Some((center_2d, radius))`.
+/// If `wire` consists of a full circle (either 1 closed circular edge or 2+ collinear concentric
+/// circular arcs summing to `2π`) on `frame`, returns `Some((center_2d, radius))`.
 pub fn extract_planar_circle(wire: &Wire, frame: &PlaneFrame) -> Option<([f64; 2], f64)> {
     let edges = wire_ordered_edges(wire);
-    if edges.len() != 1 {
+    if edges.is_empty() {
         return None;
     }
-    let (Some(c), f, l) = bt::curve_transformed(&edges[0]).ok()? else {
-        return None;
-    };
-    if (l - f).abs() < TAU - 1e-4 {
+    if edges.len() == 1 {
+        let (Some(c), f, l) = bt::curve_transformed(&edges[0]).ok()? else {
+            return None;
+        };
+        if (l - f).abs() < TAU - 1e-4 {
+            return None;
+        }
+        if let Curve::Circle(circ) = c.as_ref() {
+            let loc = circ.location();
+            let c2 = frame.to_plane([loc.x(), loc.y(), loc.z()]);
+            return Some((c2, circ.radius()));
+        }
         return None;
     }
-    if let Curve::Circle(circ) = c.as_ref() {
+    let mut ref_c2: Option<[f64; 2]> = None;
+    let mut ref_r = 0.0_f64;
+    let mut total_ang = 0.0_f64;
+    for e in &edges {
+        let (Some(c), f, l) = bt::curve_transformed(e).ok()? else {
+            return None;
+        };
+        let Curve::Circle(circ) = c.as_ref() else {
+            return None;
+        };
         let loc = circ.location();
         let c2 = frame.to_plane([loc.x(), loc.y(), loc.z()]);
-        Some((c2, circ.radius()))
+        let r = circ.radius();
+        if let Some(rc) = ref_c2 {
+            if dist2(rc, c2) > 1e-4 || (r - ref_r).abs() > 1e-4 {
+                return None;
+            }
+        } else {
+            ref_c2 = Some(c2);
+            ref_r = r;
+        }
+        total_ang += (l - f).abs();
+    }
+    if (total_ang - TAU).abs() < 1e-3 {
+        ref_c2.map(|c2| (c2, ref_r))
     } else {
         None
     }

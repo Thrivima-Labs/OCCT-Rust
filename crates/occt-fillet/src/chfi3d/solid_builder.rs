@@ -2333,7 +2333,7 @@ pub fn build_chamfer(input: &Shape, specs: &[ChamferEdgeSpec]) -> Result<(Shape,
         (sp.d1, d2)
     };
 
-    // 1. Axis-aligned box path.
+    // 1. Axis-aligned box path (for non-face-consuming chamfers).
     if let Some(bx) = detect_axis_aligned_box(input) {
         let mut selected = HashMap::new();
         for sp in specs {
@@ -2343,7 +2343,24 @@ pub fn build_chamfer(input: &Shape, specs: &[ChamferEdgeSpec]) -> Result<(Shape,
             }
         }
         if !selected.is_empty() {
-            return build_box_general(input, &bx, false, &selected);
+            let is_face_consuming = selected.iter().any(|(&(axis, _, _), &(da, db, _))| {
+                let (oa, ob) = other_axes(axis);
+                da >= bx.len(oa) - 1e-6 || db >= bx.len(ob) - 1e-6
+            }) || (0..3).any(|axis| {
+                let (oa, ob) = other_axes(axis);
+                (0..2).any(|sb| {
+                    let d0 = selected.get(&(axis, 0, sb)).map(|v| v.0).unwrap_or(0.0);
+                    let d1 = selected.get(&(axis, 1, sb)).map(|v| v.0).unwrap_or(0.0);
+                    d0 > 0.0 && d1 > 0.0 && d0 + d1 >= bx.len(oa) - 1e-6
+                }) || (0..2).any(|sa| {
+                    let d0 = selected.get(&(axis, sa, 0)).map(|v| v.1).unwrap_or(0.0);
+                    let d1 = selected.get(&(axis, sa, 1)).map(|v| v.1).unwrap_or(0.0);
+                    d0 > 0.0 && d1 > 0.0 && d0 + d1 >= bx.len(ob) - 1e-6
+                })
+            });
+            if !is_face_consuming {
+                return build_box_general(input, &bx, false, &selected);
+            }
         }
     }
 

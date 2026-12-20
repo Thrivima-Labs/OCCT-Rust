@@ -750,6 +750,15 @@ pub(crate) fn thick_solid_prism(
             .get(&ShapeKey(info.top_face.as_shape().clone()))
             .copied()
             .unwrap_or(offset);
+        let unext_z0 = if close_bot { 0.0 } else { -bot_d };
+        let unext_z1 = if close_top {
+            info.height
+        } else {
+            info.height + top_d
+        };
+        if unext_z1 - unext_z0 <= tol {
+            return Err(OffsetError::UnknownError);
+        }
         let z0 = if close_bot { -ext } else { -bot_d };
         let z1 = if close_top {
             info.height + ext

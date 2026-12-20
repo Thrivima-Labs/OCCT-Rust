@@ -429,6 +429,11 @@ fn add_face_surface(f: &Face, s: &Arc<Surface>, loc_t: &Trsf, tol: f64, b: &mut 
             bndlib::add_torus_range(&ga.torus().map_err(geom_err)?.transformed(loc_t), u1, u2, v1, v2, tol, &mut r)?;
             r
         }
+        SurfaceType::BezierSurface => {
+            let mut bz = ga.bezier().map_err(geom_err)?.clone();
+            bz.transform(loc_t).map_err(geom_err)?;
+            gs::bezier_surface_box(&bz, u1, u2, v1, v2, tol)?
+        }
         _ => return Err(Error::Failure("BRepBndLib: faces on free-form, swept or offset surfaces are not ported")),
     };
     b.add(&r);

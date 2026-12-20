@@ -255,23 +255,56 @@ pub fn add_2d_curve(c: &HCurve2d, t1: f64, t2: f64, tol: f64, bx: &mut Box2d) ->
         }
         Curve2d::BSpline(bs) => {
             let (u1, u2) = (bs.first_parameter(), bs.last_parameter());
-            let (mut a, mut b) = (cmax(t1, u1), cmin(t2, u2));
-            if b < a {
-                a = u1;
-                b = u2;
-            }
             let eps = precision::p_confusion();
             let mut bx2 = Box2d::default();
-            if (u1 - a).abs() > eps || (u2 - b).abs() > eps {
-                let mut cp = bs.clone();
-                cp.segment(a, b, precision::p_confusion())
-                    .map_err(Error::Geom)?;
-                for p in cp.poles_xy() {
-                    bx2.add_pnt(Pnt2d(XY::new(p[0], p[1])));
+            if bs.is_periodic() {
+                let period = u2 - u1;
+                if t2 < t1 || (t2 - t1) >= period - eps {
+                    for p in bs.poles_xy() {
+                        bx2.add_pnt(Pnt2d(XY::new(p[0], p[1])));
+                    }
+                } else if (t2 - t1) <= eps {
+                    bx2.add_pnt(bs.d0(t1).map_err(Error::Geom)?);
+                    bx2.add_pnt(bs.d0(t2).map_err(Error::Geom)?);
+                } else {
+                    let (a, b) = elclib::adjust_periodic(u1, u2, eps, t1, t2);
+                    let span = b - a;
+                    if span >= period - eps {
+                        for p in bs.poles_xy() {
+                            bx2.add_pnt(Pnt2d(XY::new(p[0], p[1])));
+                        }
+                    } else {
+                        let mut seg_tol = eps;
+                        let min_diff = cmin(
+                            span.abs(),
+                            cmin((b - period - a).abs(), (a - period - b).abs()),
+                        );
+                        if min_diff < seg_tol {
+                            seg_tol = min_diff * 0.01;
+                        }
+                        let mut cp = bs.clone();
+                        cp.segment(a, b, seg_tol).map_err(Error::Geom)?;
+                        for p in cp.poles_xy() {
+                            bx2.add_pnt(Pnt2d(XY::new(p[0], p[1])));
+                        }
+                    }
                 }
             } else {
-                for p in bs.poles_xy() {
-                    bx2.add_pnt(Pnt2d(XY::new(p[0], p[1])));
+                let (mut a, mut b) = (cmax(t1, u1), cmin(t2, u2));
+                if b < a {
+                    a = u1;
+                    b = u2;
+                }
+                if (u1 - a).abs() > eps || (u2 - b).abs() > eps {
+                    let mut cp = bs.clone();
+                    cp.segment(a, b, eps).map_err(Error::Geom)?;
+                    for p in cp.poles_xy() {
+                        bx2.add_pnt(Pnt2d(XY::new(p[0], p[1])));
+                    }
+                } else {
+                    for p in bs.poles_xy() {
+                        bx2.add_pnt(Pnt2d(XY::new(p[0], p[1])));
+                    }
                 }
             }
             bx2.enlarge(tol);

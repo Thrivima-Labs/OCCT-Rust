@@ -518,6 +518,7 @@ impl Gauss {
         let mut u2v = Vector::new(1, smv);
         let mut err_l = Vector::with_value(1, smv, 0.0);
         let mut err_u = Vector::with_value(1, smv, 0.0);
+        let mut scale_u = Vector::with_value(1, smv, 0.0);
         let mut err_ul = Some(Vector::with_value(1, smv, 0.0));
 
         let (bu1, bu2, bv1, bv2) = surf.bounds();
@@ -616,7 +617,7 @@ impl Gauss {
                     let il;
                     jl += 1;
                     if jl > il_sub_end {
-                        il = err_l.max();
+                        il = argmax(&err_l, jl - 1);
                         lrange[0] = il;
                         lrange[1] = jl;
                         l1v[jl] = (l1v[il] + l2v[il]) * 0.5;
@@ -645,6 +646,9 @@ impl Gauss {
                             cixy = 0.0;
                             cixz = 0.0;
                             ciyz = 0.0;
+                            if let Some(e) = &mut err_ul {
+                                e[ils] = 0.0;
+                            }
                             for igl in 0..ig_l_end {
                                 cdim[igl] = 0.0;
                                 cixx[igl] = 0.0;
@@ -675,9 +679,6 @@ impl Gauss {
                                             u2 = bu2;
                                         }
                                     }
-                                    if let Some(e) = &mut err_ul {
-                                        e[ils] = 0.0;
-                                    }
                                     let mut ku_end = 1usize;
                                     let mut ju: i32 = 0;
                                     if (u2 - u1).abs() < EPS_PARAM {
@@ -696,15 +697,19 @@ impl Gauss {
                                         &mut dummy,
                                     );
                                     let umax_subs = Self::max_subs(iu_sub_end, 32).min(smv);
+                                    if umax_subs > scale_u.upper() {
+                                        scale_u = Vector::with_value(1, umax_subs, 0.0);
+                                    }
                                     init_mass(0.0, 1, umax_subs, &mut inertia_u);
                                     init_vec(&mut err_u, 0.0, 1, umax_subs);
+                                    init_vec(&mut scale_u, 0.0, 1, umax_subs);
                                     error_u = 0.0;
                                     loop {
                                         // do .. while: U
                                         let iu;
                                         ju += 1;
                                         if ju > iu_sub_end {
-                                            iu = err_u.max();
+                                            iu = argmax(&err_u, ju - 1);
                                             urange[0] = iu;
                                             urange[1] = ju;
                                             u1v[ju] = (u1v[iu] + u2v[iu]) * 0.5;
@@ -717,18 +722,21 @@ impl Gauss {
                                         {
                                             if ku_end == 1 {
                                                 err_u[ju] = 0.0;
+                                                scale_u[ju] = 0.0;
                                                 inertia_u[(ju - 1) as usize] = Inertia::default();
                                             } else {
                                                 ju -= 1;
-                                                eps_u = error_u;
-                                                eps = 10. * eps_u * ((u2 - u1) * dul).abs();
-                                                eps_l = 0.9 * eps;
                                                 break;
                                             }
                                         } else {
                                             for &ius in urange.iter().take(ku_end) {
                                                 let mut local = [Inertia::default(); 2];
-                                                let length = ig_l_end - igl;
+                                                let mut local_l1 = 0.0f64;
+                                                let length = if is_verify_computation {
+                                                    ig_l_end
+                                                } else {
+                                                    ig_l_end - igl
+                                                };
                                                 let um = 0.5 * (u2v[ius] + u1v[ius]);
                                                 let ur = 0.5 * (u2v[ius] - u1v[ius]);
                                                 for igu in 0..length {
@@ -737,6 +745,7 @@ impl Gauss {
                                                         let u = um + ur * ugp[igu][iu_];
                                                         let (p, n) = surf.normal(u, v)?;
                                                         if self.typ == GaussType::Vinert {
+                                                            let prev_mass = local[igu].mass;
                                                             Self::v_elementary(
                                                                 &p,
                                                                 &n,
@@ -746,9 +755,15 @@ impl Gauss {
                                                                 by_point,
                                                                 &mut local[igu],
                                                             );
+                                                            if igu == 0 {
+                                                                local_l1 +=
+                                                                    (local[0].mass - prev_mass)
+                                                                        .abs();
+                                                            }
                                                         } else if igu > 0 {
                                                             local[igu].mass += w * n.magnitude();
                                                         } else {
+                                                            let prev_mass = local[0].mass;
                                                             self.s_elementary(
                                                                 &p,
                                                                 &n,
@@ -756,6 +771,8 @@ impl Gauss {
                                                                 w,
                                                                 &mut local[igu],
                                                             );
+                                                            local_l1 +=
+                                                                (local[0].mass - prev_mass).abs();
                                                         }
                                                     }
                                                 }
@@ -768,15 +785,20 @@ impl Gauss {
                                                     }
                                                 };
                                                 ui.mass = m(local[0].mass, ur);
+                                                scale_u[ius] = m(local_l1, ur.abs());
                                                 if self.typ == GaussType::Vinert {
                                                     ui.ixx = m(local[0].ixx, ur);
                                                     ui.iyy = m(local[0].iyy, ur);
                                                     ui.izz = m(local[0].izz, ur);
                                                 }
+                                                if length == 2 {
+                                                    let dmass =
+                                                        (local[1].mass - local[0].mass).abs();
+                                                    err_u[ius] = m(dmass, ur);
+                                                }
                                                 if igl > 0 {
                                                     continue;
                                                 }
-                                                let dmass = (local[1].mass - local[0].mass).abs();
                                                 if self.typ == GaussType::Vinert {
                                                     local[1].ixx =
                                                         (local[1].ixx - local[0].ixx).abs();
@@ -790,7 +812,6 @@ impl Gauss {
                                                     ui.ixy = m(local[0].ixy, ur);
                                                     ui.ixz = m(local[0].ixz, ur);
                                                     ui.iyz = m(local[0].iyz, ur);
-                                                    err_u[ius] = m(dmass, ur);
                                                 } else {
                                                     ui.ix = m(local[0].ix, ur);
                                                     ui.iy = m(local[0].iy, ur);
@@ -801,15 +822,42 @@ impl Gauss {
                                                     ui.ixy = m(local[0].ixy, ur);
                                                     ui.ixz = m(local[0].ixz, ur);
                                                     ui.iyz = m(local[0].iyz, ur);
-                                                    err_u[ius] = m(dmass, ur);
                                                 }
                                             }
                                         }
                                         if ju == iu_sub_end {
                                             ku_end = 2;
-                                            error_u = err_u[err_u.max()];
                                         }
-                                        if !((error_u - eps_u > 0.0 && eps_u != 0.0) || ku_end == 1)
+                                        if ku_end == 2 {
+                                            let mut sum_err_u = 0.0;
+                                            let mut u_scale = 0.0;
+                                            for i in 1..=ju {
+                                                sum_err_u += err_u[i];
+                                                u_scale += scale_u[i];
+                                            }
+                                            error_u = sum_err_u;
+                                            if is_verify_computation {
+                                                let noise_floor = 1.0e-12 * u_scale;
+                                                let target = if eps > 0.0 {
+                                                    let scale = (dul * lr).abs();
+                                                    if scale > EPS_DIM {
+                                                        0.1 * eps
+                                                            / (scale
+                                                                * (nb_lgp[0].max(1) as f64)
+                                                                * (il_sub_end.max(1) as f64))
+                                                    } else {
+                                                        0.1 * an_epsilon * u_scale
+                                                    }
+                                                } else {
+                                                    0.1 * an_epsilon * u_scale
+                                                };
+                                                eps_u = target.max(noise_floor).max(EPS_DIM);
+                                            } else {
+                                                eps_u = 0.0;
+                                            }
+                                        }
+                                        if !((error_u > eps_u && is_verify_computation)
+                                            || ku_end == 1)
                                         {
                                             break;
                                         }
@@ -825,7 +873,7 @@ impl Gauss {
                                         continue;
                                     }
                                     if let Some(e) = &mut err_ul {
-                                        e[ils] = error_u * ((u2 - u1) * dul).abs();
+                                        e[ils] = self.add(e[ils], self.mult(error_u, dul.abs()));
                                     }
                                     for i in 1..=ju {
                                         let iu = inertia_u[(i - 1) as usize];
@@ -847,15 +895,15 @@ impl Gauss {
                             li.izz = ml(cizz[0], lr);
                             if ig_l_end == 2 {
                                 let sub_dim = (cdim[1] - cdim[0]).abs();
-                                let eul = err_ul.as_ref().map_or(0.0, |e| e[ils]);
+                                let eul = ml(err_ul.as_ref().map_or(0.0, |e| e[ils]), lr.abs());
                                 if self.typ == GaussType::Vinert {
                                     error_u = eul;
                                     cixx[1] = (cixx[1] - cixx[0]).abs();
                                     ciyy[1] = (ciyy[1] - ciyy[0]).abs();
                                     cizz[1] = (cizz[1] - cizz[0]).abs();
-                                    err_l[ils] = al(ml(sub_dim, lr), error_u);
+                                    err_l[ils] = al(ml(sub_dim, lr.abs()), error_u);
                                 } else {
-                                    err_l[ils] = al(ml(sub_dim, lr), eul);
+                                    err_l[ils] = al(ml(sub_dim, lr.abs()), eul);
                                 }
                             }
                             li.ix = ml(cix, lr);
@@ -879,7 +927,7 @@ impl Gauss {
                         }
                     }
                     if kl_end == 2 {
-                        error_l = err_l[err_l.max()];
+                        error_l = err_l[argmax(&err_l, jl)];
                     }
                     if !((error_l - eps_l > 0.0 && is_verify_computation) || kl_end == 1) {
                         break;
@@ -929,6 +977,20 @@ fn dmin(a: f64, b: f64) -> f64 {
     } else {
         a
     }
+}
+
+#[inline]
+fn argmax(v: &Vector, n: i32) -> i32 {
+    let mut best_i = 1;
+    let mut best_v = v[1];
+    for i in 2..=n {
+        let val = v[i];
+        if val > best_v {
+            best_v = val;
+            best_i = i;
+        }
+    }
+    best_i
 }
 
 /// BRepGProp_Gauss::Init(Vec, Value, First, Last): the whole vector when First == Last.

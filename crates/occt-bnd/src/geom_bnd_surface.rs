@@ -9,7 +9,7 @@ use crate::bndlib;
 use crate::error::{Error, Result};
 use crate::geom_bnd_lib::circle_arc_box;
 use crate::BndBox;
-use occt_geom::{GeomAdaptorSurface, SurfaceType};
+use occt_geom::{BezierSurface, GeomAdaptorSurface, SurfaceType};
 use occt_gp::precision::{angular, confusion, is_infinite, is_negative_infinite as neg_inf, is_positive_infinite as pos_inf, p_confusion, REAL_EPSILON};
 use occt_gp::{elclib, elslib, Circ, Cone, Cylinder, Dir, Pln, Pnt, Sphere, Vec3};
 use std::f64::consts::PI;
@@ -272,6 +272,110 @@ pub fn sphere_box(s: &Sphere, umin: f64, umax: f64, vmin: f64, vmax: f64, tol: f
     b
 }
 
+// ------------------------------------------------------------------------------------------- bezier surface
+
+/// Exact homogeneous de Casteljau trimming of a 1D Bezier curve `[wx, wy, wz, w]`
+/// from `[0, 1]` to `[t1, t2]` (`0 <= t1 <= t2 <= 1`).
+fn trim_bezier_1d(pts: &mut [[f64; 4]], t1: f64, t2: f64) {
+    let n = pts.len();
+    if n <= 1 {
+        return;
+    }
+    if t2 < 1.0 {
+        let s = 1.0 - t2;
+        let mut left = vec![[0.0; 4]; n];
+        left[0] = pts[0];
+        for r in 1..n {
+            for i in 0..(n - r) {
+                for c in 0..4 {
+                    pts[i][c] = s * pts[i][c] + t2 * pts[i + 1][c];
+                }
+            }
+            left[r] = pts[0];
+        }
+        pts.copy_from_slice(&left);
+    }
+    if t1 > 0.0 && t2 > 0.0 {
+        let alpha = (t1 / t2).clamp(0.0, 1.0);
+        let s = 1.0 - alpha;
+        let mut right = vec![[0.0; 4]; n];
+        right[n - 1] = pts[n - 1];
+        for r in 1..n {
+            for i in 0..(n - r) {
+                for c in 0..4 {
+                    pts[i][c] = s * pts[i][c] + alpha * pts[i + 1][c];
+                }
+            }
+            right[n - 1 - r] = pts[n - 1 - r];
+        }
+        pts.copy_from_slice(&right);
+    }
+}
+
+/// GeomBndLib_BezierSurface::Box(U1, U2, V1, V2, Tol): strictly conservative bounding box computed from the
+/// exact control net convex hull of the de Casteljau-trimmed sub-patch on `[umin, umax] x [vmin, vmax]`.
+pub fn bezier_surface_box(bz: &BezierSurface, umin: f64, umax: f64, vmin: f64, vmax: f64, tol: f64) -> Result<BndBox> {
+    let (u0, u1) = if umin <= umax { (umin, umax) } else { (umax, umin) };
+    let (v0, v1) = if vmin <= vmax { (vmin, vmax) } else { (vmax, vmin) };
+    let t_u1 = u0.clamp(0.0, 1.0);
+    let t_u2 = u1.clamp(0.0, 1.0);
+    let t_v1 = v0.clamp(0.0, 1.0);
+    let t_v2 = v1.clamp(0.0, 1.0);
+
+    let mut b = BndBox::new();
+    let full_u = t_u1 <= p_confusion() && (1.0 - t_u2) <= p_confusion();
+    let full_v = t_v1 <= p_confusion() && (1.0 - t_v2) <= p_confusion();
+    if full_u && full_v {
+        for p in bz.poles() {
+            b.add_pnt(p);
+        }
+        b.enlarge(tol);
+        return Ok(b);
+    }
+
+    let nb_u = bz.nb_u_poles() as usize;
+    let nb_v = bz.nb_v_poles() as usize;
+    let rational = bz.is_u_rational() || bz.is_v_rational();
+    let poles = bz.poles();
+    let weights = bz.weights();
+    let mut grid = Vec::with_capacity(nb_u * nb_v);
+    for idx in 0..(nb_u * nb_v) {
+        let p = poles[idx];
+        let w = if rational { weights[idx] } else { 1.0 };
+        grid.push([p.x() * w, p.y() * w, p.z() * w, w]);
+    }
+
+    if !full_v {
+        for i in 0..nb_u {
+            let row = &mut grid[i * nb_v..(i + 1) * nb_v];
+            trim_bezier_1d(row, t_v1, t_v2);
+        }
+    }
+    if !full_u {
+        let mut col = vec![[0.0; 4]; nb_u];
+        for j in 0..nb_v {
+            for i in 0..nb_u {
+                col[i] = grid[i * nb_v + j];
+            }
+            trim_bezier_1d(&mut col, t_u1, t_u2);
+            for i in 0..nb_u {
+                grid[i * nb_v + j] = col[i];
+            }
+        }
+    }
+
+    for hp in &grid {
+        let w = hp[3];
+        if w.abs() <= occt_gp::gp::resolution() {
+            return Err(Error::Failure("GeomBndLib_BezierSurface::Box - degenerate rational weight"));
+        }
+        let inv_w = 1.0 / w;
+        b.add_pnt(&Pnt::new(hp[0] * inv_w, hp[1] * inv_w, hp[2] * inv_w));
+    }
+    b.enlarge(tol);
+    Ok(b)
+}
+
 // ------------------------------------------------------------------------------------------- dispatch
 
 /// GeomBndLib_Surface(adaptor).Box(U1, U2, V1, V2, Tol).
@@ -286,6 +390,7 @@ pub fn surface_box(s: &GeomAdaptorSurface, umin: f64, umax: f64, vmin: f64, vmax
             bndlib::add_torus_range(&s.torus().map_err(geom_err)?, umin, umax, vmin, vmax, tol, &mut b)?;
             Ok(b)
         }
+        SurfaceType::BezierSurface => bezier_surface_box(s.bezier().map_err(geom_err)?, umin, umax, vmin, vmax, tol),
         _ => Err(Error::Failure("GeomBndLib: free-form, swept, offset and other surfaces are not ported")),
     }
 }

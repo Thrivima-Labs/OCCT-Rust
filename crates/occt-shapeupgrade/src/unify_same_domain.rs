@@ -130,6 +130,7 @@ pub struct UnifySameDomain {
     face_plane_map: HashMap<ShapeKey, Arc<Plane>>,
     ef_map: IndexedDataMapOfShapeListOfShape,
     face_new_face: HashMap<ShapeKey, Shape>,
+    copy_map: HashMap<ShapeKey, Shape>,
     history: Option<History>,
 }
 
@@ -157,6 +158,7 @@ impl UnifySameDomain {
             face_plane_map: HashMap::new(),
             ef_map: IndexedDataMapOfShapeListOfShape::new(),
             face_new_face: HashMap::new(),
+            copy_map: HashMap::new(),
             history: Some(History::new()),
         }
     }
@@ -191,6 +193,7 @@ impl UnifySameDomain {
         self.face_plane_map.clear();
         self.ef_map.clear();
         self.face_new_face.clear();
+        self.copy_map.clear();
         if let Some(ref mut h) = self.history {
             h.clear();
         }
@@ -218,6 +221,11 @@ impl UnifySameDomain {
     /// Sets safe input mode (default `true`).
     pub fn set_safe_input_mode(&mut self, value: bool) {
         self.safe_input_mode = value;
+    }
+
+    /// Returns whether safe input mode is enabled.
+    pub fn is_safe_input_mode(&self) -> bool {
+        self.safe_input_mode
     }
 
     /// Sets the linear tolerance (default `Precision::Confusion()`).
@@ -262,9 +270,61 @@ impl UnifySameDomain {
         if self.init_shape.is_null() {
             return;
         }
+        self.context.clear();
+        self.face_plane_map.clear();
         self.ef_map.clear();
+        self.face_new_face.clear();
+        self.copy_map.clear();
+        if let Some(ref mut h) = self.history {
+            h.clear();
+        }
+
+        let mut orig_keep_shapes = None;
+        if self.safe_input_mode {
+            if let Ok(copier) = occt_brepbuilder2::modifier::Copy::new(&self.init_shape, true) {
+                if copier.is_done() {
+                    if let Ok(copied_root) = copier.shape() {
+                        self.shape = copied_root.clone();
+                        let mut all_orig = IndexedMapOfShape::new();
+                        for t in [
+                            ShapeEnum::Vertex,
+                            ShapeEnum::Edge,
+                            ShapeEnum::Wire,
+                            ShapeEnum::Face,
+                            ShapeEnum::Shell,
+                            ShapeEnum::Solid,
+                        ] {
+                            top_exp::map_shapes(&self.init_shape, t, &mut all_orig);
+                        }
+                        for i in 1..=all_orig.extent() {
+                            let orig_s = all_orig.find_key(i);
+                            if let Ok(copy_s) = copier.modified_shape(orig_s) {
+                                self.copy_map.insert(ShapeKey(orig_s.clone()), copy_s);
+                            }
+                        }
+                        let mut mapped_keep = MapOfShape::new();
+                        let mut all_ev = IndexedMapOfShape::new();
+                        top_exp::map_shapes(&self.init_shape, ShapeEnum::Edge, &mut all_ev);
+                        top_exp::map_shapes(&self.init_shape, ShapeEnum::Vertex, &mut all_ev);
+                        for i in 1..=all_ev.extent() {
+                            let orig_s = all_ev.find_key(i);
+                            if self.keep_shapes.contains(orig_s) {
+                                if let Some(copy_s) = self.copy_map.get(&ShapeKey(orig_s.clone())) {
+                                    mapped_keep.add(copy_s);
+                                }
+                            }
+                        }
+                        orig_keep_shapes =
+                            Some(std::mem::replace(&mut self.keep_shapes, mapped_keep));
+                    }
+                }
+            }
+        } else {
+            self.shape = self.init_shape.clone();
+        }
+
         top_exp::map_shapes_and_ancestors(
-            &self.init_shape,
+            &self.shape,
             ShapeEnum::Edge,
             ShapeEnum::Face,
             &mut self.ef_map,
@@ -275,6 +335,9 @@ impl UnifySameDomain {
         }
         if self.unify_edges {
             self.unify_edges_impl();
+        }
+        if let Some(orig_keep) = orig_keep_shapes {
+            self.keep_shapes = orig_keep;
         }
         self.fill_history();
     }
@@ -1133,10 +1196,14 @@ impl UnifySameDomain {
 
         for i in 1..=map_input.extent() {
             let a_s = map_input.find_key(i);
-            if map_result.contains(a_s) {
+            let lookup_s = self
+                .copy_map
+                .get(&ShapeKey(a_s.clone()))
+                .unwrap_or(a_s);
+            if map_result.contains(lookup_s) {
                 continue;
             }
-            let images = ctx_hist.modified(a_s);
+            let images = ctx_hist.modified(lookup_s);
             if images.is_empty() {
                 usd_hist.remove(a_s);
                 continue;
@@ -1144,7 +1211,7 @@ impl UnifySameDomain {
             let mut removed = true;
             for img in images {
                 if map_result.contains(img) {
-                    if !img.is_same(a_s) {
+                    if !img.is_same(lookup_s) {
                         usd_hist.add_modified(a_s, img);
                     }
                     removed = false;

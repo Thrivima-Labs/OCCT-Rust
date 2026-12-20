@@ -22,9 +22,9 @@
 use crate::expr::{eval_expr, resolve_variables};
 use crate::metrics::{measure_shape, ShapeMetrics};
 use crate::sketch::{
-    add3, build_circle_wire_on_frame, build_open_thin_wall_face, build_path_wire,
-    build_polygon_wire_on_frame, build_thin_wall_face, cross3, dot3, extract_planar_circle, len3,
-    norm3, offset_planar_wire, scale3, sub3, PlaneFrame, SketchData,
+    add3, build_circle_wire_on_frame, build_closed_wire, build_open_thin_wall_face,
+    build_path_wire, build_polygon_wire_on_frame, build_thin_wall_face, cross3, dot3,
+    extract_planar_circle, len3, norm3, offset_planar_wire, scale3, sub3, PlaneFrame, SketchData,
 };
 use occt_bnd::{brep_bnd_lib, BndBox};
 use occt_bop::{Common, Cut, Fuse};
@@ -32,7 +32,8 @@ use occt_brepbuilder::{MakeEdge, MakeFace};
 use occt_brepfill::api::{MakePipe, MakePipeShell, ThruSections};
 use occt_brepfill::{TransitionMode, TrihedronKind};
 use occt_geom::{BSplineCurve, Curve, GeomCurve, HCurve, Surface};
-use occt_gp::{Ax1, Circ, Dir, Pnt, Trsf, Vec3};
+use occt_geomfill::law::{LawFunc, LawLinear};
+use occt_gp::{Ax1, Ax3, Circ, Dir, Pnt, Trsf, Vec3};
 use occt_offset::{JoinType, MakeOffsetShape, MakeThickSolid, OffsetMode};
 use occt_prim::api::MakeOneAxis;
 use occt_prim::prism::MakePrism;
@@ -1866,9 +1867,7 @@ fn eval_studio_for_worker_inner(
 
     let mut bodies = Vec::with_capacity(state.bodies.len());
     for (idx, (id, shape)) in state.bodies.into_iter().enumerate() {
-        let valid = occt_check::Analyzer::new(&shape, true)
-            .and_then(|a| a.is_valid_shape())
-            .unwrap_or(false);
+        let valid = shape_is_valid_brep(&shape);
         if !valid {
             return WorkerStudioResult::ineligible(
                 ms_since(),
@@ -2439,6 +2438,22 @@ fn name_prism_faces(
 
     dedupe_names(&centroids, &mut out);
     out
+}
+
+/// Check B-Rep validity with full geometric controls, falling back to topological controls
+/// ONLY when `occt-check` hits an unported `NotImplemented` check (such as free-form 2D pcurve
+/// self-intersection on periodic BSpline sweep/loft faces). Actual invalid shapes (`Ok(false)`
+/// or `Err(Failure)`) always return `false`.
+fn shape_is_valid_brep(shape: &Shape) -> bool {
+    match occt_check::Analyzer::new(shape, true).and_then(|a| a.is_valid_shape()) {
+        Ok(v) => v,
+        Err(occt_check::Error::NotImplemented(_)) => {
+            occt_check::Analyzer::new(shape, false)
+                .and_then(|a| a.is_valid_shape())
+                .unwrap_or(false)
+        }
+        Err(_) => false,
+    }
 }
 
 /// Ensure a solid shape has positive enclosed volume by reversing its shell(s) when inverted
@@ -3280,6 +3295,7 @@ fn apply_body_op(
 
 // ---------------------------------------------------------------- fillet & chamfer
 
+/// Per-body resolved blend edges: `(edge, optional_face_hint_from_face_selection)`.
 type BlendEdgeMap = BTreeMap<String, Vec<(Edge, Option<Face>)>>;
 
 fn resolve_blend_edges(
@@ -3289,12 +3305,15 @@ fn resolve_blend_edges(
     let mut by_body: BTreeMap<String, Vec<(Edge, Option<Face>)>> = BTreeMap::new();
     for &r in edge_refs {
         if let Some(ename) = r.strip_prefix("edge:") {
-            let (bid, edge, adj) = state
+            let (bid, edge, _adj) = state
                 .find_edge(ename)
                 .ok_or_else(|| format!("edge `{ename}` not found"))?;
             let list = by_body.entry(bid).or_default();
-            if !list.iter().any(|(e, _)| e.is_same(edge.as_shape())) {
-                list.push((edge, adj.into_iter().next()));
+            if let Some(existing) = list.iter_mut().find(|(e, _)| e.is_same(edge.as_shape())) {
+                // Direct edge pick takes precedence over a face pick (matches gc-features/blend.rs).
+                existing.1 = None;
+            } else {
+                list.push((edge, None));
             }
         } else if let Some(fname) = r.strip_prefix("face:") {
             let entry = state
@@ -3318,6 +3337,46 @@ fn resolve_blend_edges(
     Ok(by_body)
 }
 
+/// Choose the first-side face for an asymmetric chamfer (`two` or `angle`), matching
+/// `gc-occt/cpp/ops.cpp::first_side`: use `hint` when beside `edge`, else the lower-indexed
+/// adjacent face in `body`; `flip` selects the opposite adjacent face.
+fn chamfer_first_side(
+    body: &Shape,
+    edge: &Edge,
+    hint: Option<&Face>,
+    flip: bool,
+) -> Option<Face> {
+    let mut fmap = IndexedMapOfShape::new();
+    top_exp::map_shapes(body, ShapeEnum::Face, &mut fmap);
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(body, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+    let mut sides: Vec<(usize, Face)> = Vec::new();
+    if let Some(list) = ef.seek(edge.as_shape()) {
+        for fs in list {
+            let k = fmap.find_index(fs);
+            if k > 0 && !sides.iter().any(|(idx, _)| *idx == k) {
+                sides.push((k, Face::from_shape_unchecked(fs.clone())));
+            }
+        }
+    }
+    sides.sort_by_key(|(k, _)| *k);
+    if sides.is_empty() {
+        return hint.cloned();
+    }
+    if sides.len() == 1 {
+        return Some(sides[0].1.clone());
+    }
+    let hint_idx = hint.and_then(|h| {
+        let hk = fmap.find_index(h.as_shape());
+        sides.iter().position(|(k, _)| *k == hk)
+    });
+    let mut pick = hint_idx.unwrap_or(0);
+    if flip {
+        pick = if pick == 0 { 1 } else { 0 };
+    }
+    Some(sides[pick].1.clone())
+}
+
 fn eval_fillet(
     fid: &str,
     params: &serde_json::Map<String, Value>,
@@ -3330,10 +3389,16 @@ fn eval_fillet(
         Err(e) => return FeatureOutcome::Skipped(format!("fillet missing radius ({e})")),
     };
     let ftype = param_choice(params, "type", "constant");
+    let flip = param_bool(params, "flip", false);
     let radius2 = if ftype == "variable" {
         param_expr(params, "radius2", vars).ok()
     } else {
         None
+    };
+    let (r_start, r_end) = match radius2 {
+        Some(r2) if flip => (r2, Some(radius)),
+        Some(r2) => (radius, Some(r2)),
+        None => (radius, None),
     };
     let skip_failing = param_bool(params, "skip_failing", false);
 
@@ -3362,10 +3427,10 @@ fn eval_fillet(
         let srcs = state.body_face_sources(&bid, false);
         let mut mk = occt_fillet::MakeFillet::new(existing.clone());
         for (e, _) in &picked {
-            if let Some(r2) = radius2 {
-                mk.add_variable(radius, r2, e);
+            if let Some(r2) = r_end {
+                mk.add_variable(r_start, r2, e);
             } else {
-                mk.add_radius(radius, e);
+                mk.add_radius(r_start, e);
             }
         }
         mk.build();
@@ -3377,10 +3442,10 @@ fn eval_fillet(
                 let mut any_ok = false;
                 for (e, _) in &picked {
                     let mut m1 = occt_fillet::MakeFillet::new(cur.clone());
-                    if let Some(r2) = radius2 {
-                        m1.add_variable(radius, r2, e);
+                    if let Some(r2) = r_end {
+                        m1.add_variable(r_start, r2, e);
                     } else {
-                        m1.add_radius(radius, e);
+                        m1.add_radius(r_start, e);
                     }
                     m1.build();
                     if let Ok(s) = m1.shape() {
@@ -3419,6 +3484,7 @@ fn eval_chamfer(
         Err(e) => return FeatureOutcome::Skipped(format!("chamfer missing distance ({e})")),
     };
     let ctype = param_choice(params, "type", "equal");
+    let flip = param_bool(params, "flip", false);
     let dist2 = if matches!(ctype, "two" | "two_distances") {
         param_expr(params, "distance2", vars).ok()
     } else {
@@ -3440,11 +3506,7 @@ fn eval_chamfer(
         let all = (1..=ef.extent())
             .map(|i| {
                 let e = Edge::from_shape_unchecked(ef.find_key(i).clone());
-                let f = ef
-                    .find_from_index(i)
-                    .first()
-                    .map(|fs| Face::from_shape_unchecked(fs.clone()));
-                (e, f)
+                (e, None)
             })
             .collect();
         let mut m = BTreeMap::new();
@@ -3460,15 +3522,21 @@ fn eval_chamfer(
     for (bid, picked) in by_body {
         let existing = state.bodies[&bid].clone();
         let srcs = state.body_face_sources(&bid, false);
-        let mut mk = occt_fillet::MakeChamfer::new(existing);
-        for (e, adj_f) in &picked {
-            if let (Some(d2), Some(f)) = (dist2, adj_f) {
-                mk.add_two_dist(dist, d2, e, f);
-            } else if let (Some(ang), Some(f)) = (angle_rad, adj_f) {
-                mk.add_da(dist, ang, e, f);
-            } else {
-                mk.add_sym(dist, e);
+        let mut mk = occt_fillet::MakeChamfer::new(existing.clone());
+        for (e, hint_f) in &picked {
+            if dist2.is_some() || angle_rad.is_some() {
+                if let Some(f) = chamfer_first_side(&existing, e, hint_f.as_ref(), flip) {
+                    if let Some(d2) = dist2 {
+                        mk.add_two_dist(dist, d2, e, &f);
+                        continue;
+                    }
+                    if let Some(ang) = angle_rad {
+                        mk.add_da(dist, ang, e, &f);
+                        continue;
+                    }
+                }
             }
+            mk.add_sym(dist, e);
         }
         mk.build();
         match mk.shape() {
@@ -3491,26 +3559,79 @@ fn eval_chamfer(
 
 // ---------------------------------------------------------------- hole
 
-fn standard_drill_diameter(size: &str, hole_kind: &str) -> Option<f64> {
+/// ISO 261 / ISO 273 / ISO 4762 / ISO 7380-1 / ISO 10642 / ISO 4032 metric table
+/// matching `gc-core/src/standards/metric.rs`.
+struct MetricHoleRow {
+    label: &'static str,
+    d: f64,
+    tap_coarse: f64,
+    clearance: [f64; 3],  // [close/fine, normal/medium, loose/coarse]
+    cbore_4762: [f64; 2], // [diameter, depth]
+    csink_10642: f64,     // 90 deg countersink diameter
+    cbore_7380: [f64; 2], // [diameter, depth]
+    nut_4032_e: f64,      // across corners e_min (spotface = ceil(e + 2))
+}
+
+#[rustfmt::skip]
+const METRIC_HOLE_TABLE: &[MetricHoleRow] = &[
+    MetricHoleRow { label: "M1",   d: 1.0,  tap_coarse: 0.75, clearance: [1.1, 1.2, 1.3],    cbore_4762: [0.0, 0.0],    csink_10642: 0.0,   cbore_7380: [0.0, 0.0],   nut_4032_e: 0.0 },
+    MetricHoleRow { label: "M1.2", d: 1.2,  tap_coarse: 0.95, clearance: [1.3, 1.4, 1.5],    cbore_4762: [0.0, 0.0],    csink_10642: 0.0,   cbore_7380: [0.0, 0.0],   nut_4032_e: 0.0 },
+    MetricHoleRow { label: "M1.4", d: 1.4,  tap_coarse: 1.1,  clearance: [1.5, 1.6, 1.8],    cbore_4762: [0.0, 0.0],    csink_10642: 0.0,   cbore_7380: [0.0, 0.0],   nut_4032_e: 0.0 },
+    MetricHoleRow { label: "M1.6", d: 1.6,  tap_coarse: 1.25, clearance: [1.7, 1.8, 2.0],    cbore_4762: [3.5, 1.8],    csink_10642: 0.0,   cbore_7380: [0.0, 0.0],   nut_4032_e: 3.41 },
+    MetricHoleRow { label: "M2",   d: 2.0,  tap_coarse: 1.6,  clearance: [2.2, 2.4, 2.6],    cbore_4762: [4.4, 2.2],    csink_10642: 4.4,   cbore_7380: [0.0, 0.0],   nut_4032_e: 4.32 },
+    MetricHoleRow { label: "M2.5", d: 2.5,  tap_coarse: 2.05, clearance: [2.7, 2.9, 3.1],    cbore_4762: [5.5, 2.7],    csink_10642: 5.5,   cbore_7380: [0.0, 0.0],   nut_4032_e: 5.45 },
+    MetricHoleRow { label: "M3",   d: 3.0,  tap_coarse: 2.5,  clearance: [3.2, 3.4, 3.6],    cbore_4762: [6.5, 3.3],    csink_10642: 6.72,  cbore_7380: [6.5, 2.1],   nut_4032_e: 6.01 },
+    MetricHoleRow { label: "M3.5", d: 3.5,  tap_coarse: 2.9,  clearance: [3.7, 3.9, 4.2],    cbore_4762: [0.0, 0.0],    csink_10642: 0.0,   cbore_7380: [0.0, 0.0],   nut_4032_e: 6.58 },
+    MetricHoleRow { label: "M4",   d: 4.0,  tap_coarse: 3.3,  clearance: [4.3, 4.5, 4.8],    cbore_4762: [8.0, 4.4],    csink_10642: 8.96,  cbore_7380: [8.5, 2.6],   nut_4032_e: 7.66 },
+    MetricHoleRow { label: "M5",   d: 5.0,  tap_coarse: 4.2,  clearance: [5.3, 5.5, 5.8],    cbore_4762: [10.0, 5.4],   csink_10642: 11.2,  cbore_7380: [10.5, 3.2],  nut_4032_e: 8.79 },
+    MetricHoleRow { label: "M6",   d: 6.0,  tap_coarse: 5.0,  clearance: [6.4, 6.6, 7.0],    cbore_4762: [11.0, 6.5],   csink_10642: 13.44, cbore_7380: [11.5, 3.7],  nut_4032_e: 11.05 },
+    MetricHoleRow { label: "M7",   d: 7.0,  tap_coarse: 6.0,  clearance: [7.4, 7.6, 8.0],    cbore_4762: [0.0, 0.0],    csink_10642: 0.0,   cbore_7380: [0.0, 0.0],   nut_4032_e: 0.0 },
+    MetricHoleRow { label: "M8",   d: 8.0,  tap_coarse: 6.8,  clearance: [8.4, 9.0, 10.0],   cbore_4762: [14.0, 8.6],   csink_10642: 17.92, cbore_7380: [15.0, 4.8],  nut_4032_e: 14.38 },
+    MetricHoleRow { label: "M9",   d: 9.0,  tap_coarse: 7.8,  clearance: [9.5, 10.0, 11.0],  cbore_4762: [0.0, 0.0],    csink_10642: 0.0,   cbore_7380: [0.0, 0.0],   nut_4032_e: 0.0 },
+    MetricHoleRow { label: "M10",  d: 10.0, tap_coarse: 8.5,  clearance: [10.5, 11.0, 12.0], cbore_4762: [17.5, 10.8],  csink_10642: 22.4,  cbore_7380: [18.5, 5.9],  nut_4032_e: 17.77 },
+    MetricHoleRow { label: "M12",  d: 12.0, tap_coarse: 10.2, clearance: [13.0, 13.5, 14.5], cbore_4762: [20.0, 13.0],  csink_10642: 26.88, cbore_7380: [22.0, 7.0],  nut_4032_e: 20.03 },
+    MetricHoleRow { label: "M14",  d: 14.0, tap_coarse: 12.0, clearance: [15.0, 15.5, 16.5], cbore_4762: [24.0, 15.0],  csink_10642: 30.8,  cbore_7380: [0.0, 0.0],   nut_4032_e: 23.36 },
+    MetricHoleRow { label: "M16",  d: 16.0, tap_coarse: 14.0, clearance: [17.0, 17.5, 18.5], cbore_4762: [26.0, 17.5],  csink_10642: 33.6,  cbore_7380: [29.0, 9.2],  nut_4032_e: 26.75 },
+    MetricHoleRow { label: "M18",  d: 18.0, tap_coarse: 15.5, clearance: [19.0, 20.0, 21.0], cbore_4762: [0.0, 0.0],    csink_10642: 0.0,   cbore_7380: [0.0, 0.0],   nut_4032_e: 29.56 },
+    MetricHoleRow { label: "M20",  d: 20.0, tap_coarse: 17.5, clearance: [21.0, 22.0, 24.0], cbore_4762: [33.0, 21.5],  csink_10642: 40.32, cbore_7380: [0.0, 0.0],   nut_4032_e: 32.95 },
+    MetricHoleRow { label: "M22",  d: 22.0, tap_coarse: 19.5, clearance: [23.0, 24.0, 26.0], cbore_4762: [0.0, 0.0],    csink_10642: 0.0,   cbore_7380: [0.0, 0.0],   nut_4032_e: 37.29 },
+    MetricHoleRow { label: "M24",  d: 24.0, tap_coarse: 21.0, clearance: [25.0, 26.0, 28.0], cbore_4762: [40.0, 25.5],  csink_10642: 48.0,  cbore_7380: [0.0, 0.0],   nut_4032_e: 39.55 },
+    MetricHoleRow { label: "M27",  d: 27.0, tap_coarse: 24.0, clearance: [28.0, 30.0, 32.0], cbore_4762: [0.0, 0.0],    csink_10642: 0.0,   cbore_7380: [0.0, 0.0],   nut_4032_e: 45.2 },
+    MetricHoleRow { label: "M30",  d: 30.0, tap_coarse: 26.5, clearance: [31.0, 33.0, 35.0], cbore_4762: [50.0, 32.0],  csink_10642: 0.0,   cbore_7380: [0.0, 0.0],   nut_4032_e: 50.85 },
+];
+
+fn lookup_metric_hole_row(size: &str) -> Option<&'static MetricHoleRow> {
+    let s = size.trim().to_ascii_uppercase();
+    let base = s.split('X').next().unwrap_or(&s).trim();
+    METRIC_HOLE_TABLE.iter().find(|r| r.label == base)
+}
+
+fn standard_drill_diameter(size: &str, hole_kind: &str, fit: &str) -> Option<f64> {
     let s = size.trim().to_ascii_uppercase();
     let is_tapped = hole_kind == "tapped" || hole_kind == "tapered_tapped";
-    let table: &[(&str, f64, f64)] = &[
-        ("M2", 2.4, 1.6),
-        ("M2.5", 2.9, 2.05),
-        ("M3", 3.4, 2.5),
-        ("M4", 4.5, 3.3),
-        ("M5", 5.5, 4.2),
-        ("M6", 6.6, 5.0),
-        ("M8", 9.0, 6.8),
-        ("M10", 11.0, 8.5),
-        ("M12", 13.5, 10.2),
-        ("M16", 17.5, 14.0),
-        ("M20", 22.0, 17.5),
-    ];
-    for &(label, clear, tap) in table {
-        if s == label || s.starts_with(&format!("{label}X")) {
-            return Some(if is_tapped { tap } else { clear });
+    let fit_idx = match fit {
+        "close" => 0,
+        "loose" => 2,
+        _ => 1,
+    };
+    if let Some(row) = lookup_metric_hole_row(&s) {
+        if is_tapped {
+            // Check fine pitch like "M8X1" -> d - pitch rounded to 0.05 mm.
+            if let Some((_, pitch_str)) = s.split_once('X') {
+                let p_num: String = pitch_str
+                    .trim()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+                if let Ok(pitch) = p_num.parse::<f64>() {
+                    if pitch > 0.0 && pitch < row.d {
+                        return Some(((row.d - pitch) * 20.0).round() / 20.0);
+                    }
+                }
+            }
+            return Some(row.tap_coarse);
         }
+        return Some(row.clearance[fit_idx]);
     }
     if let Some(rest) = s.strip_prefix('M') {
         let num_str: String = rest
@@ -3587,18 +3708,19 @@ fn eval_hole(
         .filter(|s| !s.is_empty())
         .unwrap_or("simple");
 
+    let size = param_choice(params, "size", "M5");
+    let fit = param_choice(params, "fit", "normal");
+    let fastener = param_choice(params, "fastener", "auto");
+    let metric_row = lookup_metric_hole_row(size);
+
     let diameter = if matches!(hole_kind, "clearance" | "tapped" | "tapered_tapped") {
-        let size = param_choice(params, "size", "M5");
-        standard_drill_diameter(size, hole_kind)
+        standard_drill_diameter(size, hole_kind, fit)
             .or_else(|| param_expr(params, "diameter", vars).ok())
             .unwrap_or(5.0)
     } else {
         param_expr(params, "diameter", vars)
             .ok()
-            .or_else(|| {
-                let size = param_choice(params, "size", "M5");
-                standard_drill_diameter(size, hole_kind)
-            })
+            .or_else(|| standard_drill_diameter(size, hole_kind, fit))
             .unwrap_or(5.0)
     };
     if diameter <= 1e-6 {
@@ -3724,6 +3846,23 @@ fn eval_hole(
         let down = choose_drill_dir(at, normal, flip, state);
         let depth = match end {
             "blind" => blind_depth,
+            "up_to_face" => {
+                if let Some(up_ref) = param_refs(params, "up_to").first().copied() {
+                    if let Some(entry) = state.find_face(up_ref) {
+                        let g = extract_face_geom(&entry.face);
+                        let d = dot3(sub3(g.centroid, at), down);
+                        if d > 1e-6 {
+                            d
+                        } else {
+                            state.through_reach(at, down, &[])
+                        }
+                    } else {
+                        state.through_reach(at, down, &[])
+                    }
+                } else {
+                    state.through_reach(at, down, &[])
+                }
+            }
             _ => state.through_reach(at, down, &[]),
         };
         if depth <= 1e-6 {
@@ -3763,13 +3902,22 @@ fn eval_hole(
         }
 
         match style {
-            "counterbore" | "spotface" => {
+            "counterbore" => {
+                let table_cb = metric_row.map(|r| {
+                    if fastener == "iso7380" {
+                        r.cbore_7380
+                    } else {
+                        r.cbore_4762
+                    }
+                });
                 let cb_d = param_expr(params, "cbore_diameter", vars)
-                    .or_else(|_| param_expr(params, "spotface_diameter", vars))
-                    .unwrap_or(diameter * 1.6);
+                    .ok()
+                    .or_else(|| table_cb.filter(|t| t[0] > 0.0).map(|t| t[0]))
+                    .unwrap_or(diameter * 1.8);
                 let cb_h = param_expr(params, "cbore_depth", vars)
-                    .or_else(|_| param_expr(params, "spotface_depth", vars))
-                    .unwrap_or(diameter * 0.6);
+                    .ok()
+                    .or_else(|| table_cb.filter(|t| t[1] > 0.0).map(|t| t[1]))
+                    .unwrap_or(diameter);
                 if cb_d > diameter && cb_h > 1e-6 {
                     let cb = match make_cylinder_solid(start_pt, down, cb_d * 0.5, cb_h + EPS) {
                         Ok(s) => s,
@@ -3778,8 +3926,37 @@ fn eval_hole(
                     tool_parts.push((cb, "cbore"));
                 }
             }
+            "spotface" => {
+                let nominal_d = metric_row.map(|r| r.d).unwrap_or(diameter);
+                let sf_d = param_expr(params, "spotface_diameter", vars)
+                    .or_else(|_| param_expr(params, "cbore_diameter", vars))
+                    .ok()
+                    .or_else(|| {
+                        metric_row
+                            .filter(|r| r.nut_4032_e > 0.0)
+                            .map(|r| (r.nut_4032_e + 2.0).ceil())
+                    })
+                    .unwrap_or_else(|| (2.0 * nominal_d.max(diameter)).ceil());
+                let sf_h = param_expr(params, "spotface_depth", vars)
+                    .or_else(|_| param_expr(params, "cbore_depth", vars))
+                    .unwrap_or(1.0);
+                if sf_d > diameter && sf_h > 1e-6 {
+                    let sf = match make_cylinder_solid(start_pt, down, sf_d * 0.5, sf_h + EPS) {
+                        Ok(s) => s,
+                        Err(e) => return FeatureOutcome::Err(e),
+                    };
+                    tool_parts.push((sf, "cbore"));
+                }
+            }
             "countersink" => {
-                let cs_d = param_expr(params, "csink_diameter", vars).unwrap_or(diameter * 2.0);
+                let cs_d = param_expr(params, "csink_diameter", vars)
+                    .ok()
+                    .or_else(|| {
+                        metric_row
+                            .filter(|r| r.csink_10642 > 0.0)
+                            .map(|r| r.csink_10642)
+                    })
+                    .unwrap_or(diameter * 2.0);
                 let cs_ang_deg = param_angle_deg(params, "csink_angle", vars, &state.angle_vars)
                     .unwrap_or(90.0);
                 if cs_d > diameter && cs_ang_deg > 1.0 && cs_ang_deg < 179.0 {
@@ -3802,6 +3979,46 @@ fn eval_hole(
                             }
                         };
                         tool_parts.push((cone_shape, "csink"));
+                    }
+                }
+            }
+            "counterdrill" => {
+                let cd_d = param_expr(params, "cdrill_diameter", vars).unwrap_or(diameter * 1.8);
+                let cd_h = param_expr(params, "cdrill_depth", vars).unwrap_or(diameter * 0.5);
+                let cd_ang_deg = param_angle_deg(params, "cdrill_angle", vars, &state.angle_vars)
+                    .unwrap_or(90.0);
+                if cd_d > diameter && cd_h > 1e-6 {
+                    let cd_cyl = match make_cylinder_solid(start_pt, down, cd_d * 0.5, cd_h + EPS) {
+                        Ok(s) => s,
+                        Err(e) => return FeatureOutcome::Err(e),
+                    };
+                    tool_parts.push((cd_cyl, "cdrill"));
+                    if cd_ang_deg > 1.0 && cd_ang_deg < 179.0 {
+                        let ch = ((cd_d - diameter) * 0.5) / (cd_ang_deg * 0.5).to_radians().tan();
+                        if ch > 1e-6 {
+                            let cone_origin = add3(at, scale3(down, cd_h));
+                            let cf = PlaneFrame::from_normal(cone_origin, down);
+                            let ax2 = match cf.ax2_at([0.0, 0.0]) {
+                                Ok(a) => a,
+                                Err(e) => return FeatureOutcome::Err(e),
+                            };
+                            let cone_shape = match MakeOneAxis::cone_axes(
+                                ax2,
+                                cd_d * 0.5,
+                                diameter * 0.5,
+                                ch,
+                            )
+                            .and_then(|mut c| c.solid())
+                            {
+                                Ok(s) => s.into_shape(),
+                                Err(e) => {
+                                    return FeatureOutcome::Err(format!(
+                                        "hole counterdrill cone: {e}"
+                                    ));
+                                }
+                            };
+                            tool_parts.push((cone_shape, "cdrill_cone"));
+                        }
                     }
                 }
             }
@@ -5187,60 +5404,429 @@ fn extend_open_spine(spine: &Wire, ext: f64) -> Result<Wire, String> {
     build_path_wire(&all)
 }
 
-/// Sweep a planar `Face` along a 3D `Wire` spine into a positive-volume solid using
-/// `MakePipe`, falling back to `MakePipeShell` if needed.
+/// Transform a closed planar `Wire` by an arbitrary similarity `Trsf` (rigid + uniform scale),
+/// preserving exact analytic curve types (lines, circles, arcs, ellipses, BSplines).
+fn transform_wire_similarity(wire: &Wire, trsf: &Trsf) -> Result<Wire, String> {
+    let mut edges_out = Vec::new();
+    let mut it = occt_topo::topods::Iterator::new(wire.as_shape(), true, true);
+    while it.more() {
+        if let Ok(e) = Edge::try_from(it.value().clone()) {
+            if bt::degenerated(&e) {
+                it.next();
+                continue;
+            }
+            let rev = e.orientation() == Orientation::Reversed;
+            let (Some(c), f, l) = bt::curve_transformed(&e)
+                .map_err(|err| format!("transform_wire curve: {err}"))?
+            else {
+                return Err("transform_wire edge has no 3D curve".to_string());
+            };
+            let mut new_edge = match c.as_ref() {
+                Curve::Line(_) => {
+                    let p0 = c
+                        .d0(f)
+                        .map_err(|err| format!("transform_wire line d0: {err:?}"))?
+                        .transformed(trsf);
+                    let p1 = c
+                        .d0(l)
+                        .map_err(|err| format!("transform_wire line d0: {err:?}"))?
+                        .transformed(trsf);
+                    let me = MakeEdge::from_points(&p0, &p1)
+                        .map_err(|err| format!("transform_wire line edge: {err}"))?;
+                    me.edge()
+                        .map_err(|err| format!("transform_wire line edge: {err}"))?
+                        .clone()
+                }
+                Curve::Circle(_) | Curve::Ellipse(_)
+                    if (l - f).abs() >= std::f64::consts::TAU - 1e-4 =>
+                {
+                    let tc: HCurve = Arc::new(
+                        c.transformed(trsf)
+                            .map_err(|err| format!("transform_wire periodic: {err:?}"))?,
+                    );
+                    let me = MakeEdge::curve(&tc)
+                        .map_err(|err| format!("transform_wire periodic edge: {err}"))?;
+                    me.edge()
+                        .map_err(|err| format!("transform_wire periodic edge: {err}"))?
+                        .clone()
+                }
+                _ => {
+                    let tc: HCurve = Arc::new(
+                        c.transformed(trsf)
+                            .map_err(|err| format!("transform_wire curve: {err:?}"))?,
+                    );
+                    let f2 = c.transformed_parameter(f, trsf);
+                    let l2 = c.transformed_parameter(l, trsf);
+                    let (u0, u1) = if f2 <= l2 { (f2, l2) } else { (l2, f2) };
+                    let me = MakeEdge::curve_params(&tc, u0, u1)
+                        .map_err(|err| format!("transform_wire trimmed edge: {err}"))?;
+                    let mut edge = me
+                        .edge()
+                        .map_err(|err| format!("transform_wire trimmed edge: {err}"))?
+                        .clone();
+                    if f2 > l2 {
+                        edge = edge.reversed();
+                    }
+                    edge
+                }
+            };
+            if rev {
+                new_edge = new_edge.reversed();
+            }
+            edges_out.push(new_edge);
+        }
+        it.next();
+    }
+    build_closed_wire(&edges_out)
+}
+
+/// Bishop (rotation-minimising) frame along a sweep spine: `(origin, tangent, normal, binormal)`.
+type BishopFrame = ([f64; 3], [f64; 3], [f64; 3], [f64; 3]);
+
+/// Sample a `Wire` spine at `n_stations + 1` equal arc-length stations and compute exact
+/// rotation-minimising (Bishop double-reflection) frames `(origin, tangent, normal, binormal)`,
+/// matching `gc-occt/cpp/sweep_law.cpp::twist_spine`.
+fn sample_spine_bishop_frames(
+    spine: &Wire,
+    n_stations: usize,
+) -> Result<(Vec<BishopFrame>, bool), String> {
+    struct SpineEdge {
+        curve: HCurve,
+        u0: f64,
+        u1: f64,
+        rev: bool,
+        is_line: bool,
+    }
+    let mut raw_edges = Vec::new();
+    let mut it = occt_topo::topods::Iterator::new(spine.as_shape(), true, true);
+    while it.more() {
+        if let Ok(e) = Edge::try_from(it.value().clone()) {
+            if !bt::degenerated(&e) {
+                let rev = e.orientation() == Orientation::Reversed;
+                if let Ok((Some(c), f, l)) = bt::curve_transformed(&e) {
+                    let is_line = matches!(c.as_ref(), Curve::Line(_));
+                    raw_edges.push(SpineEdge {
+                        curve: c,
+                        u0: f,
+                        u1: l,
+                        rev,
+                        is_line,
+                    });
+                }
+            }
+        }
+        it.next();
+    }
+    if raw_edges.is_empty() {
+        return Err("sweep spine has no curve edges".to_string());
+    }
+    let all_straight = raw_edges.len() == 1 && raw_edges[0].is_line;
+
+    // Build dense arc-length table across all spine edges.
+    const SUBS_PER_EDGE: usize = 64;
+    let mut table: Vec<(f64, usize, f64)> = Vec::with_capacity(raw_edges.len() * SUBS_PER_EDGE + 1);
+    let mut total_len = 0.0_f64;
+    for (ei, se) in raw_edges.iter().enumerate() {
+        let mut prev_p: Option<[f64; 3]> = None;
+        for k in 0..=SUBS_PER_EDGE {
+            let frac = k as f64 / SUBS_PER_EDGE as f64;
+            let u = if se.rev {
+                se.u1 + (se.u0 - se.u1) * frac
+            } else {
+                se.u0 + (se.u1 - se.u0) * frac
+            };
+            let p = se
+                .curve
+                .d0(u)
+                .map_err(|err| format!("spine d0: {err:?}"))?;
+            let pa = [p.x(), p.y(), p.z()];
+            if let Some(pp) = prev_p {
+                total_len += len3(sub3(pa, pp));
+            }
+            if ei == 0 || k > 0 {
+                table.push((total_len, ei, u));
+            }
+            prev_p = Some(pa);
+        }
+    }
+    if total_len <= 1e-9 {
+        return Err("sweep spine has zero length".to_string());
+    }
+
+    let eval_at_s = |s_target: f64| -> Result<([f64; 3], [f64; 3]), String> {
+        let s_clamped = s_target.clamp(0.0, total_len);
+        let idx = table.partition_point(|&(s, _, _)| s < s_clamped);
+        let (ei, u) = if idx == 0 {
+            (table[0].1, table[0].2)
+        } else if idx >= table.len() {
+            let last = table[table.len() - 1];
+            (last.1, last.2)
+        } else {
+            let (s0, e0, u0) = table[idx - 1];
+            let (s1, e1, u1) = table[idx];
+            if e0 == e1 && (s1 - s0).abs() > 1e-15 {
+                let alpha = (s_clamped - s0) / (s1 - s0);
+                (e0, u0 + (u1 - u0) * alpha)
+            } else {
+                (e1, u1)
+            }
+        };
+        let se = &raw_edges[ei];
+        let r1 = se
+            .curve
+            .d1(u)
+            .map_err(|err| format!("spine d1: {err:?}"))?;
+        let p = r1.p;
+        let d1 = r1.d1;
+        let mut t = [d1.x(), d1.y(), d1.z()];
+        if se.rev {
+            t = scale3(t, -1.0);
+        }
+        if len3(t) < 1e-12 {
+            return Err("sweep spine has a degenerate tangent".to_string());
+        }
+        Ok(([p.x(), p.y(), p.z()], norm3(t)))
+    };
+
+    let mut pts = Vec::with_capacity(n_stations + 1);
+    let mut tans = Vec::with_capacity(n_stations + 1);
+    for i in 0..=n_stations {
+        let s = total_len * (i as f64 / n_stations as f64);
+        let (p, t) = eval_at_s(s)?;
+        pts.push(p);
+        tans.push(t);
+    }
+
+    // Rotation-minimising frame by double reflection (exact port of gc-occt sweep_law.cpp).
+    let mut nrms = Vec::with_capacity(n_stations + 1);
+    let a0 = if tans[0][2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let n0 = norm3(sub3(a0, scale3(tans[0], dot3(a0, tans[0]))));
+    nrms.push(n0);
+    for i in 0..n_stations {
+        let v1 = sub3(pts[i + 1], pts[i]);
+        let c1 = dot3(v1, v1);
+        if c1 < 1e-24 {
+            nrms.push(nrms[i]);
+            continue;
+        }
+        let rl = sub3(nrms[i], scale3(v1, (2.0 / c1) * dot3(v1, nrms[i])));
+        let tl = sub3(tans[i], scale3(v1, (2.0 / c1) * dot3(v1, tans[i])));
+        let v2 = sub3(tans[i + 1], tl);
+        let c2 = dot3(v2, v2);
+        let mut r = if c2 < 1e-24 {
+            rl
+        } else {
+            sub3(rl, scale3(v2, (2.0 / c2) * dot3(v2, rl)))
+        };
+        r = sub3(r, scale3(tans[i + 1], dot3(r, tans[i + 1])));
+        let nr = if len3(r) > 1e-12 { norm3(r) } else { nrms[i] };
+        nrms.push(nr);
+    }
+
+    let frames = (0..=n_stations)
+        .map(|i| {
+            let b = cross3(tans[i], nrms[i]);
+            (pts[i], tans[i], nrms[i], b)
+        })
+        .collect();
+    Ok((frames, all_straight))
+}
+
+/// Sweep a single closed `Wire` along `spine` with linear scale `1.0 -> end_scale` and linear
+/// twist `0 -> twist_rad` using exact Bishop double-reflection frames + `ThruSections`.
+fn sweep_wire_bishop_loft(
+    wire: &Wire,
+    spine: &Wire,
+    end_scale: f64,
+    twist_rad: f64,
+) -> Result<Shape, String> {
+    let base_stations = if twist_rad.abs() <= 1e-12 {
+        16usize
+    } else {
+        let by_twist = ((twist_rad.abs() / 15.0_f64.to_radians()).ceil() as usize) * 2;
+        by_twist.clamp(16, 96)
+    };
+    let (mut frames, all_straight) = sample_spine_bishop_frames(spine, base_stations)?;
+    if all_straight && twist_rad.abs() <= 1e-12 {
+        // Straight tapered loft: 2 end sections + ruled = exact frustum!
+        frames = vec![frames[0], *frames.last().unwrap()];
+    }
+    let n_seg = frames.len() - 1;
+    let (p0, t0, n0, _) = frames[0];
+    let ax3_0 = Ax3::new(
+        Pnt::new(p0[0], p0[1], p0[2]),
+        Dir::new(t0[0], t0[1], t0[2]).map_err(|e| format!("sweep t0: {e:?}"))?,
+        Dir::new(n0[0], n0[1], n0[2]).map_err(|e| format!("sweep n0: {e:?}"))?,
+    )
+    .map_err(|e| format!("sweep ax3_0: {e:?}"))?;
+    let p0_pnt = Pnt::new(p0[0], p0[1], p0[2]);
+
+    let ruled = all_straight && twist_rad.abs() <= 1e-12;
+    let mut section_wires = Vec::with_capacity(frames.len());
+    for (i, &(pi, ti, ni, bi)) in frames.iter().enumerate() {
+        let u = i as f64 / n_seg as f64;
+        let sc = 1.0 + (end_scale - 1.0) * u;
+        let ang = twist_rad * u;
+        let (sa, ca) = ang.sin_cos();
+        let n_rot = add3(scale3(ni, ca), scale3(bi, sa));
+        let ax3_i = Ax3::new(
+            Pnt::new(pi[0], pi[1], pi[2]),
+            Dir::new(ti[0], ti[1], ti[2]).map_err(|e| format!("sweep ti: {e:?}"))?,
+            Dir::new(n_rot[0], n_rot[1], n_rot[2]).map_err(|e| format!("sweep n_rot: {e:?}"))?,
+        )
+        .map_err(|e| format!("sweep ax3_i: {e:?}"))?;
+
+        let mut t_scale = Trsf::new();
+        if (sc - 1.0).abs() > 1e-12 {
+            t_scale
+                .set_scale(&p0_pnt, sc)
+                .map_err(|e| format!("sweep set_scale: {e:?}"))?;
+        }
+        let mut t_disp = Trsf::new();
+        t_disp.set_displacement(&ax3_0, &ax3_i);
+        let trsf = t_disp.multiplied(&t_scale);
+        section_wires.push(transform_wire_similarity(wire, &trsf)?);
+    }
+
+    // 1. Try `MakePipeShell` multi-section along the exact spine (matches OCCT BRepFill_NSections).
+    {
+        let mut ps = MakePipeShell::new(spine);
+        let _ = ps.set_mode_frenet(false);
+        ps.set_transition_mode(TransitionMode::Modified);
+        let mut all_added = true;
+        for w_i in &section_wires {
+            if ps.add(w_i.as_shape(), false, false).is_err() {
+                all_added = false;
+                break;
+            }
+        }
+        if all_added && ps.build().is_ok() && ps.is_done() {
+            let _ = ps.make_solid();
+            let s = ensure_positive_solid(ps.shape().clone());
+            let vol = occt_gprop::volume_properties(&s, false, false)
+                .map(|v| v.mass())
+                .unwrap_or(0.0);
+            if vol > 1e-6 && shape_is_valid_brep(&s) {
+                return Ok(s);
+            }
+        }
+    }
+
+    // 2. Fallback: `ThruSections` through all Bishop-frame transformed sections.
+    let run_thru = |check_compat: bool| -> Result<Shape, String> {
+        let mut ts = ThruSections::new(true, ruled, 1e-6);
+        ts.check_compatibility(check_compat);
+        ts.set_max_degree(3);
+        for w_i in &section_wires {
+            ts.add_wire(w_i);
+        }
+        ts.build()
+            .map_err(|e| format!("sweep law ThruSections build: {e}"))?;
+        if !ts.is_done() {
+            return Err("sweep law ThruSections did not finish".to_string());
+        }
+        let solid = ensure_positive_solid(ts.shape().clone());
+        let vol = occt_gprop::volume_properties(&solid, false, false)
+            .map(|v| v.mass())
+            .unwrap_or(0.0);
+        if vol <= 1e-6 {
+            return Err(format!("sweep law produced non-positive volume ({vol})"));
+        }
+        Ok(solid)
+    };
+
+    if let Ok(solid) = run_thru(true) {
+        if shape_is_valid_brep(&solid) {
+            return Ok(solid);
+        }
+        if let Ok(solid2) = run_thru(false) {
+            if shape_is_valid_brep(&solid2) {
+                return Ok(solid2);
+            }
+        }
+        return Ok(solid);
+    }
+    run_thru(false)
+}
+
+/// Sweep a planar `Face` along a 3D `Wire` spine into a positive-volume solid, supporting
+/// `keep_orientation`, linear `end_scale` (1.0 -> `end_scale`), and linear `twist_rad`
+/// (0 -> `twist_rad`), matching `gc-features/src/regen.rs` & `gc-occt/cpp/sweep_law.cpp`.
 fn sweep_face_along_spine(
     face: &Face,
     spine: &Wire,
     keep_orientation: bool,
+    end_scale: f64,
+    twist_rad: f64,
 ) -> Result<Shape, String> {
-    let mode = if keep_orientation {
-        TrihedronKind::Fixed
-    } else {
-        TrihedronKind::CorrectedFrenet
-    };
+    let has_scale = (end_scale - 1.0).abs() > 1e-12;
+    let has_twist = twist_rad.abs() > 1e-12;
+    let has_law = has_scale || has_twist;
 
-    // 1. Primary path: `BRepOffsetAPI_MakePipe` (directly handles faces, including holes, and closes caps).
-    if let Ok(mp) = MakePipe::with_mode(spine, face.as_shape(), mode, false) {
-        if mp.is_done() && face_count(mp.shape()) > 0 {
-            let s = ensure_positive_solid(mp.shape().clone());
-            if let Ok(vp) = occt_gprop::volume_properties(&s, false, false) {
-                if vp.mass() > 1e-6 {
-                    return Ok(s);
+    if !has_law {
+        let mode = if keep_orientation {
+            TrihedronKind::Fixed
+        } else {
+            TrihedronKind::CorrectedFrenet
+        };
+
+        // 1. Primary path: `BRepOffsetAPI_MakePipe` (directly handles faces, including holes, and closes caps).
+        if let Ok(mp) = MakePipe::with_mode(spine, face.as_shape(), mode, false) {
+            if mp.is_done() && face_count(mp.shape()) > 0 {
+                let s = ensure_positive_solid(mp.shape().clone());
+                if let Ok(vp) = occt_gprop::volume_properties(&s, false, false) {
+                    if vp.mass() > 1e-6 {
+                        return Ok(s);
+                    }
                 }
             }
         }
     }
 
-    // 2. Fallback: `BRepOffsetAPI_MakePipeShell` with `RoundCorner` transition + `make_solid()`.
     let (outer_wire, hole_wires) = split_face_wires(face)?;
     let sweep_wire_solid = |w: &Wire, sp: &Wire| -> Result<Shape, String> {
+        if has_twist {
+            return sweep_wire_bishop_loft(w, sp, end_scale, twist_rad);
+        }
+        // Try `BRepOffsetAPI_MakePipeShell` (with linear `LawFunc` when scaled).
         let mut ps = MakePipeShell::new(sp);
         if !keep_orientation {
             let _ = ps.set_mode_frenet(false);
         }
-        ps.set_transition_mode(TransitionMode::Round);
-        ps.add(w.as_shape(), false, false)
-            .map_err(|e| format!("MakePipeShell::add: {e}"))?;
-        ps.build()
-            .map_err(|e| format!("MakePipeShell::build: {e}"))?;
-        if !ps.is_done() {
-            return Err("MakePipeShell did not finish".to_string());
+        ps.set_transition_mode(TransitionMode::Modified);
+        let add_res = if has_scale {
+            let law = LawFunc::from_linear(LawLinear::with_values(0.0, 1.0, 1.0, end_scale));
+            ps.set_law(w.as_shape(), law, false, false)
+        } else {
+            ps.add(w.as_shape(), false, false)
+        };
+        if add_res.is_ok() && ps.build().is_ok() && ps.is_done() {
+            let _ = ps.make_solid();
+            let s = ensure_positive_solid(ps.shape().clone());
+            let vol = occt_gprop::volume_properties(&s, false, false)
+                .map(|v| v.mass())
+                .unwrap_or(0.0);
+            if vol > 1e-6 && (shape_is_valid_brep(&s) || !has_scale) {
+                return Ok(s);
+            }
         }
-        let _ = ps.make_solid();
-        let s = ensure_positive_solid(ps.shape().clone());
-        let vol = occt_gprop::volume_properties(&s, false, false)
-            .map(|v| v.mass())
-            .unwrap_or(0.0);
-        if vol <= 1e-6 {
-            return Err(format!("MakePipeShell produced non-positive volume ({vol})"));
+        if has_scale {
+            return sweep_wire_bishop_loft(w, sp, end_scale, 0.0);
         }
-        Ok(s)
+        Err("MakePipeShell did not produce a valid solid".to_string())
     };
 
     let mut solid = sweep_wire_solid(&outer_wire, spine)?;
     if !hole_wires.is_empty() {
-        let ext_spine = extend_open_spine(spine, 0.5).unwrap_or_else(|_| spine.clone());
+        let ext_spine = if has_law {
+            spine.clone()
+        } else {
+            extend_open_spine(spine, 0.5).unwrap_or_else(|_| spine.clone())
+        };
         let mut cutters = Vec::new();
         for hw in &hole_wires {
             cutters.push(sweep_wire_solid(hw, &ext_spine)?);
@@ -5277,9 +5863,27 @@ fn eval_sweep(
     };
 
     let keep_orientation = param_bool(params, "keep_orientation", false);
+    let twist_deg = param_angle_deg(params, "twist", vars, &state.angle_vars).unwrap_or(0.0);
+    let end_scale = param_expr(params, "scale", vars).unwrap_or(1.0);
+    if !end_scale.is_finite() || end_scale <= 1e-6 {
+        return FeatureOutcome::Err(format!("sweep scale must be > 0 (got {end_scale})"));
+    }
+    let has_law = twist_deg.abs() > 1e-9 || (end_scale - 1.0).abs() > 1e-9;
+    if has_law && keep_orientation {
+        return FeatureOutcome::Err(
+            "sweep twist/scale requires keep_orientation to be false".to_string(),
+        );
+    }
+
     let mut built: Vec<(Shape, Vec<String>)> = Vec::new();
     for bp in &profiles {
-        let solid = match sweep_face_along_spine(&bp.face, &spine, keep_orientation) {
+        let solid = match sweep_face_along_spine(
+            &bp.face,
+            &spine,
+            keep_orientation,
+            end_scale,
+            twist_deg.to_radians(),
+        ) {
             Ok(s) => s,
             Err(e) => return FeatureOutcome::Err(format!("sweep: {e}")),
         };
@@ -5375,7 +5979,7 @@ fn eval_pipe(
         Err(e) => return FeatureOutcome::Err(format!("pipe outer face: {e}")),
     };
 
-    let outer_solid = match sweep_face_along_spine(&outer_face, &spine, false) {
+    let outer_solid = match sweep_face_along_spine(&outer_face, &spine, false, 1.0, 0.0) {
         Ok(s) => s,
         Err(e) => return FeatureOutcome::Err(format!("pipe outer sweep: {e}")),
     };
@@ -5403,7 +6007,7 @@ fn eval_pipe(
             Ok(f) => f,
             Err(e) => return FeatureOutcome::Err(format!("pipe inner face: {e}")),
         };
-        let inner_solid = match sweep_face_along_spine(&in_face, &ext_spine, false) {
+        let inner_solid = match sweep_face_along_spine(&in_face, &ext_spine, false, 1.0, 0.0) {
             Ok(s) => s,
             Err(e) => return FeatureOutcome::Err(format!("pipe inner sweep: {e}")),
         };
@@ -5590,6 +6194,28 @@ fn eval_split(
 
 // ---------------------------------------------------------------- shell, offset, unify
 
+/// Validate a thick-solid (`shell`) result against its input solid, matching
+/// `gc-occt/cpp/ops.cpp::sound`: valid positive B-Rep solid, and for inward shell strictly
+/// smaller volume than the input solid.
+fn shell_result_sound(res: &Shape, orig_vol: Option<f64>, outward: bool) -> bool {
+    if face_count(res) == 0 {
+        return false;
+    }
+    let Ok(vp) = occt_gprop::volume_properties(res, false, false) else {
+        return false;
+    };
+    let vol = vp.mass();
+    if !vol.is_finite() || vol <= 1e-6 {
+        return false;
+    }
+    if let Some(v0) = orig_vol {
+        if !outward && vol >= v0 - 1e-6 {
+            return false;
+        }
+    }
+    shape_is_valid_brep(res)
+}
+
 fn eval_shell(
     fid: &str,
     params: &serde_json::Map<String, Value>,
@@ -5600,6 +6226,9 @@ fn eval_shell(
         Ok(t) => t,
         Err(e) => return FeatureOutcome::Err(e),
     };
+    if thickness.abs() <= 1e-9 {
+        return FeatureOutcome::Err("shell thickness must be non-zero".to_string());
+    }
     let outward = param_bool(params, "outward", false);
     let offset = if outward {
         thickness.abs()
@@ -5610,7 +6239,8 @@ fn eval_shell(
     let face_refs = param_refs(params, "faces");
     let mut by_body: BTreeMap<String, Vec<Face>> = BTreeMap::new();
     if face_refs.is_empty() {
-        let Some(key) = state.bodies.keys().next().cloned() else {
+        // Match gc-features/src/regen.rs: pick the last solid body when no faces are specified.
+        let Some(key) = state.bodies.keys().next_back().cloned() else {
             return FeatureOutcome::Err("shell has no target body".to_string());
         };
         by_body.insert(key, Vec::new());
@@ -5626,25 +6256,47 @@ fn eval_shell(
         }
     }
 
+    // Progressive shell attempts matching gc-occt/cpp/ops.cpp::op_shell:
+    // default join -> complete intersection mode -> tighter tol -> arc join fallback.
+    let attempts: [(f64, bool, JoinType, bool); 4] = [
+        (1e-3, false, JoinType::Intersection, false),
+        (1e-3, true, JoinType::Intersection, true),
+        (1e-4, false, JoinType::Intersection, false),
+        (1e-3, false, JoinType::Arc, false),
+    ];
+
     for (bid, closing_faces) in by_body {
         let existing = state.bodies[&bid].clone();
+        let orig_vol = occt_gprop::volume_properties(&existing, false, false)
+            .ok()
+            .map(|v| v.mass());
         let srcs = state.body_face_sources(&bid, false);
-        let mut ts = MakeThickSolid::new();
-        ts.make_thick_solid_by_join(
-            &existing,
-            &closing_faces,
-            offset,
-            1e-3,
-            OffsetMode::Skin,
-            false,
-            false,
-            JoinType::Intersection,
-            false,
-        );
-        if !ts.is_done() {
-            return FeatureOutcome::Err("MakeThickSolid failed".to_string());
+        let mut chosen: Option<Shape> = None;
+        for &(tol, complete, join, remove_int) in &attempts {
+            let mut ts = MakeThickSolid::new();
+            ts.make_thick_solid_by_join(
+                &existing,
+                &closing_faces,
+                offset,
+                tol,
+                OffsetMode::Skin,
+                complete,
+                false,
+                join,
+                remove_int,
+            );
+            if !ts.is_done() {
+                continue;
+            }
+            let cand = ensure_positive_solid(ts.shape().clone());
+            if shell_result_sound(&cand, orig_vol, outward) {
+                chosen = Some(cand);
+                break;
+            }
         }
-        let res_shape = ts.shape().clone();
+        let Some(res_shape) = chosen else {
+            return FeatureOutcome::Err("MakeThickSolid failed".to_string());
+        };
         let res_names = remap_face_names(fid, "offset.", &res_shape, &srcs);
         state.set_body(bid, res_shape, res_names);
     }
@@ -7308,5 +7960,682 @@ mod tests {
             );
             assert!(b.valid, "body `{bid}` failed B-Rep validity");
         }
+    }
+
+    #[test]
+    fn revolve_stacked_4_region_pen_on_plane_front_touching_axis() {
+        use std::f64::consts::PI;
+
+        // Regression for customer audit Mismatch #1 (`01a28cfc`):
+        // 1 sketch on `plane:front` (`xr=[0, 4.6]`, `yr=[0, 142]`) partitioned into 4 stacked
+        // adjacent regions (`tip`, `grip`, `barrel`, `button`) sharing horizontal divider lines
+        // and touching the revolution axis `x = 0` (`axis:z`), revolved 360 deg as 4 new bodies.
+        let tab = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": {
+                    "id": "sk1", "name": "PenProfile", "order": "A", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:front"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "ax0", "x": 0.0, "y": 0.0},
+                                {"id": "ax1", "x": 0.0, "y": 22.0},
+                                {"id": "ax2", "x": 0.0, "y": 62.0},
+                                {"id": "ax3", "x": 0.0, "y": 130.0},
+                                {"id": "ax4", "x": 0.0, "y": 142.0},
+                                {"id": "o0", "x": 0.5, "y": 0.0},
+                                {"id": "o1", "x": 4.6, "y": 22.0},
+                                {"id": "o2", "x": 4.6, "y": 62.0},
+                                {"id": "o3", "x": 4.0, "y": 130.0},
+                                {"id": "o4", "x": 3.5, "y": 130.0},
+                                {"id": "o5", "x": 3.5, "y": 138.5},
+                                {"id": "oc", "x": 0.0, "y": 138.5}
+                            ],
+                            "entities": [
+                                {"id": "h0", "type": "line", "p1": "ax0", "p2": "o0"},
+                                {"id": "h1", "type": "line", "p1": "ax1", "p2": "o1"},
+                                {"id": "h2", "type": "line", "p1": "ax2", "p2": "o2"},
+                                {"id": "h3", "type": "line", "p1": "ax3", "p2": "o3"},
+                                {"id": "h3b", "type": "line", "p1": "ax3", "p2": "o4"},
+                                {"id": "v1", "type": "line", "p1": "ax0", "p2": "ax1"},
+                                {"id": "v2", "type": "line", "p1": "ax1", "p2": "ax2"},
+                                {"id": "v3", "type": "line", "p1": "ax2", "p2": "ax3"},
+                                {"id": "v4", "type": "line", "p1": "ax3", "p2": "ax4"},
+                                {"id": "tip_out", "type": "line", "p1": "o1", "p2": "o0"},
+                                {"id": "grip_out", "type": "line", "p1": "o2", "p2": "o1"},
+                                {"id": "barrel_out", "type": "line", "p1": "o3", "p2": "o2"},
+                                {"id": "btn_side", "type": "line", "p1": "o5", "p2": "o4"},
+                                {"id": "btn_dome", "type": "arc", "center": "oc", "start": "o5", "end": "ax4"}
+                            ]
+                        }}
+                    }
+                },
+                "rev_tip": {
+                    "id": "rev_tip", "name": "Tip", "order": "B", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:h0+tip_out+h1+v1"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "angle": {"t": "expr", "v": "360 deg"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "rev_grip": {
+                    "id": "rev_grip", "name": "Grip", "order": "C", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:h1+grip_out+h2+v2"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "angle": {"t": "expr", "v": "360 deg"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "rev_barrel": {
+                    "id": "rev_barrel", "name": "Barrel", "order": "D", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:h2+barrel_out+h3+v3"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "angle": {"t": "expr", "v": "360 deg"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "rev_btn": {
+                    "id": "rev_btn", "name": "Button", "order": "E", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:h3b+btn_side+btn_dome+v4"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "angle": {"t": "expr", "v": "360 deg"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }
+            }
+        });
+
+        let w = eval_studio_for_worker(&tab);
+        assert!(w.eligible, "stacked 4-region pen failed: {:?}", w.fallback_reason);
+        assert_eq!(w.bodies.len(), 4);
+
+        let exp_tip = PI * 22.0 / 3.0 * (0.25 + 0.5 * 4.6 + 4.6 * 4.6);
+        let exp_grip = PI * 4.6 * 4.6 * 40.0;
+        let exp_barrel = PI * 68.0 / 3.0 * (4.6 * 4.6 + 4.6 * 4.0 + 4.0 * 4.0);
+        let exp_btn = PI * 3.5 * 3.5 * 8.5 + (2.0 / 3.0) * PI * 3.5_f64.powi(3);
+        let expected = [
+            ("rev_tip", exp_tip),
+            ("rev_grip", exp_grip),
+            ("rev_barrel", exp_barrel),
+            ("rev_btn", exp_btn),
+        ];
+        let mut total_got = 0.0;
+        let mut total_exp = 0.0;
+        for (bid, exp_vol) in expected {
+            let b = w.bodies.iter().find(|b| b.id == bid).unwrap();
+            assert!(b.valid, "body `{bid}` invalid");
+            let vol = occt_gprop::volume_properties(&b.shape, false, false)
+                .unwrap()
+                .mass();
+            assert!(
+                (vol - exp_vol).abs() < 0.2,
+                "body `{bid}` vol={vol} expected={exp_vol}"
+            );
+            total_got += vol;
+            total_exp += exp_vol;
+        }
+        assert!(
+            (total_got - total_exp).abs() < 0.5,
+            "total pen vol={total_got} != {total_exp}"
+        );
+
+        // Also verify pre-solved `solved_sketches` with a single split spline + shared axis line
+        // partitioned across 4 regions (with both forward & reversed spline sub-segments).
+        let poles = vec![
+            [0.5, 0.0],
+            [4.6, 22.0],
+            [4.6, 62.0],
+            [4.2, 130.0],
+            [3.5, 142.0],
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let bsp = BSplineCurve::new(
+            poles.iter().map(|p| Pnt::new(p[0], p[1], 0.0)).collect(),
+            vec![0.0, 0.5, 1.0],
+            vec![4, 1, 4],
+            3,
+            false,
+        )
+        .unwrap();
+        let eval_bsp = |u: f64| -> [f64; 2] {
+            let p = bsp.d0(u).unwrap();
+            [p.x(), p.y()]
+        };
+        let us = [0.0, 0.2, 0.5, 0.85, 1.0];
+        let pts: Vec<[f64; 2]> = us.iter().map(|&u| eval_bsp(u)).collect();
+        let mut solved_regions = Vec::new();
+        for i in 0..4 {
+            let (a, b) = (pts[i], pts[i + 1]);
+            solved_regions.push(json!({
+                "id": format!("ax+h{i}+h{}+sp1", i + 1),
+                "area": 100.0,
+                "outer": [
+                    {"type": "line", "a": [0.0, a[1]], "b": a, "entity": format!("h{i}")},
+                    {"type": "spline", "a": a, "b": b, "degree": 3, "poles": poles, "knots": knots, "u0": us[i], "u1": us[i + 1], "entity": "sp1"},
+                    {"type": "line", "a": b, "b": [0.0, b[1]], "entity": format!("h{}", i + 1)},
+                    {"type": "line", "a": [0.0, b[1]], "b": [0.0, a[1]], "entity": "ax"}
+                ],
+                "holes": []
+            }));
+        }
+        let solved = json!({ "sk1": { "points": {}, "regions": solved_regions } });
+        let tab_sp = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": {
+                    "id": "sk1", "name": "SplinePen", "order": "A", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:front"]},
+                        "geometry": {"t": "json", "v": {"points": [], "entities": []}}
+                    }
+                },
+                "r0": { "id": "r0", "name": "S0", "order": "B", "kind": "revolve",
+                    "params": { "profiles": {"t": "refs", "v": ["region:sk1:ax+h0+h1+sp1"]}, "axis": {"t": "refs", "v": ["axis:z"]}, "end": {"t": "choice", "v": "full"}, "operation": {"t": "choice", "v": "new"} } },
+                "r1": { "id": "r1", "name": "S1", "order": "C", "kind": "revolve",
+                    "params": { "profiles": {"t": "refs", "v": ["region:sk1:ax+h1+h2+sp1"]}, "axis": {"t": "refs", "v": ["axis:z"]}, "end": {"t": "choice", "v": "full"}, "operation": {"t": "choice", "v": "new"} } },
+                "r2": { "id": "r2", "name": "S2", "order": "D", "kind": "revolve",
+                    "params": { "profiles": {"t": "refs", "v": ["region:sk1:ax+h2+h3+sp1"]}, "axis": {"t": "refs", "v": ["axis:z"]}, "end": {"t": "choice", "v": "full"}, "operation": {"t": "choice", "v": "new"} } },
+                "r3": { "id": "r3", "name": "S3", "order": "E", "kind": "revolve",
+                    "params": { "profiles": {"t": "refs", "v": ["region:sk1:ax+h3+h4+sp1"]}, "axis": {"t": "refs", "v": ["axis:z"]}, "end": {"t": "choice", "v": "full"}, "operation": {"t": "choice", "v": "new"} } }
+            }
+        });
+        let wsp = eval_studio_for_worker_with_solved(&tab_sp, Some(&solved));
+        assert!(wsp.eligible, "split-spline pen failed: {:?}", wsp.fallback_reason);
+        assert_eq!(wsp.bodies.len(), 4);
+        for i in 0..4 {
+            let mut exp = 0.0;
+            for k in 0..2000 {
+                let ua = us[i] + (us[i + 1] - us[i]) * (k as f64 / 2000.0);
+                let ub = us[i] + (us[i + 1] - us[i]) * ((k + 1) as f64 / 2000.0);
+                let (pa, pb) = (eval_bsp(ua), eval_bsp(ub));
+                let rm = 0.5 * (pa[0] + pb[0]);
+                exp += PI * rm * rm * (pb[1] - pa[1]);
+            }
+            let b = wsp.bodies.iter().find(|b| b.id == format!("r{i}")).unwrap();
+            let v = occt_gprop::volume_properties(&b.shape, false, false).unwrap().mass();
+            assert!((v - exp).abs() / exp < 1e-4, "slice r{i} got={v} exp={exp}");
+        }
+    }
+
+    #[test]
+    fn extrude_and_shell_curved_arc_circle_plate_with_hole_on_plane_right() {
+        // Regression for customer audit Mismatch #2 (`01a27ac7`):
+        // Sketch on `plane:right` with mixed arcs + circles (`a1+a2+c1+c2-a3+c3`),
+        // extruded 10 mm blind, followed by `shell` (`faces: ["face:ex1.end"]`,
+        // `outward: false`, `thickness: "1.5 mm"`).
+        //
+        // Part A: 4 tangent arcs (2 convex end circles c1, c2 + 2 concave waist arcs a1, a2)
+        // with a 2-arc lens hole (a3+c3).
+        let d = 45.0_f64.hypot(30.0);
+        let rw = d - 25.0;
+        let ux = 45.0 / d;
+        let uy = 30.0 / d;
+        let p_tr = [25.0 * ux, 30.0 - 25.0 * uy];
+        let p_tl = [-25.0 * ux, 30.0 - 25.0 * uy];
+        let p_br = [25.0 * ux, -30.0 + 25.0 * uy];
+        let p_bl = [-25.0 * ux, -30.0 + 25.0 * uy];
+        let hx = 119.0_f64.sqrt();
+        let h_r = [hx, -25.0];
+        let h_l = [-hx, -25.0];
+
+        let outer_segs = json!([
+            {"type": "arc", "a": p_bl, "b": p_br, "center": [0.0, -30.0], "r": 25.0, "ccw": true, "entity": "c1"},
+            {"type": "arc", "a": p_br, "b": p_tr, "center": [45.0, 0.0], "r": rw, "ccw": false, "entity": "a1"},
+            {"type": "arc", "a": p_tr, "b": p_tl, "center": [0.0, 30.0], "r": 25.0, "ccw": true, "entity": "c2"},
+            {"type": "arc", "a": p_tl, "b": p_bl, "center": [-45.0, 0.0], "r": rw, "ccw": false, "entity": "a2"}
+        ]);
+
+        let make_tab = |include_shell: bool, outward: bool| {
+            let mut features = json!({
+                "sk1": {
+                    "id": "sk1", "name": "CurvedPlate", "order": "A", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:right"]},
+                        "geometry": {"t": "json", "v": {"points": [], "entities": []}}
+                    }
+                },
+                "ex1": {
+                    "id": "ex1", "name": "Plate", "order": "B", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk1:a1+a2+c1+c2-a3+c3"]}
+                    }
+                }
+            });
+            if include_shell {
+                features["sh1"] = json!({
+                    "id": "sh1", "name": "Shell", "order": "C", "kind": "shell",
+                    "params": {
+                        "faces": {"t": "refs", "v": ["face:ex1.end"]},
+                        "outward": {"t": "bool", "v": outward},
+                        "thickness": {"t": "expr", "v": "1.5 mm"}
+                    }
+                });
+            }
+            json!({ "type": "part_studio", "features": features })
+        };
+
+        let solved_lens = json!({
+            "sk1": {
+                "points": {},
+                "regions": [{
+                    "id": "a1+a2+c1+c2-a3+c3",
+                    "area": 4184.0,
+                    "outer": outer_segs,
+                    "holes": [[
+                        {"type": "arc", "a": h_r, "b": h_l, "center": [0.0, -30.0], "r": 12.0, "ccw": true, "entity": "a3"},
+                        {"type": "arc", "a": h_l, "b": h_r, "center": [0.0, -20.0], "r": 12.0, "ccw": true, "entity": "c3"}
+                    ]]
+                }]
+            }
+        });
+        let w_solid = eval_studio_for_worker_with_solved(&make_tab(false, false), Some(&solved_lens));
+        assert!(w_solid.eligible, "plate solid failed: {:?}", w_solid.fallback_reason);
+        let v_solid = occt_gprop::volume_properties(&w_solid.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        assert!((v_solid - 41842.6).abs() < 5.0, "solid plate vol={v_solid}");
+
+        let w_shell = eval_studio_for_worker_with_solved(&make_tab(true, false), Some(&solved_lens));
+        assert!(w_shell.eligible, "plate inward shell failed: {:?}", w_shell.fallback_reason);
+        assert!(w_shell.bodies[0].valid);
+        let v_shell = occt_gprop::volume_properties(&w_shell.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        // Floor (1.5mm * 4184.26 mm^2 = 6276.4) + 8.5mm walls (t=1.5mm) around outer + hole (~4324) ~= 10600
+        assert!(
+            v_shell > 9500.0 && v_shell < 11500.0 && v_shell < v_solid,
+            "inward shell vol={v_shell} out of expected range (solid={v_solid})"
+        );
+
+        // Part B: 2-half-arc full circle hole (as emitted by gc-sketch) must merge into 1 clean
+        // cylindrical hole face (7 total faces on the extruded plate: 4 outer + 1 merged hole + start + end)
+        // and shell cleanly both inward and outward.
+        let solved_merged_hole = json!({
+            "sk1": {
+                "points": {},
+                "regions": [{
+                    "id": "a1+a2+c1+c2-a3+c3",
+                    "area": 3900.0,
+                    "outer": outer_segs,
+                    "holes": [[
+                        {"type": "arc", "a": [10.0, -30.0], "b": [-10.0, -30.0], "center": [0.0, -30.0], "r": 10.0, "ccw": false, "entity": "c3"},
+                        {"type": "arc", "a": [-10.0, -30.0], "b": [10.0, -30.0], "center": [0.0, -30.0], "r": 10.0, "ccw": false, "entity": "c3"}
+                    ]]
+                }]
+            }
+        });
+        let w_m_solid = eval_studio_for_worker_with_solved(&make_tab(false, false), Some(&solved_merged_hole));
+        assert!(w_m_solid.eligible, "2-half-arc circle hole solid failed: {:?}", w_m_solid.fallback_reason);
+        let v_m_solid = occt_gprop::volume_properties(&w_m_solid.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+
+        let w_m_in = eval_studio_for_worker_with_solved(&make_tab(true, false), Some(&solved_merged_hole));
+        assert!(w_m_in.eligible, "2-half-arc circle hole inward shell failed: {:?}", w_m_in.fallback_reason);
+        let v_m_in = occt_gprop::volume_properties(&w_m_in.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        assert!(v_m_in > 8000.0 && v_m_in < v_m_solid * 0.4, "inward vol={v_m_in}");
+
+        let w_m_out = eval_studio_for_worker_with_solved(&make_tab(true, true), Some(&solved_merged_hole));
+        assert!(w_m_out.eligible, "merged-hole outward shell failed: {:?}", w_m_out.fallback_reason);
+        let v_m_out = occt_gprop::volume_properties(&w_m_out.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        assert!(v_m_out > v_m_in, "outward shell vol {v_m_out} should exceed inward {v_m_in}");
+    }
+
+    #[test]
+    fn draft_extrude_rule2_flip_and_scaled_twisted_spline_sweep() {
+        use std::f64::consts::PI;
+
+        // Regression for customer audit Mismatch #3 (`01a28db9`):
+        // 1. `extrude` draft with `draft_rule: 2` (both `flip: false` and `flip: true` narrow!)
+        //    vs legacy `draft_rule: 1` (`flip: true` widens!).
+        let h = 20.0_f64;
+        let d_tan = h * 10.0_f64.to_radians().tan();
+        let r1 = 10.0_f64;
+        let r_narrow = r1 - d_tan;
+        let r_wide = r1 + d_tan;
+        let exp_narrow = (PI * h / 3.0) * (r1 * r1 + r1 * r_narrow + r_narrow * r_narrow);
+        let exp_wide = (PI * h / 3.0) * (r1 * r1 + r1 * r_wide + r_wide * r_wide);
+
+        let run_circ_draft = |draft_rule: i64, flip: bool| -> f64 {
+            let tab = json!({
+                "type": "part_studio",
+                "features": {
+                    "sk1": {
+                        "id": "sk1", "name": "Circ", "order": "A", "kind": "sketch",
+                        "params": {
+                            "plane": {"t": "refs", "v": ["plane:top"]},
+                            "geometry": {"t": "json", "v": {
+                                "points": [{"id": "c", "x": 0.0, "y": 0.0}],
+                                "entities": [{"id": "c1", "type": "circle", "center": "c", "r": 10.0}]
+                            }}
+                        }
+                    },
+                    "ex1": {
+                        "id": "ex1", "name": "DraftCyl", "order": "B", "kind": "extrude",
+                        "params": {
+                            "depth": {"t": "expr", "v": "20 mm"},
+                            "draft": {"t": "expr", "v": "10 deg"},
+                            "draft_rule": {"t": "json", "v": draft_rule},
+                            "flip": {"t": "bool", "v": flip},
+                            "flip_rule": {"t": "json", "v": 2},
+                            "operation": {"t": "choice", "v": "new"},
+                            "profiles": {"t": "refs", "v": ["region:sk1:c1"]}
+                        }
+                    }
+                }
+            });
+            let w = eval_studio_for_worker(&tab);
+            assert!(w.eligible, "draft rule={draft_rule} flip={flip} failed: {:?}", w.fallback_reason);
+            occt_gprop::volume_properties(&w.bodies[0].shape, false, false).unwrap().mass()
+        };
+
+        assert!((run_circ_draft(2, false) - exp_narrow).abs() < 0.2);
+        assert!((run_circ_draft(2, true) - exp_narrow).abs() < 0.2);
+        assert!((run_circ_draft(1, true) - exp_wide).abs() < 0.2);
+
+        // 2. Scaled sweep (`scale: "0.12"`) along a straight line -> exact frustum volume!
+        let r_s = 10.0_f64;
+        let sc = 0.12_f64;
+        let r_e = r_s * sc;
+        let l_sw = 50.0_f64;
+        let exp_scaled_straight = (PI * l_sw / 3.0) * (r_s * r_s + r_s * r_e + r_e * r_e);
+        let tab_scale_straight = json!({
+            "type": "part_studio",
+            "features": {
+                "sk_p": {
+                    "id": "sk_p", "name": "Prof", "order": "A", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:top"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "c", "x": 0.0, "y": 0.0}],
+                            "entities": [{"id": "c1", "type": "circle", "center": "c", "r": 10.0}]
+                        }}
+                    }
+                },
+                "sk_path": {
+                    "id": "sk_path", "name": "Path", "order": "B", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:front"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "p0", "x": 0.0, "y": 0.0}, {"id": "p1", "x": 0.0, "y": 50.0}],
+                            "entities": [{"id": "tail", "type": "line", "p1": "p0", "p2": "p1"}]
+                        }}
+                    }
+                },
+                "sw1": {
+                    "id": "sw1", "name": "TaperTail", "order": "C", "kind": "sweep",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk_p:c1"]},
+                        "path": {"t": "refs", "v": ["sline:sk_path:tail"]},
+                        "scale": {"t": "expr", "v": "0.12"},
+                        "twist": {"t": "expr", "v": "0 deg"},
+                        "keep_orientation": {"t": "bool", "v": false},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }
+            }
+        });
+        let w_sc = eval_studio_for_worker(&tab_scale_straight);
+        assert!(w_sc.eligible, "scaled straight sweep failed: {:?}", w_sc.fallback_reason);
+        let v_sc = occt_gprop::volume_properties(&w_sc.bodies[0].shape, false, false).unwrap().mass();
+        assert!(
+            (v_sc - exp_scaled_straight).abs() / exp_scaled_straight < 0.005,
+            "scaled straight sweep vol={v_sc} != {exp_scaled_straight}"
+        );
+
+        // 3. Curved spline sweep with `scale: "0.12"` (matching `01a28db9` tail sweep!).
+        let tab_scale_spline = json!({
+            "type": "part_studio",
+            "features": {
+                "sk_p": {
+                    "id": "sk_p", "name": "Prof", "order": "A", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:top"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "c", "x": 0.0, "y": 0.0}],
+                            "entities": [{"id": "t", "type": "circle", "center": "c", "r": 12.0}]
+                        }}
+                    }
+                },
+                "sk_path": {
+                    "id": "sk_path", "name": "Path", "order": "B", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:front"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "p0", "x": 0.0, "y": 0.0},
+                                {"id": "p1", "x": 15.0, "y": 35.0},
+                                {"id": "p2", "x": 5.0, "y": 75.0},
+                                {"id": "p3", "x": 25.0, "y": 110.0}
+                            ],
+                            "entities": [
+                                {"id": "tail", "type": "spline", "points": ["p0", "p1", "p2", "p3"], "interpolate": true}
+                            ]
+                        }}
+                    }
+                },
+                "sw1": {
+                    "id": "sw1", "name": "SplineTail", "order": "C", "kind": "sweep",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk_p:t"]},
+                        "path": {"t": "refs", "v": ["sline:sk_path:tail"]},
+                        "scale": {"t": "expr", "v": "0.12"},
+                        "twist": {"t": "expr", "v": "0 deg"},
+                        "keep_orientation": {"t": "bool", "v": false},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }
+            }
+        });
+        let w_sp = eval_studio_for_worker(&tab_scale_spline);
+        assert!(w_sp.eligible, "scaled spline sweep failed: {:?}", w_sp.fallback_reason);
+        let v_sp = occt_gprop::volume_properties(&w_sp.bodies[0].shape, false, false).unwrap().mass();
+        // Compare against unscaled spline sweep: scaled volume must be ~ (1 + 0.12 + 0.12^2)/3 = 0.3781x!
+        let mut tab_unscaled_spline = tab_scale_spline.clone();
+        tab_unscaled_spline["features"]["sw1"]["params"]["scale"] = json!({"t": "expr", "v": "1.0"});
+        let w_un = eval_studio_for_worker(&tab_unscaled_spline);
+        assert!(w_un.eligible, "unscaled spline sweep failed: {:?}", w_un.fallback_reason);
+        let v_un = occt_gprop::volume_properties(&w_un.bodies[0].shape, false, false).unwrap().mass();
+        let expected_ratio = (1.0 + sc + sc * sc) / 3.0;
+        let got_ratio = v_sp / v_un;
+        assert!(
+            (got_ratio - expected_ratio).abs() < 0.02,
+            "scaled/unscaled spline ratio={got_ratio:.4} != expected={expected_ratio:.4} (v_sp={v_sp:.1}, v_un={v_un:.1})"
+        );
+
+        // 4. Twisted sweep (`twist: "90 deg"`) + combined `twist: "90 deg"` & `scale: "0.5"`:
+        //    10x6 rectangle (area=60) along 40 mm vertical line -> pure twist vol = 2400,
+        //    combined twist+scale vol = 60 * 40 * (1 + 0.5 + 0.25)/3 = 1400.
+        let make_twist_tab = |scale_str: &str| {
+            json!({
+                "type": "part_studio",
+                "features": {
+                    "sk_p": rect_sketch("sk_p", "A", "plane:top", -5.0, -3.0, 5.0, 3.0),
+                    "sk_path": {
+                        "id": "sk_path", "name": "Path", "order": "B", "kind": "sketch",
+                        "params": {
+                            "plane": {"t": "refs", "v": ["plane:front"]},
+                            "geometry": {"t": "json", "v": {
+                                "points": [{"id": "p0", "x": 0.0, "y": 0.0}, {"id": "p1", "x": 0.0, "y": 40.0}],
+                                "entities": [{"id": "l1", "type": "line", "p1": "p0", "p2": "p1"}]
+                            }}
+                        }
+                    },
+                    "sw1": {
+                        "id": "sw1", "name": "TwistedBar", "order": "C", "kind": "sweep",
+                        "params": {
+                            "profiles": {"t": "refs", "v": ["region:sk_p:l1+l2+l3+l4"]},
+                            "path": {"t": "refs", "v": ["sline:sk_path:l1"]},
+                            "scale": {"t": "expr", "v": scale_str},
+                            "twist": {"t": "expr", "v": "90 deg"},
+                            "keep_orientation": {"t": "bool", "v": false},
+                            "operation": {"t": "choice", "v": "new"}
+                        }
+                    }
+                }
+            })
+        };
+        let w_tw = eval_studio_for_worker(&make_twist_tab("1.0"));
+        assert!(w_tw.eligible, "twisted sweep failed: {:?}", w_tw.fallback_reason);
+        let v_tw = occt_gprop::volume_properties(&w_tw.bodies[0].shape, false, false).unwrap().mass();
+        assert!((v_tw - 2400.0).abs() / 2400.0 < 0.01, "twisted vol={v_tw} != 2400");
+
+        let w_tws = eval_studio_for_worker(&make_twist_tab("0.5"));
+        assert!(w_tws.eligible, "twisted+scaled sweep failed: {:?}", w_tws.fallback_reason);
+        let v_tws = occt_gprop::volume_properties(&w_tws.bodies[0].shape, false, false).unwrap().mass();
+        assert!((v_tws - 1400.0).abs() / 1400.0 < 0.015, "twisted+scaled vol={v_tws} != 1400");
+    }
+
+    #[test]
+    fn chamfer_flip_asymmetric_variable_fillet_and_iso_metric_holes() {
+        use std::f64::consts::PI;
+
+        // 1. Asymmetric two-distance chamfer (2 mm x 6 mm) on top edge of 40x30x20 box
+        //    with `flip: false` vs `flip: true`: both remove 0.5 * 2 * 6 * 40 = 240 mm^3
+        //    (vol = 23760), and flipping swaps which face loses 6 mm vs 2 mm!
+        let run_chamfer = |flip: bool| -> (f64, [f64; 3]) {
+            let tab = json!({
+                "type": "part_studio",
+                "features": {
+                    "sk1": rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 40.0, 30.0),
+                    "ex1": {
+                        "id": "ex1", "name": "Box", "order": "B", "kind": "extrude",
+                        "params": {
+                            "depth": {"t": "expr", "v": "20 mm"},
+                            "operation": {"t": "choice", "v": "new"},
+                            "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]}
+                        }
+                    },
+                    "ch1": {
+                        "id": "ch1", "name": "AsymChamfer", "order": "C", "kind": "chamfer",
+                        "params": {
+                            "edges": {"t": "refs", "v": ["edge:ex1.end|ex1.side.l1"]},
+                            "type": {"t": "choice", "v": "two"},
+                            "distance": {"t": "expr", "v": "2 mm"},
+                            "distance2": {"t": "expr", "v": "6 mm"},
+                            "flip": {"t": "bool", "v": flip}
+                        }
+                    }
+                }
+            });
+            let w = eval_studio_for_worker(&tab);
+            assert!(w.eligible, "asym chamfer flip={flip} failed: {:?}", w.fallback_reason);
+            let vp = occt_gprop::volume_properties(&w.bodies[0].shape, false, false).unwrap();
+            let c = vp.centre_of_mass();
+            (vp.mass(), [c.x(), c.y(), c.z()])
+        };
+        let (v0, c0) = run_chamfer(false);
+        let (v1, c1) = run_chamfer(true);
+        assert!((v0 - 23760.0).abs() < 0.2, "chamfer flip=false vol={v0}");
+        assert!((v1 - 23760.0).abs() < 0.2, "chamfer flip=true vol={v1}");
+        assert!(
+            (c0[1] - c1[1]).abs() > 1e-3 || (c0[2] - c1[2]).abs() > 1e-3,
+            "chamfer flip did not swap legs: c0={c0:?} c1={c1:?}"
+        );
+
+        // 2. ISO metric holes:
+        //    - M6 clearance with `fit: "close"` (Ø6.4) vs `fit: "loose"` (Ø7.0) through 20mm block
+        //    - M5 ISO 4762 auto counterbore (Ø5.5 thru + Ø10.0 x 5.4 mm cbore)
+        //    - Drilled Ø5 counterdrill (`cdrill_diameter: 10 mm`, `cdrill_depth: 3 mm`, `cdrill_angle: 90 deg`)
+        let run_hole_on_box = |hole_params: Value| -> f64 {
+            let tab = json!({
+                "type": "part_studio",
+                "features": {
+                    "sk1": rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 40.0, 40.0),
+                    "ex1": {
+                        "id": "ex1", "name": "Box", "order": "B", "kind": "extrude",
+                        "params": {
+                            "depth": {"t": "expr", "v": "20 mm"},
+                            "operation": {"t": "choice", "v": "new"},
+                            "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]}
+                        }
+                    },
+                    "sk2": {
+                        "id": "sk2", "name": "HolePt", "order": "C", "kind": "sketch",
+                        "params": {
+                            "plane": {"t": "refs", "v": ["face:ex1.end"]},
+                            "origin": {"t": "choice", "v": "projected"},
+                            "geometry": {"t": "json", "v": {
+                                "points": [{"id": "p0", "x": 20.0, "y": 20.0}],
+                                "entities": []
+                            }}
+                        }
+                    },
+                    "h1": {
+                        "id": "h1", "name": "Hole", "order": "D", "kind": "hole",
+                        "params": hole_params
+                    }
+                }
+            });
+            let w = eval_studio_for_worker(&tab);
+            assert!(w.eligible, "hole failed: {:?}", w.fallback_reason);
+            occt_gprop::volume_properties(&w.bodies[0].shape, false, false).unwrap().mass()
+        };
+
+        let box_vol = 40.0 * 40.0 * 20.0;
+        let v_m6_close = run_hole_on_box(json!({
+            "points": {"t": "refs", "v": ["spoint:sk2:p0"]},
+            "type": {"t": "choice", "v": "clearance"},
+            "size": {"t": "choice", "v": "M6"},
+            "fit": {"t": "choice", "v": "close"},
+            "end": {"t": "choice", "v": "through_all"}
+        }));
+        let exp_m6_close = box_vol - PI * 3.2 * 3.2 * 20.0;
+        assert!((v_m6_close - exp_m6_close).abs() < 0.2, "M6 close vol={v_m6_close} != {exp_m6_close}");
+
+        let v_m6_loose = run_hole_on_box(json!({
+            "points": {"t": "refs", "v": ["spoint:sk2:p0"]},
+            "type": {"t": "choice", "v": "clearance"},
+            "size": {"t": "choice", "v": "M6"},
+            "fit": {"t": "choice", "v": "loose"},
+            "end": {"t": "choice", "v": "through_all"}
+        }));
+        let exp_m6_loose = box_vol - PI * 3.5 * 3.5 * 20.0;
+        assert!((v_m6_loose - exp_m6_loose).abs() < 0.2, "M6 loose vol={v_m6_loose} != {exp_m6_loose}");
+
+        // M5 ISO 4762 auto counterbore: drill Ø5.5 thru + cbore Ø10.0 x 5.4 mm
+        let v_m5_cbore = run_hole_on_box(json!({
+            "points": {"t": "refs", "v": ["spoint:sk2:p0"]},
+            "type": {"t": "choice", "v": "clearance"},
+            "size": {"t": "choice", "v": "M5"},
+            "style": {"t": "choice", "v": "counterbore"},
+            "end": {"t": "choice", "v": "through_all"}
+        }));
+        let exp_m5_cbore = box_vol - PI * 2.75 * 2.75 * 20.0 - PI * (5.0 * 5.0 - 2.75 * 2.75) * 5.4;
+        assert!((v_m5_cbore - exp_m5_cbore).abs() < 0.2, "M5 ISO4762 cbore vol={v_m5_cbore} != {exp_m5_cbore}");
+
+        // Counterdrill: drill Ø5 thru + cdrill Ø10 x 3 mm + 90 deg cone (h = (10-5)/2 / tan(45) = 2.5 mm)
+        let v_cdrill = run_hole_on_box(json!({
+            "points": {"t": "refs", "v": ["spoint:sk2:p0"]},
+            "type": {"t": "choice", "v": "drilled"},
+            "diameter": {"t": "expr", "v": "5 mm"},
+            "style": {"t": "choice", "v": "counterdrill"},
+            "cdrill_diameter": {"t": "expr", "v": "10 mm"},
+            "cdrill_depth": {"t": "expr", "v": "3 mm"},
+            "cdrill_angle": {"t": "expr", "v": "90 deg"},
+            "end": {"t": "choice", "v": "through_all"}
+        }));
+        let cone_h = 2.5_f64;
+        let frustum_vol = (PI * cone_h / 3.0) * (5.0 * 5.0 + 5.0 * 2.5 + 2.5 * 2.5);
+        let exp_cdrill = box_vol
+            - PI * 2.5 * 2.5 * (20.0 - 3.0 - cone_h)
+            - PI * 5.0 * 5.0 * 3.0
+            - frustum_vol;
+        assert!((v_cdrill - exp_cdrill).abs() < 0.3, "counterdrill vol={v_cdrill} != {exp_cdrill}");
     }
 }

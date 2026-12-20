@@ -580,3 +580,190 @@ trait ShapeDivideAngleExt {
     }
 }
 impl ShapeDivideAngleExt for ShapeDivideAngle {}
+
+#[derive(Debug, PartialEq)]
+struct EdgeSnap {
+    addr: usize,
+    ori: occt_topo::Orientation,
+    tol_bits: u64,
+    first_bits: u64,
+    last_bits: u64,
+    same_param: bool,
+    same_range: bool,
+    degenerated: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct ShapeSnapshot {
+    brep: String,
+    face_info: Vec<(usize, occt_topo::Orientation, u64)>,
+    edge_info: Vec<EdgeSnap>,
+    pcurve_info: Vec<(usize, usize, bool, u64, u64)>,
+    vertex_info: Vec<(usize, u64, [u64; 3])>,
+}
+
+fn snapshot_shape(s: &Shape) -> ShapeSnapshot {
+    use occt_topo::brep::tool as bt;
+    use occt_topo::topods::{edge as to_edge, face as to_face, vertex as to_vertex};
+
+    let brep = occt_shapediff::brep_write::write(s);
+
+    let mut fm = IndexedMapOfShape::new();
+    top_exp::map_shapes(s, ShapeEnum::Face, &mut fm);
+    let mut face_info = Vec::with_capacity(fm.extent());
+    let mut faces = Vec::with_capacity(fm.extent());
+    for i in 1..=fm.extent() {
+        let f = to_face(fm.find_key(i)).unwrap();
+        face_info.push((
+            f.as_shape().tshape_addr(),
+            f.orientation(),
+            bt::tolerance_face(&f).to_bits(),
+        ));
+        faces.push(f);
+    }
+
+    let mut em = IndexedMapOfShape::new();
+    top_exp::map_shapes(s, ShapeEnum::Edge, &mut em);
+    let mut edge_info = Vec::with_capacity(em.extent());
+    let mut pcurve_info = Vec::new();
+    for i in 1..=em.extent() {
+        let e = to_edge(em.find_key(i)).unwrap();
+        let (_, _, fpar, lpar) = bt::curve(&e);
+        edge_info.push(EdgeSnap {
+            addr: e.as_shape().tshape_addr(),
+            ori: e.orientation(),
+            tol_bits: bt::tolerance_edge(&e).to_bits(),
+            first_bits: fpar.to_bits(),
+            last_bits: lpar.to_bits(),
+            same_param: bt::same_parameter(&e),
+            same_range: bt::same_range(&e),
+            degenerated: bt::degenerated(&e),
+        });
+        for f in &faces {
+            let (pc, pf, pl, _) = bt::curve_on_surface(&e, f);
+            pcurve_info.push((
+                e.as_shape().tshape_addr(),
+                f.as_shape().tshape_addr(),
+                pc.is_some(),
+                pf.to_bits(),
+                pl.to_bits(),
+            ));
+        }
+    }
+
+    let mut vm = IndexedMapOfShape::new();
+    top_exp::map_shapes(s, ShapeEnum::Vertex, &mut vm);
+    let mut vertex_info = Vec::with_capacity(vm.extent());
+    for i in 1..=vm.extent() {
+        let v = to_vertex(vm.find_key(i)).unwrap();
+        let p = bt::pnt(&v);
+        vertex_info.push((
+            v.as_shape().tshape_addr(),
+            bt::tolerance_vertex(&v).to_bits(),
+            [p.x().to_bits(), p.y().to_bits(), p.z().to_bits()],
+        ));
+    }
+
+    ShapeSnapshot {
+        brep,
+        face_info,
+        edge_info,
+        pcurve_info,
+        vertex_info,
+    }
+}
+
+fn assert_brep_valid(label: &str, s: &Shape) {
+    let ana = occt_check::Analyzer::new(s, true)
+        .unwrap_or_else(|e| panic!("{label}: Analyzer::new failed: {e}"));
+    let ok = ana
+        .is_valid_shape()
+        .unwrap_or_else(|e| panic!("{label}: is_valid_shape failed: {e}"));
+    assert!(ok, "{label}: BRepCheck failed");
+}
+
+#[test]
+fn occt_issue_1856_unify_same_domain_safe_input_mode_no_mutation() {
+    let cases: Vec<(&str, Shape, usize)> = vec![
+        ("fused_boxes", make_fused_boxes(), 6),
+        ("l_bracket", make_l_bracket(), 8),
+        ("cyl_halves", make_cyl_halves(), 3),
+    ];
+
+    for (label, input, expected_out_faces) in cases {
+        assert_brep_valid(&format!("{label} input before"), &input);
+        let before = snapshot_shape(&input);
+        let in_vol = shape_vol(&input);
+        let in_area = shape_area(&input);
+
+        let mut usd = UnifySameDomain::from_shape(input.clone(), true, true, false);
+        assert!(usd.is_safe_input_mode(), "{label}: safe_input_mode must default to true");
+        usd.build();
+        let out = usd.shape().clone();
+
+        // 1. Original input shape must be completely unmutated (edges, pcurves, faces, orientations, tolerances).
+        let after = snapshot_shape(&input);
+        assert_eq!(
+            before.face_info, after.face_info,
+            "{label}: input faces mutated by UnifySameDomain"
+        );
+        assert_eq!(
+            before.edge_info, after.edge_info,
+            "{label}: input edges mutated by UnifySameDomain"
+        );
+        assert_eq!(
+            before.pcurve_info, after.pcurve_info,
+            "{label}: input pcurves mutated by UnifySameDomain"
+        );
+        assert_eq!(
+            before.vertex_info, after.vertex_info,
+            "{label}: input vertices mutated by UnifySameDomain"
+        );
+        assert_eq!(
+            before.brep, after.brep,
+            "{label}: input BRep serialization changed after UnifySameDomain"
+        );
+
+        // 2. Output must share NO mutable TShapes with input.
+        let mut in_addrs = std::collections::HashSet::new();
+        for t in [ShapeEnum::Vertex, ShapeEnum::Edge, ShapeEnum::Face] {
+            let mut m = IndexedMapOfShape::new();
+            top_exp::map_shapes(&input, t, &mut m);
+            for i in 1..=m.extent() {
+                in_addrs.insert(m.find_key(i).tshape_addr());
+            }
+        }
+        for t in [ShapeEnum::Vertex, ShapeEnum::Edge, ShapeEnum::Face] {
+            let mut m = IndexedMapOfShape::new();
+            top_exp::map_shapes(&out, t, &mut m);
+            for i in 1..=m.extent() {
+                assert!(
+                    !in_addrs.contains(&m.find_key(i).tshape_addr()),
+                    "{label}: output {:?} shares TShape with input under safe_input_mode=true",
+                    t
+                );
+            }
+        }
+
+        // 3. Both original input AND unified output must pass BRepCheck and preserve volume/area.
+        assert_brep_valid(&format!("{label} input after"), &input);
+        assert_brep_valid(&format!("{label} output"), &out);
+        assert_eq!(
+            count_sub(&out, ShapeEnum::Face),
+            expected_out_faces,
+            "{label}: unexpected unified face count"
+        );
+        assert!(
+            (shape_vol(&out) - in_vol).abs() < 1e-3,
+            "{label}: volume changed: {} vs {}",
+            shape_vol(&out),
+            in_vol
+        );
+        assert!(
+            (shape_area(&out) - in_area).abs() < 1e-3,
+            "{label}: area changed: {} vs {}",
+            shape_area(&out),
+            in_area
+        );
+    }
+}

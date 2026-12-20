@@ -8,7 +8,7 @@
 //! Port of OCCT 8.0.2 `ChFi3d_FilBuilder.{hxx,cxx}` and `ChFi3d_FilBuilder_{C2,C3}.cxx`.
 
 use occt_blend::chfids::{ChFiDSStripe, ErrorStatus};
-use occt_topo::{Edge, Shape};
+use occt_topo::{top_exp, Edge, Shape, Vertex};
 
 use crate::chfi3d::builder::{ChFi3dBuilder, FilletShape};
 use crate::chfi3d::solid_builder::{build_fillet, FilletEdgeSpec};
@@ -20,6 +20,7 @@ pub struct ChFi3dFilBuilder {
     pub(crate) base: ChFi3dBuilder,
     pub(crate) my_f_shape: FilletShape,
     pub(crate) specs: Vec<FilletEdgeSpec>,
+    pub(crate) contour_set: Vec<bool>,
 }
 
 impl ChFi3dFilBuilder {
@@ -28,6 +29,7 @@ impl ChFi3dFilBuilder {
             base: ChFi3dBuilder::new(shape, ta),
             my_f_shape: f_shape,
             specs: Vec::new(),
+            contour_set: Vec::new(),
         }
     }
 
@@ -46,6 +48,7 @@ impl ChFi3dFilBuilder {
             r2: 0.0,
             variable: false,
         });
+        self.contour_set.push(false);
         let st = ChFiDSStripe::new();
         self.base.my_list_stripe.push(st);
     }
@@ -57,6 +60,7 @@ impl ChFi3dFilBuilder {
             r2: radius,
             variable: false,
         });
+        self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
     }
 
@@ -67,26 +71,127 @@ impl ChFi3dFilBuilder {
             r2,
             variable: (r1 - r2).abs() > 1e-12,
         });
+        self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
+    }
+
+    pub fn find_contour_by_edge(&self, e: &Edge) -> usize {
+        for (i, sp) in self.specs.iter().enumerate() {
+            if sp.edge.as_shape().is_same(e.as_shape()) {
+                return i + 1;
+            }
+        }
+        0
+    }
+
+    pub fn reset_contour(&mut self, ic: usize) -> Result<()> {
+        if ic == 0 || ic > self.specs.len() {
+            return Err(Error::OutOfRange("ChFi3dFilBuilder::reset_contour"));
+        }
+        self.specs[ic - 1].r1 = 0.0;
+        self.specs[ic - 1].r2 = 0.0;
+        self.specs[ic - 1].variable = false;
+        self.contour_set[ic - 1] = false;
+        self.base.my_done = false;
+        self.base.my_r_shape = None;
+        self.base.my_has_result = false;
+        Ok(())
     }
 
     pub fn set_radius(&mut self, r: f64, ic: usize) -> Result<()> {
         if ic == 0 || ic > self.specs.len() {
             return Err(Error::OutOfRange("ChFi3dFilBuilder::set_radius"));
         }
+        if !r.is_finite() || r <= 0.0 {
+            return Err(Error::Domain("ChFi3dFilBuilder::set_radius: radius must be positive"));
+        }
         self.specs[ic - 1].r1 = r;
         self.specs[ic - 1].r2 = r;
         self.specs[ic - 1].variable = false;
+        self.contour_set[ic - 1] = true;
+        self.base.my_done = false;
         Ok(())
+    }
+
+    pub fn set_radius_on_edge(&mut self, r: f64, ic: usize, e: &Edge) -> Result<()> {
+        if ic == 0 || ic > self.specs.len() {
+            return Err(Error::OutOfRange("ChFi3dFilBuilder::set_radius_on_edge"));
+        }
+        if !self.specs[ic - 1].edge.as_shape().is_same(e.as_shape()) {
+            return Err(Error::NoSuchObject(
+                "ChFi3dFilBuilder::set_radius_on_edge: edge does not belong to contour",
+            ));
+        }
+        self.set_radius(r, ic)
     }
 
     pub fn set_radius_variable(&mut self, r1: f64, r2: f64, ic: usize) -> Result<()> {
         if ic == 0 || ic > self.specs.len() {
             return Err(Error::OutOfRange("ChFi3dFilBuilder::set_radius_variable"));
         }
+        if !r1.is_finite() || !r2.is_finite() || r1 <= 0.0 || r2 <= 0.0 {
+            return Err(Error::Domain(
+                "ChFi3dFilBuilder::set_radius_variable: radii must be positive",
+            ));
+        }
         self.specs[ic - 1].r1 = r1;
         self.specs[ic - 1].r2 = r2;
         self.specs[ic - 1].variable = (r1 - r2).abs() > 1e-12;
+        self.contour_set[ic - 1] = true;
+        self.base.my_done = false;
+        Ok(())
+    }
+
+    pub fn set_radius_variable_on_edge(
+        &mut self,
+        r1: f64,
+        r2: f64,
+        ic: usize,
+        e: &Edge,
+    ) -> Result<()> {
+        if ic == 0 || ic > self.specs.len() {
+            return Err(Error::OutOfRange(
+                "ChFi3dFilBuilder::set_radius_variable_on_edge",
+            ));
+        }
+        if !self.specs[ic - 1].edge.as_shape().is_same(e.as_shape()) {
+            return Err(Error::NoSuchObject(
+                "ChFi3dFilBuilder::set_radius_variable_on_edge: edge does not belong to contour",
+            ));
+        }
+        self.set_radius_variable(r1, r2, ic)
+    }
+
+    pub fn set_radius_on_vertex(&mut self, r: f64, ic: usize, v: &Vertex) -> Result<()> {
+        if ic == 0 || ic > self.specs.len() {
+            return Err(Error::OutOfRange("ChFi3dFilBuilder::set_radius_on_vertex"));
+        }
+        if !r.is_finite() || r <= 0.0 {
+            return Err(Error::Domain(
+                "ChFi3dFilBuilder::set_radius_on_vertex: radius must be positive",
+            ));
+        }
+        let (v1, v2) = top_exp::vertices(&self.specs[ic - 1].edge, false);
+        let on_v1 = !v1.as_shape().is_null() && v1.as_shape().is_same(v.as_shape());
+        let on_v2 = !v2.as_shape().is_null() && v2.as_shape().is_same(v.as_shape());
+        if !on_v1 && !on_v2 {
+            return Err(Error::NoSuchObject(
+                "ChFi3dFilBuilder::set_radius_on_vertex: vertex does not belong to contour",
+            ));
+        }
+        if !self.contour_set[ic - 1] || (on_v1 && on_v2) {
+            self.specs[ic - 1].r1 = r;
+            self.specs[ic - 1].r2 = r;
+            self.specs[ic - 1].variable = false;
+        } else if on_v1 {
+            self.specs[ic - 1].r1 = r;
+            self.specs[ic - 1].variable = (self.specs[ic - 1].r1 - self.specs[ic - 1].r2).abs() > 1e-12;
+        } else {
+            self.specs[ic - 1].r2 = r;
+            self.specs[ic - 1].variable = (self.specs[ic - 1].r1 - self.specs[ic - 1].r2).abs() > 1e-12;
+        }
+        self.contour_set[ic - 1] = true;
+        self.base.my_done = false;
         Ok(())
     }
 
@@ -108,7 +213,22 @@ impl ChFi3dFilBuilder {
         self.base.my_done = false;
         self.base.my_r_shape = None;
         self.base.my_has_result = false;
-        match build_fillet(&self.base.my_shape, &self.specs) {
+        self.base.my_history = crate::chfi3d::solid_builder::FilletHistory::default();
+        self.base.my_bad_shapes.clear();
+
+        let active_specs: Vec<FilletEdgeSpec> = self
+            .specs
+            .iter()
+            .zip(self.contour_set.iter())
+            .filter_map(|(sp, &active)| if active { Some(sp.clone()) } else { None })
+            .collect();
+
+        if active_specs.is_empty() {
+            self.base.my_last_error = Some(ErrorStatus::Error);
+            return Err(Error::NotDone("no active contours with radius set"));
+        }
+
+        match build_fillet(&self.base.my_shape, &active_specs) {
             Ok((shape, hist)) => {
                 self.base.my_r_shape = Some(shape);
                 self.base.my_history = hist;
@@ -126,6 +246,5 @@ impl ChFi3dFilBuilder {
 
     pub fn reset(&mut self) {
         self.base.reset();
-        self.specs.clear();
     }
 }

@@ -10,7 +10,7 @@
 //! Geom surface and go by their GetType(): the elementary types they recognise, else GeomBndLib_OtherSurface.
 
 use occt_bnd::geom_bnd_lib::{circle_arc_box, curve_box};
-use occt_bnd::geom_bnd_surface::{cone_box, cylinder_box, plane_box, sphere_box};
+use occt_bnd::geom_bnd_surface::{bezier_surface_box, cone_box, cylinder_box, plane_box, sphere_box};
 use occt_bnd::BndBox;
 use occt_brepadaptor::SurfaceAdaptor;
 use occt_geom::{
@@ -218,19 +218,9 @@ fn spline_sampled_box(h: &HSurface, nu: i32, nv: i32, u1: f64, u2: f64, v1: f64,
     Ok(grid_box(&surface_grid_geom(h, &us, &vs)?, tol))
 }
 
-/// GeomBndLib_BezierSurface::Box.
-fn bezier_box(g: &BezierSurface, h: &HSurface, u1: f64, u2: f64, v1: f64, v2: f64, tol: f64) -> Result<BndBox> {
-    let ptol = precision::parametric(precision::confusion());
-    let (a1, a2, b1, b2) = g.bounds();
-    if (u1 - a1).abs() <= ptol && (v1 - b1).abs() <= ptol && (u2 - a2).abs() <= ptol && (v2 - b2).abs() <= ptol {
-        let mut b = BndBox::new();
-        for p in g.poles() {
-            b.add_pnt(p);
-        }
-        b.enlarge(tol);
-        return Ok(b);
-    }
-    spline_sampled_box(h, 2 * g.nb_u_poles(), 2 * g.nb_v_poles(), u1, u2, v1, v2, tol)
+/// GeomBndLib_BezierSurface::Box: strictly conservative de Casteljau control-net convex hull (OCCT #1799).
+fn bezier_box(g: &BezierSurface, _h: &HSurface, u1: f64, u2: f64, v1: f64, v2: f64, tol: f64) -> Result<BndBox> {
+    bezier_surface_box(g, u1, u2, v1, v2, tol).map_err(|_| Error::Failure("GeomBndLib_BezierSurface::Box"))
 }
 
 /// GeomBndLib_BSplineSurface::Box.

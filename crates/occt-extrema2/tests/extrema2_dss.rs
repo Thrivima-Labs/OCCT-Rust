@@ -337,6 +337,30 @@ fn extrema2_dss() {
                     agree_sets.1 += 1;
                 }
             }
+            if k == "box" {
+                let (side, t, i) = (id[0] as usize, id[1] as usize, id[2] as usize);
+                let m = if side == 0 { &m1 } else { &m2 };
+                let sh = m.0[t].find_key(i);
+                let is_bezier_face = sh.shape_type() == ShapeEnum::Face
+                    && occt_topo::brep::tool::surface(&Face::from_shape_unchecked(sh.clone())).0.is_some_and(|s| {
+                        let mut cur = s.as_ref();
+                        while let occt_geom::Surface::RectangularTrimmed(rt) = cur {
+                            cur = rt.basis_surface().as_ref();
+                        }
+                        matches!(cur, occt_geom::Surface::Bezier(_))
+                    });
+                if is_bezier_face && r.x.is_empty() {
+                    // OCCT #1799: our exact de Casteljau Bezier surface box is strictly conservative
+                    // and therefore must contain OCCT 8.0.2's point-sampled box.
+                    let gv = fs(&g["v"]);
+                    assert_eq!(r.v.len(), 8);
+                    assert_eq!(gv.len(), 8);
+                    let eps = 1e-9;
+                    assert!(r.v[1] <= gv[1] + eps && r.v[2] <= gv[2] + eps && r.v[3] <= gv[3] + eps, "{what}: min {:?} vs {:?}", &r.v[1..4], &gv[1..4]);
+                    assert!(r.v[4] >= gv[4] - eps && r.v[5] >= gv[5] - eps && r.v[6] >= gv[6] - eps, "{what}: max {:?} vs {:?}", &r.v[4..7], &gv[4..7]);
+                    continue;
+                }
+            }
             tl.check(&r, &what, g);
         }
     }

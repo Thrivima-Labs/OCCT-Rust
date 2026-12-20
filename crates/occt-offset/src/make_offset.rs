@@ -221,6 +221,23 @@ impl MakeOffset {
             return;
         }
 
+        // Multi-shell solid with closed internal void(s) (OCCT #1905):
+        // offset the outer shell by `+offset` and each internal void shell by `-offset`,
+        // then subtract the surviving offset void(s) from the offset outer solid.
+        if let Some((outer_solid, void_solids)) = extract_solid_with_voids(&self.shape_in) {
+            match self.offset_solid_with_voids(&outer_solid, &void_solids) {
+                Ok(res) => {
+                    self.offset_shape = res;
+                    self.done = true;
+                    return;
+                }
+                Err(err) => {
+                    self.error = err;
+                    return;
+                }
+            }
+        }
+
         // Analyse input topology & edge concavities.
         self.analyse.perform(&self.shape_in, self.tol);
 
@@ -415,6 +432,23 @@ impl MakeOffset {
             .map(ShapeKey)
             .collect();
 
+        // Multi-shell solid with closed internal void(s) (OCCT #1905):
+        // offset the outer shell by `+offset` and each internal void shell by `-offset`,
+        // then subtract the surviving offset void(s) from the offset outer solid.
+        if let Some((outer_solid, void_solids)) = extract_solid_with_voids(&self.shape_in) {
+            match self.offset_solid_with_voids(&outer_solid, &void_solids) {
+                Ok(res) => {
+                    self.offset_shape = res;
+                    self.done = true;
+                    return;
+                }
+                Err(err) => {
+                    self.error = err;
+                    return;
+                }
+            }
+        }
+
         // Analyse input topology & edge concavities.
         self.analyse.perform(&self.shape_in, self.tol);
 
@@ -461,9 +495,13 @@ impl MakeOffset {
                 self.join,
                 self.tol,
             ) {
-                self.offset_shape = res;
-                self.done = true;
-                return;
+                if self.offset >= 0.0
+                    || inward_thick_solid_removed_material(&self.shape_in, &res, self.tol)
+                {
+                    self.offset_shape = res;
+                    self.done = true;
+                    return;
+                }
             }
         }
 
@@ -479,9 +517,13 @@ impl MakeOffset {
                 self.join,
                 self.tol,
             ) {
-                self.offset_shape = res;
-                self.done = true;
-                return;
+                if self.offset >= 0.0
+                    || inward_thick_solid_removed_material(&self.shape_in, &res, self.tol)
+                {
+                    self.offset_shape = res;
+                    self.done = true;
+                    return;
+                }
             }
         }
 
@@ -522,7 +564,10 @@ impl MakeOffset {
                 cut.build();
                 if cut.is_done() && !cut.has_errors() && !cut.shape().is_null() {
                     let res = cut.shape().clone();
-                    if shell_builders::is_valid_positive_solid(&res, self.tol) {
+                    if shell_builders::is_valid_positive_solid(&res, self.tol)
+                        && (self.offset >= 0.0
+                            || inward_thick_solid_removed_material(&self.shape_in, &res, self.tol))
+                    {
                         self.offset_shape = res;
                         self.done = true;
                         return;
@@ -568,7 +613,10 @@ impl MakeOffset {
                 cut.build();
                 if cut.is_done() && !cut.has_errors() && !cut.shape().is_null() {
                     let res = cut.shape().clone();
-                    if shell_builders::is_valid_positive_solid(&res, self.tol) {
+                    if shell_builders::is_valid_positive_solid(&res, self.tol)
+                        && (self.offset >= 0.0
+                            || inward_thick_solid_removed_material(&self.shape_in, &res, self.tol))
+                    {
                         self.offset_shape = res;
                         self.done = true;
                         return;
@@ -587,12 +635,100 @@ impl MakeOffset {
             &self.face_offset,
             self.tol,
         ) {
-            self.offset_shape = res;
-            self.done = true;
-            return;
+            if self.offset >= 0.0 || inward_thick_solid_removed_material(&self.shape_in, &res, self.tol) {
+                self.offset_shape = res;
+                self.done = true;
+                return;
+            }
         }
 
         self.error = OffsetError::UnknownError;
+    }
+
+    fn offset_solid_with_voids(
+        &self,
+        outer_solid: &Shape,
+        void_solids: &[Shape],
+    ) -> std::result::Result<Shape, OffsetError> {
+        let mut outer_mk = MakeOffset::new();
+        outer_mk.initialize(
+            outer_solid,
+            self.offset,
+            self.tol,
+            self.mode,
+            self.inter,
+            self.self_inter,
+            self.join,
+            self.thickening,
+            self.remove_int_edges,
+        );
+        for (k, &v) in &self.face_offset {
+            outer_mk.face_offset.insert(k.clone(), v);
+        }
+        outer_mk.make_offset_shape();
+        if !outer_mk.is_done() {
+            return Err(if outer_mk.error() != OffsetError::NoError {
+                outer_mk.error()
+            } else {
+                OffsetError::UnknownError
+            });
+        }
+        let mut result_solid = outer_mk.shape().clone();
+
+        let outer_was_valid = shell_builders::is_valid_positive_solid(&result_solid, self.tol);
+
+        for void_solid in void_solids {
+            let mut void_mk = MakeOffset::new();
+            void_mk.initialize(
+                void_solid,
+                -self.offset,
+                self.tol,
+                self.mode,
+                self.inter,
+                self.self_inter,
+                self.join,
+                self.thickening,
+                self.remove_int_edges,
+            );
+            void_mk.make_offset_shape();
+            if !void_mk.is_done() {
+                if self.offset > 0.0 {
+                    // Outward offset completely filled this internal void.
+                    continue;
+                }
+                return Err(if void_mk.error() != OffsetError::NoError {
+                    void_mk.error()
+                } else {
+                    OffsetError::UnknownError
+                });
+            }
+            let offset_void = void_mk.shape().clone();
+            if let Some(combined) =
+                try_insert_disjoint_void(&result_solid, &offset_void, self.tol)
+            {
+                result_solid = combined;
+            } else {
+                let mut cut = Cut::new(result_solid, offset_void);
+                cut.build();
+                if !cut.is_done() || cut.has_errors() || cut.shape().is_null() {
+                    return Err(OffsetError::UnknownError);
+                }
+                result_solid = cut.shape().clone();
+            }
+        }
+
+        let pos_vol = occt_gprop::brep_gprop::volume_properties(&result_solid, false, false)
+            .map(|gp| gp.mass() > self.tol * self.tol * self.tol)
+            .unwrap_or(false);
+        if pos_vol
+            && (!outer_was_valid
+                || self.join == JoinType::Arc
+                || shell_builders::is_valid_positive_solid(&result_solid, self.tol))
+        {
+            Ok(result_solid)
+        } else {
+            Err(OffsetError::UnknownError)
+        }
     }
 }
 
@@ -859,6 +995,19 @@ fn thick_solid_box(
     if offset < 0.0 {
         let t = -offset;
         for axis in 0..3 {
+            let unext_min = if is_closing[axis * 2] {
+                info.min[axis]
+            } else {
+                info.min[axis] + t
+            };
+            let unext_max = if is_closing[axis * 2 + 1] {
+                info.max[axis]
+            } else {
+                info.max[axis] - t
+            };
+            if unext_max - unext_min <= tol {
+                return Err(OffsetError::UnknownError);
+            }
             if is_closing[axis * 2] {
                 bmin[axis] -= ext;
             } else {
@@ -882,7 +1031,12 @@ fn thick_solid_box(
         let mut cut = Cut::new(input.clone(), cavity.as_shape().clone());
         cut.build();
         if cut.is_done() && !cut.has_errors() && !cut.shape().is_null() {
-            Ok(cut.shape().clone())
+            let res = cut.shape().clone();
+            if inward_thick_solid_removed_material(input, &res, tol) {
+                Ok(res)
+            } else {
+                Err(OffsetError::UnknownError)
+            }
         } else {
             Err(OffsetError::UnknownError)
         }
@@ -1135,6 +1289,19 @@ fn thick_solid_cylinder(
     if offset < 0.0 {
         let t = -offset;
         let nr = info.radius - t;
+        let unext_z0 = if close_bot {
+            info.z_min
+        } else {
+            info.z_min + t
+        };
+        let unext_z1 = if close_top {
+            info.z_max
+        } else {
+            info.z_max - t
+        };
+        if nr <= tol || unext_z1 - unext_z0 <= tol {
+            return Err(OffsetError::UnknownError);
+        }
         let z0 = if close_bot {
             info.z_min - ext
         } else {
@@ -1145,7 +1312,7 @@ fn thick_solid_cylinder(
         } else {
             info.z_max - t
         };
-        if nr <= tol || z1 - z0 <= tol {
+        if z1 - z0 <= tol {
             return Err(OffsetError::UnknownError);
         }
         let new_origin = origin.translated(&z_dir.multiplied(z0));
@@ -1161,7 +1328,12 @@ fn thick_solid_cylinder(
         let mut cut = Cut::new(input.clone(), cavity.as_shape().clone());
         cut.build();
         if cut.is_done() && !cut.has_errors() && !cut.shape().is_null() {
-            Ok(cut.shape().clone())
+            let res = cut.shape().clone();
+            if inward_thick_solid_removed_material(input, &res, tol) {
+                Ok(res)
+            } else {
+                Err(OffsetError::UnknownError)
+            }
         } else {
             Err(OffsetError::UnknownError)
         }
@@ -1468,6 +1640,165 @@ fn wrap_shell_as_solid(sewed: &Shape) -> std::result::Result<Shape, OffsetError>
     } else {
         Ok(sewed.clone())
     }
+}
+
+fn inward_thick_solid_removed_material(input: &Shape, res: &Shape, tol: f64) -> bool {
+    let Ok(gp_in) = occt_gprop::brep_gprop::volume_properties(input, false, false) else {
+        return false;
+    };
+    let Ok(gp_res) = occt_gprop::brep_gprop::volume_properties(res, false, false) else {
+        return false;
+    };
+    let min_vol = (tol * tol * tol).max(1e-9);
+    gp_res.mass() > min_vol && gp_res.mass() < gp_in.mass() - min_vol
+}
+
+/// If `shape` represents a single solid with one outer shell and one or more
+/// closed internal void shells, returns `(outer_solid, void_solids)` where every
+/// returned solid has positive outward volume.
+fn extract_solid_with_voids(shape: &Shape) -> Option<(Shape, Vec<Shape>)> {
+    let mut solids = Vec::new();
+    let mut exp_sol = Explorer::find(shape, ShapeEnum::Solid);
+    while exp_sol.more() {
+        solids.push(exp_sol.current().clone());
+        exp_sol.next();
+    }
+    if solids.len() != 1 {
+        return None;
+    }
+    let solid = &solids[0];
+    let mut shells = Vec::new();
+    let mut exp_sh = Explorer::find(solid, ShapeEnum::Shell);
+    while exp_sh.more() {
+        shells.push(exp_sh.current().clone());
+        exp_sh.next();
+    }
+    if shells.len() < 2 {
+        return None;
+    }
+
+    let bb = Builder;
+    let mut outer: Option<(Shape, f64)> = None;
+    let mut voids: Vec<Shape> = Vec::new();
+    let solid_rev = solid.orientation() == Orientation::Reversed;
+
+    for sh in shells {
+        let sh_eff = if solid_rev {
+            crate::shape_maps::reversed_clone(&sh)
+        } else {
+            sh
+        };
+        let tmp_solid: Solid = bb.make_solid();
+        let _ = bb.add(tmp_solid.as_shape(), &sh_eff);
+        let vol = occt_gprop::brep_gprop::volume_properties(tmp_solid.as_shape(), false, false)
+            .ok()?
+            .mass();
+        if vol > 0.0 {
+            if outer.is_some() {
+                return None;
+            }
+            outer = Some((tmp_solid.as_shape().clone(), vol));
+        } else if vol < 0.0 {
+            let rev_sh = crate::shape_maps::reversed_clone(&sh_eff);
+            let void_solid: Solid = bb.make_solid();
+            let _ = bb.add(void_solid.as_shape(), &rev_sh);
+            voids.push(void_solid.as_shape().clone());
+        } else {
+            return None;
+        }
+    }
+
+    let (outer_solid, _) = outer?;
+    if voids.is_empty() {
+        return None;
+    }
+    Some((outer_solid, voids))
+}
+
+/// If `void_solid` is strictly contained inside `host_solid` with pairwise disjoint
+/// face bounding boxes, directly adds `reversed(void_shell)` as an internal void shell
+/// of `host_solid` (avoiding unnecessary BOP intersections on disjoint shells).
+fn try_insert_disjoint_void(host_solid: &Shape, void_solid: &Shape, tol: f64) -> Option<Shape> {
+    let mut host_solids = Vec::new();
+    let mut exp_hs = Explorer::find(host_solid, ShapeEnum::Solid);
+    while exp_hs.more() {
+        host_solids.push(exp_hs.current().clone());
+        exp_hs.next();
+    }
+    if host_solids.len() != 1 {
+        return None;
+    }
+    let mut void_shells = Vec::new();
+    let mut exp_vs = Explorer::find(void_solid, ShapeEnum::Shell);
+    while exp_vs.more() {
+        void_shells.push(exp_vs.current().clone());
+        exp_vs.next();
+    }
+    if void_shells.len() != 1 {
+        return None;
+    }
+
+    let pad = tol.max(1e-4);
+    let mut host_face_boxes = Vec::new();
+    let mut exp_hf = Explorer::find(&host_solids[0], ShapeEnum::Face);
+    while exp_hf.more() {
+        let mut bb = occt_bnd::BndBox::new();
+        let _ = occt_bnd::brep_bnd_lib::add(exp_hf.current(), &mut bb, false);
+        bb.enlarge(pad);
+        host_face_boxes.push(bb);
+        exp_hf.next();
+    }
+    let mut exp_vf = Explorer::find(&void_shells[0], ShapeEnum::Face);
+    while exp_vf.more() {
+        let mut vbb = occt_bnd::BndBox::new();
+        let _ = occt_bnd::brep_bnd_lib::add(exp_vf.current(), &mut vbb, false);
+        vbb.enlarge(pad);
+        for hbb in &host_face_boxes {
+            if !vbb.is_out(hbb) {
+                return None;
+            }
+        }
+        exp_vf.next();
+    }
+
+    // Confirm a sample vertex of `void_solid` lies strictly inside `host_solid`.
+    let exp_v = Explorer::find(&void_shells[0], ShapeEnum::Vertex);
+    if !exp_v.more() {
+        return None;
+    }
+    let v0 = Vertex::try_from(exp_v.current().clone()).ok()?;
+    let p0 = bt::pnt(&v0);
+    let mut clf = occt_classify::brep_class3d::SolidClassifier::new(&host_solids[0]).ok()?;
+    if clf.perform(&p0, tol).is_err() || clf.state() != occt_topo::State::In {
+        return None;
+    }
+
+    // Assemble a new solid containing all existing host shells plus the reversed void shell.
+    let bb = Builder;
+    let new_solid: Solid = bb.make_solid();
+    let host_rev = host_solids[0].orientation() == Orientation::Reversed;
+    let mut exp_sh = Explorer::find(&host_solids[0], ShapeEnum::Shell);
+    while exp_sh.more() {
+        let sh = if host_rev {
+            crate::shape_maps::reversed_clone(exp_sh.current())
+        } else {
+            exp_sh.current().clone()
+        };
+        let _ = bb.add(new_solid.as_shape(), &sh);
+        exp_sh.next();
+    }
+
+    // Ensure the void shell has negative signed volume (normals pointing into the void).
+    let mut void_sh = void_shells[0].clone();
+    let tmp_v: Solid = bb.make_solid();
+    let _ = bb.add(tmp_v.as_shape(), &void_sh);
+    if let Ok(gp) = occt_gprop::brep_gprop::volume_properties(tmp_v.as_shape(), false, false) {
+        if gp.mass() > 0.0 {
+            void_sh = crate::shape_maps::reversed_clone(&void_sh);
+        }
+    }
+    let _ = bb.add(new_solid.as_shape(), &void_sh);
+    Some(new_solid.as_shape().clone())
 }
 
 #[allow(dead_code)]

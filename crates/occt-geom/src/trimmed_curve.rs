@@ -39,6 +39,9 @@ impl TrimmedCurve {
     /// Geom_TrimmedCurve::SetTrim.
     pub fn set_trim(&mut self, u1: f64, u2: f64, sense: bool, adjust_periodic: bool) -> Result<()> {
         let same_sense;
+        if !u1.is_finite() || !u2.is_finite() {
+            return Err(Error::Construction("Geom_TrimmedCurve::non-finite parameters"));
+        }
         if u1 == u2 {
             return Err(Error::Construction("Geom_TrimmedCurve::U1 == U2"));
         }

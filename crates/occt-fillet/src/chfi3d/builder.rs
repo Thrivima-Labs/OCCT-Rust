@@ -203,7 +203,6 @@ impl ChFi3dBuilder {
     pub fn reset(&mut self) {
         self.my_done = false;
         self.my_r_shape = None;
-        self.my_list_stripe.clear();
         self.my_bad_shapes.clear();
         self.my_has_result = false;
         self.my_history = FilletHistory::default();

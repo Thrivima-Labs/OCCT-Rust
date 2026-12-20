@@ -527,6 +527,7 @@ name = "occt-io"
 version = "0.1.0"
 dependencies = [
  "occt-bnd",
+ "occt-bop",
  "occt-brepbuilder",
  "occt-bspl",
  "occt-check",
@@ -676,6 +677,7 @@ dependencies = [
  "occt-check",
  "occt-fillet",
  "occt-geom",
+ "occt-geomfill",
  "occt-gp",
  "occt-gprop",
  "occt-io",

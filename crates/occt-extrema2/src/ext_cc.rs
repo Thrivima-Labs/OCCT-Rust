@@ -304,8 +304,13 @@ impl<'a, C1: Curve3 + ?Sized, C2: Curve3 + ?Sized> ExtCC<'a, C1, C2> {
             par2 += period;
         }
         let mut min_sq = f64::MAX;
-        proj_rng1.add(par1 - period);
-        proj_rng1.add(par2 - period);
+        if opposite && par1 <= ut21 + precision::p_confusion() {
+            proj_rng1.add(par1);
+            proj_rng1.add(par2);
+        } else {
+            proj_rng1.add(par1 - period);
+            proj_rng1.add(par2 - period);
+        }
         let circ1 = c1.circle()?;
         for _ in 0..3 {
             let mut rng = proj_rng1;

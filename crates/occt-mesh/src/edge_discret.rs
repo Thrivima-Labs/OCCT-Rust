@@ -94,8 +94,13 @@ impl CurveTessellator {
         let tol = bt::tolerance_edge(&edge);
         let edge_sq_tol = tol * tol;
 
+        let is_closed_non_degen = !edge_data.degenerated && {
+            let (v1, v2) = top_exp::vertices(&edge, false);
+            !v1.as_shape().is_null() && v1.is_same(v2.as_shape())
+        };
         let min_pnt_threshold = match curve.get_type() {
             CurveType::Circle | CurveType::Ellipse | CurveType::Parabola | CurveType::Hyperbola => 4,
+            _ if is_closed_non_degen => 4,
             _ => 2,
         };
         let min_pnt_nb = min_points_nb.max(min_pnt_threshold);

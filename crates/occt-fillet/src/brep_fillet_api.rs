@@ -12,7 +12,7 @@
 
 use occt_blend::chfids::ChamfMode;
 use occt_geom::Shape as GeomAbsShape;
-use occt_topo::{Edge, Face, Shape};
+use occt_topo::{Edge, Face, Shape, Vertex};
 
 use crate::chfi3d::{ChFi3dChBuilder, ChFi3dFilBuilder, FilletShape};
 use crate::error::Result;
@@ -80,6 +80,11 @@ impl MakeFillet {
         self.my_builder.fillet_shape()
     }
 
+    /// `Add(E)`: add an edge without a radius law yet.
+    pub fn add(&mut self, e: &Edge) {
+        self.my_builder.add_edge(e.clone());
+    }
+
     /// `Add(R, E)`: add an edge with constant radius `R`.
     pub fn add_radius(&mut self, radius: f64, e: &Edge) {
         self.my_builder.add_const(radius, e.clone());
@@ -90,12 +95,38 @@ impl MakeFillet {
         self.my_builder.add_variable(r1, r2, e.clone());
     }
 
+    pub fn contour(&self, e: &Edge) -> usize {
+        self.my_builder.find_contour_by_edge(e)
+    }
+
+    pub fn reset_contour(&mut self, ic: usize) -> Result<()> {
+        self.my_builder.reset_contour(ic)
+    }
+
     pub fn set_radius(&mut self, r: f64, ic: usize) -> Result<()> {
         self.my_builder.set_radius(r, ic)
     }
 
+    pub fn set_radius_on_edge(&mut self, r: f64, ic: usize, e: &Edge) -> Result<()> {
+        self.my_builder.set_radius_on_edge(r, ic, e)
+    }
+
+    pub fn set_radius_on_vertex(&mut self, r: f64, ic: usize, v: &Vertex) -> Result<()> {
+        self.my_builder.set_radius_on_vertex(r, ic, v)
+    }
+
     pub fn set_radius_variable(&mut self, r1: f64, r2: f64, ic: usize) -> Result<()> {
         self.my_builder.set_radius_variable(r1, r2, ic)
+    }
+
+    pub fn set_radius_variable_on_edge(
+        &mut self,
+        r1: f64,
+        r2: f64,
+        ic: usize,
+        e: &Edge,
+    ) -> Result<()> {
+        self.my_builder.set_radius_variable_on_edge(r1, r2, ic, e)
     }
 
     pub fn is_constant(&self, ic: usize) -> Result<bool> {
@@ -150,11 +181,11 @@ impl MakeFillet {
 
 impl LocalOperation for MakeFillet {
     fn add(&mut self, e: &Edge) {
-        self.my_builder.add_edge(e.clone());
+        MakeFillet::add(self, e);
     }
 
     fn reset_contour(&mut self, ic: usize) -> Result<()> {
-        self.my_builder.set_radius(0.0, ic)
+        MakeFillet::reset_contour(self, ic)
     }
 
     fn nb_contours(&self) -> usize {
@@ -162,7 +193,7 @@ impl LocalOperation for MakeFillet {
     }
 
     fn contour(&self, e: &Edge) -> usize {
-        self.my_builder.base.find_contour_by_edge(e)
+        MakeFillet::contour(self, e)
     }
 
     fn build(&mut self) {
@@ -217,6 +248,11 @@ impl MakeChamfer {
         self.my_builder.mode()
     }
 
+    /// `Add(E)`: add an edge without a chamfer distance set yet.
+    pub fn add(&mut self, e: &Edge) {
+        self.my_builder.add_edge(e.clone());
+    }
+
     /// `Add(Dis, E)`: symmetric chamfer on edge `E`.
     pub fn add_sym(&mut self, dis: f64, e: &Edge) {
         self.my_builder.add_sym(dis, e.clone());
@@ -231,6 +267,26 @@ impl MakeChamfer {
     /// `AddDA(Dis, Angle, E, F)`: distance-angle chamfer (`Dis` along face `F`, `Angle` in radians).
     pub fn add_da(&mut self, dis: f64, angle: f64, e: &Edge, f: &Face) {
         self.my_builder.add_da(dis, angle, e.clone(), f.clone());
+    }
+
+    pub fn contour(&self, e: &Edge) -> usize {
+        self.my_builder.find_contour_by_edge(e)
+    }
+
+    pub fn reset_contour(&mut self, ic: usize) -> Result<()> {
+        self.my_builder.reset_contour(ic)
+    }
+
+    pub fn set_dist(&mut self, dis: f64, ic: usize) -> Result<()> {
+        self.my_builder.set_dist(dis, ic)
+    }
+
+    pub fn set_dists(&mut self, dis1: f64, dis2: f64, ic: usize, f: &Face) -> Result<()> {
+        self.my_builder.set_dists(dis1, dis2, ic, f.clone())
+    }
+
+    pub fn set_dist_angle(&mut self, dis: f64, angle: f64, ic: usize, f: &Face) -> Result<()> {
+        self.my_builder.set_dist_angle(dis, angle, ic, f.clone())
     }
 
     pub fn is_symetric(&self, ic: usize) -> Result<bool> {
@@ -285,11 +341,11 @@ impl MakeChamfer {
 
 impl LocalOperation for MakeChamfer {
     fn add(&mut self, e: &Edge) {
-        self.my_builder.add_sym(0.0, e.clone());
+        MakeChamfer::add(self, e);
     }
 
-    fn reset_contour(&mut self, _ic: usize) -> Result<()> {
-        Ok(())
+    fn reset_contour(&mut self, ic: usize) -> Result<()> {
+        MakeChamfer::reset_contour(self, ic)
     }
 
     fn nb_contours(&self) -> usize {
@@ -297,7 +353,7 @@ impl LocalOperation for MakeChamfer {
     }
 
     fn contour(&self, e: &Edge) -> usize {
-        self.my_builder.base.find_contour_by_edge(e)
+        MakeChamfer::contour(self, e)
     }
 
     fn build(&mut self) {

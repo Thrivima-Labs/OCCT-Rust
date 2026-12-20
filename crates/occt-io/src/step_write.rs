@@ -8,12 +8,12 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use occt_geom::{Curve, GeomCurve, GeomSurface, Surface};
-use occt_gp::{Ax1, Ax2, Ax3, Dir, Pnt, Vec3};
+use occt_gp::{precision, Ax1, Ax2, Ax3, Dir, Pnt, Vec3};
 use occt_shapeanalysis::shape_analysis::outer_wire;
 use occt_topo::brep::tool as bt;
 use occt_topo::top_exp::{self, Explorer};
 use occt_topo::topods::Iterator as TIter;
-use occt_topo::{Edge, Face, Orientation, Shape, ShapeEnum, Shell, Solid, Vertex, Wire};
+use occt_topo::{Edge, Face, Location, Orientation, Shape, ShapeEnum, Shell, Solid, Vertex, Wire};
 
 use crate::error::{IoError, Result};
 
@@ -101,11 +101,59 @@ fn fmt_real_list(vals: &[f64]) -> String {
     s
 }
 
+/// Quantize a 3D point onto a fine integer grid (`1e-9` mm) for canonical map keys.
+fn quantize_pnt(p: &Pnt) -> (i64, i64, i64) {
+    const INV_STEP: f64 = 1e9;
+    (
+        (p.x() * INV_STEP).round() as i64,
+        (p.y() * INV_STEP).round() as i64,
+        (p.z() * INV_STEP).round() as i64,
+    )
+}
+
+/// Spatial bucket index (cell size `1e-5` mm) for coincident vertex deduplication
+/// within `precision::confusion()` (`1e-7` mm).
+fn spatial_cell(p: &Pnt) -> (i64, i64, i64) {
+    const INV_CELL: f64 = 1e5;
+    (
+        (p.x() * INV_CELL).floor() as i64,
+        (p.y() * INV_CELL).floor() as i64,
+        (p.z() * INV_CELL).floor() as i64,
+    )
+}
+
+/// Canonical geometric key for a `Location` based on its 3x4 `Trsf` entries, so two distinct
+/// `Location` Arc chains representing the exact same rigid transform deduplicate identically.
+fn location_trsf_key(loc: &Location) -> [i64; 12] {
+    if loc.is_identity() {
+        return [
+            1_000_000_000, 0, 0, 0,
+            0, 1_000_000_000, 0, 0,
+            0, 0, 1_000_000_000, 0,
+        ];
+    }
+    let t = loc.transformation();
+    let mut key = [0i64; 12];
+    let mut idx = 0usize;
+    for r in 1..=3 {
+        for c in 1..=4 {
+            let v = t.value(r, c).unwrap_or(0.0);
+            key[idx] = (v * 1e9).round() as i64;
+            idx += 1;
+        }
+    }
+    key
+}
+
 struct StepWriter {
     next_id: u64,
     data: String,
-    vertex_map: HashMap<(usize, u64), u64>,
-    edge_map: HashMap<(usize, u64), u64>,
+    /// Exact vertex cache keyed by `(TShape address, quantized world coordinates)`.
+    vertex_map: HashMap<(usize, (i64, i64, i64)), u64>,
+    /// Spatial index of emitted `VERTEX_POINT` entities for coincidence deduplication (OCCT #1776).
+    vertex_spatial: HashMap<(i64, i64, i64), Vec<(Pnt, u64)>>,
+    /// Edge cache keyed by `(TShape address, canonical Trsf matrix)`.
+    edge_map: HashMap<(usize, [i64; 12]), u64>,
 }
 
 impl StepWriter {
@@ -114,6 +162,7 @@ impl StepWriter {
             next_id: 1,
             data: String::with_capacity(8192),
             vertex_map: HashMap::new(),
+            vertex_spatial: HashMap::new(),
             edge_map: HashMap::new(),
         }
     }
@@ -175,14 +224,36 @@ impl StepWriter {
     }
 
     fn write_vertex(&mut self, v: &Vertex) -> u64 {
-        let key = (v.tshape_addr(), v.location().hash_code());
+        let p = bt::pnt(v);
+        let key = (v.tshape_addr(), quantize_pnt(&p));
         if let Some(&id) = self.vertex_map.get(&key) {
             return id;
         }
-        let p = bt::pnt(v);
+        // Check spatially coincident vertices within precision::confusion() so outer/inner wires
+        // or edges touching at the same point always share a single VERTEX_POINT (OCCT #1776).
+        let (cx, cy, cz) = spatial_cell(&p);
+        let tol = precision::confusion();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = self.vertex_spatial.get(&(cx + dx, cy + dy, cz + dz)) {
+                        for &(existing_p, vid) in bucket {
+                            if p.distance(&existing_p) <= tol {
+                                self.vertex_map.insert(key, vid);
+                                return vid;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let pid = self.write_point(&p);
         let vid = self.emit(&format!("VERTEX_POINT('',#{pid})"));
         self.vertex_map.insert(key, vid);
+        self.vertex_spatial
+            .entry((cx, cy, cz))
+            .or_default()
+            .push((p, vid));
         vid
     }
 
@@ -484,7 +555,7 @@ impl StepWriter {
             return Ok(None);
         }
         let edge_fwd = edge.oriented(Orientation::Forward);
-        let key = (edge_fwd.tshape_addr(), edge_fwd.location().hash_code());
+        let key = (edge_fwd.tshape_addr(), location_trsf_key(edge_fwd.location()));
         if let Some(&id) = self.edge_map.get(&key) {
             return Ok(Some(id));
         }

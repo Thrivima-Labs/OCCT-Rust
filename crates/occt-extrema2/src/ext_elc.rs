@@ -419,7 +419,9 @@ impl ExtElC {
         Ok(r)
     }
 
-    /// Extrema_ExtElC(Circ, Circ): only coplanar circles (not done otherwise); concentric ones are parallel.
+    /// Extrema_ExtElC(Circ, Circ): coplanar circles and parallel coaxial circles (not done otherwise);
+    /// coaxial circles in parallel planes (including coplanar concentric ones) are parallel with exact
+    /// O(1) squared minimum distance `(r1 - r2)^2 + dz^2` (and antipodal maximum `(r1 + r2)^2 + dz^2`).
     pub fn circ_circ(c1: &Circ, c2: &Circ) -> Result<ExtElC> {
         let mut r = ExtElC::default();
         let tol_a = precision::angular();
@@ -429,18 +431,22 @@ impl ExtElC {
         let dc1 = *c1.axis().direction();
         let pc2 = *c2.location();
         let dc2 = *c2.axis().direction();
-        let plc1 = Pln::from_pnt_dir(pc1, dc1);
-        let d2 = plc1.square_distance(&pc2);
-        let same_plane = dc1.is_parallel(&dc2, tol_a) && d2 < tol_d2;
-        if !same_plane {
+        if !dc1.is_parallel(&dc2, tol_a) {
             return Ok(r);
         }
-        let dc2_ = pc1.square_distance(&pc2);
-        if dc2_ < tol_d2 {
+        let plc1 = Pln::from_pnt_dir(pc1, dc1);
+        let d2 = plc1.square_distance(&pc2);
+        let v12 = pc2.xyz() - pc1.xyz();
+        let dz = v12.dot(dc1.xyz());
+        let v_planar = v12 - dc1.xyz() * dz;
+        if v_planar.square_modulus() < tol_d2 {
             r.parallel = true;
             r.done = true;
             let dr = c1.radius() - c2.radius();
-            r.par_sq = dr * dr;
+            r.par_sq = if d2 < tol_d2 { dr * dr } else { dr * dr + dz * dz };
+            return Ok(r);
+        }
+        if d2 >= tol_d2 {
             return Ok(r);
         }
         r.done = true;

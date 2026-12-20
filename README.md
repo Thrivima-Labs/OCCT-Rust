@@ -86,6 +86,31 @@ Next up on the roadmap:
 
 ---
 
+## Active Upstream OCCT Issues Fixed in `occt-rs` (18 Issues)
+
+Beyond matching OCCT 8.0.2, `occt-rs` explicitly addresses and regression-tests **18 open upstream bugs** from `Open-Cascade-SAS/OCCT`:
+
+| Upstream Issue | Crate | What `occt-rs` Fixes |
+|---|---|---|
+| `#1872` | `occt-geom` | Rejects `NaN` / `±inf` trim parameters in `TrimmedCurve` & `TrimmedCurve2d` instead of hanging or storing `NaN` bounds |
+| `#1859` | `occt-extrema2` | Exact O(1) analytical extrema for coaxial circles in parallel planes (**895k → 7 evals**, `<0.01 ms` vs `3.7 ms`) |
+| `#1915` | `occt-bnd`, `occt-gprop` | Periodic 2D B-spline bounding boxes preserve wrapped spans past the period boundary |
+| `#1799` | `occt-bnd`, `occt-extrema2` | Strictly conservative Bezier surface sub-range bounding boxes via exact homogeneous de Casteljau subdivision |
+| `#1675` | `occt-gprop` | Adaptive U-direction Gauss refinement + `SurfaceOfRevolution` / `SurfaceOfExtrusion` basis-curve knots & degrees |
+| `#1843` | `occt-approx2` | `SameParameter` validates exact endpoints and rejects `NaN` / `±inf` samples instead of silently ignoring them |
+| `#1909`, `#1886`–`#1889` | `occt-fillet` | Safe `reset_contour` → `build()`, foreign edge/vertex rejection, and deterministic repeated `build()` / post-build `set_radius()` |
+| `#1854` | `occt-fillet` | Face-consuming chamfers on shapes with non-identity `Location` (translated/rotated solids) produce valid closed solids |
+| `#1910` | `occt-offset` | Wall-consuming inward `MakeThickSolid` (`|d| >= wall_thickness`) fails cleanly instead of returning the unmodified solid |
+| `#1905` | `occt-offset` | `MakeOffsetShape` and `MakeThickSolid` succeed on valid solids with closed internal voids (offsetting outer & inner shells) |
+| `#1856` | `occt-shapeupgrade` | `UnifySameDomain` with `safe_input_mode = true` deep-copies input so caller shapes are never mutated in place |
+| `#1906` | `occt-mesh` | Closed B-spline edges enforce ≥4 samples at coarse deflection so valid B-spline faces never fail triangulation |
+| `#1776` | `occt-io` | STEP export deduplicates vertices shared by outer & inner wires into a single `VERTEX_POINT` |
+| `#1841` | `occt-io` | STEP round-trip preserves spherical protrusions on boxes (exact periodic UV + degenerated pole handling) |
+| `#1861` | `occt-io` | STEP round-trip preserves `SurfaceOfRevolution` full-circle face domains without inverting to the complementary lune |
+| `#1908` | `occt-io` | STEP import reconstructs closed-end non-periodic B-spline surface seams with `SameParameter` pcurves |
+
+---
+
 ## Quick Start
 
 ```sh

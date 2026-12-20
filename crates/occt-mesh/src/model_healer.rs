@@ -332,7 +332,19 @@ fn process_face(
     }
     if model.faces[face_idx].wires.len() == 1 {
         let w = &model.faces[face_idx].wires[0];
-        if w.edges.len() == 2 {
+        if w.edges.len() == 1 {
+            let (e0, o0) = w.edges[0];
+            if !model.edges[e0].degenerated {
+                let pc0_len = model.edges[e0]
+                    .find_pcurve_index(face_idx, o0)
+                    .map_or(0, |pi| model.edges[e0].pcurves[pi].len());
+                if pc0_len < 4 {
+                    let mut s = BTreeSet::new();
+                    s.insert(e0);
+                    return Some(s);
+                }
+            }
+        } else if w.edges.len() == 2 {
             let (e0, o0) = w.edges[0];
             let (e1, o1) = w.edges[1];
             let pc0_len = model.edges[e0]

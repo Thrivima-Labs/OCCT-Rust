@@ -229,8 +229,45 @@ pub fn bezier2d_box(bz: &BezierCurve2d, u1: f64, u2: f64, tol: f64) -> Result<Bn
 }
 
 /// GeomBndLib_BSplineCurve2d::Box(U1, U2, Tol): the poles of the segmented copy.
+/// For periodic curves, parameter ranges crossing past a period boundary are adjusted into the period
+/// without clipping off the wrapped portion, and ranges spanning at least one full period use all poles.
 pub fn bspline2d_box(bs: &BSplineCurve2d, u1: f64, u2: f64, tol: f64) -> Result<BndBox2d> {
     let (f, l) = (bs.first_parameter(), bs.last_parameter());
+    let mut b = BndBox2d::new();
+    if bs.is_periodic() && (u1 < f - p_confusion() || u2 > l + p_confusion()) {
+        let period = l - f;
+        if u2 < u1 || (u2 - u1) >= period - p_confusion() {
+            for p in bs.poles_xy() {
+                b.add_pnt(&Pnt2d::new(p[0], p[1]));
+            }
+        } else if (u2 - u1) <= p_confusion() {
+            b.add_pnt(&bs.d0(u1).map_err(geom_err)?);
+            b.add_pnt(&bs.d0(u2).map_err(geom_err)?);
+        } else {
+            let (t1, t2) = elclib::adjust_periodic(f, l, p_confusion(), u1, u2);
+            let span = t2 - t1;
+            if span >= period - p_confusion() {
+                for p in bs.poles_xy() {
+                    b.add_pnt(&Pnt2d::new(p[0], p[1]));
+                }
+            } else {
+                let mut seg_tol = p_confusion();
+                let cross1 = (t2 - period - t1).abs();
+                let cross2 = (t1 - period - t2).abs();
+                let min_diff = crate::util::mn(span.abs(), crate::util::mn(cross1, cross2));
+                if min_diff < seg_tol {
+                    seg_tol = min_diff * 0.01;
+                }
+                let mut s = bs.clone();
+                s.segment(t1, t2, seg_tol).map_err(geom_err)?;
+                for p in s.poles_xy() {
+                    b.add_pnt(&Pnt2d::new(p[0], p[1]));
+                }
+            }
+        }
+        b.enlarge(tol);
+        return Ok(b);
+    }
     let mut t1 = mx(u1, f);
     let mut t2 = crate::util::mn(u2, l);
     if t2 < t1 {
@@ -246,7 +283,6 @@ pub fn bspline2d_box(bs: &BSplineCurve2d, u1: f64, u2: f64, tol: f64) -> Result<
     } else {
         bs
     };
-    let mut b = BndBox2d::new();
     for p in c.poles_xy() {
         b.add_pnt(&Pnt2d::new(p[0], p[1]));
     }
