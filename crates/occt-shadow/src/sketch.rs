@@ -1214,7 +1214,13 @@ impl SketchData {
         reg: &SolvedRegion,
         frame: PlaneFrame,
     ) -> Result<TaggedFace, String> {
-        let outer_pairs = build_solved_loop_edges(&reg.outer, &frame, true)?;
+        // Keep 2-half-arc circle/ellipse loops split (matching `reg.holes` below):
+        // downstream `occt-fillet`'s 3-face `build_cylinder_rim` fast path fails on
+        // `MakePrism` single-edge circles and inverts top chamfers when cylinder axis
+        // points `-dir`, whereas 4-face cylinders route cleanly through `general_builder`,
+        // `extract_planar_circle` handles multi-arc circles for draft extrudes, and
+        // `resolve_blend_edges` expands single-edge rim refs across coaxial split halves.
+        let outer_pairs = build_solved_loop_edges(&reg.outer, &frame, false)?;
         if outer_pairs.is_empty() {
             return Err(format!(
                 "sketch `{}` solved region `{}` has no valid outer edges",

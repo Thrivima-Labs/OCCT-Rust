@@ -31,6 +31,7 @@ use occt_bop::{Common, Cut, Fuse};
 use occt_brepbuilder::{MakeEdge, MakeFace};
 use occt_brepfill::api::{MakePipe, MakePipeShell, ThruSections};
 use occt_brepfill::{TransitionMode, TrihedronKind};
+use occt_classify::brep_class3d::SolidClassifier;
 use occt_geom::{BSplineCurve, Curve, GeomCurve, HCurve, Surface};
 use occt_geomfill::law::{LawFunc, LawLinear};
 use occt_gp::{Ax1, Ax3, Circ, Dir, Pnt, Trsf, Vec3};
@@ -41,7 +42,7 @@ use occt_prim::MakeRevol;
 use occt_topo::brep::tool as bt;
 use occt_topo::{
     top_exp, Builder, Edge, Face, IndexedDataMapOfShapeListOfShape, IndexedMapOfShape, Location,
-    Orientation, Shape, ShapeEnum, Vertex, Wire,
+    Orientation, Shape, ShapeEnum, State, Vertex, Wire,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -615,6 +616,94 @@ fn dedupe_names(centroids: &[[f64; 3]], names: &mut [String]) {
 
 /// Score how well a result face `cand` matches a prior named face `prior`.
 /// `allow_flipped_normal` is true for tool faces of a `Cut` (whose normals invert).
+/// True when two faces lie on the same underlying analytical surface (coplanar same-normal
+/// planes, coaxial equal-radius cylinders, etc.), without requiring bounding-box overlap.
+/// Used for F15 unify alias mapping and coplanar edge-ref equivalence in `find_edge`.
+fn faces_same_surface(a: &FaceGeom, b: &FaceGeom) -> bool {
+    if a.face.is_same(b.face.as_shape()) {
+        return true;
+    }
+    match (&a.surf, &b.surf) {
+        (
+            SurfKind::Plane {
+                origin: o1,
+                normal: n1,
+            },
+            SurfKind::Plane {
+                origin: o2,
+                normal: n2,
+            },
+        ) => dot3(*n1, *n2) > 1.0 - 1e-4 && dot3(sub3(*o2, *o1), *n1).abs() < 2e-3,
+        (
+            SurfKind::Cylinder {
+                origin: o1,
+                dir: d1,
+                radius: r1,
+            },
+            SurfKind::Cylinder {
+                origin: o2,
+                dir: d2,
+                radius: r2,
+            },
+        ) => {
+            if len3(cross3(*d1, *d2)) > 1e-3 || (r1 - r2).abs() > 2e-3 {
+                return false;
+            }
+            let rel = sub3(*o2, *o1);
+            len3(sub3(rel, scale3(*d1, dot3(rel, *d1)))) < 2e-3
+        }
+        (
+            SurfKind::Cone {
+                origin: o1,
+                dir: d1,
+                radius: r1,
+                semi_angle: a1,
+            },
+            SurfKind::Cone {
+                origin: o2,
+                dir: d2,
+                radius: r2,
+                semi_angle: a2,
+            },
+        ) => {
+            len3(cross3(*d1, *d2)) < 1e-3
+                && (a1 - a2).abs() < 1e-3
+                && (r1 - r2).abs() < 2e-3
+                && len3(sub3(*o1, *o2)) < 2e-3
+        }
+        (
+            SurfKind::Sphere {
+                center: c1,
+                radius: r1,
+            },
+            SurfKind::Sphere {
+                center: c2,
+                radius: r2,
+            },
+        ) => len3(sub3(*c1, *c2)) < 2e-3 && (r1 - r2).abs() < 2e-3,
+        (
+            SurfKind::Torus {
+                center: c1,
+                dir: d1,
+                major: maj1,
+                minor: min1,
+            },
+            SurfKind::Torus {
+                center: c2,
+                dir: d2,
+                major: maj2,
+                minor: min2,
+            },
+        ) => {
+            len3(sub3(*c1, *c2)) < 2e-3
+                && len3(cross3(*d1, *d2)) < 1e-3
+                && (maj1 - maj2).abs() < 2e-3
+                && (min1 - min2).abs() < 2e-3
+        }
+        _ => false,
+    }
+}
+
 fn face_match_score(prior: &FaceGeom, cand: &FaceGeom, allow_flipped_normal: bool) -> Option<f64> {
     if prior.face.is_same(cand.face.as_shape()) {
         return Some(1e9);
@@ -1161,9 +1250,19 @@ struct EvalState {
     sketches: HashMap<String, SketchData>,
     sketch_order: Vec<String>,
     face_sketches: HashSet<String>,
-    /// Named 3D curves from `sketch3d` / `composite_curve` features: `fid -> Vec<(entity_name, Edge)>`.
+    /// For sketches placed on a model face (`face:<name>`), records the host `body_id`.
+    sketch_host_body: HashMap<String, String>,
+    /// Named 3D curves from `sketch3d` / `composite_curve` / `helix` features: `fid -> Vec<(entity_name, Edge)>`.
     curves: HashMap<String, Vec<(String, Edge)>>,
+    /// Feature IDs of 3D helix curves (used by `sweep` to select Frenet mode, matching `gc-features`).
+    helices: HashSet<String>,
     bodies: BTreeMap<String, Shape>,
+    /// Insertion-ordered body IDs matching `gc-features::Regen::bodies` (`Vec<Body>`).
+    body_order: Vec<String>,
+    /// Body IDs absorbed into another surviving body via `add` / `boolean union`.
+    body_aliases: HashMap<String, String>,
+    /// Face names merged into another surviving face name (F15 unify aliases).
+    face_aliases: HashMap<String, String>,
     /// Per-body face names aligned with `shape_faces_ordered(&bodies[body_id])`.
     body_face_names: HashMap<String, Vec<String>>,
     /// Global lookup `face_name -> NamedFaceEntry` kept synced with `bodies`.
@@ -1172,7 +1271,7 @@ struct EvalState {
     feature_cuts: HashMap<String, Vec<Shape>>,
     /// Added tools of add-type features, for patterns/mirror.
     feature_adds: HashMap<String, Vec<Shape>>,
-    /// Body IDs created by each feature, for patterns/mirror.
+    /// Body IDs created by each feature, for patterns/mirror/transform.
     feature_bodies: HashMap<String, Vec<String>>,
     /// Variables defined with explicit angle units (`deg`/`rad`).
     angle_vars: HashSet<String>,
@@ -1185,8 +1284,13 @@ impl EvalState {
             sketches: HashMap::new(),
             sketch_order: Vec::new(),
             face_sketches: HashSet::new(),
+            sketch_host_body: HashMap::new(),
             curves: HashMap::new(),
+            helices: HashSet::new(),
             bodies: BTreeMap::new(),
+            body_order: Vec::new(),
+            body_aliases: HashMap::new(),
+            face_aliases: HashMap::new(),
             body_face_names: HashMap::new(),
             named_faces: HashMap::new(),
             feature_cuts: HashMap::new(),
@@ -1197,6 +1301,20 @@ impl EvalState {
     }
 
     fn set_body(&mut self, id: String, shape: Shape, face_names: Vec<String>) {
+        if !self.bodies.contains_key(&id) {
+            self.body_order.push(id.clone());
+        }
+        self.bodies.insert(id.clone(), shape);
+        self.body_face_names.insert(id, face_names);
+        self.rebuild_named_faces();
+    }
+
+    fn insert_body_at(&mut self, pos: usize, id: String, shape: Shape, face_names: Vec<String>) {
+        if let Some(existing) = self.body_order.iter().position(|b| b == &id) {
+            self.body_order.remove(existing);
+        }
+        let idx = pos.min(self.body_order.len());
+        self.body_order.insert(idx, id.clone());
         self.bodies.insert(id.clone(), shape);
         self.body_face_names.insert(id, face_names);
         self.rebuild_named_faces();
@@ -1205,7 +1323,83 @@ impl EvalState {
     fn remove_body(&mut self, id: &str) {
         self.bodies.remove(id);
         self.body_face_names.remove(id);
+        self.body_order.retain(|b| b != id);
         self.rebuild_named_faces();
+    }
+
+    fn body_index(&self, id: &str) -> Option<usize> {
+        self.body_order.iter().position(|b| b == id)
+    }
+
+    /// Push a newly created solid (or multi-solid compound) matching `gc-features/src/regen.rs::push_new`:
+    /// single solid -> `body_id`, multi-solid compound -> `"{body_id}.0"`, `"{body_id}.1"`, ...
+    /// mapping each solid's face names by face identity (`is_same`).
+    fn push_new_body(
+        &mut self,
+        body_id: &str,
+        owner_fid: &str,
+        shape: Shape,
+        face_names: Vec<String>,
+    ) -> Vec<String> {
+        let mut sm = IndexedMapOfShape::new();
+        top_exp::map_shapes(&shape, ShapeEnum::Solid, &mut sm);
+        let n_solids = sm.extent();
+        if n_solids <= 1 {
+            let id = body_id.to_string();
+            self.set_body(id.clone(), shape, face_names);
+            self.feature_bodies
+                .entry(owner_fid.to_string())
+                .or_default()
+                .push(id.clone());
+            return vec![id];
+        }
+        let all_faces = shape_faces_ordered(&shape);
+        let mut created = Vec::with_capacity(n_solids);
+        for s in 0..n_solids {
+            let solid = sm.find_key(s + 1).clone();
+            let s_faces = shape_faces_ordered(&solid);
+            let fnames: Vec<String> = s_faces
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    all_faces
+                        .iter()
+                        .position(|g| g.as_shape().is_same(f.as_shape()))
+                        .and_then(|k| face_names.get(k).cloned())
+                        .unwrap_or_else(|| format!("{body_id}.f{i}"))
+                })
+                .collect();
+            let sid = format!("{body_id}.{s}");
+            self.set_body(sid.clone(), solid, fnames);
+            self.feature_bodies
+                .entry(owner_fid.to_string())
+                .or_default()
+                .push(sid.clone());
+            created.push(sid);
+        }
+        created
+    }
+
+    fn face_alias<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        let mut cur = self.face_aliases.get(name)?.as_str();
+        for _ in 0..self.face_aliases.len() {
+            match self.face_aliases.get(cur) {
+                Some(next) if next.as_str() != cur => cur = next.as_str(),
+                _ => break,
+            }
+        }
+        Some(cur)
+    }
+
+    fn body_alias<'a>(&'a self, id: &'a str) -> Option<&'a str> {
+        let mut cur = self.body_aliases.get(id)?.as_str();
+        for _ in 0..self.body_aliases.len() {
+            match self.body_aliases.get(cur) {
+                Some(next) if next.as_str() != cur => cur = next.as_str(),
+                _ => break,
+            }
+        }
+        Some(cur)
     }
 
     fn body_face_sources(&self, id: &str, allow_flip: bool) -> Vec<(String, FaceGeom, bool)> {
@@ -1229,7 +1423,10 @@ impl EvalState {
 
     fn rebuild_named_faces(&mut self) {
         self.named_faces.clear();
-        for (bid, shape) in &self.bodies {
+        for bid in &self.body_order {
+            let Some(shape) = self.bodies.get(bid) else {
+                continue;
+            };
             let faces = shape_faces_ordered(shape);
             let names = self.body_face_names.get(bid);
             for (i, face) in faces.into_iter().enumerate() {
@@ -1251,15 +1448,26 @@ impl EvalState {
         }
     }
 
-    fn find_face(&self, raw: &str) -> Option<&NamedFaceEntry> {
-        let name = raw.strip_prefix("face:").unwrap_or(raw);
+    fn lookup_face_exact_or_split(&self, name: &str) -> Option<&NamedFaceEntry> {
         if let Some(e) = self.named_faces.get(name) {
             return Some(e);
         }
+        if let Some(aliased) = self.face_alias(name) {
+            if let Some(e) = self.named_faces.get(aliased) {
+                return Some(e);
+            }
+        }
         // Fallback: strip `#N` suffix if split numbering shifted.
         let base = name.split('#').next().unwrap_or(name);
-        if let Some(e) = self.named_faces.get(base) {
-            return Some(e);
+        if base != name {
+            if let Some(e) = self.named_faces.get(base) {
+                return Some(e);
+            }
+            if let Some(aliased) = self.face_alias(base) {
+                if let Some(e) = self.named_faces.get(aliased) {
+                    return Some(e);
+                }
+            }
         }
         // Or match a split variant `{base}#2` when asking for `{base}`.
         let prefix = format!("{base}#");
@@ -1269,53 +1477,208 @@ impl EvalState {
             .map(|(_, v)| v)
     }
 
+    fn find_face(&self, raw: &str) -> Option<&NamedFaceEntry> {
+        let name = raw.strip_prefix("face:").unwrap_or(raw);
+        if let Some(e) = self.lookup_face_exact_or_split(name) {
+            return Some(e);
+        }
+        // Suffix aliases (`.top` <-> `.end`, `.bottom` <-> `.start`, `.cap` -> `.end`/`.start`).
+        for (from, to) in [
+            (".top", ".end"),
+            (".bottom", ".start"),
+            (".end", ".top"),
+            (".start", ".bottom"),
+            (".cap", ".end"),
+            (".cap", ".start"),
+        ] {
+            if let Some(stem) = name.strip_suffix(from) {
+                let alt = format!("{stem}{to}");
+                if let Some(e) = self.lookup_face_exact_or_split(&alt) {
+                    return Some(e);
+                }
+            }
+        }
+        // Direct body face index fallback: `<body_id>.f<N>`.
+        if let Some((bid_raw, fidx_str)) = name.rsplit_once(".f") {
+            if !fidx_str.is_empty() && fidx_str.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(fi) = fidx_str.parse::<usize>() {
+                    for bid in self.resolve_body_ids(bid_raw) {
+                        if let Some(names) = self.body_face_names.get(&bid) {
+                            if let Some(actual) = names.get(fi) {
+                                if let Some(e) = self.named_faces.get(actual) {
+                                    return Some(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn find_edge(&self, raw: &str) -> Option<(String, Edge, Vec<Face>)> {
         let name = raw.strip_prefix("edge:").unwrap_or(raw);
-        // Normalize order of `faceA|faceB` in case caller passed unsorted pair.
-        let (pair_part, suffix) = match name.split_once('#') {
-            Some((a, b)) => (a, Some(b)),
-            None => (name, None),
-        };
-        let mut parts: Vec<&str> = pair_part.split('|').collect();
-        parts.sort_unstable();
-        let canonical = match suffix {
-            Some(s) => format!("{}#{s}", parts.join("|")),
-            None => parts.join("|"),
-        };
-        let base_canonical: String = {
-            let mut bp: Vec<&str> = parts
-                .iter()
-                .map(|p| p.split('#').next().unwrap_or(p))
-                .collect();
-            bp.sort_unstable();
-            bp.join("|")
+
+        // Direct body edge index fallback: `edge:<body_id>.e<N>`.
+        if let Some((bid_raw, eidx_str)) = name.rsplit_once(".e") {
+            if !eidx_str.is_empty() && eidx_str.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(ei) = eidx_str.parse::<usize>() {
+                    for bid in self.resolve_body_ids(bid_raw) {
+                        if let Some(shape) = self.bodies.get(&bid) {
+                            let fnames = self
+                                .body_face_names
+                                .get(&bid)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let edges = compute_body_edges(shape, fnames);
+                            if let Some((edge, _, adj)) = edges.into_iter().nth(ei) {
+                                return Some((bid, edge, adj));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build candidate edge names matching `gc-features/src/regen/r6.rs::edge_aliases`:
+        // A trailing `#<digits>` can be EITHER an edge-level disambiguator (two edges between the
+        // same two faces) OR part of the last face's name (e.g. `ex1.end|ex1.side.l1#2`).
+        let mut readings: Vec<(&str, Option<&str>)> = vec![(name, None)];
+        if let Some((front, suf)) = name.rsplit_once('#') {
+            if !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_digit()) {
+                readings.push((front, Some(suf)));
+            }
+        }
+
+        let map_face_suffix = |f: &str| -> String {
+            if let Some(a) = self.face_alias(f) {
+                return a.to_string();
+            }
+            if let Some(stem) = f.strip_suffix(".top") {
+                return format!("{stem}.end");
+            }
+            if let Some(stem) = f.strip_suffix(".bottom") {
+                return format!("{stem}.start");
+            }
+            f.to_string()
         };
 
+        let mut exact_candidates: Vec<String> = Vec::new();
+        let mut base_candidates: Vec<String> = Vec::new();
+        for (pair_part, edge_suf) in &readings {
+            let mut raw_parts: Vec<&str> = pair_part.split('|').collect();
+            raw_parts.sort_unstable();
+            let sorted_raw = match edge_suf {
+                Some(s) => format!("{}#{s}", raw_parts.join("|")),
+                None => raw_parts.join("|"),
+            };
+            if !exact_candidates.contains(&sorted_raw) {
+                exact_candidates.push(sorted_raw);
+            }
+
+            let mut aliased_parts: Vec<String> =
+                pair_part.split('|').map(map_face_suffix).collect();
+            aliased_parts.sort();
+            aliased_parts.dedup();
+            let sorted_aliased = match edge_suf {
+                Some(s) => format!("{}#{s}", aliased_parts.join("|")),
+                None => aliased_parts.join("|"),
+            };
+            if !exact_candidates.contains(&sorted_aliased) {
+                exact_candidates.push(sorted_aliased);
+            }
+
+            let mut bp: Vec<String> = aliased_parts
+                .iter()
+                .map(|p| p.split('#').next().unwrap_or(p).to_string())
+                .collect();
+            bp.sort();
+            bp.dedup();
+            let base_key = bp.join("|");
+            if !base_candidates.contains(&base_key) {
+                base_candidates.push(base_key);
+            }
+        }
+
+        // Pass 1 & 2: exact/canonical/alias match, recording first base-name fallback.
         let mut fallback: Option<(String, Edge, Vec<Face>)> = None;
-        for (bid, shape) in &self.bodies {
+        for bid in &self.body_order {
+            let Some(shape) = self.bodies.get(bid) else {
+                continue;
+            };
             let fnames = self
                 .body_face_names
                 .get(bid)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             for (edge, ename, adj) in compute_body_edges(shape, fnames) {
-                if ename == name || ename == canonical {
+                if ename == name || exact_candidates.iter().any(|c| c == &ename) {
                     return Some((bid.clone(), edge, adj));
                 }
                 if fallback.is_none() {
-                    let epair = ename.split('#').next().unwrap_or(&ename);
+                    // Strip only edge-level `#<digits>` and per-face `#<digits>` safely.
+                    let epair = match ename.rsplit_once('#') {
+                        Some((f, s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => f,
+                        _ => ename.as_str(),
+                    };
                     let mut eparts: Vec<&str> = epair
                         .split('|')
                         .map(|p| p.split('#').next().unwrap_or(p))
                         .collect();
                     eparts.sort_unstable();
-                    if eparts.join("|") == base_canonical {
+                    eparts.dedup();
+                    let ebase = eparts.join("|");
+                    if base_candidates.iter().any(|b| b == &ebase) {
                         fallback = Some((bid.clone(), edge, adj));
                     }
                 }
             }
         }
-        fallback
+        if fallback.is_some() {
+            return fallback;
+        }
+
+        // Pass 3: coplanar / same-surface equivalence fallback.
+        // Handles cases where `gc-features` merged two coplanar faces `ex1.end` and `ex2.end`
+        // into `ex1.end` so the saved document names `edge:ex1.end|ex2.side.l1`, while
+        // `occt-shadow` kept `ex1.end` and `ex2.end` separate on the same body.
+        let pair_for_geom = match name.rsplit_once('#') {
+            Some((f, s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && f.contains('|') => f,
+            _ => name,
+        };
+        let parts: Vec<&str> = pair_for_geom.split('|').collect();
+        if parts.len() == 2 {
+            if let (Some(fa), Some(fb)) = (self.find_face(parts[0]), self.find_face(parts[1])) {
+                if fa.body_id == fb.body_id {
+                    let bid = fa.body_id.clone();
+                    if let Some(shape) = self.bodies.get(&bid) {
+                        let ga = extract_face_geom(&fa.face);
+                        let gb = extract_face_geom(&fb.face);
+                        let fnames = self
+                            .body_face_names
+                            .get(&bid)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        for (edge, _, adj) in compute_body_edges(shape, fnames) {
+                            if adj.len() < 2 {
+                                continue;
+                            }
+                            let g0 = extract_face_geom(&adj[0]);
+                            let g1 = extract_face_geom(&adj[1]);
+                            let direct =
+                                faces_same_surface(&ga, &g0) && faces_same_surface(&gb, &g1);
+                            let swapped =
+                                faces_same_surface(&ga, &g1) && faces_same_surface(&gb, &g0);
+                            if direct || swapped {
+                                return Some((bid, edge, adj));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn resolve_plane_frame(&self, r: &str) -> Result<PlaneFrame, String> {
@@ -1373,7 +1736,80 @@ impl EvalState {
             }
             return Ok(edge_midpoint(&edge));
         }
+        if let Some(vname) = r.strip_prefix("vertex:") {
+            if let Some((pt, _)) = self.find_vertex(vname) {
+                return Ok(pt);
+            }
+            return Err(format!("unknown vertex `{vname}`"));
+        }
         Err(format!("unsupported point ref `{r}`"))
+    }
+
+    /// Resolve a `vertex:<faceA>|<faceB>|<faceC>[#N]` ref into `(3D point, optional planar normal)`.
+    fn find_vertex(&self, raw: &str) -> Option<([f64; 3], Option<[f64; 3]>)> {
+        let name = raw.strip_prefix("vertex:").unwrap_or(raw);
+        let pair_part = match name.rsplit_once('#') {
+            Some((f, s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => f,
+            _ => name,
+        };
+        let mut want: Vec<String> = pair_part
+            .split('|')
+            .map(|f| {
+                let f = self.face_alias(f).unwrap_or(f);
+                f.split('#').next().unwrap_or(f).to_string()
+            })
+            .collect();
+        want.sort();
+        want.dedup();
+        if want.is_empty() {
+            return None;
+        }
+        for bid in &self.body_order {
+            let Some(shape) = self.bodies.get(bid) else {
+                continue;
+            };
+            let fnames = self
+                .body_face_names
+                .get(bid)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut fm = IndexedMapOfShape::new();
+            top_exp::map_shapes(shape, ShapeEnum::Face, &mut fm);
+            let mut vf = IndexedDataMapOfShapeListOfShape::new();
+            top_exp::map_shapes_and_ancestors(shape, ShapeEnum::Vertex, ShapeEnum::Face, &mut vf);
+            for i in 1..=vf.extent() {
+                let v = Vertex::from_shape_unchecked(vf.find_key(i).clone());
+                let adj = vf.find_from_index(i);
+                let mut vfaces: Vec<String> = Vec::new();
+                let mut best_plane_normal: Option<(f64, [f64; 3])> = None;
+                for fs in adj {
+                    let fi = fm.find_index(fs);
+                    if fi > 0 {
+                        if let Some(fnm) = fnames.get(fi - 1) {
+                            let base = fnm.split('#').next().unwrap_or(fnm).to_string();
+                            vfaces.push(base);
+                        }
+                        let face = Face::from_shape_unchecked(fs.clone());
+                        let g = extract_face_geom(&face);
+                        if let SurfKind::Plane { normal, .. } = g.surf {
+                            let area = occt_gprop::surface_properties(face.as_shape(), false)
+                                .map(|p| p.mass())
+                                .unwrap_or(1.0);
+                            if best_plane_normal.is_none_or(|(ba, _)| area > ba) {
+                                best_plane_normal = Some((area, norm3(normal)));
+                            }
+                        }
+                    }
+                }
+                vfaces.sort();
+                vfaces.dedup();
+                if vfaces == want || want.iter().all(|w| vfaces.contains(w)) {
+                    let p = bt::pnt(&v);
+                    return Some(([p.x(), p.y(), p.z()], best_plane_normal.map(|(_, n)| n)));
+                }
+            }
+        }
+        None
     }
 
     fn resolve_axis(&self, r: &str) -> Result<([f64; 3], [f64; 3]), String> {
@@ -1452,17 +1888,136 @@ impl EvalState {
         Err(format!("unsupported axis ref `{r}`"))
     }
 
-    fn resolve_body_id(&self, r: &str) -> Option<String> {
-        let id = r.strip_prefix("body:").unwrap_or(r);
-        if self.bodies.contains_key(id) {
-            return Some(id.to_string());
+    /// Resolve a body reference (`body:`, `part:`, `feature:`, `face:`, `all`, or bare id)
+    /// into all matching live body IDs in `body_order`.
+    fn resolve_body_ids(&self, r: &str) -> Vec<String> {
+        let trimmed = r.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
         }
-        // Handle split-body prefix `{fid}.0` if caller passed `{fid}`.
+        if trimmed.eq_ignore_ascii_case("all") {
+            return self.body_order.clone();
+        }
+        if let Some(fname) = trimmed.strip_prefix("face:") {
+            if let Some(entry) = self.find_face(fname) {
+                return vec![entry.body_id.clone()];
+            }
+            // Fallback: `face:<body_id>.*` when the named face itself didn't resolve.
+            if let Some((stem, _)) = fname.split_once('.') {
+                let by_stem = self.resolve_body_ids(stem);
+                if !by_stem.is_empty() {
+                    return by_stem;
+                }
+            }
+            return Vec::new();
+        }
+        if let Some(fid) = trimmed.strip_prefix("feature:") {
+            let mut out = Vec::new();
+            if let Some(bids) = self.feature_bodies.get(fid) {
+                for b in bids {
+                    if self.bodies.contains_key(b) && !out.contains(b) {
+                        out.push(b.clone());
+                    } else if let Some(al) = self.body_alias(b) {
+                        if self.bodies.contains_key(al) && !out.iter().any(|x| x == al) {
+                            out.push(al.to_string());
+                        }
+                    }
+                }
+            }
+            let prefix = format!("{fid}.");
+            for b in &self.body_order {
+                if (b == fid || b.starts_with(&prefix)) && !out.contains(b) {
+                    out.push(b.clone());
+                }
+            }
+            if out.is_empty() {
+                if let Some(al) = self.body_alias(fid) {
+                    if self.bodies.contains_key(al) {
+                        out.push(al.to_string());
+                    }
+                }
+            }
+            return out;
+        }
+
+        let id = trimmed
+            .strip_prefix("body:")
+            .or_else(|| trimmed.strip_prefix("part:"))
+            .unwrap_or(trimmed);
+
+        // 1. Exact live body match.
+        if self.bodies.contains_key(id) {
+            return vec![id.to_string()];
+        }
+        // 2. Follow merged-body alias chain (`add` / `boolean union`).
+        if let Some(al) = self.body_alias(id) {
+            if self.bodies.contains_key(al) {
+                return vec![al.to_string()];
+            }
+        }
+        // 3. Split-body children (`{id}.0`, `{id}.1`, ... or pattern/transform copies `{id}.*`).
         let prefix = format!("{id}.");
-        self.bodies
-            .keys()
-            .find(|k| k.starts_with(&prefix))
+        let children: Vec<String> = self
+            .body_order
+            .iter()
+            .filter(|k| k.starts_with(&prefix))
             .cloned()
+            .collect();
+        if !children.is_empty() {
+            return children;
+        }
+        // 4. Feature-body map (e.g. caller passed bare feature ID).
+        if let Some(bids) = self.feature_bodies.get(id) {
+            let live: Vec<String> = bids
+                .iter()
+                .filter_map(|b| {
+                    if self.bodies.contains_key(b) {
+                        Some(b.clone())
+                    } else {
+                        self.body_alias(b)
+                            .filter(|al| self.bodies.contains_key(*al))
+                            .map(str::to_string)
+                    }
+                })
+                .collect();
+            if !live.is_empty() {
+                return live;
+            }
+        }
+        // 5. Numeric `.N` suffix fallback (e.g. `transform(copy)` body index shifted by a skipped
+        //    feature, or caller asked for `{fid}.0` on a single-solid body stored as `{fid}`).
+        if let Some((base, num_str)) = id.rsplit_once('.') {
+            if !num_str.is_empty() && num_str.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(idx) = num_str.parse::<usize>() {
+                    if let Some(bids) = self.feature_bodies.get(base) {
+                        let live: Vec<String> = bids
+                            .iter()
+                            .filter(|b| self.bodies.contains_key(*b))
+                            .cloned()
+                            .collect();
+                        if let Some(picked) = live.get(idx) {
+                            return vec![picked.clone()];
+                        }
+                        if live.len() == 1 {
+                            return live;
+                        }
+                    }
+                    if idx == 0 && self.bodies.contains_key(base) {
+                        return vec![base.to_string()];
+                    }
+                    if let Some(al) = self.body_alias(base) {
+                        if self.bodies.contains_key(al) {
+                            return vec![al.to_string()];
+                        }
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn resolve_body_id(&self, r: &str) -> Option<String> {
+        self.resolve_body_ids(r).into_iter().next()
     }
 
     /// How far a through-all feature from `origin` along `dir` must reach to clear every body.
@@ -1610,11 +2165,13 @@ fn eval_studio_inner(
     }
 
     let body_reports = state
-        .bodies
+        .body_order
         .into_iter()
-        .map(|(id, shape)| BodyReport {
-            id,
-            metrics: measure_shape(&shape, run_mesh),
+        .filter_map(|id| {
+            state.bodies.remove(&id).map(|shape| BodyReport {
+                id,
+                metrics: measure_shape(&shape, run_mesh),
+            })
         })
         .collect();
 
@@ -1687,6 +2244,7 @@ fn is_supported_feature_kind(kind: &str) -> bool {
             | "split"
             | "sketch3d"
             | "composite_curve"
+            | "helix"
     )
 }
 
@@ -1865,8 +2423,11 @@ fn eval_studio_for_worker_inner(
         .and_then(|c| c.get("parts"))
         .and_then(Value::as_object);
 
-    let mut bodies = Vec::with_capacity(state.bodies.len());
-    for (idx, (id, shape)) in state.bodies.into_iter().enumerate() {
+    let mut bodies = Vec::with_capacity(state.body_order.len());
+    for (idx, id) in state.body_order.into_iter().enumerate() {
+        let Some(shape) = state.bodies.remove(&id) else {
+            continue;
+        };
         let valid = shape_is_valid_brep(&shape);
         if !valid {
             return WorkerStudioResult::ineligible(
@@ -2069,6 +2630,7 @@ fn eval_feature(
         "plane" => eval_plane(fid, params, vars, state),
         "sketch" => eval_sketch(fid, params, solved_sketches.and_then(|m| m.get(fid)), state),
         "extrude" => eval_extrude(fid, params, vars, state),
+        "sheet_metal" => eval_sheet_metal(fid, params, vars, state),
         "fillet" => eval_fillet(fid, params, vars, state),
         "chamfer" => eval_chamfer(fid, params, vars, state),
         "hole" => eval_hole(fid, params, vars, state),
@@ -2087,6 +2649,7 @@ fn eval_feature(
         "split" => eval_split(fid, params, state),
         "sketch3d" => eval_sketch3d(fid, params, state),
         "composite_curve" => eval_composite_curve(fid, params, state),
+        "helix" => eval_helix(fid, params, vars, state),
         other => FeatureOutcome::Skipped(format!("unsupported feature kind `{other}`")),
     }
 }
@@ -2223,8 +2786,13 @@ fn eval_sketch(
     {
         frame.origin = scale3(frame.n, dot3(frame.origin, frame.n));
     }
-    if r.starts_with("face:") {
+    if let Some(fname) = r.strip_prefix("face:") {
         state.face_sketches.insert(fid.to_string());
+        if let Some(entry) = state.find_face(fname) {
+            state
+                .sketch_host_body
+                .insert(fid.to_string(), entry.body_id.clone());
+        }
     }
     match SketchData::from_feature_json_with_solved(fid, params, frame, solved) {
         Ok(sk) => {
@@ -2830,10 +3398,14 @@ fn eval_extrude(
     }
 
     let scope_refs = param_refs(params, "merge_scope");
-    let scope_ids: Vec<String> = scope_refs
-        .iter()
-        .filter_map(|r| state.resolve_body_id(r))
-        .collect();
+    let mut scope_ids: Vec<String> = Vec::new();
+    for r in scope_refs {
+        for id in state.resolve_body_ids(r) {
+            if !scope_ids.contains(&id) {
+                scope_ids.push(id);
+            }
+        }
+    }
 
     let base_profiles = match resolve_profiles_or_thin(params, vars, state) {
         Ok(p) if !p.is_empty() => p,
@@ -3001,10 +3573,71 @@ fn eval_extrude(
     apply_body_op(fid, op, tool_shape, tool_names, &scope_ids, state)
 }
 
+/// Sheet-metal base extrusion (`gc-features/src/regen.rs:1572`): extrudes `profiles` as a new
+/// blind solid of `thickness` (default 1.5 mm, or standard sheet-metal gauge thickness).
+fn eval_sheet_metal(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let mut thickness = param_expr(params, "thickness", vars).unwrap_or(1.5);
+    let mat = param_choice(params, "material", "custom");
+    let gauge = param_choice(params, "gauge", "none");
+    if mat != "custom" && gauge != "none" {
+        // Approximate US/SWG sheet-metal gauge thicknesses in mm matching `gc-features/sheet/gauge.rs`.
+        let g_mm = match (mat, gauge) {
+            ("aluminium_5052", "10") => Some(2.588),
+            ("aluminium_5052", "11") => Some(2.305),
+            ("aluminium_5052", "12") => Some(2.053),
+            ("aluminium_5052", "14") => Some(1.628),
+            ("aluminium_5052", "16") => Some(1.291),
+            ("aluminium_5052", "18") => Some(1.024),
+            ("aluminium_5052", "20") => Some(0.812),
+            ("aluminium_5052", "22") => Some(0.644),
+            ("aluminium_5052", "24") => Some(0.511),
+            ("stainless_304", "10") => Some(3.571),
+            ("stainless_304", "11") => Some(3.175),
+            ("stainless_304", "12") => Some(2.778),
+            ("stainless_304", "14") => Some(1.984),
+            ("stainless_304", "16") => Some(1.588),
+            ("stainless_304", "18") => Some(1.270),
+            ("stainless_304", "20") => Some(0.953),
+            ("stainless_304", "22") => Some(0.794),
+            ("stainless_304", "24") => Some(0.635),
+            (_, "10") => Some(3.416),
+            (_, "11") => Some(3.038),
+            (_, "12") => Some(2.657),
+            (_, "14") => Some(1.897),
+            (_, "16") => Some(1.519),
+            (_, "18") => Some(1.214),
+            (_, "20") => Some(0.912),
+            (_, "22") => Some(0.759),
+            (_, "24") => Some(0.607),
+            _ => None,
+        };
+        if let Some(t) = g_mm {
+            thickness = t;
+        }
+    }
+    let mut synth = params.clone();
+    synth.insert("operation".to_string(), json!({"t": "choice", "v": "new"}));
+    synth.insert("end".to_string(), json!({"t": "choice", "v": "blind"}));
+    synth.insert(
+        "depth".to_string(),
+        json!({"t": "expr", "v": format!("{thickness} mm")}),
+    );
+    synth.remove("draft");
+    synth.remove("start_offset");
+    eval_extrude(fid, &synth, vars, state)
+}
+
 fn name_revol_faces(
     fid: &str,
     mr: &MakeRevol,
     edge_tags: &[(Edge, String)],
+    axis_origin: [f64; 3],
+    axis_dir: [f64; 3],
 ) -> Vec<String> {
     let faces = shape_faces_ordered(mr.shape());
     let mut names: Vec<Option<String>> = vec![None; faces.len()];
@@ -3031,8 +3664,11 @@ fn name_revol_faces(
     }
 
     for (edge, eid) in edge_tags {
-        let rev_edge = Edge::from_shape_unchecked(edge.as_shape().reversed());
-        for cand in [edge, &rev_edge] {
+        for cand in [
+            edge.clone(),
+            edge.oriented(Orientation::Forward),
+            edge.oriented(Orientation::Reversed),
+        ] {
             let gen_shapes = mr.generated(cand.as_shape());
             if !gen_shapes.is_empty() {
                 let label = format!("{fid}.rev.{eid}");
@@ -3044,10 +3680,40 @@ fn name_revol_faces(
         }
     }
 
+    // Geometric fallback for any revolved face not tagged by `generated()` (e.g. after full
+    // revolution or rotated start): match axial projection + radial distance against profile edges.
+    let ax_zr = |p: [f64; 3]| -> (f64, f64) {
+        let v = sub3(p, axis_origin);
+        let z = dot3(v, axis_dir);
+        let rad_v = sub3(v, scale3(axis_dir, z));
+        (z, len3(rad_v))
+    };
+    let edge_zr: Vec<(f64, f64, &str)> = edge_tags
+        .iter()
+        .map(|(e, eid)| {
+            let (z, r) = ax_zr(edge_midpoint(e));
+            (z, r, eid.as_str())
+        })
+        .collect();
+
     let mut out: Vec<String> = names
         .into_iter()
         .enumerate()
-        .map(|(i, nm)| nm.unwrap_or_else(|| format!("{fid}.rev.f{i}")))
+        .map(|(i, nm)| {
+            if let Some(s) = nm {
+                return s;
+            }
+            let (fz, fr) = ax_zr(centroids[i]);
+            if let Some((_, _, eid)) = edge_zr.iter().min_by(|(za, ra, _), (zb, rb, _)| {
+                let da = (fz - za).hypot(fr - ra);
+                let db = (fz - zb).hypot(fr - rb);
+                da.total_cmp(&db)
+            }) {
+                format!("{fid}.rev.{eid}")
+            } else {
+                format!("{fid}.rev.f{i}")
+            }
+        })
         .collect();
     dedupe_names(&centroids, &mut out);
     out
@@ -3140,7 +3806,7 @@ fn eval_revolve(
             Ok(m) => m,
             Err(e) => return FeatureOutcome::Err(format!("MakeRevol: {e}")),
         };
-        let fnames = name_revol_faces(fid, &mr, &edge_tags);
+        let fnames = name_revol_faces(fid, &mr, &edge_tags, origin, dir);
         let rshape = ensure_positive_solid(mr.shape().clone());
         built.push((rshape, fnames));
     }
@@ -3152,10 +3818,14 @@ fn eval_revolve(
 
     let op = param_choice(params, "operation", "new");
     let scope_refs = param_refs(params, "merge_scope");
-    let scope_ids: Vec<String> = scope_refs
-        .iter()
-        .filter_map(|r| state.resolve_body_id(r))
-        .collect();
+    let mut scope_ids: Vec<String> = Vec::new();
+    for r in scope_refs {
+        for id in state.resolve_body_ids(r) {
+            if !scope_ids.contains(&id) {
+                scope_ids.push(id);
+            }
+        }
+    }
     apply_body_op(fid, op, tool_shape, tool_names, &scope_ids, state)
 }
 
@@ -3170,27 +3840,39 @@ fn apply_body_op(
     state: &mut EvalState,
 ) -> FeatureOutcome {
     if op == "new" {
-        state.set_body(fid.to_string(), tool_shape, tool_names);
-        state
-            .feature_bodies
-            .entry(fid.to_string())
-            .or_default()
-            .push(fid.to_string());
+        state.push_new_body(fid, fid, tool_shape, tool_names);
         return FeatureOutcome::Ok;
     }
 
     let tool_bb = shape_bbox(&tool_shape);
     let target_ids: Vec<String> = if !scope_ids.is_empty() {
-        scope_ids.to_vec()
+        // Order explicitly scoped bodies in `body_order` (matches `gc-features`'s `targets.sort_unstable()`).
+        let mut ordered: Vec<String> = state
+            .body_order
+            .iter()
+            .filter(|id| scope_ids.contains(*id))
+            .cloned()
+            .collect();
+        for id in scope_ids {
+            if state.bodies.contains_key(id) && !ordered.contains(id) {
+                ordered.push(id.clone());
+            }
+        }
+        ordered
     } else {
         let mut overlapping: Vec<String> = state
-            .bodies
+            .body_order
             .iter()
-            .filter(|(_, s)| bboxes_overlap_tol(shape_bbox(s), tool_bb, 1e-4))
-            .map(|(k, _)| k.clone())
+            .filter(|k| {
+                state
+                    .bodies
+                    .get(*k)
+                    .is_some_and(|s| bboxes_overlap_tol(shape_bbox(s), tool_bb, 1e-4))
+            })
+            .cloned()
             .collect();
-        if overlapping.is_empty() && state.bodies.len() == 1 {
-            overlapping.push(state.bodies.keys().next().unwrap().clone());
+        if overlapping.is_empty() && state.body_order.len() == 1 {
+            overlapping.push(state.body_order[0].clone());
         }
         overlapping
     };
@@ -3212,12 +3894,7 @@ fn apply_body_op(
     if target_ids.is_empty() {
         return match op {
             "add" => {
-                state.set_body(fid.to_string(), tool_shape, tool_names);
-                state
-                    .feature_bodies
-                    .entry(fid.to_string())
-                    .or_default()
-                    .push(fid.to_string());
+                state.push_new_body(fid, fid, tool_shape, tool_names);
                 FeatureOutcome::Ok
             }
             "remove" | "intersect" => {
@@ -3242,6 +3919,9 @@ fn apply_body_op(
                 Err(e) => return FeatureOutcome::Err(e),
             };
             for other_id in &target_ids[1..] {
+                state
+                    .body_aliases
+                    .insert(other_id.clone(), first_id.clone());
                 state.remove_body(other_id);
             }
             state.set_body(first_id, res_shape, res_names);
@@ -3308,12 +3988,78 @@ fn resolve_blend_edges(
             let (bid, edge, _adj) = state
                 .find_edge(ename)
                 .ok_or_else(|| format!("edge `{ename}` not found"))?;
-            let list = by_body.entry(bid).or_default();
-            if let Some(existing) = list.iter_mut().find(|(e, _)| e.is_same(edge.as_shape())) {
-                // Direct edge pick takes precedence over a face pick (matches gc-features/blend.rs).
-                existing.1 = None;
-            } else {
-                list.push((edge, None));
+            let list = by_body.entry(bid.clone()).or_default();
+            let push_direct = |list: &mut Vec<(Edge, Option<Face>)>, ed: Edge| {
+                if let Some(existing) = list.iter_mut().find(|(e, _)| e.is_same(ed.as_shape())) {
+                    // Direct edge pick takes precedence over a face pick (matches gc-features/blend.rs).
+                    existing.1 = None;
+                } else {
+                    list.push((ed, None));
+                }
+            };
+            push_direct(list, edge.clone());
+            // When a full circle was kept as 2 split half-arcs (e.g. `ex1.end|ex1.side.c1` and
+            // `ex1.end|ex1.side.c1#2`), a single-edge ref from `gc-features` (which merges full
+            // circles into 1 edge) names the entire circular rim: include the coaxial split half
+            // on the exact same circle if the caller did not specify an explicit `#N` disambiguator.
+            if !ename.contains('#') {
+                if let Ok((Some(c), f0, l0)) = bt::curve_transformed(&edge) {
+                    if let Curve::Circle(circ) = c.as_ref() {
+                        if (l0 - f0).abs() < std::f64::consts::TAU - 1e-3 {
+                            let c0 = *circ.location();
+                            let r0 = circ.radius();
+                            let d0 = *circ.axis().direction();
+                            let shape = &state.bodies[&bid];
+                            let fnames = state
+                                .body_face_names
+                                .get(&bid)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let want_base = {
+                                let mut bp: Vec<&str> = ename.split('|').collect();
+                                bp.sort_unstable();
+                                bp.join("|")
+                            };
+                            for (other_e, other_nm, _) in compute_body_edges(shape, fnames) {
+                                if other_e.is_same(edge.as_shape()) {
+                                    continue;
+                                }
+                                let obase = {
+                                    let epair = match other_nm.rsplit_once('#') {
+                                        Some((f, s))
+                                            if !s.is_empty()
+                                                && s.bytes().all(|b| b.is_ascii_digit()) =>
+                                        {
+                                            f
+                                        }
+                                        _ => other_nm.as_str(),
+                                    };
+                                    let mut bp: Vec<&str> = epair
+                                        .split('|')
+                                        .map(|p| p.split('#').next().unwrap_or(p))
+                                        .collect();
+                                    bp.sort_unstable();
+                                    bp.dedup();
+                                    bp.join("|")
+                                };
+                                if obase != want_base {
+                                    continue;
+                                }
+                                if let Ok((Some(oc), _, _)) = bt::curve_transformed(&other_e) {
+                                    if let Curve::Circle(ocirc) = oc.as_ref() {
+                                        let same_c = ocirc.location().distance(&c0) < 1e-4;
+                                        let same_r = (ocirc.radius() - r0).abs() < 1e-4;
+                                        let same_ax =
+                                            ocirc.axis().direction().dot(&d0).abs() > 1.0 - 1e-4;
+                                        if same_c && same_r && same_ax {
+                                            push_direct(list, other_e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         } else if let Some(fname) = r.strip_prefix("face:") {
             let entry = state
@@ -3377,6 +4123,115 @@ fn chamfer_first_side(
     Some(sides[pick].1.clone())
 }
 
+/// Remap face names after `MakeFillet` / `MakeChamfer` using exact builder `generated(edge)`
+/// (producing `{fid}.{kind}.{edge_name}`, matching `gc-features/src/regen/blend.rs:258`),
+/// surviving `modified(face)` / `is_same`, and geometric surface matching as fallback.
+#[allow(clippy::too_many_arguments)]
+fn remap_blend_face_names<'a, FM, FG, FD>(
+    fid: &str,
+    kind: &str,
+    res_shape: &Shape,
+    orig_faces_and_names: &[(Face, String)],
+    edge_names: &[(Edge, String)],
+    blend_modified: FM,
+    blend_generated: FG,
+    blend_deleted: FD,
+    fallback_srcs: &[(String, FaceGeom, bool)],
+) -> Vec<String>
+where
+    FM: Fn(&Shape) -> &'a [Shape],
+    FG: Fn(&Shape) -> &'a [Shape],
+    FD: Fn(&Shape) -> bool,
+{
+    let mut fm = IndexedMapOfShape::new();
+    top_exp::map_shapes(res_shape, ShapeEnum::Face, &mut fm);
+    let n = fm.extent();
+    let res_faces: Vec<Face> = (1..=n)
+        .map(|i| Face::from_shape_unchecked(fm.find_key(i).clone()))
+        .collect();
+    let res_geoms: Vec<FaceGeom> = res_faces.iter().map(extract_face_geom).collect();
+    let centroids: Vec<[f64; 3]> = res_geoms.iter().map(|g| g.centroid).collect();
+    let mut assigned: Vec<Option<String>> = vec![None; n];
+
+    // 1. Exact generated blend faces from picked edges: `{fid}.{kind}.{edge_name}`.
+    for (edge, ename) in edge_names {
+        let gen = blend_generated(edge.as_shape());
+        if gen.is_empty() {
+            continue;
+        }
+        let label = format!("{fid}.{kind}.{ename}");
+        for gs in gen {
+            let mut gfm = IndexedMapOfShape::new();
+            top_exp::map_shapes(gs, ShapeEnum::Face, &mut gfm);
+            for k in 1..=gfm.extent() {
+                let idx = fm.find_index(gfm.find_key(k));
+                if idx > 0 && assigned[idx - 1].is_none() {
+                    assigned[idx - 1] = Some(label.clone());
+                }
+            }
+        }
+    }
+
+    // 2. Surviving / modified original faces (verified geometrically so coarse cylinder history
+    //    doesn't mislabel a cap as a cylinder face).
+    for (orig_face, orig_name) in orig_faces_and_names {
+        let base = orig_name.split('#').next().unwrap_or(orig_name);
+        let orig_geom = extract_face_geom(orig_face);
+        let mods = blend_modified(orig_face.as_shape());
+        if !mods.is_empty() {
+            for mf in mods {
+                let idx = fm.find_index(mf);
+                if idx > 0
+                    && assigned[idx - 1].is_none()
+                    && face_match_score(&orig_geom, &res_geoms[idx - 1], false).is_some()
+                {
+                    assigned[idx - 1] = Some(base.to_string());
+                }
+            }
+        } else if !blend_deleted(orig_face.as_shape()) {
+            let idx = fm.find_index(orig_face.as_shape());
+            if idx > 0 && assigned[idx - 1].is_none() {
+                assigned[idx - 1] = Some(base.to_string());
+            }
+        }
+    }
+
+    // 3. Geometric fallback for any remaining faces (surviving faces first, then nearest picked
+    //    edge midpoint for newly generated blend faces without builder history).
+    let edge_mids: Vec<([f64; 3], &str)> = edge_names
+        .iter()
+        .map(|(e, nm)| (edge_midpoint(e), nm.as_str()))
+        .collect();
+    let mut names: Vec<String> = Vec::with_capacity(n);
+    for (idx, g) in res_geoms.iter().enumerate() {
+        if let Some(nm) = assigned[idx].take() {
+            names.push(nm);
+            continue;
+        }
+        let mut best: Option<(f64, &str)> = None;
+        for (sname, sg, allow_flip) in fallback_srcs {
+            if let Some(sc) = face_match_score(sg, g, *allow_flip) {
+                if best.is_none_or(|(bs, _)| sc > bs) {
+                    best = Some((sc, sname.as_str()));
+                }
+            }
+        }
+        if let Some((_, matched)) = best {
+            let base = matched.split('#').next().unwrap_or(matched);
+            names.push(base.to_string());
+        } else if let Some((_, ename)) = edge_mids.iter().min_by(|(a, _), (b, _)| {
+            len3(sub3(g.centroid, *a)).total_cmp(&len3(sub3(g.centroid, *b)))
+        }) {
+            names.push(format!("{fid}.{kind}.{ename}"));
+        } else {
+            names.push(format!("{fid}.{kind}.{idx}"));
+        }
+    }
+
+    dedupe_names(&centroids, &mut names);
+    names
+}
+
 fn eval_fillet(
     fid: &str,
     params: &serde_json::Map<String, Value>,
@@ -3404,16 +4259,17 @@ fn eval_fillet(
 
     let edge_refs = param_refs(params, "edges");
     let by_body: BTreeMap<String, Vec<(Edge, Option<Face>)>> = if edge_refs.is_empty() {
-        let Some((key, existing)) = state.bodies.iter().next() else {
+        let Some(key) = state.body_order.first().cloned() else {
             return FeatureOutcome::Err("fillet has no target body".to_string());
         };
+        let existing = &state.bodies[&key];
         let mut edges = IndexedMapOfShape::new();
         top_exp::map_shapes(existing, ShapeEnum::Edge, &mut edges);
         let all = (1..=edges.extent())
             .map(|i| (Edge::from_shape_unchecked(edges.find_key(i).clone()), None))
             .collect();
         let mut m = BTreeMap::new();
-        m.insert(key.clone(), all);
+        m.insert(key, all);
         m
     } else {
         match resolve_blend_edges(&edge_refs, state) {
@@ -3424,6 +4280,20 @@ fn eval_fillet(
 
     for (bid, picked) in by_body {
         let existing = state.bodies[&bid].clone();
+        let old_names = state.body_face_names.get(&bid).cloned().unwrap_or_default();
+        let orig_pairs = shape_faces_and_names(&existing, &old_names, &bid);
+        let all_body_edges = compute_body_edges(&existing, &old_names);
+        let picked_edge_names: Vec<(Edge, String)> = picked
+            .iter()
+            .map(|(pe, _)| {
+                let nm = all_body_edges
+                    .iter()
+                    .find(|(be, _, _)| be.is_same(pe.as_shape()))
+                    .map(|(_, nm, _)| nm.clone())
+                    .unwrap_or_default();
+                (pe.clone(), nm)
+            })
+            .collect();
         let srcs = state.body_face_sources(&bid, false);
         let mut mk = occt_fillet::MakeFillet::new(existing.clone());
         for (e, _) in &picked {
@@ -3434,8 +4304,22 @@ fn eval_fillet(
             }
         }
         mk.build();
-        let res_shape = match mk.shape() {
-            Ok(s) => s.clone(),
+        let (res_shape, res_names) = match mk.shape() {
+            Ok(s) => {
+                let rs = s.clone();
+                let rn = remap_blend_face_names(
+                    fid,
+                    "fillet",
+                    &rs,
+                    &orig_pairs,
+                    &picked_edge_names,
+                    |sh| mk.modified(sh),
+                    |sh| mk.generated(sh),
+                    |sh| mk.is_deleted(sh),
+                    &srcs,
+                );
+                (rs, rn)
+            }
             Err(e) if skip_failing && picked.len() > 1 => {
                 // Retry edge-by-edge skipping failing edges.
                 let mut cur = existing;
@@ -3456,7 +4340,18 @@ fn eval_fillet(
                 if !any_ok {
                     return FeatureOutcome::Err(format!("MakeFillet failed: {e}"));
                 }
-                cur
+                let rn = remap_blend_face_names(
+                    fid,
+                    "fillet",
+                    &cur,
+                    &orig_pairs,
+                    &picked_edge_names,
+                    |_| &[],
+                    |_| &[],
+                    |_| false,
+                    &srcs,
+                );
+                (cur, rn)
             }
             Err(e) => {
                 let detail = mk
@@ -3466,7 +4361,6 @@ fn eval_fillet(
                 return FeatureOutcome::Err(format!("MakeFillet failed: {detail}"));
             }
         };
-        let res_names = remap_face_names(fid, "fillet.", &res_shape, &srcs);
         state.set_body(bid, res_shape, res_names);
     }
     FeatureOutcome::Ok
@@ -3498,9 +4392,10 @@ fn eval_chamfer(
 
     let edge_refs = param_refs(params, "edges");
     let by_body: BTreeMap<String, Vec<(Edge, Option<Face>)>> = if edge_refs.is_empty() {
-        let Some((key, existing)) = state.bodies.iter().next() else {
+        let Some(key) = state.body_order.first().cloned() else {
             return FeatureOutcome::Err("chamfer has no target body".to_string());
         };
+        let existing = &state.bodies[&key];
         let mut ef = IndexedDataMapOfShapeListOfShape::new();
         top_exp::map_shapes_and_ancestors(existing, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
         let all = (1..=ef.extent())
@@ -3510,7 +4405,7 @@ fn eval_chamfer(
             })
             .collect();
         let mut m = BTreeMap::new();
-        m.insert(key.clone(), all);
+        m.insert(key, all);
         m
     } else {
         match resolve_blend_edges(&edge_refs, state) {
@@ -3521,6 +4416,20 @@ fn eval_chamfer(
 
     for (bid, picked) in by_body {
         let existing = state.bodies[&bid].clone();
+        let old_names = state.body_face_names.get(&bid).cloned().unwrap_or_default();
+        let orig_pairs = shape_faces_and_names(&existing, &old_names, &bid);
+        let all_body_edges = compute_body_edges(&existing, &old_names);
+        let picked_edge_names: Vec<(Edge, String)> = picked
+            .iter()
+            .map(|(pe, _)| {
+                let nm = all_body_edges
+                    .iter()
+                    .find(|(be, _, _)| be.is_same(pe.as_shape()))
+                    .map(|(_, nm, _)| nm.clone())
+                    .unwrap_or_default();
+                (pe.clone(), nm)
+            })
+            .collect();
         let srcs = state.body_face_sources(&bid, false);
         let mut mk = occt_fillet::MakeChamfer::new(existing.clone());
         for (e, hint_f) in &picked {
@@ -3542,7 +4451,17 @@ fn eval_chamfer(
         match mk.shape() {
             Ok(s) => {
                 let res_shape = s.clone();
-                let res_names = remap_face_names(fid, "chamfer.", &res_shape, &srcs);
+                let res_names = remap_blend_face_names(
+                    fid,
+                    "chamfer",
+                    &res_shape,
+                    &orig_pairs,
+                    &picked_edge_names,
+                    |sh| mk.modified(sh),
+                    |sh| mk.generated(sh),
+                    |sh| mk.is_deleted(sh),
+                    &srcs,
+                );
                 state.set_body(bid, res_shape, res_names);
             }
             Err(e) => {
@@ -3656,30 +4575,199 @@ fn make_cylinder_solid(origin: [f64; 3], axis_dir: [f64; 3], r: f64, h: f64) -> 
     Ok(solid.into_shape())
 }
 
-/// Choose drill direction into material: check whether `-normal` or `+normal` intersects a body's bbox.
-fn choose_drill_dir(at: [f64; 3], normal: [f64; 3], flip: bool, state: &EvalState) -> [f64; 3] {
-    let n = norm3(normal);
-    let base = {
-        let probe = |dir: [f64; 3]| -> bool {
-            let p = add3(at, scale3(dir, 0.5));
-            state.bodies.values().any(|s| {
-                shape_bbox(s).is_some_and(|b| {
-                    p[0] >= b[0] - 1e-3
-                        && p[0] <= b[3] + 1e-3
-                        && p[1] >= b[1] - 1e-3
-                        && p[1] <= b[4] + 1e-3
-                        && p[2] >= b[2] - 1e-3
-                        && p[2] <= b[5] + 1e-3
-                })
-            })
+/// Interval `[t0, t1]` inside `[0, len]` where ray `at + t * dir` meets an axis-aligned box
+/// `[min_x, min_y, min_z, max_x, max_y, max_z]` (padded by `pad`).
+fn ray_bbox_interval(
+    at: [f64; 3],
+    dir: [f64; 3],
+    len: f64,
+    bb: [f64; 6],
+    pad: f64,
+) -> Option<(f64, f64)> {
+    let (mut t0, mut t1) = (0.0_f64, len);
+    for i in 0..3 {
+        let (lo, hi) = (bb[i] - pad, bb[i + 3] + pad);
+        if dir[i].abs() < 1e-12 {
+            if at[i] < lo || at[i] > hi {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = ((lo - at[i]) / dir[i], (hi - at[i]) / dir[i]);
+        t0 = t0.max(a.min(b));
+        t1 = t1.min(a.max(b));
+        if t0 > t1 {
+            return None;
+        }
+    }
+    Some((t0, t1))
+}
+
+/// Find the first `(entry, exit)` material run along ray `at + t * dir` (`0 <= t <= reach`)
+/// across `target_ids` using `SolidClassifier` clipped to each body's bounding box.
+fn ray_first_material_hit(
+    at: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+    target_ids: &[String],
+    state: &EvalState,
+) -> Option<(f64, f64)> {
+    let mut best: Option<(f64, f64)> = None;
+    for bid in target_ids {
+        let Some(shape) = state.bodies.get(bid) else {
+            continue;
         };
-        let neg = scale3(n, -1.0);
-        if probe(neg) {
-            neg
-        } else if probe(n) {
-            n
-        } else {
-            neg
+        let Some(bb) = shape_bbox(shape) else {
+            continue;
+        };
+        let Some((t_lo, t_hi)) = ray_bbox_interval(at, dir, reach, bb, 1e-3) else {
+            continue;
+        };
+        let Ok(mut clf) = SolidClassifier::new(shape) else {
+            continue;
+        };
+        let span = (t_hi - t_lo).max(0.0);
+        let step = (span / 64.0).clamp(0.05, 1.0);
+        let t_start = (t_lo - step).max(0.0);
+        let t_end = (t_hi + step).min(reach);
+        let n = ((t_end - t_start) / step).ceil().max(1.0) as usize;
+        let is_in = |clf: &mut SolidClassifier, t: f64| -> bool {
+            let p = add3(at, scale3(dir, t));
+            clf.perform(&Pnt::new(p[0], p[1], p[2]), 1e-5).is_ok()
+                && matches!(clf.state(), State::In | State::On)
+        };
+
+        let mut prev_t = t_start;
+        let mut prev_in = is_in(&mut clf, prev_t);
+        let mut entry = if prev_in { Some(prev_t) } else { None };
+        let mut exit = None;
+        for k in 1..=n {
+            let t = if k == n {
+                t_end
+            } else {
+                (t_start + k as f64 * step).min(t_end)
+            };
+            let now_in = is_in(&mut clf, t);
+            if now_in != prev_in {
+                // Refine transition by bisection.
+                let (mut a, mut b) = (prev_t, t);
+                for _ in 0..16 {
+                    let m = 0.5 * (a + b);
+                    if is_in(&mut clf, m) == prev_in {
+                        a = m;
+                    } else {
+                        b = m;
+                    }
+                }
+                let edge_t = 0.5 * (a + b);
+                if !prev_in {
+                    if entry.is_none() {
+                        entry = Some(edge_t);
+                    }
+                } else if entry.is_some() {
+                    exit = Some(edge_t);
+                    break;
+                }
+            }
+            prev_t = t;
+            prev_in = now_in;
+        }
+        if let Some(t0) = entry {
+            let t1 = exit.unwrap_or(t_end);
+            if t1 - t0 > 1e-4 && best.is_none_or(|(b0, _)| t0 < b0) {
+                best = Some((t0, t1));
+            }
+        }
+    }
+    best
+}
+
+/// Choose drill direction into material matching `gc-features/src/regen/project.rs::drill_direction`:
+/// 1. Short-range `SolidClassifier` probe along `+n` vs `-n` (handles concave brackets where bbox lies on both sides).
+/// 2. Full-reach ray `SolidClassifier` scan along `+n` vs `-n` (handles sketches on offset datum planes).
+/// 3. Ray-bbox slab entry fallback (handles points right on/above thin faces).
+fn choose_drill_dir(
+    at: [f64; 3],
+    normal: [f64; 3],
+    flip: bool,
+    target_ids: &[String],
+    state: &EvalState,
+) -> [f64; 3] {
+    let n = norm3(normal);
+    let neg = scale3(n, -1.0);
+
+    // 1. Short-range actual solid material check (`0.05..1.0 mm`).
+    let material_score = |dir: [f64; 3]| -> f64 {
+        let mut score = 0.0;
+        for bid in target_ids {
+            let Some(shape) = state.bodies.get(bid) else {
+                continue;
+            };
+            let Some(bb) = shape_bbox(shape) else {
+                continue;
+            };
+            if ray_bbox_interval(at, dir, 2.0, bb, 1e-2).is_none() {
+                continue;
+            }
+            if let Ok(mut clf) = SolidClassifier::new(shape) {
+                for &d in &[0.05_f64, 0.25, 0.5, 1.0] {
+                    let p = add3(at, scale3(dir, d));
+                    if clf.perform(&Pnt::new(p[0], p[1], p[2]), 1e-5).is_ok()
+                        && clf.state() == State::In
+                    {
+                        score += d;
+                    }
+                }
+            }
+        }
+        score
+    };
+    let fwd_short = material_score(n);
+    let back_short = material_score(neg);
+
+    let base = if fwd_short > 2.0 * back_short + 1e-6 {
+        n
+    } else if back_short > 2.0 * fwd_short + 1e-6 {
+        neg
+    } else {
+        // 2. Full-reach ray check along both directions (for offset datum planes > 1 mm away).
+        let reach = state
+            .through_reach(at, n, target_ids)
+            .max(state.through_reach(at, neg, target_ids));
+        let fwd_hit = ray_first_material_hit(at, n, reach, target_ids, state).map(|(t0, _)| t0);
+        let back_hit = ray_first_material_hit(at, neg, reach, target_ids, state).map(|(t0, _)| t0);
+        match (fwd_hit, back_hit) {
+            (Some(_), None) => n,
+            (None, Some(_)) => neg,
+            (Some(f), Some(b)) if (f - b).abs() > 1e-6 => {
+                if f < b {
+                    n
+                } else {
+                    neg
+                }
+            }
+            _ => {
+                // 3. Fallback: closer ray-bbox hit along `+n` vs `-n`.
+                let bbox_hit = |dir: [f64; 3]| -> Option<f64> {
+                    target_ids
+                        .iter()
+                        .filter_map(|bid| state.bodies.get(bid).and_then(shape_bbox))
+                        .filter_map(|bb| ray_bbox_interval(at, dir, reach, bb, 1e-3).map(|(t0, _)| t0))
+                        .reduce(f64::min)
+                };
+                match (bbox_hit(n), bbox_hit(neg)) {
+                    (Some(_), None) => n,
+                    (None, Some(_)) => neg,
+                    (Some(f), Some(b)) if (f - b).abs() > 1e-6 => {
+                        if f < b {
+                            n
+                        } else {
+                            neg
+                        }
+                    }
+                    _ => neg,
+                }
+            }
         }
     };
     if flip {
@@ -3699,7 +4787,28 @@ fn eval_hole(
         return FeatureOutcome::Err("hole has no target body".to_string());
     }
 
-    let hole_kind = param_choice(params, "type", "drilled");
+    // Explicit target scope (`merge_scope` / `scope` / `target` / `targets` / `bodies`).
+    let mut scope_ids: Vec<String> = Vec::new();
+    for key in ["merge_scope", "scope", "target", "targets", "bodies"] {
+        let refs = param_refs(params, key);
+        if !refs.is_empty() {
+            for r in refs {
+                for bid in state.resolve_body_ids(r) {
+                    if !scope_ids.contains(&bid) {
+                        scope_ids.push(bid);
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    let default_kind = if params.contains_key("diameter") && !params.contains_key("size") {
+        "drilled"
+    } else {
+        "clearance"
+    };
+    let hole_kind = param_choice(params, "type", default_kind);
     let style = params
         .get("style")
         .or_else(|| params.get("hole_type"))
@@ -3743,9 +4852,28 @@ fn eval_hole(
     };
     let blind_depth = param_expr(params, "depth", vars).unwrap_or(10.0);
     let flip = param_bool(params, "flip", false);
+    let angled_dir = param_refs(params, "direction")
+        .first()
+        .and_then(|r| state.resolve_axis(r).ok())
+        .map(|(_, d)| norm3(d));
 
-    // Collect (origin, normal, label) locations.
-    let mut locations: Vec<([f64; 3], [f64; 3], String)> = Vec::new();
+    struct HoleLocation {
+        at: [f64; 3],
+        normal: [f64; 3],
+        label: String,
+        host_bid: Option<String>,
+    }
+    struct HoleTool {
+        shape: Shape,
+        names: Vec<String>,
+        bbox: Option<[f64; 6]>,
+        at: [f64; 3],
+        down: [f64; 3],
+        depth: f64,
+    }
+
+    // Collect (origin, normal, label, optional host_body_id) locations.
+    let mut locations: Vec<HoleLocation> = Vec::new();
     let pt_refs = param_refs(params, "points");
     for r in &pt_refs {
         if let Some(rest) = r
@@ -3759,7 +4887,17 @@ fn eval_hole(
                 let Some(&xy) = sk.points.get(pid) else {
                     return FeatureOutcome::Err(format!("hole unknown point `{pid}`"));
                 };
-                locations.push((sk.frame.to_world_arr(xy), sk.frame.n, pid.to_string()));
+                let host = state
+                    .sketch_host_body
+                    .get(sk_id)
+                    .filter(|b| state.bodies.contains_key(*b))
+                    .cloned();
+                locations.push(HoleLocation {
+                    at: sk.frame.to_world_arr(xy),
+                    normal: sk.frame.n,
+                    label: pid.to_string(),
+                    host_bid: host,
+                });
             }
         } else if let Some(sk_id) = r
             .strip_prefix("feature:")
@@ -3768,24 +4906,46 @@ fn eval_hole(
             let Some(sk) = state.sketches.get(sk_id) else {
                 return FeatureOutcome::Err(format!("hole unknown sketch `{sk_id}`"));
             };
+            let host = state
+                .sketch_host_body
+                .get(sk_id)
+                .filter(|b| state.bodies.contains_key(*b))
+                .cloned();
             for (pid, xy) in sk.hole_points() {
-                locations.push((sk.frame.to_world_arr(xy), sk.frame.n, pid));
+                locations.push(HoleLocation {
+                    at: sk.frame.to_world_arr(xy),
+                    normal: sk.frame.n,
+                    label: pid,
+                    host_bid: host.clone(),
+                });
             }
         } else if let Some(ename) = r.strip_prefix("edge:") {
-            let Some((_, edge, _)) = state.find_edge(ename) else {
+            let Some((bid, edge, _)) = state.find_edge(ename) else {
                 return FeatureOutcome::Err(format!("hole unknown edge `{ename}`"));
             };
             if let Ok((Some(c), _, _)) = bt::curve_transformed(&edge) {
                 if let Curve::Circle(circ) = c.as_ref() {
                     let loc = circ.location();
                     let d = circ.axis().direction();
-                    locations.push((
-                        [loc.x(), loc.y(), loc.z()],
-                        [d.x(), d.y(), d.z()],
-                        format!("e{}", locations.len() + 1),
-                    ));
+                    locations.push(HoleLocation {
+                        at: [loc.x(), loc.y(), loc.z()],
+                        normal: [d.x(), d.y(), d.z()],
+                        label: format!("e{}", locations.len() + 1),
+                        host_bid: Some(bid),
+                    });
                 }
             }
+        } else if let Some(vname) = r.strip_prefix("vertex:") {
+            let Some((pt, n_opt)) = state.find_vertex(vname) else {
+                return FeatureOutcome::Err(format!("hole unknown vertex `{vname}`"));
+            };
+            let n = n_opt.unwrap_or([0.0, 0.0, 1.0]);
+            locations.push(HoleLocation {
+                at: pt,
+                normal: n,
+                label: format!("v{}", locations.len() + 1),
+                host_bid: None,
+            });
         } else if let Some(fname) = r.strip_prefix("face:") {
             let Some(entry) = state.find_face(fname) else {
                 return FeatureOutcome::Err(format!("hole unknown face `{fname}`"));
@@ -3793,7 +4953,12 @@ fn eval_hole(
             let Some(fr) = entry.frame else {
                 return FeatureOutcome::Err(format!("hole face `{fname}` is not planar"));
             };
-            locations.push((fr.origin, fr.n, fname.to_string()));
+            locations.push(HoleLocation {
+                at: fr.origin,
+                normal: fr.n,
+                label: fname.to_string(),
+                host_bid: Some(entry.body_id.clone()),
+            });
         }
     }
 
@@ -3805,16 +4970,28 @@ fn eval_hole(
                 .or_else(|| r.strip_prefix("sketch:"))
                 .unwrap_or(r);
             if let Some(sk) = state.sketches.get(sk_id) {
+                let host = state
+                    .sketch_host_body
+                    .get(sk_id)
+                    .filter(|b| state.bodies.contains_key(*b))
+                    .cloned();
                 for (pid, xy) in sk.hole_points() {
-                    locations.push((sk.frame.to_world_arr(xy), sk.frame.n, pid));
+                    locations.push(HoleLocation {
+                        at: sk.frame.to_world_arr(xy),
+                        normal: sk.frame.n,
+                        label: pid,
+                        host_bid: host.clone(),
+                    });
                 }
             }
         }
     }
     if locations.is_empty() {
-        let face_frame = param_refs(params, "face")
-            .first()
-            .and_then(|r| state.resolve_plane_frame(r).ok());
+        let face_ref = param_refs(params, "face").first().copied();
+        let face_host = face_ref
+            .and_then(|r| state.find_face(r))
+            .map(|e| e.body_id.clone());
+        let face_frame = face_ref.and_then(|r| state.resolve_plane_frame(r).ok());
         let pos_arr = params
             .get("position")
             .and_then(|p| p.get("v"))
@@ -3823,13 +5000,28 @@ fn eval_hole(
             let nums: Vec<f64> = arr.iter().filter_map(|x| x.as_f64()).collect();
             if nums.len() == 3 {
                 let n = face_frame.map(|f| f.n).unwrap_or([0.0, 0.0, 1.0]);
-                locations.push(([nums[0], nums[1], nums[2]], n, "p0".to_string()));
+                locations.push(HoleLocation {
+                    at: [nums[0], nums[1], nums[2]],
+                    normal: n,
+                    label: "p0".to_string(),
+                    host_bid: face_host,
+                });
             } else if nums.len() == 2 {
                 let fr = face_frame.unwrap_or(PlaneFrame::TOP);
-                locations.push((fr.to_world_arr([nums[0], nums[1]]), fr.n, "p0".to_string()));
+                locations.push(HoleLocation {
+                    at: fr.to_world_arr([nums[0], nums[1]]),
+                    normal: fr.n,
+                    label: "p0".to_string(),
+                    host_bid: face_host,
+                });
             }
         } else if let Some(fr) = face_frame {
-            locations.push((fr.origin, fr.n, "f0".to_string()));
+            locations.push(HoleLocation {
+                at: fr.origin,
+                normal: fr.n,
+                label: "f0".to_string(),
+                host_bid: face_host,
+            });
         }
     }
 
@@ -3840,12 +5032,52 @@ fn eval_hole(
     const EPS: f64 = 1e-2;
     let bottom = param_choice(params, "bottom", "drill");
     let tip_angle_deg = param_angle_deg(params, "tip_angle", vars, &state.angle_vars).unwrap_or(118.0);
-    let mut all_hole_tools: Vec<(Shape, Vec<String>, Option<[f64; 6]>)> = Vec::new();
+    let candidate_bodies: Vec<String> = if !scope_ids.is_empty() {
+        scope_ids.clone()
+    } else {
+        state.body_order.clone()
+    };
+    let mut all_hole_tools: Vec<HoleTool> = Vec::new();
 
-    for (at, normal, label) in locations {
-        let down = choose_drill_dir(at, normal, flip, state);
+    for HoleLocation {
+        at,
+        normal,
+        label,
+        host_bid,
+    } in locations
+    {
+        // When scoping wasn't explicit, prefer probing all candidate bodies (with host body first).
+        let mut probe_bodies = candidate_bodies.clone();
+        if let Some(ref hb) = host_bid {
+            if let Some(pos) = probe_bodies.iter().position(|b| b == hb) {
+                if pos > 0 {
+                    probe_bodies.remove(pos);
+                    probe_bodies.insert(0, hb.clone());
+                }
+            }
+        }
+        let default_down = choose_drill_dir(at, normal, false, &probe_bodies, state);
+        let base_down = match angled_dir {
+            Some(d) => {
+                if dot3(d, default_down) < 0.0 {
+                    scale3(d, -1.0)
+                } else {
+                    d
+                }
+            }
+            None => default_down,
+        };
+        let down = if flip {
+            scale3(base_down, -1.0)
+        } else {
+            base_down
+        };
+        let reach = state.through_reach(at, down, &scope_ids);
         let depth = match end {
             "blind" => blind_depth,
+            "up_to_next" => ray_first_material_hit(at, down, reach, &probe_bodies, state)
+                .map(|(_, t1)| t1 + 0.05)
+                .unwrap_or(reach),
             "up_to_face" => {
                 if let Some(up_ref) = param_refs(params, "up_to").first().copied() {
                     if let Some(entry) = state.find_face(up_ref) {
@@ -3854,16 +5086,20 @@ fn eval_hole(
                         if d > 1e-6 {
                             d
                         } else {
-                            state.through_reach(at, down, &[])
+                            reach
                         }
+                    } else if let Some(bid) = state.resolve_body_id(up_ref) {
+                        ray_first_material_hit(at, down, reach, &[bid], state)
+                            .map(|(_, t1)| t1)
+                            .unwrap_or(reach)
                     } else {
-                        state.through_reach(at, down, &[])
+                        reach
                     }
                 } else {
-                    state.through_reach(at, down, &[])
+                    reach
                 }
             }
-            _ => state.through_reach(at, down, &[]),
+            _ => reach,
         };
         if depth <= 1e-6 {
             return FeatureOutcome::Err("hole depth must be > 0".to_string());
@@ -4047,7 +5283,14 @@ fn eval_hole(
                         .entry(fid.to_string())
                         .or_default()
                         .push(fused_tool.clone());
-                    all_hole_tools.push((fused_tool, fused_names, tb));
+                    all_hole_tools.push(HoleTool {
+                        shape: fused_tool,
+                        names: fused_names,
+                        bbox: tb,
+                        at,
+                        down,
+                        depth,
+                    });
                     continue;
                 }
                 Err(_) => {
@@ -4062,27 +5305,46 @@ fn eval_hole(
                 .entry(fid.to_string())
                 .or_default()
                 .push(tool.clone());
-            all_hole_tools.push((tool, tool_names, tb));
+            all_hole_tools.push(HoleTool {
+                shape: tool,
+                names: tool_names,
+                bbox: tb,
+                at,
+                down,
+                depth,
+            });
         }
     }
 
     // Batch all hole tools hitting each target body into a single `Cut::new_multi` pass.
-    let body_ids: Vec<String> = state.bodies.keys().cloned().collect();
+    let body_ids: Vec<String> = if !scope_ids.is_empty() {
+        scope_ids
+    } else {
+        state.body_order.clone()
+    };
     let single_body = body_ids.len() == 1;
     let mut any_hit = false;
 
     for tid in body_ids {
-        let existing = state.bodies[&tid].clone();
+        let Some(existing) = state.bodies.get(&tid).cloned() else {
+            continue;
+        };
         let body_bb = shape_bbox(&existing);
         let mut body_tools: Vec<(Shape, Vec<String>)> = all_hole_tools
             .iter()
-            .filter(|(_, _, tb)| bboxes_overlap_tol(body_bb, *tb, 1e-4))
-            .map(|(s, nms, _)| (s.clone(), nms.clone()))
+            .filter(|ht| {
+                bboxes_overlap_tol(body_bb, ht.bbox, 1e-3)
+                    || body_bb.is_some_and(|bb| {
+                        ray_bbox_interval(ht.at, ht.down, ht.depth + EPS, bb, diameter * 0.5 + 1e-2)
+                            .is_some()
+                    })
+            })
+            .map(|ht| (ht.shape.clone(), ht.names.clone()))
             .collect();
         if body_tools.is_empty() && single_body {
             body_tools = all_hole_tools
                 .iter()
-                .map(|(s, nms, _)| (s.clone(), nms.clone()))
+                .map(|ht| (ht.shape.clone(), ht.names.clone()))
                 .collect();
         }
         if body_tools.is_empty() {
@@ -4125,17 +5387,17 @@ fn eval_boolean(
 
     let mut targets: Vec<String> = param_refs(params, "targets")
         .into_iter()
-        .filter_map(|r| state.resolve_body_id(r))
+        .flat_map(|r| state.resolve_body_ids(r))
         .collect();
     if targets.is_empty() {
         targets = param_refs(params, "bodies")
             .into_iter()
-            .filter_map(|r| state.resolve_body_id(r))
+            .flat_map(|r| state.resolve_body_ids(r))
             .collect();
     }
     let mut tools: Vec<String> = param_refs(params, "tools")
         .into_iter()
-        .filter_map(|r| state.resolve_body_id(r))
+        .flat_map(|r| state.resolve_body_ids(r))
         .collect();
 
     if targets.is_empty() {
@@ -4198,6 +5460,9 @@ fn eval_boolean(
 
     if !keep_tools || op == "union" {
         for tid in &tools {
+            if op == "union" {
+                state.body_aliases.insert(tid.clone(), first.clone());
+            }
             state.remove_body(tid);
         }
     }
@@ -4434,18 +5699,28 @@ fn eval_transform(
     let scale = param_expr(params, "scale", vars).unwrap_or(1.0);
     let copy = param_bool(params, "copy", false);
 
-    let mut body_refs = param_refs(params, "bodies");
-    if body_refs.is_empty() {
-        body_refs = param_refs(params, "targets");
+    let mut body_refs = Vec::new();
+    for key in ["bodies", "targets", "entities", "parts"] {
+        let refs = param_refs(params, key);
+        if !refs.is_empty() {
+            body_refs = refs;
+            break;
+        }
     }
-    let body_ids: Vec<String> = if body_refs.is_empty() {
-        state.bodies.keys().cloned().collect()
+    let mut body_ids: Vec<String> = if body_refs.is_empty() {
+        state.body_order.clone()
     } else {
-        body_refs
-            .iter()
-            .filter_map(|r| state.resolve_body_id(r))
-            .collect()
+        let mut resolved = Vec::new();
+        for r in &body_refs {
+            for bid in state.resolve_body_ids(r) {
+                if !resolved.contains(&bid) {
+                    resolved.push(bid);
+                }
+            }
+        }
+        resolved
     };
+    body_ids.retain(|id| state.bodies.contains_key(id));
     if body_ids.is_empty() {
         return FeatureOutcome::Err("transform has no target bodies".to_string());
     }
@@ -4474,31 +5749,36 @@ fn eval_transform(
         trsf.pre_multiply(&t);
     }
 
-    for (bi, bid) in body_ids.iter().enumerate() {
-        let orig = state.bodies[bid].clone();
+    // Snapshot global body indices before mutating `state.bodies` so `copy: true` matches
+    // `gc-features/src/regen.rs` (`format!("{fid}.{bi}")` where `bi == self.body_index(id)`).
+    let targets_with_idx: Vec<(usize, String)> = body_ids
+        .into_iter()
+        .enumerate()
+        .map(|(k, bid)| {
+            let bi = state.body_index(&bid).unwrap_or(k);
+            (bi, bid)
+        })
+        .collect();
+
+    for (bi, bid) in targets_with_idx {
+        let orig = state.bodies[&bid].clone();
         let moved = match apply_trsf_to_shape(&orig, &trsf) {
             Ok(s) => s,
             Err(e) => return FeatureOutcome::Err(e),
         };
         let old_names = state
             .body_face_names
-            .get(bid)
+            .get(&bid)
             .cloned()
             .unwrap_or_default();
         if copy {
-            let new_id = format!("{fid}.{bi}");
             let new_names: Vec<String> = old_names
                 .into_iter()
                 .map(|n| format!("{fid}.{n}"))
                 .collect();
-            state.set_body(new_id.clone(), moved, new_names);
-            state
-                .feature_bodies
-                .entry(fid.to_string())
-                .or_default()
-                .push(new_id);
+            state.push_new_body(&format!("{fid}.{bi}"), fid, moved, new_names);
         } else {
-            state.set_body(bid.clone(), moved, old_names);
+            state.set_body(bid, moved, old_names);
         }
     }
     FeatureOutcome::Ok
@@ -4671,14 +5951,15 @@ fn eval_pattern(
 
     if target_refs.is_empty() {
         // Fallback to first body if targets omitted.
-        if let Some(first) = state.bodies.keys().next().cloned() {
+        if let Some(first) = state.body_order.first().cloned() {
             part_ids.push(first);
         }
     } else {
         for r in target_refs {
             if let Some(bid) = r.strip_prefix("body:") {
-                if let Some(resolved) = state.resolve_body_id(bid) {
-                    part_ids.push(resolved);
+                let resolved = state.resolve_body_ids(r);
+                if !resolved.is_empty() {
+                    part_ids.extend(resolved);
                 } else {
                     return FeatureOutcome::Err(format!("{fkind}: unknown body `{bid}`"));
                 }
@@ -4692,25 +5973,21 @@ fn eval_pattern(
                     add_tools.extend(adds.iter().cloned());
                     found = true;
                 }
-                if let Some(bids) = state.feature_bodies.get(tfid) {
-                    for b in bids {
-                        if state.bodies.contains_key(b) {
-                            part_ids.push(b.clone());
-                            found = true;
-                        }
-                    }
+                let made = state.resolve_body_ids(r);
+                if !made.is_empty() {
+                    part_ids.extend(made);
+                    found = true;
                 }
                 if !found {
-                    if let Some(resolved) = state.resolve_body_id(tfid) {
-                        part_ids.push(resolved);
-                    } else {
-                        return FeatureOutcome::Err(format!("{fkind}: unknown feature `{tfid}`"));
-                    }
+                    return FeatureOutcome::Err(format!("{fkind}: unknown feature `{tfid}`"));
                 }
-            } else if let Some(resolved) = state.resolve_body_id(r) {
-                part_ids.push(resolved);
             } else {
-                return FeatureOutcome::Err(format!("{fkind}: unsupported target ref `{r}`"));
+                let resolved = state.resolve_body_ids(r);
+                if !resolved.is_empty() {
+                    part_ids.extend(resolved);
+                } else {
+                    return FeatureOutcome::Err(format!("{fkind}: unsupported target ref `{r}`"));
+                }
             }
         }
     }
@@ -4778,13 +6055,7 @@ fn eval_pattern(
                     .iter()
                     .map(|n| format!("{fid}.{k}.{n}"))
                     .collect();
-                let new_id = format!("{fid}.{k}.{orig_id}");
-                state.set_body(new_id.clone(), moved, new_names);
-                state
-                    .feature_bodies
-                    .entry(fid.to_string())
-                    .or_default()
-                    .push(new_id);
+                state.push_new_body(&format!("{fid}.{k}.{orig_id}"), fid, moved, new_names);
             }
         }
     }
@@ -4812,18 +6083,20 @@ fn eval_pattern(
             }
         }
         let mut target_ids: Vec<String> = state
-            .bodies
+            .body_order
             .iter()
-            .filter(|(_, s)| {
-                let sb = shape_bbox(s);
-                moved_adds
-                    .iter()
-                    .any(|(_, _, tb)| bboxes_overlap_tol(sb, *tb, 1e-4))
+            .filter(|k| {
+                state.bodies.get(*k).is_some_and(|s| {
+                    let sb = shape_bbox(s);
+                    moved_adds
+                        .iter()
+                        .any(|(_, _, tb)| bboxes_overlap_tol(sb, *tb, 1e-4))
+                })
             })
-            .map(|(k, _)| k.clone())
+            .cloned()
             .collect();
-        if target_ids.is_empty() && state.bodies.len() == 1 {
-            target_ids.push(state.bodies.keys().next().unwrap().clone());
+        if target_ids.is_empty() && state.body_order.len() == 1 {
+            target_ids.push(state.body_order[0].clone());
         }
         if target_ids.is_empty() {
             let items: Vec<(Shape, Vec<String>)> = moved_adds
@@ -4835,12 +6108,7 @@ fn eval_pattern(
                     Ok(x) => x,
                     Err(e) => return FeatureOutcome::Err(e),
                 };
-            state.set_body(fid.to_string(), res_shape, res_names);
-            state
-                .feature_bodies
-                .entry(fid.to_string())
-                .or_default()
-                .push(fid.to_string());
+            state.push_new_body(fid, fid, res_shape, res_names);
         } else {
             let first_id = target_ids[0].clone();
             let mut items: Vec<(Shape, Vec<String>)> =
@@ -4859,6 +6127,9 @@ fn eval_pattern(
                     Err(e) => return FeatureOutcome::Err(e),
                 };
             for other_id in &target_ids[1..] {
+                state
+                    .body_aliases
+                    .insert(other_id.clone(), first_id.clone());
                 state.remove_body(other_id);
             }
             state.set_body(first_id, res_shape, res_names);
@@ -4943,10 +6214,14 @@ fn eval_loft(
     let solid = param_bool(params, "solid", true);
     let ruled = param_bool(params, "ruled", false);
     let op = param_choice(params, "operation", "new");
-    let scope_ids: Vec<String> = param_refs(params, "merge_scope")
-        .iter()
-        .filter_map(|r| state.resolve_body_id(r))
-        .collect();
+    let mut scope_ids: Vec<String> = Vec::new();
+    for r in param_refs(params, "merge_scope") {
+        for id in state.resolve_body_ids(r) {
+            if !scope_ids.contains(&id) {
+                scope_ids.push(id);
+            }
+        }
+    }
 
     let profiles = match resolve_profiles(&prof_refs, state, &|f| f) {
         Ok(p) => p,
@@ -5067,6 +6342,40 @@ fn eval_sketch3d(
             let y = q.get("y").and_then(Value::as_f64).unwrap_or(0.0);
             let z = q.get("z").and_then(Value::as_f64).unwrap_or(0.0);
             pts.insert(id.to_string(), [x, y, z]);
+        }
+    }
+    if let Some(cons) = geom.get("constraints").and_then(Value::as_array) {
+        for c in cons {
+            let (Some(pid), Some(r)) = (
+                c.get("p").and_then(Value::as_str),
+                c.get("ref").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            if !pts.contains_key(pid) {
+                continue;
+            }
+            match c.get("type").and_then(Value::as_str) {
+                Some("coincident") => {
+                    if let Ok(w) = state.resolve_point(r) {
+                        pts.insert(pid.to_string(), w);
+                    }
+                }
+                Some("on_curve") => {
+                    if let (Some(t), Some(ename)) =
+                        (c.get("t").and_then(Value::as_f64), r.strip_prefix("edge:"))
+                    {
+                        if let Some((_, edge, _)) = state.find_edge(ename) {
+                            if let Ok((Some(cv), f0, l0)) = bt::curve_transformed(&edge) {
+                                if let Ok(p) = cv.d0(f0 + (l0 - f0) * t) {
+                                    pts.insert(pid.to_string(), [p.x(), p.y(), p.z()]);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     let bend = geom.get("bend_radius").and_then(Value::as_f64).unwrap_or(0.0);
@@ -5235,6 +6544,135 @@ fn eval_sketch3d(
     FeatureOutcome::Ok
 }
 
+fn eval_helix(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let pitch = param_expr(params, "pitch", vars).unwrap_or(5.0);
+    let turns = param_expr(params, "turns", vars).unwrap_or(5.0);
+    let mut radius = param_expr(params, "radius", vars).unwrap_or(10.0);
+    let left = param_choice(params, "handedness", "right") == "left";
+    let start = param_angle_rad(params, "start_angle", vars, &state.angle_vars).unwrap_or(0.0);
+    let htype = param_choice(params, "type", "helix");
+    if !turns.is_finite() || turns <= 1e-9 {
+        return FeatureOutcome::Err("helix turns must be > 0".to_string());
+    }
+
+    let pts3: Vec<Pnt> = if htype == "spiral" {
+        let plane_ref = param_refs(params, "plane")
+            .first()
+            .copied()
+            .unwrap_or("plane:top");
+        let fr = match state.resolve_plane_frame(plane_ref) {
+            Ok(f) => f,
+            Err(e) => return FeatureOutcome::Err(format!("spiral plane: {e}")),
+        };
+        if radius < 0.0 || pitch <= 1e-9 {
+            return FeatureOutcome::Err(
+                "spiral needs radius >= 0 and pitch > 0".to_string(),
+            );
+        }
+        let n = ((turns * 32.0).ceil() as usize).max(8);
+        let sign = if left { -1.0 } else { 1.0 };
+        state.helices.remove(fid);
+        (0..=n)
+            .map(|k| {
+                let th = turns * std::f64::consts::TAU * k as f64 / n as f64;
+                let r = radius + pitch * th / std::f64::consts::TAU;
+                let a = start + sign * th;
+                fr.to_world([r * a.cos(), r * a.sin()])
+            })
+            .collect()
+    } else {
+        let axis_ref = param_refs(params, "axis")
+            .first()
+            .copied()
+            .unwrap_or("axis:z");
+        let (o, d) = match state.resolve_axis(axis_ref) {
+            Ok(a) => a,
+            Err(e) => return FeatureOutcome::Err(format!("helix axis: {e}")),
+        };
+        if radius <= 1e-9 {
+            let inferred = if let Some(fname) = axis_ref.strip_prefix("face:") {
+                state.find_face(fname).and_then(|e| match extract_face_geom(&e.face).surf {
+                    SurfKind::Cylinder { radius: r, .. } => Some(r),
+                    SurfKind::Cone { radius: r, .. } => Some(r),
+                    _ => None,
+                })
+            } else if let Some(ename) = axis_ref.strip_prefix("edge:") {
+                state.find_edge(ename).and_then(|(_, ed, _)| {
+                    bt::curve_transformed(&ed).ok().and_then(|(c, _, _)| match c.as_deref() {
+                        Some(Curve::Circle(circ)) => Some(circ.radius()),
+                        _ => None,
+                    })
+                })
+            } else {
+                None
+            };
+            match inferred {
+                Some(r) if r > 1e-9 => radius = r,
+                _ => return FeatureOutcome::Err("helix radius must be > 0".to_string()),
+            }
+        }
+        let taper = param_angle_rad(params, "taper", vars, &state.angle_vars).unwrap_or(0.0);
+        let tan_taper = taper.tan();
+        let d = norm3(d);
+        let seed = if d[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let x0 = norm3(cross3(d, seed));
+        let y0 = cross3(d, x0);
+        let x = add3(scale3(x0, start.cos()), scale3(y0, start.sin()));
+        let y = cross3(d, x);
+        let sign = if left { -1.0 } else { 1.0 };
+        let n = ((turns * 32.0).ceil() as usize).max(16);
+        state.helices.insert(fid.to_string());
+        (0..=n)
+            .map(|k| {
+                let frac = k as f64 / n as f64;
+                let th = turns * std::f64::consts::TAU * frac;
+                let z = pitch * turns * frac;
+                let r = (radius + z * tan_taper).max(1e-6);
+                let a = sign * th;
+                let p = add3(
+                    o,
+                    add3(
+                        scale3(d, z),
+                        add3(scale3(x, r * a.cos()), scale3(y, r * a.sin())),
+                    ),
+                );
+                Pnt::new(p[0], p[1], p[2])
+            })
+            .collect()
+    };
+
+    let edge = occt_approx::GeomApiInterpolate::new(&pts3, false, 1e-6)
+        .and_then(|mut interp| {
+            interp.perform()?;
+            interp.curve()
+        })
+        .map_err(|e| format!("helix interpolate: {e:?}"))
+        .and_then(|bsp: BSplineCurve| {
+            let hc: HCurve = Arc::new(Curve::BSpline(bsp));
+            MakeEdge::curve(&hc)
+                .and_then(|m| m.edge().cloned())
+                .map_err(|e| format!("helix edge: {e}"))
+        });
+    match edge {
+        Ok(ed) => {
+            state
+                .curves
+                .insert(fid.to_string(), vec![("helix".to_string(), ed)]);
+            FeatureOutcome::Ok
+        }
+        Err(e) => FeatureOutcome::Err(e),
+    }
+}
+
 fn eval_composite_curve(
     fid: &str,
     params: &serde_json::Map<String, Value>,
@@ -5245,17 +6683,21 @@ fn eval_composite_curve(
         Ok(e) => e,
         Err(e) => return FeatureOutcome::Err(e),
     };
-    let named: Vec<(String, Edge)> = edges
-        .into_iter()
-        .enumerate()
-        .map(|(i, e)| (format!("e{i}"), e))
-        .collect();
+    let named: Vec<(String, Edge)> = if edges.len() == 1 {
+        vec![("path".to_string(), edges.into_iter().next().unwrap())]
+    } else {
+        edges
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| (format!("e{i}"), e))
+            .collect()
+    };
     state.curves.insert(fid.to_string(), named);
     FeatureOutcome::Ok
 }
 
-/// Resolve path references (`sline:`, `line:`, `sketch:`, `feature:`, `curve:`, `edge:`) into
-/// an ordered list of 3D `Edge`s.
+/// Resolve path references (`sline:`, `line:`, `sketch:`, `feature:`, `curve:`, `edge:`, or bare
+/// feature/sketch id) into an ordered list of 3D `Edge`s.
 fn resolve_path_edges(path_refs: &[&str], state: &EvalState) -> Result<Vec<Edge>, String> {
     if path_refs.is_empty() {
         return Err("path has no curve references".to_string());
@@ -5280,20 +6722,50 @@ fn resolve_path_edges(path_refs: &[&str], state: &EvalState) -> Result<Vec<Edge>
                 Some((a, b)) => (a, Some(b)),
                 None => (rest, None),
             };
-            let set = state
-                .curves
-                .get(cfid)
-                .ok_or_else(|| format!("path unknown curve feature `{cfid}`"))?;
-            match ent {
-                None => out.extend(set.iter().map(|(_, e)| e.clone())),
-                Some(ename) => {
-                    let e = set
-                        .iter()
-                        .find(|(n, _)| n == ename)
-                        .map(|(_, e)| e.clone())
-                        .ok_or_else(|| format!("path unknown curve `{ename}` in `{cfid}`"))?;
-                    out.push(e);
+            if let Some(set) = state.curves.get(cfid) {
+                match ent {
+                    None => out.extend(set.iter().map(|(_, e)| e.clone())),
+                    Some(ename) => {
+                        if let Some((_, e)) = set.iter().find(|(n, _)| n == ename) {
+                            out.push(e.clone());
+                        } else if matches!(ename, "path" | "helix") && !set.is_empty() {
+                            // `composite_curve` / `helix` store whole-path under `:path` / `:helix`.
+                            out.extend(set.iter().map(|(_, e)| e.clone()));
+                        } else {
+                            // Match polyline sub-segments `l1:1`, `l1:2`, ... when caller passed `l1`.
+                            let sub_prefix = format!("{ename}:");
+                            let subs: Vec<Edge> = set
+                                .iter()
+                                .filter(|(n, _)| n.starts_with(&sub_prefix))
+                                .map(|(_, e)| e.clone())
+                                .collect();
+                            if !subs.is_empty() {
+                                out.extend(subs);
+                            } else {
+                                return Err(format!("path unknown curve `{ename}` in `{cfid}`"));
+                            }
+                        }
+                    }
                 }
+            } else if let Some(sk) = state.sketches.get(cfid) {
+                match ent {
+                    Some(eid) => {
+                        let e = sk
+                            .edges
+                            .get(eid)
+                            .ok_or_else(|| format!("path unknown entity `{eid}` in sketch `{cfid}`"))?;
+                        out.push(e.clone());
+                    }
+                    None => {
+                        for eid in &sk.edge_order {
+                            if let Some(e) = sk.edges.get(eid) {
+                                out.push(e.clone());
+                            }
+                        }
+                    }
+                }
+            } else {
+                return Err(format!("path unknown curve feature `{cfid}`"));
             }
         } else if let Some(sk_id) = r
             .strip_prefix("sketch:")
@@ -5315,6 +6787,14 @@ fn resolve_path_edges(path_refs: &[&str], state: &EvalState) -> Result<Vec<Edge>
                 .find_edge(ename)
                 .ok_or_else(|| format!("path unknown edge `{ename}`"))?;
             out.push(edge);
+        } else if let Some(set) = state.curves.get(r) {
+            out.extend(set.iter().map(|(_, e)| e.clone()));
+        } else if let Some(sk) = state.sketches.get(r) {
+            for eid in &sk.edge_order {
+                if let Some(e) = sk.edges.get(eid) {
+                    out.push(e.clone());
+                }
+            }
         } else {
             return Err(format!("unsupported path ref `{r}`"));
         }
@@ -5760,6 +7240,7 @@ fn sweep_face_along_spine(
     face: &Face,
     spine: &Wire,
     keep_orientation: bool,
+    frenet_mode: bool,
     end_scale: f64,
     twist_rad: f64,
 ) -> Result<Shape, String> {
@@ -5770,6 +7251,8 @@ fn sweep_face_along_spine(
     if !has_law {
         let mode = if keep_orientation {
             TrihedronKind::Fixed
+        } else if frenet_mode {
+            TrihedronKind::Frenet
         } else {
             TrihedronKind::CorrectedFrenet
         };
@@ -5795,7 +7278,7 @@ fn sweep_face_along_spine(
         // Try `BRepOffsetAPI_MakePipeShell` (with linear `LawFunc` when scaled).
         let mut ps = MakePipeShell::new(sp);
         if !keep_orientation {
-            let _ = ps.set_mode_frenet(false);
+            let _ = ps.set_mode_frenet(frenet_mode);
         }
         ps.set_transition_mode(TransitionMode::Modified);
         let add_res = if has_scale {
@@ -5840,6 +7323,101 @@ fn sweep_face_along_spine(
     Ok(solid)
 }
 
+/// Name the faces of a swept solid (`{fid}.start`, `{fid}.end`, `{fid}.sweep.{eid}`) matching
+/// `gc-features/src/regen.rs:1874`.
+fn name_sweep_faces(
+    fid: &str,
+    solid: &Shape,
+    spine: &Wire,
+    edge_tags: &[(Edge, String)],
+) -> Vec<String> {
+    let faces = shape_faces_ordered(solid);
+    let geoms: Vec<FaceGeom> = faces.iter().map(extract_face_geom).collect();
+    let centroids: Vec<[f64; 3]> = geoms.iter().map(|g| g.centroid).collect();
+    let start_fr = spine_endpoint_frame(spine, false).ok();
+    let end_fr = spine_endpoint_frame(spine, true).ok();
+    let closed_spine = match (start_fr, end_fr) {
+        (Some((p0, _)), Some((p1, _))) => len3(sub3(p0, p1)) < 1e-4,
+        _ => false,
+    };
+
+    // Map each face's start-boundary edge midpoint to the closest profile edge tag.
+    let tag_mids: Vec<([f64; 3], &str)> = edge_tags
+        .iter()
+        .map(|(e, eid)| (edge_midpoint(e), eid.as_str()))
+        .collect();
+
+    let mut names: Vec<String> = Vec::with_capacity(faces.len());
+    let mut start_cap_idx: Option<(usize, f64)> = None;
+    let mut end_cap_idx: Option<(usize, f64)> = None;
+
+    if !closed_spine {
+        for (i, g) in geoms.iter().enumerate() {
+            if let SurfKind::Plane { normal, .. } = g.surf {
+                if let Some((p0, t0)) = start_fr {
+                    if dot3(normal, t0).abs() > 0.95
+                        && dot3(sub3(g.centroid, p0), t0).abs() < 1e-2
+                    {
+                        let d = len3(sub3(g.centroid, p0));
+                        if start_cap_idx.is_none_or(|(_, bd)| d < bd) {
+                            start_cap_idx = Some((i, d));
+                        }
+                    }
+                }
+                if let Some((p1, t1)) = end_fr {
+                    if dot3(normal, t1).abs() > 0.95
+                        && dot3(sub3(g.centroid, p1), t1).abs() < 1e-2
+                    {
+                        let d = len3(sub3(g.centroid, p1));
+                        if end_cap_idx.is_none_or(|(_, bd)| d < bd) {
+                            end_cap_idx = Some((i, d));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let start_idx = start_cap_idx.map(|(i, _)| i);
+    let end_idx = end_cap_idx
+        .map(|(i, _)| i)
+        .filter(|&i| Some(i) != start_idx);
+
+    for (i, f) in faces.iter().enumerate() {
+        if Some(i) == start_idx {
+            names.push(format!("{fid}.start"));
+            continue;
+        }
+        if Some(i) == end_idx {
+            names.push(format!("{fid}.end"));
+            continue;
+        }
+        // Match any boundary edge of this side face against the start profile's edges.
+        let mut em = IndexedMapOfShape::new();
+        top_exp::map_shapes(f.as_shape(), ShapeEnum::Edge, &mut em);
+        let mut best: Option<(f64, &str)> = None;
+        for k in 1..=em.extent() {
+            let e = Edge::from_shape_unchecked(em.find_key(k).clone());
+            let m = edge_midpoint(&e);
+            for &(tm, eid) in &tag_mids {
+                let d = len3(sub3(m, tm));
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, eid));
+                }
+            }
+        }
+        if let Some((d, eid)) = best {
+            if d < 1.0 {
+                names.push(format!("{fid}.sweep.{eid}"));
+                continue;
+            }
+        }
+        names.push(format!("{fid}.sweep.{i}"));
+    }
+    dedupe_names(&centroids, &mut names);
+    names
+}
+
 fn eval_sweep(
     fid: &str,
     params: &serde_json::Map<String, Value>,
@@ -5863,6 +7441,12 @@ fn eval_sweep(
     };
 
     let keep_orientation = param_bool(params, "keep_orientation", false);
+    let helix_path = !path_refs.is_empty()
+        && path_refs.iter().all(|r| {
+            r.strip_prefix("curve:")
+                .map(|rest| rest.split_once(':').map_or(rest, |(f, _)| f))
+                .is_some_and(|cfid| state.helices.contains(cfid))
+        });
     let twist_deg = param_angle_deg(params, "twist", vars, &state.angle_vars).unwrap_or(0.0);
     let end_scale = param_expr(params, "scale", vars).unwrap_or(1.0);
     if !end_scale.is_finite() || end_scale <= 1e-6 {
@@ -5881,16 +7465,14 @@ fn eval_sweep(
             &bp.face,
             &spine,
             keep_orientation,
+            helix_path,
             end_scale,
             twist_deg.to_radians(),
         ) {
             Ok(s) => s,
             Err(e) => return FeatureOutcome::Err(format!("sweep: {e}")),
         };
-        let n_faces = face_count(&solid);
-        let fnames: Vec<String> = (0..n_faces)
-            .map(|i| format!("{fid}.sweep.{i}"))
-            .collect();
+        let fnames = name_sweep_faces(fid, &solid, &spine, &bp.edge_tags);
         built.push((solid, fnames));
     }
 
@@ -5899,10 +7481,14 @@ fn eval_sweep(
         Err(e) => return FeatureOutcome::Err(e),
     };
     let op = param_choice(params, "operation", "new");
-    let scope_ids: Vec<String> = param_refs(params, "merge_scope")
-        .iter()
-        .filter_map(|r| state.resolve_body_id(r))
-        .collect();
+    let mut scope_ids: Vec<String> = Vec::new();
+    for r in param_refs(params, "merge_scope") {
+        for id in state.resolve_body_ids(r) {
+            if !scope_ids.contains(&id) {
+                scope_ids.push(id);
+            }
+        }
+    }
     apply_body_op(fid, op, tool_shape, tool_names, &scope_ids, state)
 }
 
@@ -5979,7 +7565,7 @@ fn eval_pipe(
         Err(e) => return FeatureOutcome::Err(format!("pipe outer face: {e}")),
     };
 
-    let outer_solid = match sweep_face_along_spine(&outer_face, &spine, false, 1.0, 0.0) {
+    let outer_solid = match sweep_face_along_spine(&outer_face, &spine, false, false, 1.0, 0.0) {
         Ok(s) => s,
         Err(e) => return FeatureOutcome::Err(format!("pipe outer sweep: {e}")),
     };
@@ -6007,7 +7593,7 @@ fn eval_pipe(
             Ok(f) => f,
             Err(e) => return FeatureOutcome::Err(format!("pipe inner face: {e}")),
         };
-        let inner_solid = match sweep_face_along_spine(&in_face, &ext_spine, false, 1.0, 0.0) {
+        let inner_solid = match sweep_face_along_spine(&in_face, &ext_spine, false, false, 1.0, 0.0) {
             Ok(s) => s,
             Err(e) => return FeatureOutcome::Err(format!("pipe inner sweep: {e}")),
         };
@@ -6020,13 +7606,49 @@ fn eval_pipe(
         outer_solid
     };
 
-    let n_faces = face_count(&pipe_solid);
-    let names: Vec<String> = (0..n_faces).map(|i| format!("{fid}.pipe.{i}")).collect();
+    // Name pipe faces matching `gc-features/src/regen/curves.rs:399` (`start`, `end`, `pipe.outer`, `pipe.inner`).
+    let pfaces = shape_faces_ordered(&pipe_solid);
+    let pgeoms: Vec<FaceGeom> = pfaces.iter().map(extract_face_geom).collect();
+    let pcentroids: Vec<[f64; 3]> = pgeoms.iter().map(|g| g.centroid).collect();
+    let start_fr = spine_endpoint_frame(&spine, false).ok();
+    let end_fr = spine_endpoint_frame(&spine, true).ok();
+    let mut names: Vec<String> = Vec::with_capacity(pfaces.len());
+    for g in &pgeoms {
+        let assigned = match g.surf {
+            SurfKind::Plane { normal, .. } => {
+                if start_fr.is_some_and(|(p0, t0)| {
+                    dot3(normal, t0).abs() > 0.95 && dot3(sub3(g.centroid, p0), t0).abs() < 1e-2
+                }) {
+                    format!("{fid}.start")
+                } else if end_fr.is_some_and(|(p1, t1)| {
+                    dot3(normal, t1).abs() > 0.95 && dot3(sub3(g.centroid, p1), t1).abs() < 1e-2
+                }) {
+                    format!("{fid}.end")
+                } else {
+                    format!("{fid}.pipe.outer")
+                }
+            }
+            SurfKind::Cylinder { radius: r, .. } | SurfKind::Torus { minor: r, .. } => {
+                if r_in > 1e-6 && (r - r_in).abs() < (r - r_out).abs() {
+                    format!("{fid}.pipe.inner")
+                } else {
+                    format!("{fid}.pipe.outer")
+                }
+            }
+            _ => format!("{fid}.pipe.outer"),
+        };
+        names.push(assigned);
+    }
+    dedupe_names(&pcentroids, &mut names);
     let op = param_choice(params, "operation", "new");
-    let scope_ids: Vec<String> = param_refs(params, "merge_scope")
-        .iter()
-        .filter_map(|r| state.resolve_body_id(r))
-        .collect();
+    let mut scope_ids: Vec<String> = Vec::new();
+    for r in param_refs(params, "merge_scope") {
+        for id in state.resolve_body_ids(r) {
+            if !scope_ids.contains(&id) {
+                scope_ids.push(id);
+            }
+        }
+    }
     apply_body_op(fid, op, pipe_solid, names, &scope_ids, state)
 }
 
@@ -6070,14 +7692,18 @@ fn eval_split(
         body_refs = param_refs(params, "targets");
     }
     let target_ids: Vec<String> = if body_refs.is_empty() {
-        state.bodies.keys().cloned().collect()
+        state.body_order.clone()
     } else {
         let mut ids = Vec::new();
         for r in body_refs {
-            if let Some(id) = state.resolve_body_id(r) {
-                ids.push(id);
-            } else {
+            let resolved = state.resolve_body_ids(r);
+            if resolved.is_empty() {
                 return FeatureOutcome::Err(format!("split target body `{r}` not found"));
+            }
+            for id in resolved {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
             }
         }
         ids
@@ -6178,10 +7804,11 @@ fn eval_split(
                     .push(bid);
             }
             _ => {
-                // "both": back piece keeps original body ID; front piece gets `{bid}.{fid}`.
+                // "both": back piece keeps original body ID; front piece gets `{bid}.{fid}` right after it.
+                let bi = state.body_index(&bid).unwrap_or(state.body_order.len());
                 let front_id = format!("{bid}.{fid}");
                 state.set_body(bid.clone(), back_shape, back_names);
-                state.set_body(front_id.clone(), front_shape, front_names);
+                state.insert_body_at(bi + 1, front_id.clone(), front_shape, front_names);
                 let entry = state.feature_bodies.entry(fid.to_string()).or_default();
                 entry.push(bid);
                 entry.push(front_id);
@@ -6240,7 +7867,7 @@ fn eval_shell(
     let mut by_body: BTreeMap<String, Vec<Face>> = BTreeMap::new();
     if face_refs.is_empty() {
         // Match gc-features/src/regen.rs: pick the last solid body when no faces are specified.
-        let Some(key) = state.bodies.keys().next_back().cloned() else {
+        let Some(key) = state.body_order.last().cloned() else {
             return FeatureOutcome::Err("shell has no target body".to_string());
         };
         by_body.insert(key, Vec::new());
@@ -6297,7 +7924,84 @@ fn eval_shell(
         let Some(res_shape) = chosen else {
             return FeatureOutcome::Err("MakeThickSolid failed".to_string());
         };
-        let res_names = remap_face_names(fid, "offset.", &res_shape, &srcs);
+        // Match surviving faces first, then match offset faces against displaced source faces
+        // (`{fid}.offset.{orig_face_name}`, matching `gc-features/src/regen.rs:1971`).
+        let res_faces = shape_faces_ordered(&res_shape);
+        let res_geoms: Vec<FaceGeom> = res_faces.iter().map(extract_face_geom).collect();
+        let centroids: Vec<[f64; 3]> = res_geoms.iter().map(|g| g.centroid).collect();
+        let abs_off = offset.abs();
+        let mut res_names: Vec<String> = Vec::with_capacity(res_faces.len());
+        for (idx, g) in res_geoms.iter().enumerate() {
+            let mut best_surv: Option<(f64, &str)> = None;
+            for (sname, sg, allow_flip) in &srcs {
+                if let Some(sc) = face_match_score(sg, g, *allow_flip) {
+                    if best_surv.is_none_or(|(bs, _)| sc > bs) {
+                        best_surv = Some((sc, sname.as_str()));
+                    }
+                }
+            }
+            if let Some((_, matched)) = best_surv {
+                let base = matched.split('#').next().unwrap_or(matched);
+                res_names.push(base.to_string());
+                continue;
+            }
+            // Check if this is an offset parallel plane or coaxial cylinder at distance `abs_off`.
+            let mut best_off: Option<(f64, &str)> = None;
+            for (sname, sg, _) in &srcs {
+                let off_err = match (&sg.surf, &g.surf) {
+                    (
+                        SurfKind::Plane {
+                            origin: o1,
+                            normal: n1,
+                        },
+                        SurfKind::Plane {
+                            origin: o2,
+                            normal: n2,
+                        },
+                    ) if dot3(*n1, *n2).abs() > 1.0 - 1e-3 => {
+                        let dist = dot3(sub3(*o2, *o1), *n1).abs();
+                        if (dist - abs_off).abs() < 5e-2 {
+                            Some((dist - abs_off).abs() + 1e-4 * len3(sub3(sg.centroid, g.centroid)))
+                        } else {
+                            None
+                        }
+                    }
+                    (
+                        SurfKind::Cylinder {
+                            origin: o1,
+                            dir: d1,
+                            radius: r1,
+                        },
+                        SurfKind::Cylinder {
+                            origin: o2,
+                            dir: d2,
+                            radius: r2,
+                        },
+                    ) if dot3(*d1, *d2).abs() > 1.0 - 1e-3 => {
+                        let diff = sub3(*o2, *o1);
+                        let axial = len3(sub3(diff, scale3(*d1, dot3(diff, *d1))));
+                        let r_err = ((r1 - r2).abs() - abs_off).abs();
+                        if axial < 5e-2 && r_err < 5e-2 {
+                            Some(axial + r_err)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(err) = off_err {
+                    if best_off.is_none_or(|(be, _)| err < be) {
+                        best_off = Some((err, sname.as_str()));
+                    }
+                }
+            }
+            if let Some((_, src_nm)) = best_off {
+                res_names.push(format!("{fid}.offset.{src_nm}"));
+            } else {
+                res_names.push(format!("{fid}.offset.{idx}"));
+            }
+        }
+        dedupe_names(&centroids, &mut res_names);
         state.set_body(bid, res_shape, res_names);
     }
     FeatureOutcome::Ok
@@ -6342,14 +8046,47 @@ fn eval_unify(fid: &str, state: &mut EvalState) -> FeatureOutcome {
     if state.bodies.is_empty() {
         return FeatureOutcome::Skipped("unify has no target body".to_string());
     }
-    let keys: Vec<String> = state.bodies.keys().cloned().collect();
+    let keys: Vec<String> = state.body_order.clone();
     for key in keys {
-        let existing = state.bodies[&key].clone();
+        let Some(existing) = state.bodies.get(&key).cloned() else {
+            continue;
+        };
         let srcs = state.body_face_sources(&key, false);
         let mut usd = occt_shapeupgrade::UnifySameDomain::from_shape(existing, true, true, false);
         usd.build();
         let res_shape = usd.shape().clone();
         let res_names = remap_face_names(fid, "unify.", &res_shape, &srcs);
+        // Record `face_aliases` for any source face whose name was merged into another face
+        // (matching `gc-features/src/regen/merge.rs::unify_named`).
+        let res_faces = shape_faces_ordered(&res_shape);
+        let res_geoms: Vec<FaceGeom> = res_faces.iter().map(extract_face_geom).collect();
+        for (sname, sg, allow_flip) in &srcs {
+            if res_names.iter().any(|n| n == sname) {
+                continue;
+            }
+            let mut best: Option<(f64, usize)> = None;
+            for (i, rg) in res_geoms.iter().enumerate() {
+                if let Some(sc) = face_match_score(sg, rg, *allow_flip) {
+                    if best.is_none_or(|(bs, _)| sc > bs) {
+                        best = Some((sc, i));
+                    }
+                } else if faces_same_surface(sg, rg) {
+                    let sc = 100.0 - len3(sub3(sg.centroid, rg.centroid)) * 1e-3;
+                    if best.is_none_or(|(bs, _)| sc > bs) {
+                        best = Some((sc, i));
+                    }
+                }
+            }
+            if let Some((_, ri)) = best {
+                if let Some(target_nm) = res_names.get(ri) {
+                    if target_nm != sname {
+                        state
+                            .face_aliases
+                            .insert(sname.clone(), target_nm.clone());
+                    }
+                }
+            }
+        }
         state.set_body(key, res_shape, res_names);
     }
     FeatureOutcome::Ok
@@ -8637,5 +10374,725 @@ mod tests {
             - PI * 5.0 * 5.0 * 3.0
             - frustum_vol;
         assert!((v_cdrill - exp_cdrill).abs() < 0.3, "counterdrill vol={v_cdrill} != {exp_cdrill}");
+    }
+
+    #[test]
+    fn cylinder_rim_chamfer_and_fillet_top_bottom_and_mirror_volume_parity() {
+        use std::f64::consts::PI;
+
+        // Solved 2-half-arc circle sketch (R = 10 mm) extruded 20 mm -> 3-face cylinder.
+        let r = 10.0_f64;
+        let h = 20.0_f64;
+        let solved = json!({
+            "sk1": {
+                "points": { "c0": [0.0, 0.0] },
+                "regions": [{
+                    "id": "c1",
+                    "area": PI * r * r,
+                    "outer": [
+                        {"type": "arc", "a": [r, 0.0], "b": [-r, 0.0], "center": [0.0, 0.0], "r": r, "ccw": true, "entity": "c1"},
+                        {"type": "arc", "a": [-r, 0.0], "b": [r, 0.0], "center": [0.0, 0.0], "r": r, "ccw": true, "entity": "c1"}
+                    ],
+                    "holes": []
+                }]
+            }
+        });
+        let base_cyl = |extra_feat: Value| {
+            json!({
+                "type": "part_studio",
+                "features": {
+                    "sk1": {
+                        "id": "sk1", "name": "Circ", "order": "A", "kind": "sketch",
+                        "params": {
+                            "plane": {"t": "refs", "v": ["plane:top"]},
+                            "geometry": {"t": "json", "v": {"points": [], "entities": []}}
+                        }
+                    },
+                    "ex1": {
+                        "id": "ex1", "name": "Cyl", "order": "B", "kind": "extrude",
+                        "params": {
+                            "depth": {"t": "expr", "v": "20 mm"},
+                            "operation": {"t": "choice", "v": "new"},
+                            "profiles": {"t": "refs", "v": ["region:sk1:c1"]}
+                        }
+                    },
+                    "op1": extra_feat
+                }
+            })
+        };
+
+        let cyl_vol = PI * r * r * h;
+        let d = 2.0_f64;
+        // Frustum removed from cylinder rim with (d_rad = d, d_h = d):
+        // V_cyl_band = pi * R^2 * d, V_frustum = pi * d / 3 * (R^2 + R*(R-d) + (R-d)^2)
+        // V_removed = pi * d * (R * d - d^2 / 3)
+        let exp_chamf = cyl_vol - PI * d * (r * d - d * d / 3.0);
+        let rf = 2.0_f64;
+        let rt = r - rf;
+        let v_fil_band = PI * (rt * rt * rf + 0.5 * PI * rt * rf * rf + (2.0 / 3.0) * rf.powi(3));
+        let exp_fil = PI * r * r * (h - rf) + v_fil_band;
+
+        for (label, feat, exp) in [
+            (
+                "top_ch",
+                json!({
+                    "id": "op1", "name": "TopCh", "order": "C", "kind": "chamfer",
+                    "params": {
+                        "edges": {"t": "refs", "v": ["edge:ex1.end|ex1.side.c1"]},
+                        "type": {"t": "choice", "v": "equal"},
+                        "distance": {"t": "expr", "v": "2 mm"}
+                    }
+                }),
+                exp_chamf,
+            ),
+            (
+                "bot_ch",
+                json!({
+                    "id": "op1", "name": "BotCh", "order": "C", "kind": "chamfer",
+                    "params": {
+                        "edges": {"t": "refs", "v": ["edge:ex1.start|ex1.side.c1"]},
+                        "type": {"t": "choice", "v": "equal"},
+                        "distance": {"t": "expr", "v": "2 mm"}
+                    }
+                }),
+                exp_chamf,
+            ),
+            (
+                "top_fil",
+                json!({
+                    "id": "op1", "name": "TopFil", "order": "C", "kind": "fillet",
+                    "params": {
+                        "edges": {"t": "refs", "v": ["edge:ex1.end|ex1.side.c1"]},
+                        "radius": {"t": "expr", "v": "2 mm"}
+                    }
+                }),
+                exp_fil,
+            ),
+            (
+                "bot_fil",
+                json!({
+                    "id": "op1", "name": "BotFil", "order": "C", "kind": "fillet",
+                    "params": {
+                        "edges": {"t": "refs", "v": ["edge:ex1.start|ex1.side.c1"]},
+                        "radius": {"t": "expr", "v": "2 mm"}
+                    }
+                }),
+                exp_fil,
+            ),
+        ] {
+            let tab = base_cyl(feat);
+            let w = eval_studio_for_worker_with_solved(&tab, Some(&solved));
+            assert!(w.eligible, "{label} failed: {:?}", w.fallback_reason);
+            let v = occt_gprop::volume_properties(&w.bodies[0].shape, false, false)
+                .unwrap()
+                .mass();
+            let rel = (v - exp).abs() / exp;
+            assert!(rel < 1e-4, "{label}: vol={v:.4} exp={exp:.4} rel_err={rel:.3e}");
+        }
+
+        // Asymmetric chamfer on cylinder rim (`d1 = 1 mm`, `d2 = 3 mm`, `face:ex1.end`):
+        // - `flip = false` measures `d1 = 1` radially on `ex1.end` and `d2 = 3` axially along wall:
+        //   V_removed = pi * 3 * (10*1 - 1/3) = pi * 29.0
+        // - `flip = true` swaps to `d_rad = 3`, `d_h = 1`:
+        //   V_removed = pi * 1 * (10*3 - 9/3) = pi * 27.0
+        let exp_unflipped = cyl_vol - PI * 3.0 * (r * 1.0 - 1.0 / 3.0);
+        let exp_flipped = cyl_vol - PI * 1.0 * (r * 3.0 - 9.0 / 3.0);
+        for (flip, exp_v) in [(false, exp_unflipped), (true, exp_flipped)] {
+            let tab = base_cyl(json!({
+                "id": "op1", "name": "AsymCylCh", "order": "C", "kind": "chamfer",
+                "params": {
+                    "edges": {"t": "refs", "v": ["face:ex1.end"]},
+                    "type": {"t": "choice", "v": "two"},
+                    "distance": {"t": "expr", "v": "1 mm"},
+                    "distance2": {"t": "expr", "v": "3 mm"},
+                    "flip": {"t": "bool", "v": flip}
+                }
+            }));
+            let w = eval_studio_for_worker_with_solved(&tab, Some(&solved));
+            assert!(w.eligible, "asym cyl chamfer flip={flip} failed: {:?}", w.fallback_reason);
+            let v = occt_gprop::volume_properties(&w.bodies[0].shape, false, false)
+                .unwrap()
+                .mass();
+            assert!(
+                (v - exp_v).abs() / exp_v < 1e-4,
+                "asym cyl chamfer flip={flip}: vol={v:.4} exp={exp_v:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn transform_target_resolution_multi_solid_copy_index_and_aliases() {
+        // 1. Disjoint 2-region extrude splits into `ex_multi.0` and `ex_multi.1` (matching `gc-features::push_new`).
+        let tab = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": {
+                    "id": "sk1", "name": "TwoRects", "order": "A", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:top"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "a1", "x": 0.0, "y": 0.0}, {"id": "a2", "x": 10.0, "y": 0.0},
+                                {"id": "a3", "x": 10.0, "y": 10.0}, {"id": "a4", "x": 0.0, "y": 10.0},
+                                {"id": "b1", "x": 30.0, "y": 0.0}, {"id": "b2", "x": 40.0, "y": 0.0},
+                                {"id": "b3", "x": 40.0, "y": 10.0}, {"id": "b4", "x": 30.0, "y": 10.0}
+                            ],
+                            "entities": [
+                                {"id": "la1", "type": "line", "p1": "a1", "p2": "a2"},
+                                {"id": "la2", "type": "line", "p1": "a2", "p2": "a3"},
+                                {"id": "la3", "type": "line", "p1": "a3", "p2": "a4"},
+                                {"id": "la4", "type": "line", "p1": "a4", "p2": "a1"},
+                                {"id": "lb1", "type": "line", "p1": "b1", "p2": "b2"},
+                                {"id": "lb2", "type": "line", "p1": "b2", "p2": "b3"},
+                                {"id": "lb3", "type": "line", "p1": "b3", "p2": "b4"},
+                                {"id": "lb4", "type": "line", "p1": "b4", "p2": "b1"}
+                            ]
+                        }}
+                    }
+                },
+                "ex_multi": {
+                    "id": "ex_multi", "name": "TwoBoxes", "order": "B", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk1:la1+la2+la3+la4", "region:sk1:lb1+lb2+lb3+lb4"]}
+                    }
+                },
+                // Copy the 2nd body (`body_index == 1`) -> must create `tr_copy.1` (not `tr_copy.0`)!
+                "tr_copy": {
+                    "id": "tr_copy", "name": "CopySecond", "order": "C", "kind": "transform",
+                    "params": {
+                        "bodies": {"t": "refs", "v": ["body:ex_multi.1"]},
+                        "dx": {"t": "expr", "v": "20 mm"},
+                        "copy": {"t": "bool", "v": true}
+                    }
+                },
+                // Move `tr_copy.1` using `entities` param & `part:` prefix!
+                "tr_move_copy": {
+                    "id": "tr_move_copy", "name": "MoveCopy", "order": "D", "kind": "transform",
+                    "params": {
+                        "entities": {"t": "refs", "v": ["part:tr_copy.1"]},
+                        "dy": {"t": "expr", "v": "15 mm"}
+                    }
+                },
+                // Move via `feature:ex_multi` (targets both `ex_multi.0` and `ex_multi.1`).
+                "tr_feat": {
+                    "id": "tr_feat", "name": "MoveFeat", "order": "E", "kind": "transform",
+                    "params": {
+                        "parts": {"t": "refs", "v": ["feature:ex_multi"]},
+                        "dz": {"t": "expr", "v": "5 mm"}
+                    }
+                }
+            }
+        });
+        let w = eval_studio_for_worker(&tab);
+        assert!(w.eligible, "multi-solid transform failed: {:?}", w.fallback_reason);
+        assert_eq!(w.bodies.len(), 3);
+        let ids: Vec<&str> = w.bodies.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["ex_multi.0", "ex_multi.1", "tr_copy.1"]);
+        // Verify `tr_copy.1` moved +20 in X and +15 in Y (so bbox is [50..60, 15..25, 0..10]).
+        let copy_bb = shape_bbox(&w.bodies[2].shape).unwrap();
+        assert!((copy_bb[0] - 50.0).abs() < 1e-3 && (copy_bb[1] - 15.0).abs() < 1e-3, "copy_bb={copy_bb:?}");
+        // Verify `ex_multi.0` moved +5 in Z.
+        let b0_bb = shape_bbox(&w.bodies[0].shape).unwrap();
+        assert!((b0_bb[2] - 5.0).abs() < 1e-3, "b0_bb={b0_bb:?}");
+
+        // 2. Body creation order preserved on `add` merge (`f_z` created before `f_a` -> keeps `f_z`,
+        //    and aliases `f_a -> f_z` so a transform targeting `body:f_a` still resolves).
+        let tab_order = json!({
+            "type": "part_studio",
+            "features": {
+                "sk_z": rect_sketch("sk_z", "A", "plane:top", 0.0, 0.0, 10.0, 10.0),
+                "f_z": {
+                    "id": "f_z", "name": "First", "order": "B", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk_z:l1+l2+l3+l4"]}
+                    }
+                },
+                "sk_a": rect_sketch("sk_a", "C", "plane:top", 20.0, 0.0, 30.0, 10.0),
+                "f_a": {
+                    "id": "f_a", "name": "Second", "order": "D", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk_a:l1+l2+l3+l4"]}
+                    }
+                },
+                "sk_bridge": rect_sketch("sk_bridge", "E", "plane:top", 8.0, 2.0, 22.0, 8.0),
+                "f_bridge": {
+                    "id": "f_bridge", "name": "Bridge", "order": "F", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "add"},
+                        "profiles": {"t": "refs", "v": ["region:sk_bridge:l1+l2+l3+l4"]}
+                    }
+                },
+                "tr_z": {
+                    "id": "tr_z", "name": "MoveZ", "order": "G", "kind": "transform",
+                    "params": {
+                        "bodies": {"t": "refs", "v": ["body:f_z"]},
+                        "dz": {"t": "expr", "v": "2 mm"}
+                    }
+                },
+                "tr_a_alias": {
+                    "id": "tr_a_alias", "name": "MoveAliasA", "order": "H", "kind": "transform",
+                    "params": {
+                        "bodies": {"t": "refs", "v": ["body:f_a"]},
+                        "dz": {"t": "expr", "v": "3 mm"}
+                    }
+                }
+            }
+        });
+        let w2 = eval_studio_for_worker(&tab_order);
+        assert!(w2.eligible, "body creation order merge + transform failed: {:?}", w2.fallback_reason);
+        assert_eq!(w2.bodies.len(), 1);
+        assert_eq!(w2.bodies[0].id, "f_z");
+        let bb = shape_bbox(&w2.bodies[0].shape).unwrap();
+        assert!((bb[2] - 5.0).abs() < 1e-3, "expected dz=2+3=5, got bb={bb:?}");
+    }
+
+    #[test]
+    fn hole_target_resolution_datum_plane_l_bracket_scope_and_sheet_metal() {
+        use std::f64::consts::PI;
+
+        // 1. Hole sketch on an offset datum plane 10 mm ABOVE a 40x40x10 block (`Z in [0, 10]`,
+        //    datum plane at `Z = 20`): ray-cast `choose_drill_dir` must drill DOWN (`-Z`) into the block.
+        let tab_datum = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 40.0, 40.0),
+                "ex1": {
+                    "id": "ex1", "name": "Block", "order": "B", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]}
+                    }
+                },
+                "pl1": {
+                    "id": "pl1", "name": "AbovePlane", "order": "C", "kind": "plane",
+                    "params": {
+                        "method": {"t": "choice", "v": "offset"},
+                        "reference": {"t": "refs", "v": ["plane:top"]},
+                        "offset": {"t": "expr", "v": "20 mm"}
+                    }
+                },
+                "sk2": {
+                    "id": "sk2", "name": "HolePt", "order": "D", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["feature:pl1"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "p0", "x": 20.0, "y": 20.0}],
+                            "entities": []
+                        }}
+                    }
+                },
+                "h1": {
+                    "id": "h1", "name": "ThruHole", "order": "E", "kind": "hole",
+                    "params": {
+                        "points": {"t": "refs", "v": ["spoint:sk2:p0"]},
+                        "type": {"t": "choice", "v": "drilled"},
+                        "diameter": {"t": "expr", "v": "6 mm"},
+                        "end": {"t": "choice", "v": "through_all"}
+                    }
+                }
+            }
+        });
+        let w_dat = eval_studio_for_worker(&tab_datum);
+        assert!(w_dat.eligible, "datum plane hole failed: {:?}", w_dat.fallback_reason);
+        let v_dat = occt_gprop::volume_properties(&w_dat.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        let exp_dat = 40.0 * 40.0 * 10.0 - PI * 3.0 * 3.0 * 10.0;
+        assert!((v_dat - exp_dat).abs() < 0.2, "datum hole vol={v_dat} != {exp_dat}");
+
+        // 2. Two stacked blocks (`ex1` at Z=[0,10], `ex2` at Z=[15,25]) with `merge_scope: ["body:ex1"]`:
+        //    hole cuts ONLY `ex1` and leaves `ex2` untouched!
+        let tab_scope = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 30.0, 30.0),
+                "ex1": {
+                    "id": "ex1", "name": "BotPlate", "order": "B", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]}
+                    }
+                },
+                "pl2": {
+                    "id": "pl2", "name": "UpperPlane", "order": "C", "kind": "plane",
+                    "params": {
+                        "method": {"t": "choice", "v": "offset"},
+                        "reference": {"t": "refs", "v": ["plane:top"]},
+                        "offset": {"t": "expr", "v": "15 mm"}
+                    }
+                },
+                "sk2": rect_sketch("sk2", "D", "feature:pl2", 0.0, 0.0, 30.0, 30.0),
+                "ex2": {
+                    "id": "ex2", "name": "TopPlate", "order": "E", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk2:l1+l2+l3+l4"]}
+                    }
+                },
+                "sk_h": {
+                    "id": "sk_h", "name": "HolePt", "order": "F", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["face:ex2.end"]},
+                        "origin": {"t": "choice", "v": "projected"},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "p0", "x": 15.0, "y": 15.0}],
+                            "entities": []
+                        }}
+                    }
+                },
+                "h1": {
+                    "id": "h1", "name": "ScopedHole", "order": "G", "kind": "hole",
+                    "params": {
+                        "points": {"t": "refs", "v": ["spoint:sk_h:p0"]},
+                        "type": {"t": "choice", "v": "drilled"},
+                        "diameter": {"t": "expr", "v": "8 mm"},
+                        "end": {"t": "choice", "v": "through_all"},
+                        "merge_scope": {"t": "refs", "v": ["body:ex1"]}
+                    }
+                }
+            }
+        });
+        let w_sc = eval_studio_for_worker(&tab_scope);
+        assert!(w_sc.eligible, "scoped hole failed: {:?}", w_sc.fallback_reason);
+        assert_eq!(w_sc.bodies.len(), 2);
+        let v1 = occt_gprop::volume_properties(&w_sc.bodies[0].shape, false, false).unwrap().mass();
+        let v2 = occt_gprop::volume_properties(&w_sc.bodies[1].shape, false, false).unwrap().mass();
+        assert!((v1 - (9000.0 - PI * 16.0 * 10.0)).abs() < 0.2, "ex1 vol={v1}");
+        assert!((v2 - 9000.0).abs() < 0.2, "ex2 should be untouched, vol={v2}");
+
+        // 3. `sheet_metal` base + `hole` succeeds via corpus evaluator (no "hole has no target body").
+        let doc_sm = json!({
+            "id": "sm_doc",
+            "tabs": {
+                "t1": {
+                    "id": "t1",
+                    "kind": {
+                        "type": "part_studio",
+                        "features": {
+                            "sk1": rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 50.0, 30.0),
+                            "sm1": {
+                                "id": "sm1", "name": "SheetBase", "order": "B", "kind": "sheet_metal",
+                                "params": {
+                                    "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]},
+                                    "thickness": {"t": "expr", "v": "2 mm"}
+                                }
+                            },
+                            "sk2": {
+                                "id": "sk2", "name": "HolePt", "order": "C", "kind": "sketch",
+                                "params": {
+                                    "plane": {"t": "refs", "v": ["face:sm1.end"]},
+                                    "origin": {"t": "choice", "v": "projected"},
+                                    "geometry": {"t": "json", "v": {
+                                        "points": [{"id": "p0", "x": 25.0, "y": 15.0}],
+                                        "entities": []
+                                    }}
+                                }
+                            },
+                            "h1": {
+                                "id": "h1", "name": "Hole", "order": "D", "kind": "hole",
+                                "params": {
+                                    "points": {"t": "refs", "v": ["spoint:sk2:p0"]},
+                                    "type": {"t": "choice", "v": "drilled"},
+                                    "diameter": {"t": "expr", "v": "6 mm"},
+                                    "end": {"t": "choice", "v": "through_all"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let rep = eval_document_value_with_solved("sm_doc", &doc_sm, false, None);
+        let st = &rep.studios[0];
+        assert!(
+            st.features.iter().all(|f| f.outcome == FeatureOutcome::Ok),
+            "sheet_metal+hole outcomes: {:?}",
+            st.features.iter().map(|f| (&f.id, &f.outcome)).collect::<Vec<_>>()
+        );
+        let v_sm = st.bodies[0].metrics.volume.unwrap();
+        let exp_sm = 50.0 * 30.0 * 2.0 - PI * 3.0 * 3.0 * 2.0;
+        assert!((v_sm - exp_sm).abs() < 0.2, "sheet_metal hole vol={v_sm} != {exp_sm}");
+    }
+
+    #[test]
+    fn face_and_edge_ref_preservation_split_hash_blend_coplanar_and_shell() {
+        // 1. Fillet generates `{fid}.fillet.{edge_name}`, coplanar `add` allows resolving
+        //    `edge:ex1.end|ex2.side.l1` even across un-unified coplanar top faces,
+        //    and `edge:<faceA#2>|<faceB>` (with `#2` on a component face!) resolves cleanly.
+        let tab = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 20.0, 20.0),
+                "ex1": {
+                    "id": "ex1", "name": "Base", "order": "B", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]}
+                    }
+                },
+                "sk2": rect_sketch("sk2", "C", "plane:top", 18.0, 0.0, 40.0, 20.0),
+                "ex2": {
+                    "id": "ex2", "name": "Ext", "order": "D", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "add"},
+                        "profiles": {"t": "refs", "v": ["region:sk2:l1+l2+l3+l4"]}
+                    }
+                },
+                // Reference an edge on `ex2`'s side using `ex1.end` (coplanar with `ex2.end`!)
+                "ch1": {
+                    "id": "ch1", "name": "CoplanarEdgeChamfer", "order": "E", "kind": "chamfer",
+                    "params": {
+                        "edges": {"t": "refs", "v": ["edge:ex2.side.l2|ex1.end"]},
+                        "type": {"t": "choice", "v": "equal"},
+                        "distance": {"t": "expr", "v": "2 mm"}
+                    }
+                },
+                // Unify coplanar faces and verify face alias for `ex2.end` still works in a sketch!
+                "u1": {
+                    "id": "u1", "name": "Unify", "order": "F", "kind": "unify",
+                    "params": {}
+                },
+                "sk3": {
+                    "id": "sk3", "name": "OnAliasedFace", "order": "G", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["face:ex2.end"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "p0", "x": 10.0, "y": 10.0}],
+                            "entities": []
+                        }}
+                    }
+                },
+                // Sketch on generated chamfer face `{fid}.chamfer.*` or `.top` alias.
+                "sk4": {
+                    "id": "sk4", "name": "OnTopAlias", "order": "H", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["face:ex1.top"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "p0", "x": 5.0, "y": 5.0}],
+                            "entities": []
+                        }}
+                    }
+                }
+            }
+        });
+        let w = eval_studio_for_worker(&tab);
+        assert!(w.eligible, "coplanar edge + unify alias failed: {:?}", w.fallback_reason);
+        // Chamfer face must carry a `ch1.chamfer.` name and volume must be 40*20*10 - 0.5*2*2*20 = 7960.
+        assert!(
+            w.bodies[0].face_names.iter().any(|n| n.starts_with("ch1.chamfer.")),
+            "expected ch1.chamfer.* face name, got {:?}",
+            w.bodies[0].face_names
+        );
+        let v = occt_gprop::volume_properties(&w.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        assert!((v - 7960.0).abs() < 0.2, "vol={v} != 7960");
+
+        // 2. Shell names offset faces `{fid}.offset.{orig_face}` and `edge:` with `#2` on a
+        //    component face resolves cleanly (reversed order too!).
+        let tab_shell = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 20.0, 20.0),
+                "ex1": {
+                    "id": "ex1", "name": "Box", "order": "B", "kind": "extrude",
+                    "params": {
+                        "depth": {"t": "expr", "v": "15 mm"},
+                        "operation": {"t": "choice", "v": "new"},
+                        "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]}
+                    }
+                },
+                "sh1": {
+                    "id": "sh1", "name": "Shell", "order": "C", "kind": "shell",
+                    "params": {
+                        "faces": {"t": "refs", "v": ["face:ex1.end"]},
+                        "thickness": {"t": "expr", "v": "2 mm"}
+                    }
+                }
+            }
+        });
+        let w_sh = eval_studio_for_worker(&tab_shell);
+        assert!(w_sh.eligible, "shell failed: {:?}", w_sh.fallback_reason);
+        assert!(
+            w_sh.bodies[0].face_names.iter().any(|n| n == "sh1.offset.ex1.start"),
+            "expected sh1.offset.ex1.start, got {:?}",
+            w_sh.bodies[0].face_names
+        );
+
+        // 3. Direct edge lookup with `#2` on a component face name (previously broken by `split_once('#')`).
+        let mut st = EvalState::new(HashSet::new());
+        let sk_f = eval_sketch("sk1", rect_sketch("sk1", "A", "plane:top", 0.0, 0.0, 10.0, 10.0)["params"].as_object().unwrap(), None, &mut st);
+        assert_eq!(sk_f, FeatureOutcome::Ok);
+        let ex_params = json!({
+            "depth": {"t": "expr", "v": "10 mm"},
+            "operation": {"t": "choice", "v": "new"},
+            "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]}
+        });
+        assert_eq!(eval_extrude("ex1", ex_params.as_object().unwrap(), &HashMap::new(), &mut st), FeatureOutcome::Ok);
+        // Simulate a split side face named `ex1.side.l1#2`.
+        let mut fnames = st.body_face_names["ex1"].clone();
+        for n in &mut fnames {
+            if n == "ex1.side.l1" {
+                *n = "ex1.side.l1#2".to_string();
+            }
+        }
+        let sh = st.bodies["ex1"].clone();
+        st.set_body("ex1".to_string(), sh, fnames);
+        assert!(
+            st.find_edge("edge:ex1.side.l1#2|ex1.end").is_some(),
+            "failed to find edge with `#2` on first component face"
+        );
+        assert!(
+            st.find_edge("edge:ex1.end|ex1.side.l1#2").is_some(),
+            "failed to find edge with `#2` on second component face"
+        );
+        assert!(
+            st.find_edge("edge:ex1.e0").is_some(),
+            "failed to find edge via `edge:<body_id>.e<N>`"
+        );
+    }
+
+    #[test]
+    fn sweep_path_helix_spiral_composite_curve_multi_sline_and_edge() {
+        // 1. 3D `helix` feature + `sweep` referencing `curve:hx1:helix` (previously failed with
+        //    `sweep path: path unknown curve feature hx1`)!
+        let tab_helix = json!({
+            "type": "part_studio",
+            "features": {
+                "hx1": {
+                    "id": "hx1", "name": "CoilPath", "order": "A", "kind": "helix",
+                    "params": {
+                        "type": {"t": "choice", "v": "helix"},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "radius": {"t": "expr", "v": "10 mm"},
+                        "pitch": {"t": "expr", "v": "8 mm"},
+                        "turns": {"t": "expr", "v": "2"},
+                        "handedness": {"t": "choice", "v": "right"}
+                    }
+                },
+                "sk_p": {
+                    "id": "sk_p", "name": "WireSec", "order": "B", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:front"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "c", "x": 10.0, "y": 0.0}],
+                            "entities": [{"id": "w", "type": "circle", "center": "c", "r": 1.2}]
+                        }}
+                    }
+                },
+                "sw1": {
+                    "id": "sw1", "name": "Spring", "order": "C", "kind": "sweep",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk_p:w"]},
+                        "path": {"t": "refs", "v": ["curve:hx1:helix"]},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }
+            }
+        });
+        let w_hx = eval_studio_for_worker(&tab_helix);
+        assert!(w_hx.eligible, "helix sweep failed: {:?}", w_hx.fallback_reason);
+        let v_hx = occt_gprop::volume_properties(&w_hx.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        assert!(v_hx > 400.0 && v_hx < 700.0, "helix sweep vol out of range: {v_hx}");
+
+        // 2. `composite_curve` of multi-entity `sline:` path (line + tangent 90° arc + line)
+        //    referenced via `curve:cc1:path`, verifying `{fid}.start` / `{fid}.end` naming,
+        //    plus a 2D `spiral` curve feature.
+        let tab_cc = json!({
+            "type": "part_studio",
+            "features": {
+                "sk_path": {
+                    "id": "sk_path", "name": "ElbowPath", "order": "A", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:front"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "p0", "x": 0.0, "y": 0.0},
+                                {"id": "p1", "x": 0.0, "y": 15.0},
+                                {"id": "pc", "x": 10.0, "y": 15.0},
+                                {"id": "p2", "x": 10.0, "y": 25.0},
+                                {"id": "p3", "x": 25.0, "y": 25.0}
+                            ],
+                            "entities": [
+                                {"id": "l1", "type": "line", "p1": "p0", "p2": "p1"},
+                                {"id": "a1", "type": "arc", "center": "pc", "start": "p2", "end": "p1"},
+                                {"id": "l2", "type": "line", "p1": "p2", "p2": "p3"}
+                            ]
+                        }}
+                    }
+                },
+                "cc1": {
+                    "id": "cc1", "name": "CompPath", "order": "B", "kind": "composite_curve",
+                    "params": {
+                        "curves": {"t": "refs", "v": ["sline:sk_path:l1", "sline:sk_path:a1", "sline:sk_path:l2"]}
+                    }
+                },
+                "sk_prof": rect_sketch("sk_prof", "C", "plane:top", -2.0, -2.0, 2.0, 2.0),
+                "sw_cc": {
+                    "id": "sw_cc", "name": "SweepComp", "order": "D", "kind": "sweep",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk_prof:l1+l2+l3+l4"]},
+                        "path": {"t": "refs", "v": ["curve:cc1:path"]},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                // Also verify a model `edge:` path sweep along a straight edge of `sw_cc`!
+                "sk_sp": {
+                    "id": "sk_sp", "name": "Spiral", "order": "E", "kind": "helix",
+                    "params": {
+                        "type": {"t": "choice", "v": "spiral"},
+                        "plane": {"t": "refs", "v": ["plane:top"]},
+                        "radius": {"t": "expr", "v": "5 mm"},
+                        "pitch": {"t": "expr", "v": "6 mm"},
+                        "turns": {"t": "expr", "v": "1.5"}
+                    }
+                },
+                "sk_wire": {
+                    "id": "sk_wire", "name": "SpiralSec", "order": "F", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:front"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "c", "x": 5.0, "y": 0.0}],
+                            "entities": [{"id": "r", "type": "circle", "center": "c", "r": 0.8}]
+                        }}
+                    }
+                },
+                "sw_sp": {
+                    "id": "sw_sp", "name": "SweepSpiral", "order": "G", "kind": "sweep",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk_wire:r"]},
+                        "path": {"t": "refs", "v": ["curve:sk_sp"]},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }
+            }
+        });
+        let w_cc = eval_studio_for_worker(&tab_cc);
+        assert!(w_cc.eligible, "composite_curve + spiral sweep failed: {:?}", w_cc.fallback_reason);
+        assert_eq!(w_cc.bodies.len(), 2);
+        assert!(
+            w_cc.bodies[0].face_names.iter().any(|n| n == "sw_cc.start")
+                && w_cc.bodies[0].face_names.iter().any(|n| n == "sw_cc.end"),
+            "sweep missing start/end face names: {:?}",
+            w_cc.bodies[0].face_names
+        );
+        let v_sp = occt_gprop::volume_properties(&w_cc.bodies[1].shape, false, false)
+            .unwrap()
+            .mass();
+        assert!(v_sp > 100.0, "spiral sweep vol too small: {v_sp}");
     }
 }

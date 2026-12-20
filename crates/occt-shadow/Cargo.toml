@@ -19,6 +19,7 @@ occt-bop = { path = "../occt-bop" }
 occt-brepbuilder = { path = "../occt-brepbuilder" }
 occt-brepfill = { path = "../occt-brepfill" }
 occt-check = { path = "../occt-check" }
+occt-classify = { path = "../occt-classify" }
 occt-fillet = { path = "../occt-fillet" }
 occt-geom = { path = "../occt-geom" }
 occt-geomfill = { path = "../occt-geomfill" }

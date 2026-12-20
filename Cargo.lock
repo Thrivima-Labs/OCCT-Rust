@@ -675,6 +675,7 @@ dependencies = [
  "occt-brepbuilder",
  "occt-brepfill",
  "occt-check",
+ "occt-classify",
  "occt-fillet",
  "occt-geom",
  "occt-geomfill",
