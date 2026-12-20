@@ -41,17 +41,20 @@ Measured with `cargo test --release -p occt-shadow` against OCCT 8.0.2 (`-O2 -ff
 
 ### 2. Real-World Parametric CAD Corpus Benchmark vs OCCT 7.9.3
 
-Evaluated side-by-side in shadow mode across real-world multi-feature parametric CAD parts (sketches, extrudes, revolves, holes, fillets, chamfers, shells, lofts, patterns, booleans):
+Evaluated side-by-side in shadow mode across real-world multi-feature parametric CAD parts (sketches, extrudes, revolves, holes, fillets, chamfers, shells, lofts, sweeps, patterns, booleans):
 
 | Metric | OCCT 7.9.3 (C++) | `occt-rs` (Rust) | Comparison |
 |---|---:|---:|---|
-| **Mean per-studio speedup** | 1.00× | **3.11×** | Faster on average across paired studios |
-| **Median rebuild time (p50)** | 30.9 ms | **28.0 ms** | **1.10× faster** |
-| **95th percentile rebuild (p95)** | 773.6 ms | **680.3 ms** | **1.14× faster** |
+| **Aggregate rebuild speed (total time)** | 201.33 ms mean | **175.85 ms mean** | **1.145× faster overall than C++ OCCT** |
+| **Mean per-studio speedup** | 1.00× | **2.88×–3.11×** | Nearly 3× mean speedup across paired studios |
+| **Median rebuild time (p50)** | 31.14 ms | **30.10 ms** | **1.03× faster** |
+| **90th percentile rebuild (p90)** | 625.25 ms | **430.47 ms** | **1.45× faster** |
+| **95th percentile rebuild (p95)** | 795.97 ms | **598.01 ms** | **1.33× faster** |
+| **Max paired studio rebuild** | 4,372.68 ms | **3,357.95 ms** | **1.30× faster** |
 | **Warm worker cache hit (L1)** | — | **0.05 ms** | Two-level LRU studio + per-body mesh cache |
-| **Server memory footprint (RSS)** | ~950 MiB (live) / ~177 MiB (batch) | **~10 MiB (live) / ~29 MiB (batch)** | **~30×–90× lower RAM** |
-| **Body-count parity** | baseline | **98.6%–99.2%** | Exact body count match |
-| **Volume parity (comparable studios)** | baseline | **96.9%** within `1%` (**85.9%** within `0.01%`) | Complex 16–25 feature shell + multi-fillet models within `0.0002%`–`0.003%` |
+| **Server memory footprint (RSS)** | ~950 MiB (live) / ~177 MiB (batch) | **~10 MiB (live) / ~24.6 MiB (batch)** | **~7×–95× lower RAM** |
+| **Body-count parity** | baseline | **98.7%–99.2%** | Exact 31/31 body match on 51-feature assemblies |
+| **Volume parity (comparable studios)** | baseline | **82.4%** within `1e-6`, **85.3%** within `0.01%` | 51-feature 31-body model matches to `2.25e-6` (`0.00022%`) |
 | **Stability** | 0 panics | **0 panics / 0 crashes** | Verified with per-request watchdog |
 
 ---
@@ -96,9 +99,11 @@ cargo run --release -p occt-shadow -- --suite
 cargo run --release -p occt-shadow -- --serve 0.0.0.0:8090
 ```
 
-## License
+## License & Trademark Notice
 
 `occt-rs` is licensed under the **GNU Lesser General Public License v2.1 only with the Open CASCADE Technology Public License Exception v1.0** (`LGPL-2.1-only WITH OCCT-exception-1.0`), matching Open CASCADE Technology itself. See [LICENSE-LGPL-2.1.txt](LICENSE-LGPL-2.1.txt), [OCCT_LGPL_EXCEPTION.txt](OCCT_LGPL_EXCEPTION.txt), and [NOTICE](NOTICE).
+
+*This project is an independent open-source Rust port and is not affiliated with, endorsed by, or sponsored by Open CASCADE S.A.S. "Open CASCADE" and "OCCT" are trademarks of Open CASCADE S.A.S.*
 
 ## Documentation
 
