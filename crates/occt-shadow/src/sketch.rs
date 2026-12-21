@@ -526,10 +526,12 @@ impl SketchData {
             })
             .unwrap_or_default();
 
-        let geom = params
-            .get("geometry")
-            .and_then(|v| v.get("v"))
-            .ok_or_else(|| format!("sketch `{id}` missing geometry.v"))?;
+        let empty_geom = serde_json::json!({});
+        let geom = match params.get("geometry").and_then(|v| v.get("v")) {
+            Some(g) => g,
+            None if solved.is_some() => &empty_geom,
+            None => return Err(format!("sketch `{id}` missing geometry.v")),
+        };
 
         let mut points = HashMap::new();
         let mut point_order = Vec::new();
@@ -551,15 +553,42 @@ impl SketchData {
 
         // Override point coordinates with pre-solved 2D positions from `gc-sketch` when supplied,
         // so `spoint:` holes, sketch lines, and raw entity fallback all see exact solved coordinates.
+        // Accepts both object maps (`{"p1": [x, y]}` or `{"p1": {"x": x, "y": y}}`) and arrays
+        // (`[{"id": "p1", "x": x, "y": y}]`).
         let mut solved_regions = Vec::new();
         if let Some(sv) = solved {
-            if let Some(spoints) = sv.get("points").and_then(Value::as_object) {
-                for (pid, xy_v) in spoints {
-                    if let Some(xy) = parse_v2(xy_v) {
-                        if !points.contains_key(pid) {
-                            point_order.push(pid.clone());
+            if let Some(spoints) = sv.get("points") {
+                if let Some(obj) = spoints.as_object() {
+                    for (pid, xy_v) in obj {
+                        let xy = parse_v2(xy_v).or_else(|| {
+                            let x = xy_v.get("x").and_then(Value::as_f64)?;
+                            let y = xy_v.get("y").and_then(Value::as_f64)?;
+                            (x.is_finite() && y.is_finite()).then_some([x, y])
+                        });
+                        if let Some(xy) = xy {
+                            if !points.contains_key(pid) {
+                                point_order.push(pid.clone());
+                            }
+                            points.insert(pid.clone(), xy);
                         }
-                        points.insert(pid.clone(), xy);
+                    }
+                } else if let Some(arr) = spoints.as_array() {
+                    for p in arr {
+                        let Some(pid) = p.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let (Some(x), Some(y)) = (
+                            p.get("x").and_then(Value::as_f64),
+                            p.get("y").and_then(Value::as_f64),
+                        ) else {
+                            continue;
+                        };
+                        if x.is_finite() && y.is_finite() {
+                            if !points.contains_key(pid) {
+                                point_order.push(pid.to_string());
+                            }
+                            points.insert(pid.to_string(), [x, y]);
+                        }
                     }
                 }
             }

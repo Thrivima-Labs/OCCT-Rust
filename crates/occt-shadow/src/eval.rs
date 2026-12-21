@@ -1273,6 +1273,10 @@ struct EvalState {
     feature_adds: HashMap<String, Vec<Shape>>,
     /// Body IDs created by each feature, for patterns/mirror/transform.
     feature_bodies: HashMap<String, Vec<String>>,
+    /// Feature IDs that were non-suppressed and returned `FeatureOutcome::Skipped(_)`
+    /// (e.g. unsupported `import`/`frame`/`derived`), used solely to cascade downstream
+    /// references to those features into `Skipped` without masking genuine missing-body errors.
+    skipped_features: HashSet<String>,
     /// Variables defined with explicit angle units (`deg`/`rad`).
     angle_vars: HashSet<String>,
 }
@@ -1296,8 +1300,60 @@ impl EvalState {
             feature_cuts: HashMap::new(),
             feature_adds: HashMap::new(),
             feature_bodies: HashMap::new(),
+            skipped_features: HashSet::new(),
             angle_vars,
         }
+    }
+
+    /// True if a raw body/face/feature identifier (or any `.`-delimited segment, e.g.
+    /// `fmwjp7wjnw5qr.m0`, `fmwjp8dr8ni31.0.fmwjp7wjnw5qr.m0`, `fmwub20jn8qua1.p1`)
+    /// belongs to a non-suppressed feature that returned `FeatureOutcome::Skipped`.
+    fn id_references_skipped(&self, raw_id: &str) -> bool {
+        if self.skipped_features.is_empty() || raw_id.is_empty() {
+            return false;
+        }
+        if self.skipped_features.contains(raw_id) {
+            return true;
+        }
+        raw_id.split('.').any(|seg| self.skipped_features.contains(seg))
+    }
+
+    /// True if a GraphiCAD ref string (`body:`, `face:`, `edge:`, `vertex:`, `feature:`,
+    /// `sketch:`, `plane:`, `spoint:`, `point:`, `sline:`, `region:`, `curve:`, or bare id)
+    /// points to a feature in `skipped_features`.
+    fn ref_references_skipped(&self, r: &str) -> bool {
+        if self.skipped_features.is_empty() {
+            return false;
+        }
+        let t = r.trim();
+        if t.is_empty() {
+            return false;
+        }
+        if let Some(rest) = t
+            .strip_prefix("spoint:")
+            .or_else(|| t.strip_prefix("point:"))
+            .or_else(|| t.strip_prefix("sline:"))
+            .or_else(|| t.strip_prefix("region:"))
+            .or_else(|| t.strip_prefix("curve:"))
+        {
+            let sk_or_fid = rest.split(':').next().unwrap_or("");
+            return self.id_references_skipped(sk_or_fid);
+        }
+        if let Some(rest) = t
+            .strip_prefix("edge:")
+            .or_else(|| t.strip_prefix("vertex:"))
+        {
+            return rest.split("--").any(|part| self.id_references_skipped(part));
+        }
+        let stripped = t
+            .strip_prefix("body:")
+            .or_else(|| t.strip_prefix("part:"))
+            .or_else(|| t.strip_prefix("feature:"))
+            .or_else(|| t.strip_prefix("sketch:"))
+            .or_else(|| t.strip_prefix("plane:"))
+            .or_else(|| t.strip_prefix("face:"))
+            .unwrap_or(t);
+        self.id_references_skipped(stripped)
     }
 
     fn set_body(&mut self, id: String, shape: Shape, face_names: Vec<String>) {
@@ -2136,6 +2192,9 @@ fn eval_studio_inner(
             Ok(o) => o,
             Err(payload) => FeatureOutcome::Panic(format_panic_payload(&*payload)),
         };
+        if matches!(outcome, FeatureOutcome::Skipped(_)) {
+            state.skipped_features.insert(fid.clone());
+        }
 
         let (primary_solids, primary_faces, primary_volume) =
             if let Some(b) = state.bodies.values().next() {
@@ -2765,7 +2824,17 @@ fn eval_plane(
             state.planes.insert(fid.to_string(), frame);
             FeatureOutcome::Ok
         }
-        Err(e) => FeatureOutcome::Err(e),
+        Err(e) => {
+            let skipped_dep = ["reference", "axis", "sides", "points", "point"]
+                .iter()
+                .flat_map(|k| param_refs(params, k))
+                .any(|r| state.ref_references_skipped(r));
+            if skipped_dep {
+                FeatureOutcome::Skipped(format!("plane depends on skipped feature ({e})"))
+            } else {
+                FeatureOutcome::Err(e)
+            }
+        }
     }
 }
 
@@ -2779,7 +2848,14 @@ fn eval_sketch(
     let r = refs.first().copied().unwrap_or("plane:top");
     let mut frame = match state.resolve_plane_frame(r) {
         Ok(f) => f,
-        Err(e) => return FeatureOutcome::Err(e),
+        Err(e) => {
+            if state.ref_references_skipped(r) {
+                return FeatureOutcome::Skipped(format!(
+                    "sketch plane `{r}` depends on skipped feature"
+                ));
+            }
+            return FeatureOutcome::Err(e);
+        }
     };
     if param_choice(params, "origin", "") == "projected"
         && (r.starts_with("face:") || r.starts_with("feature:"))
@@ -4603,7 +4679,7 @@ fn ray_bbox_interval(
     Some((t0, t1))
 }
 
-/// Find the first `(entry, exit)` material run along ray `at + t * dir` (`0 <= t <= reach`)
+/// Find the first `(entry, exit)` material run along ray `at + t * dir` (`-1e-3 <= t <= reach`)
 /// across `target_ids` using `SolidClassifier` clipped to each body's bounding box.
 fn ray_first_material_hit(
     at: [f64; 3],
@@ -4612,6 +4688,9 @@ fn ray_first_material_hit(
     target_ids: &[String],
     state: &EvalState,
 ) -> Option<(f64, f64)> {
+    const BACK: f64 = 1e-3;
+    let origin = add3(at, scale3(dir, -BACK));
+    let total_len = reach + BACK;
     let mut best: Option<(f64, f64)> = None;
     for bid in target_ids {
         let Some(shape) = state.bodies.get(bid) else {
@@ -4620,19 +4699,19 @@ fn ray_first_material_hit(
         let Some(bb) = shape_bbox(shape) else {
             continue;
         };
-        let Some((t_lo, t_hi)) = ray_bbox_interval(at, dir, reach, bb, 1e-3) else {
+        let Some((t_lo, t_hi)) = ray_bbox_interval(origin, dir, total_len, bb, 1e-3) else {
             continue;
         };
         let Ok(mut clf) = SolidClassifier::new(shape) else {
             continue;
         };
         let span = (t_hi - t_lo).max(0.0);
-        let step = (span / 64.0).clamp(0.05, 1.0);
+        let step = (span / 64.0).clamp(0.01, 1.0);
         let t_start = (t_lo - step).max(0.0);
-        let t_end = (t_hi + step).min(reach);
+        let t_end = (t_hi + step).min(total_len);
         let n = ((t_end - t_start) / step).ceil().max(1.0) as usize;
         let is_in = |clf: &mut SolidClassifier, t: f64| -> bool {
-            let p = add3(at, scale3(dir, t));
+            let p = add3(origin, scale3(dir, t));
             clf.perform(&Pnt::new(p[0], p[1], p[2]), 1e-5).is_ok()
                 && matches!(clf.state(), State::In | State::On)
         };
@@ -4672,8 +4751,10 @@ fn ray_first_material_hit(
             prev_t = t;
             prev_in = now_in;
         }
-        if let Some(t0) = entry {
-            let t1 = exit.unwrap_or(t_end);
+        if let Some(t0_raw) = entry {
+            let t1_raw = exit.unwrap_or(t_end);
+            let t0 = (t0_raw - BACK).max(0.0);
+            let t1 = (t1_raw - BACK).max(0.0);
             if t1 - t0 > 1e-4 && best.is_none_or(|(b0, _)| t0 < b0) {
                 best = Some((t0, t1));
             }
@@ -4683,22 +4764,27 @@ fn ray_first_material_hit(
 }
 
 /// Choose drill direction into material matching `gc-features/src/regen/project.rs::drill_direction`:
-/// 1. Short-range `SolidClassifier` probe along `+n` vs `-n` (handles concave brackets where bbox lies on both sides).
-/// 2. Full-reach ray `SolidClassifier` scan along `+n` vs `-n` (handles sketches on offset datum planes).
-/// 3. Ray-bbox slab entry fallback (handles points right on/above thin faces).
+/// 1. Short-range `SolidClassifier` probe along `+n` vs `-n` starting at `±1e-3` (handles thin
+///    shelled walls and concave brackets where bbox lies on both sides).
+/// 2. Full-reach ray `SolidClassifier` scan along `+n` vs `-n` (handles sketches on offset datum
+///    planes or bodies shifted by a `transform`).
+/// 3. Ray-bbox slab entry fallback along `±n` (first tight, then infinite-line padded by
+///    `hole_radius + 1e-2` for edge-centered / grazing holes).
 fn choose_drill_dir(
     at: [f64; 3],
     normal: [f64; 3],
     flip: bool,
+    hole_radius: f64,
     target_ids: &[String],
     state: &EvalState,
 ) -> [f64; 3] {
     let n = norm3(normal);
     let neg = scale3(n, -1.0);
 
-    // 1. Short-range actual solid material check (`0.05..1.0 mm`).
+    // 1. Short-range actual solid material check (`1e-3..1.0 mm` ahead, with `-1e-3` bbox slack).
     let material_score = |dir: [f64; 3]| -> f64 {
         let mut score = 0.0;
+        let back_start = add3(at, scale3(dir, -1e-3));
         for bid in target_ids {
             let Some(shape) = state.bodies.get(bid) else {
                 continue;
@@ -4706,11 +4792,11 @@ fn choose_drill_dir(
             let Some(bb) = shape_bbox(shape) else {
                 continue;
             };
-            if ray_bbox_interval(at, dir, 2.0, bb, 1e-2).is_none() {
+            if ray_bbox_interval(back_start, dir, 2.0 + 1e-3, bb, 1e-2).is_none() {
                 continue;
             }
             if let Ok(mut clf) = SolidClassifier::new(shape) {
-                for &d in &[0.05_f64, 0.25, 0.5, 1.0] {
+                for &d in &[1e-3_f64, 0.01, 0.05, 0.25, 0.5, 1.0] {
                     let p = add3(at, scale3(dir, d));
                     if clf.perform(&Pnt::new(p[0], p[1], p[2]), 1e-5).is_ok()
                         && clf.state() == State::In
@@ -4730,7 +4816,7 @@ fn choose_drill_dir(
     } else if back_short > 2.0 * fwd_short + 1e-6 {
         neg
     } else {
-        // 2. Full-reach ray check along both directions (for offset datum planes > 1 mm away).
+        // 2. Full-reach ray check along both directions (for offset datum planes / moved bodies).
         let reach = state
             .through_reach(at, n, target_ids)
             .max(state.through_reach(at, neg, target_ids));
@@ -4747,15 +4833,19 @@ fn choose_drill_dir(
                 }
             }
             _ => {
-                // 3. Fallback: closer ray-bbox hit along `+n` vs `-n`.
-                let bbox_hit = |dir: [f64; 3]| -> Option<f64> {
+                // 3. Fallback: closer ray-bbox hit along `+n` vs `-n` (tight first, then padded
+                //    by `hole_radius + 1e-2` along the full infinite line).
+                let bbox_hit = |dir: [f64; 3], pad: f64| -> Option<f64> {
+                    let start = add3(at, scale3(dir, -1e-3));
                     target_ids
                         .iter()
                         .filter_map(|bid| state.bodies.get(bid).and_then(shape_bbox))
-                        .filter_map(|bb| ray_bbox_interval(at, dir, reach, bb, 1e-3).map(|(t0, _)| t0))
+                        .filter_map(|bb| {
+                            ray_bbox_interval(start, dir, reach + 1e-3, bb, pad).map(|(t0, _)| t0)
+                        })
                         .reduce(f64::min)
                 };
-                match (bbox_hit(n), bbox_hit(neg)) {
+                match (bbox_hit(n, 1e-3), bbox_hit(neg, 1e-3)) {
                     (Some(_), None) => n,
                     (None, Some(_)) => neg,
                     (Some(f), Some(b)) if (f - b).abs() > 1e-6 => {
@@ -4765,7 +4855,21 @@ fn choose_drill_dir(
                             neg
                         }
                     }
-                    _ => neg,
+                    _ => {
+                        let wide = hole_radius + 1e-2;
+                        match (bbox_hit(n, wide), bbox_hit(neg, wide)) {
+                            (Some(_), None) => n,
+                            (None, Some(_)) => neg,
+                            (Some(f), Some(b)) if (f - b).abs() > 1e-6 => {
+                                if f < b {
+                                    n
+                                } else {
+                                    neg
+                                }
+                            }
+                            _ => neg,
+                        }
+                    }
                 }
             }
         }
@@ -4784,15 +4888,22 @@ fn eval_hole(
     state: &mut EvalState,
 ) -> FeatureOutcome {
     if state.bodies.is_empty() {
+        if !state.skipped_features.is_empty() {
+            return FeatureOutcome::Skipped(
+                "hole has no target body (earlier feature skipped)".to_string(),
+            );
+        }
         return FeatureOutcome::Err("hole has no target body".to_string());
     }
 
     // Explicit target scope (`merge_scope` / `scope` / `target` / `targets` / `bodies`).
     let mut scope_ids: Vec<String> = Vec::new();
+    let mut scope_refs_raw: Vec<&str> = Vec::new();
     for key in ["merge_scope", "scope", "target", "targets", "bodies"] {
         let refs = param_refs(params, key);
         if !refs.is_empty() {
-            for r in refs {
+            scope_refs_raw = refs;
+            for r in &scope_refs_raw {
                 for bid in state.resolve_body_ids(r) {
                     if !scope_ids.contains(&bid) {
                         scope_ids.push(bid);
@@ -4801,6 +4912,14 @@ fn eval_hole(
             }
             break;
         }
+    }
+    if !scope_refs_raw.is_empty()
+        && scope_ids.is_empty()
+        && scope_refs_raw
+            .iter()
+            .any(|r| state.ref_references_skipped(r))
+    {
+        return FeatureOutcome::Skipped("hole scope depends on skipped feature".to_string());
     }
 
     let default_kind = if params.contains_key("diameter") && !params.contains_key("size") {
@@ -4872,9 +4991,14 @@ fn eval_hole(
         depth: f64,
     }
 
-    // Collect (origin, normal, label, optional host_body_id) locations.
+    // Collect (origin, normal, label, optional host_body_id) locations from `points` and `locations`.
     let mut locations: Vec<HoleLocation> = Vec::new();
-    let pt_refs = param_refs(params, "points");
+    let mut pt_refs = param_refs(params, "points");
+    for r in param_refs(params, "locations") {
+        if !pt_refs.contains(&r) {
+            pt_refs.push(r);
+        }
+    }
     for r in &pt_refs {
         if let Some(rest) = r
             .strip_prefix("spoint:")
@@ -4882,6 +5006,11 @@ fn eval_hole(
         {
             if let Some((sk_id, pid)) = rest.split_once(':') {
                 let Some(sk) = state.sketches.get(sk_id) else {
+                    if state.id_references_skipped(sk_id) {
+                        return FeatureOutcome::Skipped(format!(
+                            "hole references skipped sketch `{sk_id}`"
+                        ));
+                    }
                     return FeatureOutcome::Err(format!("hole unknown sketch `{sk_id}`"));
                 };
                 let Some(&xy) = sk.points.get(pid) else {
@@ -4904,6 +5033,11 @@ fn eval_hole(
             .or_else(|| r.strip_prefix("sketch:"))
         {
             let Some(sk) = state.sketches.get(sk_id) else {
+                if state.id_references_skipped(sk_id) {
+                    return FeatureOutcome::Skipped(format!(
+                        "hole references skipped sketch `{sk_id}`"
+                    ));
+                }
                 return FeatureOutcome::Err(format!("hole unknown sketch `{sk_id}`"));
             };
             let host = state
@@ -4921,6 +5055,11 @@ fn eval_hole(
             }
         } else if let Some(ename) = r.strip_prefix("edge:") {
             let Some((bid, edge, _)) = state.find_edge(ename) else {
+                if state.ref_references_skipped(r) {
+                    return FeatureOutcome::Skipped(format!(
+                        "hole edge `{ename}` depends on skipped feature"
+                    ));
+                }
                 return FeatureOutcome::Err(format!("hole unknown edge `{ename}`"));
             };
             if let Ok((Some(c), _, _)) = bt::curve_transformed(&edge) {
@@ -4937,6 +5076,11 @@ fn eval_hole(
             }
         } else if let Some(vname) = r.strip_prefix("vertex:") {
             let Some((pt, n_opt)) = state.find_vertex(vname) else {
+                if state.ref_references_skipped(r) {
+                    return FeatureOutcome::Skipped(format!(
+                        "hole vertex `{vname}` depends on skipped feature"
+                    ));
+                }
                 return FeatureOutcome::Err(format!("hole unknown vertex `{vname}`"));
             };
             let n = n_opt.unwrap_or([0.0, 0.0, 1.0]);
@@ -4948,6 +5092,11 @@ fn eval_hole(
             });
         } else if let Some(fname) = r.strip_prefix("face:") {
             let Some(entry) = state.find_face(fname) else {
+                if state.ref_references_skipped(r) {
+                    return FeatureOutcome::Skipped(format!(
+                        "hole face `{fname}` depends on skipped feature"
+                    ));
+                }
                 return FeatureOutcome::Err(format!("hole unknown face `{fname}`"));
             };
             let Some(fr) = entry.frame else {
@@ -4983,11 +5132,25 @@ fn eval_hole(
                         host_bid: host.clone(),
                     });
                 }
+            } else if state.id_references_skipped(sk_id) {
+                return FeatureOutcome::Skipped(format!(
+                    "hole references skipped sketch `{sk_id}`"
+                ));
             }
         }
     }
     if locations.is_empty() {
         let face_ref = param_refs(params, "face").first().copied();
+        if let Some(fr_ref) = face_ref {
+            if state.find_face(fr_ref).is_none()
+                && state.resolve_plane_frame(fr_ref).is_err()
+                && state.ref_references_skipped(fr_ref)
+            {
+                return FeatureOutcome::Skipped(format!(
+                    "hole face `{fr_ref}` depends on skipped feature"
+                ));
+            }
+        }
         let face_host = face_ref
             .and_then(|r| state.find_face(r))
             .map(|e| e.body_id.clone());
@@ -5056,7 +5219,8 @@ fn eval_hole(
                 }
             }
         }
-        let default_down = choose_drill_dir(at, normal, false, &probe_bodies, state);
+        let default_down =
+            choose_drill_dir(at, normal, false, diameter * 0.5, &probe_bodies, state);
         let base_down = match angled_dir {
             Some(d) => {
                 if dot3(d, default_down) < 0.0 {
@@ -5335,8 +5499,15 @@ fn eval_hole(
             .filter(|ht| {
                 bboxes_overlap_tol(body_bb, ht.bbox, 1e-3)
                     || body_bb.is_some_and(|bb| {
-                        ray_bbox_interval(ht.at, ht.down, ht.depth + EPS, bb, diameter * 0.5 + 1e-2)
-                            .is_some()
+                        let start = add3(ht.at, scale3(ht.down, -EPS));
+                        ray_bbox_interval(
+                            start,
+                            ht.down,
+                            ht.depth + 2.0 * EPS,
+                            bb,
+                            diameter * 0.5 + 1e-2,
+                        )
+                        .is_some()
                     })
             })
             .map(|ht| (ht.shape.clone(), ht.names.clone()))
@@ -5385,22 +5556,25 @@ fn eval_boolean(
     let op = param_choice(params, "operation", "union");
     let keep_tools = param_bool(params, "keep_tools", false);
 
-    let mut targets: Vec<String> = param_refs(params, "targets")
-        .into_iter()
+    let mut target_refs = param_refs(params, "targets");
+    if target_refs.is_empty() {
+        target_refs = param_refs(params, "bodies");
+    }
+    let tool_refs = param_refs(params, "tools");
+
+    let targets: Vec<String> = target_refs
+        .iter()
         .flat_map(|r| state.resolve_body_ids(r))
         .collect();
-    if targets.is_empty() {
-        targets = param_refs(params, "bodies")
-            .into_iter()
-            .flat_map(|r| state.resolve_body_ids(r))
-            .collect();
-    }
-    let mut tools: Vec<String> = param_refs(params, "tools")
-        .into_iter()
+    let mut tools: Vec<String> = tool_refs
+        .iter()
         .flat_map(|r| state.resolve_body_ids(r))
         .collect();
 
     if targets.is_empty() {
+        if target_refs.iter().any(|r| state.ref_references_skipped(r)) {
+            return FeatureOutcome::Skipped("boolean target depends on skipped feature".to_string());
+        }
         return FeatureOutcome::Err("boolean has no valid targets".to_string());
     }
     let first = targets[0].clone();
@@ -5412,6 +5586,11 @@ fn eval_boolean(
     let mut seen = HashSet::new();
     tools.retain(|t| seen.insert(t.clone()));
     if tools.is_empty() {
+        if tool_refs.iter().any(|r| state.ref_references_skipped(r))
+            || target_refs.iter().any(|r| state.ref_references_skipped(r))
+        {
+            return FeatureOutcome::Skipped("boolean tool depends on skipped feature".to_string());
+        }
         return FeatureOutcome::Err("boolean has no valid tools".to_string());
     }
 
@@ -5722,6 +5901,16 @@ fn eval_transform(
     };
     body_ids.retain(|id| state.bodies.contains_key(id));
     if body_ids.is_empty() {
+        if !body_refs.is_empty() && body_refs.iter().any(|r| state.ref_references_skipped(r)) {
+            return FeatureOutcome::Skipped(
+                "transform target depends on skipped feature".to_string(),
+            );
+        }
+        if body_refs.is_empty() && state.bodies.is_empty() && !state.skipped_features.is_empty() {
+            return FeatureOutcome::Skipped(
+                "transform has no target bodies (earlier feature skipped)".to_string(),
+            );
+        }
         return FeatureOutcome::Err("transform has no target bodies".to_string());
     }
 
@@ -5760,7 +5949,7 @@ fn eval_transform(
         })
         .collect();
 
-    for (bi, bid) in targets_with_idx {
+    for (k, (bi, bid)) in targets_with_idx.into_iter().enumerate() {
         let orig = state.bodies[&bid].clone();
         let moved = match apply_trsf_to_shape(&orig, &trsf) {
             Ok(s) => s,
@@ -5776,7 +5965,13 @@ fn eval_transform(
                 .into_iter()
                 .map(|n| format!("{fid}.{n}"))
                 .collect();
-            state.push_new_body(&format!("{fid}.{bi}"), fid, moved, new_names);
+            let created = state.push_new_body(&format!("{fid}.{bi}"), fid, moved, new_names);
+            if let Some(first_created) = created.first() {
+                state
+                    .body_aliases
+                    .entry(format!("{fid}.{k}.{bid}"))
+                    .or_insert_with(|| first_created.clone());
+            }
         } else {
             state.set_body(bid, moved, old_names);
         }
@@ -5826,7 +6021,14 @@ fn eval_pattern(
             };
             let (_, mut d1) = match state.resolve_axis(d1_ref) {
                 Ok(a) => a,
-                Err(e) => return FeatureOutcome::Err(e),
+                Err(e) => {
+                    if state.ref_references_skipped(d1_ref) {
+                        return FeatureOutcome::Skipped(format!(
+                            "linear_pattern direction depends on skipped feature ({e})"
+                        ));
+                    }
+                    return FeatureOutcome::Err(e);
+                }
             };
             if param_bool(params, "opposite", false) {
                 d1 = scale3(d1, -1.0);
@@ -5847,7 +6049,14 @@ fn eval_pattern(
             let (d2, n2, s2) = if grid {
                 let (_, mut dir2) = match state.resolve_axis(d2_refs[0]) {
                     Ok(a) => a,
-                    Err(e) => return FeatureOutcome::Err(e),
+                    Err(e) => {
+                        if state.ref_references_skipped(d2_refs[0]) {
+                            return FeatureOutcome::Skipped(format!(
+                                "linear_pattern direction2 depends on skipped feature ({e})"
+                            ));
+                        }
+                        return FeatureOutcome::Err(e);
+                    }
                 };
                 if param_bool(params, "opposite2", false) {
                     dir2 = scale3(dir2, -1.0);
@@ -5891,7 +6100,14 @@ fn eval_pattern(
             };
             let (origin, mut axis) = match state.resolve_axis(ax_ref) {
                 Ok(a) => a,
-                Err(e) => return FeatureOutcome::Err(e),
+                Err(e) => {
+                    if state.ref_references_skipped(ax_ref) {
+                        return FeatureOutcome::Skipped(format!(
+                            "circular_pattern axis depends on skipped feature ({e})"
+                        ));
+                    }
+                    return FeatureOutcome::Err(e);
+                }
             };
             if param_bool(params, "opposite", false) {
                 axis = scale3(axis, -1.0);
@@ -5930,7 +6146,14 @@ fn eval_pattern(
             };
             let frame = match state.resolve_plane_frame(pl_ref) {
                 Ok(f) => f,
-                Err(e) => return FeatureOutcome::Err(e),
+                Err(e) => {
+                    if state.ref_references_skipped(pl_ref) {
+                        return FeatureOutcome::Skipped(format!(
+                            "mirror plane depends on skipped feature ({e})"
+                        ));
+                    }
+                    return FeatureOutcome::Err(e);
+                }
             };
             let ax2 = match frame.ax2_at([0.0, 0.0]) {
                 Ok(a) => a,
@@ -5948,18 +6171,25 @@ fn eval_pattern(
     let mut part_ids: Vec<String> = Vec::new();
     let mut cut_tools: Vec<Shape> = Vec::new();
     let mut add_tools: Vec<Shape> = Vec::new();
+    let mut saw_skipped_target = false;
 
     if target_refs.is_empty() {
         // Fallback to first body if targets omitted.
         if let Some(first) = state.body_order.first().cloned() {
             part_ids.push(first);
+        } else if !state.skipped_features.is_empty() {
+            return FeatureOutcome::Skipped(format!(
+                "{fkind}: no target bodies (earlier feature skipped)"
+            ));
         }
     } else {
-        for r in target_refs {
+        for r in &target_refs {
             if let Some(bid) = r.strip_prefix("body:") {
                 let resolved = state.resolve_body_ids(r);
                 if !resolved.is_empty() {
                     part_ids.extend(resolved);
+                } else if state.ref_references_skipped(r) {
+                    saw_skipped_target = true;
                 } else {
                     return FeatureOutcome::Err(format!("{fkind}: unknown body `{bid}`"));
                 }
@@ -5979,12 +6209,18 @@ fn eval_pattern(
                     found = true;
                 }
                 if !found {
-                    return FeatureOutcome::Err(format!("{fkind}: unknown feature `{tfid}`"));
+                    if state.ref_references_skipped(r) {
+                        saw_skipped_target = true;
+                    } else {
+                        return FeatureOutcome::Err(format!("{fkind}: unknown feature `{tfid}`"));
+                    }
                 }
             } else {
                 let resolved = state.resolve_body_ids(r);
                 if !resolved.is_empty() {
                     part_ids.extend(resolved);
+                } else if state.ref_references_skipped(r) {
+                    saw_skipped_target = true;
                 } else {
                     return FeatureOutcome::Err(format!("{fkind}: unsupported target ref `{r}`"));
                 }
@@ -5992,7 +6228,14 @@ fn eval_pattern(
         }
     }
 
-    // Dedup part_ids.
+    if part_ids.is_empty() && cut_tools.is_empty() && add_tools.is_empty() && saw_skipped_target {
+        return FeatureOutcome::Skipped(format!(
+            "{fkind}: target depends on skipped feature"
+        ));
+    }
+
+    // Sort by `body_order` and dedup (matches `gc-features/src/regen/pattern.rs`: `parts.sort_unstable(); parts.dedup()`).
+    part_ids.sort_by_key(|id| state.body_index(id).unwrap_or(usize::MAX));
     let mut seen_parts = HashSet::new();
     part_ids.retain(|id| seen_parts.insert(id.clone()));
 
@@ -6046,7 +6289,7 @@ fn eval_pattern(
         }
     } else {
         for (k, (trsf, _)) in transforms.iter().enumerate() {
-            for (orig_id, shape, fnames) in &part_snapshots {
+            for (part_idx, (orig_id, shape, fnames)) in part_snapshots.iter().enumerate() {
                 let moved = match apply_trsf_to_shape(shape, trsf) {
                     Ok(s) => s,
                     Err(e) => return FeatureOutcome::Err(e),
@@ -6055,7 +6298,41 @@ fn eval_pattern(
                     .iter()
                     .map(|n| format!("{fid}.{k}.{n}"))
                     .collect();
-                state.push_new_body(&format!("{fid}.{k}.{orig_id}"), fid, moved, new_names);
+                // Exact `gc-features/src/regen/pattern.rs` body ID: `{fid}.{k}.{orig_id}`.
+                let created =
+                    state.push_new_body(&format!("{fid}.{k}.{orig_id}"), fid, moved, new_names);
+                if let Some(first_created) = created.first() {
+                    // Backward-compatible aliases (never shadow a real body in `state.bodies`).
+                    if fkind == "mirror" {
+                        state
+                            .body_aliases
+                            .entry(format!("{fid}.m{part_idx}"))
+                            .or_insert_with(|| first_created.clone());
+                        state
+                            .body_aliases
+                            .entry(format!("{orig_id}.{fid}.m{part_idx}"))
+                            .or_insert_with(|| first_created.clone());
+                    } else {
+                        let inst = k + 1;
+                        if part_snapshots.len() == 1 {
+                            state
+                                .body_aliases
+                                .entry(format!("{fid}.p{inst}"))
+                                .or_insert_with(|| first_created.clone());
+                        } else {
+                            state
+                                .body_aliases
+                                .entry(format!("{fid}.p{inst}.{part_idx}"))
+                                .or_insert_with(|| first_created.clone());
+                            if part_idx == 0 {
+                                state
+                                    .body_aliases
+                                    .entry(format!("{fid}.p{inst}"))
+                                    .or_insert_with(|| first_created.clone());
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -11094,5 +11371,664 @@ mod tests {
             .unwrap()
             .mass();
         assert!(v_sp > 100.0, "spiral sweep vol too small: {v_sp}");
+    }
+
+    #[test]
+    fn repro_01a28cfc_pen_revolve_and_clip_fuse() {
+        let seg = |a: [f64; 2], b: [f64; 2], entity: &str| {
+            json!({"type": "line", "a": a, "b": b, "entity": entity})
+        };
+        let tab = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": {
+                    "id": "sk1", "name": "PenProfile", "order": "A", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:front"]},
+                        "origin": {"t": "choice", "v": "projected"},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "tp0", "x": 0.0, "y": 0.0},
+                                {"id": "tp1", "x": 0.5, "y": 0.0},
+                                {"id": "tp2", "x": 0.5, "y": 1.0},
+                                {"id": "tp3", "x": 3.0, "y": 12.0},
+                                {"id": "tp4", "x": 0.0, "y": 12.0},
+                                {"id": "gp0", "x": 0.0, "y": 12.0},
+                                {"id": "gp1", "x": 3.0, "y": 12.0},
+                                {"id": "gp2", "x": 4.2, "y": 16.0},
+                                {"id": "gp3", "x": 4.2, "y": 40.0},
+                                {"id": "gp4", "x": 0.0, "y": 40.0},
+                                {"id": "bp0", "x": 0.0, "y": 40.0},
+                                {"id": "bp1", "x": 4.6, "y": 40.0},
+                                {"id": "bp2", "x": 4.6, "y": 132.0},
+                                {"id": "bp3", "x": 4.0, "y": 135.0},
+                                {"id": "bp4", "x": 0.0, "y": 135.0},
+                                {"id": "up0", "x": 0.0, "y": 135.0},
+                                {"id": "up1", "x": 2.5, "y": 135.0},
+                                {"id": "up2", "x": 2.5, "y": 141.0},
+                                {"id": "up3", "x": 2.0, "y": 142.0},
+                                {"id": "up4", "x": 0.0, "y": 142.0}
+                            ],
+                            "entities": [
+                                {"id": "tip_e1", "type": "line", "p1": "tp0", "p2": "tp1"},
+                                {"id": "tip_e2", "type": "line", "p1": "tp1", "p2": "tp2"},
+                                {"id": "tip_e3", "type": "line", "p1": "tp2", "p2": "tp3"},
+                                {"id": "tip_e4", "type": "line", "p1": "tp3", "p2": "tp4"},
+                                {"id": "tip_e5", "type": "line", "p1": "tp4", "p2": "tp0"},
+                                {"id": "grip_e1", "type": "line", "p1": "gp0", "p2": "gp1"},
+                                {"id": "grip_e2", "type": "line", "p1": "gp1", "p2": "gp2"},
+                                {"id": "grip_e3", "type": "line", "p1": "gp2", "p2": "gp3"},
+                                {"id": "grip_e4", "type": "line", "p1": "gp3", "p2": "gp4"},
+                                {"id": "grip_e5", "type": "line", "p1": "gp4", "p2": "gp0"},
+                                {"id": "barrel_e1", "type": "line", "p1": "bp0", "p2": "bp1"},
+                                {"id": "barrel_e2", "type": "line", "p1": "bp1", "p2": "bp2"},
+                                {"id": "barrel_e3", "type": "line", "p1": "bp2", "p2": "bp3"},
+                                {"id": "barrel_e4", "type": "line", "p1": "bp3", "p2": "bp4"},
+                                {"id": "barrel_e5", "type": "line", "p1": "bp4", "p2": "bp0"},
+                                {"id": "button_e1", "type": "line", "p1": "up0", "p2": "up1"},
+                                {"id": "button_e2", "type": "line", "p1": "up1", "p2": "up2"},
+                                {"id": "button_e3", "type": "line", "p1": "up2", "p2": "up3"},
+                                {"id": "button_e4", "type": "line", "p1": "up3", "p2": "up4"},
+                                {"id": "button_e5", "type": "line", "p1": "up4", "p2": "up0"}
+                            ]
+                        }}
+                    }
+                },
+                "rev_tip": {
+                    "id": "rev_tip", "name": "Tip", "order": "B", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:tip_e1+tip_e2+tip_e3+tip_e4+tip_e5"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "angle": {"t": "expr", "v": "360 deg"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "rev_grip": {
+                    "id": "rev_grip", "name": "Grip", "order": "C", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:grip_e2+grip_e3+grip_e4+grip_e5+tip_e4"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "angle": {"t": "expr", "v": "360 deg"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "rev_barrel": {
+                    "id": "rev_barrel", "name": "Barrel", "order": "D", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:barrel_e1+barrel_e2+barrel_e3+barrel_e4+barrel_e5+grip_e4"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "angle": {"t": "expr", "v": "360 deg"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "rev_button": {
+                    "id": "rev_button", "name": "Button", "order": "E", "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:barrel_e4+button_e2+button_e3+button_e4+button_e5"]},
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "end": {"t": "choice", "v": "full"},
+                        "angle": {"t": "expr", "v": "360 deg"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "sk2": {
+                    "id": "sk2", "name": "ClipProfile", "order": "F", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:right"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "cp0", "x": 4.2, "y": 126.0},
+                                {"id": "cp1", "x": 4.2, "y": 133.0},
+                                {"id": "cp2", "x": 6.6, "y": 133.0},
+                                {"id": "cp3", "x": 6.6, "y": 98.0},
+                                {"id": "cp4", "x": 6.0, "y": 95.0},
+                                {"id": "cp5", "x": 5.4, "y": 95.0},
+                                {"id": "cp6", "x": 5.4, "y": 126.0}
+                            ],
+                            "entities": [
+                                {"id": "clip_e1", "type": "line", "p1": "cp0", "p2": "cp1"},
+                                {"id": "clip_e2", "type": "line", "p1": "cp1", "p2": "cp2"},
+                                {"id": "clip_e3", "type": "line", "p1": "cp2", "p2": "cp3"},
+                                {"id": "clip_e4", "type": "line", "p1": "cp3", "p2": "cp4"},
+                                {"id": "clip_e5", "type": "line", "p1": "cp4", "p2": "cp5"},
+                                {"id": "clip_e6", "type": "line", "p1": "cp5", "p2": "cp6"},
+                                {"id": "clip_e7", "type": "line", "p1": "cp6", "p2": "cp0"}
+                            ]
+                        }}
+                    }
+                },
+                "ex_clip": {
+                    "id": "ex_clip", "name": "Clip", "order": "G", "kind": "extrude",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk2:clip_e1+clip_e2+clip_e3+clip_e4+clip_e5+clip_e6+clip_e7"]},
+                        "depth": {"t": "expr", "v": "3 mm"},
+                        "end": {"t": "choice", "v": "symmetric"},
+                        "operation": {"t": "choice", "v": "add"},
+                        "merge_scope": {"t": "refs", "v": ["body:rev_barrel"]}
+                    }
+                }
+            }
+        });
+
+        let solved = json!({
+            "sk1": {
+                "regions": [
+                    {
+                        "id": "tip_e1+tip_e2+tip_e3+tip_e4+tip_e5",
+                        "area": 20.0,
+                        "outer": [
+                            seg([0.0, 0.0], [0.5, 0.0], "tip_e1"),
+                            seg([0.5, 0.0], [0.5, 1.0], "tip_e2"),
+                            seg([0.5, 1.0], [3.0, 12.0], "tip_e3"),
+                            seg([3.0, 12.0], [0.0, 12.0], "tip_e4"),
+                            seg([0.0, 12.0], [0.0, 0.0], "tip_e5")
+                        ],
+                        "holes": []
+                    },
+                    {
+                        "id": "grip_e2+grip_e3+grip_e4+grip_e5+tip_e4",
+                        "area": 115.2,
+                        "outer": [
+                            seg([0.0, 12.0], [3.0, 12.0], "tip_e4"),
+                            seg([3.0, 12.0], [4.2, 16.0], "grip_e2"),
+                            seg([4.2, 16.0], [4.2, 40.0], "grip_e3"),
+                            seg([4.2, 40.0], [0.0, 40.0], "grip_e4"),
+                            seg([0.0, 40.0], [0.0, 12.0], "grip_e5")
+                        ],
+                        "holes": []
+                    },
+                    {
+                        "id": "barrel_e1+barrel_e2+barrel_e3+barrel_e4+barrel_e5+grip_e4",
+                        "area": 436.1,
+                        "outer": [
+                            seg([0.0, 40.0], [4.2, 40.0], "grip_e4"),
+                            seg([4.2, 40.0], [4.6, 40.0], "barrel_e1"),
+                            seg([4.6, 40.0], [4.6, 132.0], "barrel_e2"),
+                            seg([4.6, 132.0], [4.0, 135.0], "barrel_e3"),
+                            seg([4.0, 135.0], [2.5, 135.0], "barrel_e4"),
+                            seg([2.5, 135.0], [0.0, 135.0], "barrel_e4"),
+                            seg([0.0, 135.0], [0.0, 40.0], "barrel_e5")
+                        ],
+                        "holes": []
+                    },
+                    {
+                        "id": "barrel_e4+button_e2+button_e3+button_e4+button_e5",
+                        "area": 17.25,
+                        "outer": [
+                            seg([0.0, 135.0], [2.5, 135.0], "barrel_e4"),
+                            seg([2.5, 135.0], [2.5, 141.0], "button_e2"),
+                            seg([2.5, 141.0], [2.0, 142.0], "button_e3"),
+                            seg([2.0, 142.0], [0.0, 142.0], "button_e4"),
+                            seg([0.0, 142.0], [0.0, 135.0], "button_e5")
+                        ],
+                        "holes": []
+                    }
+                ]
+            },
+            "sk2": {
+                "regions": [
+                    {
+                        "id": "clip_e1+clip_e2+clip_e3+clip_e4+clip_e5+clip_e6+clip_e7",
+                        "area": 50.0,
+                        "outer": [
+                            seg([4.2, 126.0], [4.2, 133.0], "clip_e1"),
+                            seg([4.2, 133.0], [6.6, 133.0], "clip_e2"),
+                            seg([6.6, 133.0], [6.6, 98.0], "clip_e3"),
+                            seg([6.6, 98.0], [6.0, 95.0], "clip_e4"),
+                            seg([6.0, 95.0], [5.4, 95.0], "clip_e5"),
+                            seg([5.4, 95.0], [5.4, 126.0], "clip_e6"),
+                            seg([5.4, 126.0], [4.2, 126.0], "clip_e7")
+                        ],
+                        "holes": []
+                    }
+                ]
+            }
+        });
+
+        let w = eval_studio_for_worker_with_solved(&tab, Some(&solved));
+        assert!(w.eligible, "worker ineligible: {:?}", w.fallback_reason);
+        assert_eq!(w.bodies.len(), 4);
+        let mut total_vol = 0.0;
+        let mut by_id = HashMap::new();
+        for b in &w.bodies {
+            assert!(b.valid, "body `{}` invalid", b.id);
+            let m = measure_shape(&b.shape, true);
+            assert!(
+                m.notes.is_empty(),
+                "body `{}` had measure_shape notes: {:?}",
+                b.id,
+                m.notes
+            );
+            let v = m.volume.expect("volume should succeed");
+            assert!(m.area.is_some_and(|a| a > 0.0), "area missing on {}", b.id);
+            assert!(
+                m.triangles.is_some_and(|t| t > 0),
+                "meshing produced 0 triangles on {}",
+                b.id
+            );
+            by_id.insert(b.id.clone(), v);
+            total_vol += v;
+        }
+        assert!((by_id["rev_tip"] - 124.6165).abs() < 1e-3);
+        assert!((by_id["rev_grip"] - 1494.3928).abs() < 1e-3);
+        assert!((by_id["rev_barrel"] - 6443.2931).abs() < 1e-3);
+        assert!((by_id["rev_button"] - 133.7795).abs() < 1e-3);
+        assert!(
+            (total_vol - 8196.0819).abs() < 1e-4,
+            "expected total_vol ≈ 8196.0819, got {total_vol:.6}"
+        );
+    }
+
+    #[test]
+    fn mirror_pattern_transform_body_ids_and_skipped_cascades() {
+        // 1. Canonical gc-features body IDs + backward-compatible aliases for mirror,
+        //    linear_pattern, circular_pattern, and transform(copy: true).
+        let tab_ids = json!({
+            "type": "part_studio",
+            "features": {
+                "sk1": rect_sketch("sk1", "A", "plane:top", 5.0, 5.0, 15.0, 15.0),
+                "ex1": {
+                    "id": "ex1", "name": "Base", "order": "B", "kind": "extrude",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:l1+l2+l3+l4"]},
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "mir1": {
+                    "id": "mir1", "name": "Mirror", "order": "C", "kind": "mirror",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:right"]},
+                        "targets": {"t": "refs", "v": ["body:ex1"]}
+                    }
+                },
+                "lp1": {
+                    "id": "lp1", "name": "LinPat", "order": "D", "kind": "linear_pattern",
+                    "params": {
+                        "direction": {"t": "refs", "v": ["axis:y"]},
+                        "spacing": {"t": "expr", "v": "25 mm"},
+                        "count": {"t": "expr", "v": "3"},
+                        "targets": {"t": "refs", "v": ["body:ex1"]}
+                    }
+                },
+                "cp1": {
+                    "id": "cp1", "name": "CircPat", "order": "E", "kind": "circular_pattern",
+                    "params": {
+                        "axis": {"t": "refs", "v": ["axis:z"]},
+                        "count": {"t": "expr", "v": "3"},
+                        "angle": {"t": "expr", "v": "360 deg"},
+                        "targets": {"t": "refs", "v": ["body:ex1"]}
+                    }
+                },
+                "tr_cp": {
+                    "id": "tr_cp", "name": "CopyBase", "order": "F", "kind": "transform",
+                    "params": {
+                        "bodies": {"t": "refs", "v": ["body:ex1"]},
+                        "dz": {"t": "expr", "v": "30 mm"},
+                        "copy": {"t": "bool", "v": true}
+                    }
+                },
+                // Transform targeting mirror alias `body:mir1.m0`, linear pattern alias `body:lp1.p1`,
+                // circular pattern alias `body:cp1.p1`, and transform copy canonical `body:tr_cp.0`.
+                "tr_aliases": {
+                    "id": "tr_aliases", "name": "MoveAliases", "order": "G", "kind": "transform",
+                    "params": {
+                        "bodies": {"t": "refs", "v": [
+                            "body:mir1.m0",
+                            "body:ex1.mir1.m0",
+                            "body:lp1.p1",
+                            "body:lp1.p2",
+                            "body:cp1.p1",
+                            "body:tr_cp.0"
+                        ]},
+                        "dz": {"t": "expr", "v": "5 mm"},
+                        "copy": {"t": "bool", "v": false}
+                    }
+                }
+            }
+        });
+        let w = eval_studio_for_worker(&tab_ids);
+        assert!(w.eligible, "worker ineligible: {:?}", w.fallback_reason);
+        let body_ids: Vec<&str> = w.bodies.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(
+            body_ids,
+            vec![
+                "ex1",
+                "mir1.0.ex1",
+                "lp1.0.ex1",
+                "lp1.1.ex1",
+                "cp1.0.ex1",
+                "cp1.1.ex1",
+                "tr_cp.0",
+            ],
+            "body IDs must match gc-features exactly"
+        );
+        // Verify `mir1.0.ex1` moved up by dz=5 mm (z in [5, 15]).
+        let mir_bb = shape_bbox(&w.bodies[1].shape).unwrap();
+        assert!((mir_bb[2] - 5.0).abs() < 1e-4 && (mir_bb[5] - 15.0).abs() < 1e-4);
+
+        // 2. Skipped-feature cascades (`frame` -> `.m0/.m1`, `mirror` -> `.0.<frame>.m0`, `import` -> `.p1`)
+        //    must emit `Skipped`, while a genuine missing body or suppressed feature still emits `Err`.
+        let doc_skipped = json!({
+            "tabs": {
+                "t1": {
+                    "name": "SkippedCascade",
+                    "kind": {
+                        "type": "part_studio",
+                        "features": {
+                            "fmwjp7wjnw5qr": {
+                                "id": "fmwjp7wjnw5qr", "name": "Frame", "order": "A", "kind": "frame",
+                                "params": {}
+                            },
+                            "fmwjp8dr8ni31": {
+                                "id": "fmwjp8dr8ni31", "name": "MirrorFrame", "order": "B", "kind": "mirror",
+                                "params": {
+                                    "plane": {"t": "refs", "v": ["plane:right"]},
+                                    "targets": {"t": "refs", "v": ["body:fmwjp7wjnw5qr.m0"]}
+                                }
+                            },
+                            "tr_frame": {
+                                "id": "tr_frame", "name": "TransformFrame", "order": "C", "kind": "transform",
+                                "params": {
+                                    "bodies": {"t": "refs", "v": [
+                                        "body:fmwjp7wjnw5qr.m0",
+                                        "body:fmwjp7wjnw5qr.m1",
+                                        "body:fmwjp8dr8ni31.0.fmwjp7wjnw5qr.m0"
+                                    ]},
+                                    "dx": {"t": "expr", "v": "10 mm"}
+                                }
+                            },
+                            "fmwub20jn8qua1": {
+                                "id": "fmwub20jn8qua1", "name": "ImportStep", "order": "D", "kind": "import",
+                                "params": {}
+                            },
+                            "tr_import": {
+                                "id": "tr_import", "name": "TransformImport", "order": "E", "kind": "transform",
+                                "params": {
+                                    "bodies": {"t": "refs", "v": ["body:fmwub20jn8qua1.p1"]},
+                                    "dy": {"t": "expr", "v": "20 mm"}
+                                }
+                            },
+                            "ex_suppressed": {
+                                "id": "ex_suppressed", "name": "Suppressed", "order": "F", "kind": "extrude",
+                                "suppressed": true,
+                                "params": {}
+                            },
+                            "tr_genuine_err": {
+                                "id": "tr_genuine_err", "name": "MissingBody", "order": "G", "kind": "transform",
+                                "params": {
+                                    "bodies": {"t": "refs", "v": ["body:ex_suppressed"]},
+                                    "dz": {"t": "expr", "v": "5 mm"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let rep = eval_document_value("skipped_cascade", &doc_skipped, false);
+        let feats = &rep.studios[0].features;
+        let outcome_of = |id: &str| feats.iter().find(|f| f.id == id).unwrap().outcome.label();
+        assert_eq!(outcome_of("fmwjp7wjnw5qr"), "skipped");
+        assert_eq!(outcome_of("fmwjp8dr8ni31"), "skipped");
+        assert_eq!(outcome_of("tr_frame"), "skipped");
+        assert_eq!(outcome_of("fmwub20jn8qua1"), "skipped");
+        assert_eq!(outcome_of("tr_import"), "skipped");
+        assert_eq!(outcome_of("tr_genuine_err"), "err");
+    }
+
+    #[test]
+    fn hole_point_only_locations_post_transform_shell_and_skipped_cascade() {
+        // 1. Point-only sketches (`n_ents = 0`) on `face:ex1.end`, referenced via `points`
+        //    AND `locations`, with `solved_sketches` coordinates (array and object formats).
+        let tab_pts = json!({
+            "type": "part_studio",
+            "features": {
+                "sk_base": rect_sketch("sk_base", "A", "plane:top", 0.0, 0.0, 40.0, 20.0),
+                "ex1": {
+                    "id": "ex1", "name": "Plate", "order": "B", "kind": "extrude",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk_base:l1+l2+l3+l4"]},
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "sk_pts1": {
+                    "id": "sk_pts1", "name": "HolePts1", "order": "C", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["face:ex1.end"]},
+                        "origin": {"t": "choice", "v": "projected"},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "h1", "x": 1.0, "y": 1.0}],
+                            "entities": []
+                        }}
+                    }
+                },
+                "sk_pts2": {
+                    "id": "sk_pts2", "name": "HolePts2", "order": "D", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["face:ex1.end"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "h2", "x": 10.0, "y": 0.0}],
+                            "entities": []
+                        }}
+                    }
+                },
+                "h_points": {
+                    "id": "h_points", "name": "HoleByPoints", "order": "E", "kind": "hole",
+                    "params": {
+                        "points": {"t": "refs", "v": ["spoint:sk_pts1:h1"]},
+                        "type": {"t": "choice", "v": "drilled"},
+                        "diameter": {"t": "expr", "v": "6 mm"},
+                        "end": {"t": "choice", "v": "through_all"}
+                    }
+                },
+                "h_locs": {
+                    "id": "h_locs", "name": "HoleByLocations", "order": "F", "kind": "hole",
+                    "params": {
+                        "locations": {"t": "refs", "v": ["spoint:sk_pts2:h2"]},
+                        "type": {"t": "choice", "v": "drilled"},
+                        "diameter": {"t": "expr", "v": "6 mm"},
+                        "end": {"t": "choice", "v": "through_all"}
+                    }
+                }
+            }
+        });
+        // `solved_sketches` moves `h1` to (10, 10) using array format!
+        let solved_pts = json!({
+            "sk_pts1": {
+                "points": [{"id": "h1", "x": 10.0, "y": 10.0}]
+            }
+        });
+        let w_pts = eval_studio_for_worker_with_solved(&tab_pts, Some(&solved_pts));
+        assert!(w_pts.eligible, "point-only hole failed: {:?}", w_pts.fallback_reason);
+        let v_pts = occt_gprop::volume_properties(&w_pts.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        let expected_pts = 40.0 * 20.0 * 10.0 - 2.0 * std::f64::consts::PI * 9.0 * 10.0;
+        assert!(
+            (v_pts - expected_pts).abs() < 1e-2,
+            "expected {expected_pts:.4}, got {v_pts:.4}"
+        );
+
+        // 2. Hole after `transform` (body translated +25mm along +Z above `plane:top` sketch),
+        //    plus edge-centered hole (center 0.2mm outside box edge, radius 3mm).
+        let tab_moved = json!({
+            "type": "part_studio",
+            "features": {
+                "sk_base": rect_sketch("sk_base", "A", "plane:top", 0.0, 0.0, 30.0, 20.0),
+                "ex1": {
+                    "id": "ex1", "name": "Block", "order": "B", "kind": "extrude",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk_base:l1+l2+l3+l4"]},
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "tr1": {
+                    "id": "tr1", "name": "Lift", "order": "C", "kind": "transform",
+                    "params": {
+                        "bodies": {"t": "refs", "v": ["body:ex1"]},
+                        "dz": {"t": "expr", "v": "25 mm"}
+                    }
+                },
+                "sk_h": {
+                    "id": "sk_h", "name": "HoleOnTop", "order": "D", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:top"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "p_mid", "x": 15.0, "y": 10.0},
+                                {"id": "p_edge", "x": -0.2, "y": 10.0}
+                            ],
+                            "entities": []
+                        }}
+                    }
+                },
+                "h_moved": {
+                    "id": "h_moved", "name": "ThroughMoved", "order": "E", "kind": "hole",
+                    "params": {
+                        "points": {"t": "refs", "v": ["spoint:sk_h:p_mid", "spoint:sk_h:p_edge"]},
+                        "type": {"t": "choice", "v": "drilled"},
+                        "diameter": {"t": "expr", "v": "6 mm"},
+                        "end": {"t": "choice", "v": "through_all"}
+                    }
+                }
+            }
+        });
+        let w_moved = eval_studio_for_worker(&tab_moved);
+        assert!(w_moved.eligible, "post-transform hole failed: {:?}", w_moved.fallback_reason);
+        let v_moved = occt_gprop::volume_properties(&w_moved.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        // Both center hole (~282.7 mm³) and grazing edge notch (~130 mm³) must cut material.
+        assert!(
+            v_moved < 30.0 * 20.0 * 10.0 - 350.0,
+            "expected both center and edge-grazing holes to cut material, got vol={v_moved:.3}"
+        );
+
+        // 3. Hole after `shell` (thin 0.5 mm wall) on shelled face.
+        let tab_shell = json!({
+            "type": "part_studio",
+            "features": {
+                "sk_base": rect_sketch("sk_base", "A", "plane:top", 0.0, 0.0, 20.0, 20.0),
+                "ex1": {
+                    "id": "ex1", "name": "Box", "order": "B", "kind": "extrude",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk_base:l1+l2+l3+l4"]},
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                },
+                "sh1": {
+                    "id": "sh1", "name": "Shell", "order": "C", "kind": "shell",
+                    "params": {
+                        "faces": {"t": "refs", "v": ["face:ex1.end"]},
+                        "thickness": {"t": "expr", "v": "0.5 mm"}
+                    }
+                },
+                "sk_bot": {
+                    "id": "sk_bot", "name": "BotHole", "order": "D", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:top"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "c1", "x": 10.0, "y": 10.0}],
+                            "entities": []
+                        }}
+                    }
+                },
+                "h_sh": {
+                    "id": "h_sh", "name": "ShellHole", "order": "E", "kind": "hole",
+                    "params": {
+                        "points": {"t": "refs", "v": ["spoint:sk_bot:c1"]},
+                        "type": {"t": "choice", "v": "drilled"},
+                        "diameter": {"t": "expr", "v": "4 mm"},
+                        "end": {"t": "choice", "v": "through_all"}
+                    }
+                }
+            }
+        });
+        let w_sh = eval_studio_for_worker(&tab_shell);
+        assert!(w_sh.eligible, "post-shell hole failed: {:?}", w_sh.fallback_reason);
+        let v_sh = occt_gprop::volume_properties(&w_sh.bodies[0].shape, false, false)
+            .unwrap()
+            .mass();
+        let shell_only_vol = 20.0 * 20.0 * 10.0 - 19.0 * 19.0 * 9.5;
+        let expected_sh = shell_only_vol - std::f64::consts::PI * 4.0 * 0.5;
+        assert!(
+            (v_sh - expected_sh).abs() < 0.2,
+            "expected post-shell hole vol ≈ {expected_sh:.3}, got {v_sh:.3}"
+        );
+
+        // 4. Skipped-feature cascades for `hole` vs genuine "hole has no target body" error.
+        let doc_hole_skip = json!({
+            "tabs": {
+                "t1": {
+                    "name": "HoleOnSkippedImport",
+                    "kind": {
+                        "type": "part_studio",
+                        "features": {
+                            "imp1": {
+                                "id": "imp1", "name": "Import", "order": "A", "kind": "import",
+                                "params": {}
+                            },
+                            "sk_imp": {
+                                "id": "sk_imp", "name": "OnImportFace", "order": "B", "kind": "sketch",
+                                "params": {
+                                    "plane": {"t": "refs", "v": ["face:imp1.p0.f0"]},
+                                    "geometry": {"t": "json", "v": {
+                                        "points": [{"id": "h1", "x": 5.0, "y": 5.0}],
+                                        "entities": []
+                                    }}
+                                }
+                            },
+                            "h_imp": {
+                                "id": "h_imp", "name": "HoleOnImport", "order": "C", "kind": "hole",
+                                "params": {
+                                    "points": {"t": "refs", "v": ["spoint:sk_imp:h1"]},
+                                    "type": {"t": "choice", "v": "drilled"},
+                                    "diameter": {"t": "expr", "v": "5 mm"}
+                                }
+                            }
+                        }
+                    }
+                },
+                "t2": {
+                    "name": "HoleGenuineEmpty",
+                    "kind": {
+                        "type": "part_studio",
+                        "features": {
+                            "sk_empty": {
+                                "id": "sk_empty", "name": "Empty", "order": "A", "kind": "sketch",
+                                "params": {
+                                    "plane": {"t": "refs", "v": ["plane:top"]},
+                                    "geometry": {"t": "json", "v": {
+                                        "points": [{"id": "h1", "x": 5.0, "y": 5.0}],
+                                        "entities": []
+                                    }}
+                                }
+                            },
+                            "h_err": {
+                                "id": "h_err", "name": "HoleNoBody", "order": "B", "kind": "hole",
+                                "params": {
+                                    "points": {"t": "refs", "v": ["spoint:sk_empty:h1"]},
+                                    "type": {"t": "choice", "v": "drilled"},
+                                    "diameter": {"t": "expr", "v": "5 mm"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let rep = eval_document_value("hole_skip_vs_err", &doc_hole_skip, false);
+        let s1 = rep.studios.iter().find(|s| s.name == "HoleOnSkippedImport").unwrap();
+        let s2 = rep.studios.iter().find(|s| s.name == "HoleGenuineEmpty").unwrap();
+        assert_eq!(s1.features[1].outcome.label(), "skipped", "sk_imp should cascade to skipped");
+        assert_eq!(s1.features[2].outcome.label(), "skipped", "h_imp should cascade to skipped");
+        assert_eq!(s2.features[1].outcome.label(), "err", "h_err must remain genuine err");
     }
 }

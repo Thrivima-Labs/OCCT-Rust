@@ -1,11 +1,10 @@
 //! The 2D bounding boxes BRepGProp needs: Bnd_Box2d (FoundationClasses/TKMath/Bnd/Bnd_Box2d.cxx, closed boxes
 //! only), BndLib_Add2dCurve::Add / GeomBndLib_Curve2d::Box (ModelingData/TKGeomBase/BndLib, GeomBndLib: Line2d,
-//! Circle2d, Ellipse2d, BezierCurve2d, BSplineCurve2d; a trimmed curve is boxed through its basis), and
-//! BRepTools::UVBounds / AddUVBounds (ModelingData/TKBRep/BRepTools/BRepTools.cxx), which give BRepAdaptor_Surface
-//! its parameter bounds.
+//! Circle2d, Ellipse2d, Hyperbola2d, Parabola2d, BezierCurve2d, BSplineCurve2d, OffsetCurve2d; a trimmed curve is
+//! boxed through its basis), and BRepTools::UVBounds / AddUVBounds (ModelingData/TKBRep/BRepTools/BRepTools.cxx),
+//! which give BRepAdaptor_Surface its parameter bounds.
 //!
-//! Not ported: open (infinite) boxes, and the boxes of hyperbolas, parabolas, offset curves and the sampled
-//! "other curve" fallback: they return `Error::NotImplemented`.
+//! Not ported: open (infinite) boxes (they return `Error::NotImplemented`).
 
 use occt_geom::geom2d::{Curve2d, GeomCurve2d, HCurve2d};
 use occt_geom::{GeomSurface, Surface};
@@ -329,11 +328,72 @@ pub fn add_2d_curve(c: &HCurve2d, t1: f64, t2: f64, tol: f64, bx: &mut Box2d) ->
             bx2.enlarge(tol);
             bx2
         }
-        _ => {
-            return Err(Error::NotImplemented(
-                "GeomBndLib_Curve2d: hyperbola, parabola, offset or other curve",
-            ))
+        Curve2d::Hyperbola(h) => {
+            if precision::is_infinite(t1) || precision::is_infinite(t2) {
+                return Err(Error::NotImplemented(
+                    "GeomBndLib_Hyperbola2d::Box on an infinite range",
+                ));
+            }
+            let h2 = h.hypr2d();
+            let (u1, u2) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+            let mut bx2 = Box2d::default();
+            bx2.add_pnt(elclib::value_hypr2d(u1, &h2));
+            bx2.add_pnt(elclib::value_hypr2d(u2, &h2));
+            let ax = h2.axis();
+            let xd = ax.x_direction().xy();
+            let yd = ax.y_direction().xy();
+            let a = h2.major_radius();
+            let b = h2.minor_radius();
+            // P_k'(u) = a * X_k * sinh(u) + b * Y_k * cosh(u) = 0  =>  tanh(u) = -(b * Y_k) / (a * X_k)
+            for (xk, yk) in [(xd.x, yd.x), (xd.y, yd.y)] {
+                let denom = a * xk;
+                if denom.abs() > gp::resolution() {
+                    let ratio = -(b * yk) / denom;
+                    if ratio.abs() < 1.0 - 1e-15 {
+                        let u = ratio.atanh();
+                        if u >= u1 && u <= u2 {
+                            bx2.add_pnt(elclib::value_hypr2d(u, &h2));
+                        }
+                    }
+                }
+            }
+            bx2.enlarge(tol);
+            bx2
         }
+        Curve2d::Parabola(p) => {
+            if precision::is_infinite(t1) || precision::is_infinite(t2) {
+                return Err(Error::NotImplemented(
+                    "GeomBndLib_Parabola2d::Box on an infinite range",
+                ));
+            }
+            let p2 = p.parab2d();
+            let (u1, u2) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+            let mut bx2 = Box2d::default();
+            bx2.add_pnt(elclib::value_parab2d(u1, &p2));
+            bx2.add_pnt(elclib::value_parab2d(u2, &p2));
+            let f = p2.focal();
+            if f > gp::resolution() {
+                let ax = p2.axis();
+                let xd = ax.x_direction().xy();
+                let yd = ax.y_direction().xy();
+                // P_k'(u) = (u / (2*f)) * X_k + Y_k = 0  =>  u = -2 * f * Y_k / X_k
+                for (xk, yk) in [(xd.x, yd.x), (xd.y, yd.y)] {
+                    if xk.abs() > gp::resolution() {
+                        let u = -2.0 * f * yk / xk;
+                        if u >= u1 && u <= u2 {
+                            bx2.add_pnt(elclib::value_parab2d(u, &p2));
+                        }
+                    }
+                }
+            }
+            bx2.enlarge(tol);
+            bx2
+        }
+        Curve2d::Offset(off) => {
+            add_2d_curve(off.basis_curve(), t1, t2, tol + off.offset().abs(), bx)?;
+            return Ok(());
+        }
+        Curve2d::Trimmed(_) => unreachable!("unwrapped above"),
     };
     bx.add_box(&r);
     Ok(())
@@ -487,4 +547,95 @@ pub fn uv_bounds(face: &Face) -> Result<(f64, f64, f64, f64)> {
     }
     let (umin, vmin, umax, vmax) = b.get()?;
     Ok((umin, umax, vmin, vmax))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use occt_geom::geom2d::{Curve2d, Hyperbola2d, Line2d, OffsetCurve2d, Parabola2d};
+    use occt_gp::{Ax22d, Ax2d, Dir2d, Pnt2d};
+
+    use super::*;
+
+    #[test]
+    fn hyperbola2d_box_captures_rotated_extrema() {
+        // Rotated hyperbola so extrema occur at nonzero parameters inside [-1.2, 1.2].
+        let xd = Dir2d::new(0.8, 0.6).unwrap();
+        let yd = Dir2d::new(-0.6, 0.8).unwrap();
+        let ax = Ax22d::new(Pnt2d::new(1.0, -2.0), xd, yd);
+        let h = Hyperbola2d::from_ax22d(ax, 3.0, 2.0).unwrap();
+        let h2 = h.hypr2d();
+        let c: HCurve2d = Arc::new(Curve2d::Hyperbola(h));
+
+        let (u1, u2) = (-1.2, 1.2);
+        let mut bx = Box2d::default();
+        add_2d_curve(&c, u1, u2, 0.0, &mut bx).unwrap();
+        let (xmin, ymin, xmax, ymax) = bx.get().unwrap();
+
+        let (mut sxmin, mut symin, mut sxmax, mut symax) =
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for i in 0..=1000 {
+            let u = u1 + (u2 - u1) * (i as f64 / 1000.0);
+            let p = elclib::value_hypr2d(u, &h2);
+            sxmin = sxmin.min(p.x());
+            symin = symin.min(p.y());
+            sxmax = sxmax.max(p.x());
+            symax = symax.max(p.y());
+            assert!(p.x() >= xmin - 1e-12 && p.x() <= xmax + 1e-12);
+            assert!(p.y() >= ymin - 1e-12 && p.y() <= ymax + 1e-12);
+        }
+        assert!((xmin - sxmin).abs() < 1e-4, "xmin={xmin} vs {sxmin}");
+        assert!((xmax - sxmax).abs() < 1e-4, "xmax={xmax} vs {sxmax}");
+        assert!((ymin - symin).abs() < 1e-4, "ymin={ymin} vs {symin}");
+        assert!((ymax - symax).abs() < 1e-4, "ymax={ymax} vs {symax}");
+    }
+
+    #[test]
+    fn parabola2d_box_captures_rotated_extrema() {
+        let xd = Dir2d::new(0.6, 0.8).unwrap();
+        let yd = Dir2d::new(-0.8, 0.6).unwrap();
+        let ax = Ax22d::new(Pnt2d::new(-0.5, 2.0), xd, yd);
+        let p = Parabola2d::from_ax22d(ax, 1.5).unwrap();
+        let p2 = p.parab2d();
+        let c: HCurve2d = Arc::new(Curve2d::Parabola(p));
+
+        let (u1, u2) = (-5.0, 5.0);
+        let mut bx = Box2d::default();
+        add_2d_curve(&c, u1, u2, 0.0, &mut bx).unwrap();
+        let (xmin, ymin, xmax, ymax) = bx.get().unwrap();
+
+        let (mut sxmin, mut symin, mut sxmax, mut symax) =
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for i in 0..=1000 {
+            let u = u1 + (u2 - u1) * (i as f64 / 1000.0);
+            let pt = elclib::value_parab2d(u, &p2);
+            sxmin = sxmin.min(pt.x());
+            symin = symin.min(pt.y());
+            sxmax = sxmax.max(pt.x());
+            symax = symax.max(pt.y());
+            assert!(pt.x() >= xmin - 1e-12 && pt.x() <= xmax + 1e-12);
+            assert!(pt.y() >= ymin - 1e-12 && pt.y() <= ymax + 1e-12);
+        }
+        assert!((xmin - sxmin).abs() < 1e-3, "xmin={xmin} vs {sxmin}");
+        assert!((xmax - sxmax).abs() < 1e-3, "xmax={xmax} vs {sxmax}");
+        assert!((ymin - symin).abs() < 1e-3, "ymin={ymin} vs {symin}");
+        assert!((ymax - symax).abs() < 1e-3, "ymax={ymax} vs {symax}");
+    }
+
+    #[test]
+    fn offset_curve2d_box_enlarges_basis() {
+        let base: HCurve2d = Arc::new(Curve2d::Line(Line2d::new(Ax2d::new(
+            Pnt2d::new(0.0, 0.0),
+            Dir2d::new(1.0, 0.0).unwrap(),
+        ))));
+        let off: HCurve2d = Arc::new(Curve2d::Offset(
+            OffsetCurve2d::new(base, 2.0, true).unwrap(),
+        ));
+        let mut bx = Box2d::default();
+        add_2d_curve(&off, 0.0, 10.0, 0.0, &mut bx).unwrap();
+        let (xmin, ymin, xmax, ymax) = bx.get().unwrap();
+        assert!(xmin <= -2.0 + 1e-9 && xmax >= 12.0 - 1e-9);
+        assert!(ymin <= -2.0 + 1e-9 && ymax >= 2.0 - 1e-9);
+    }
 }
