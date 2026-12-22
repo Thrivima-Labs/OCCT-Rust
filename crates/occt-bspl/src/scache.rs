@@ -10,7 +10,15 @@ use crate::{plib, Coords, Error, MAX_DEGREE};
 macro_rules! with_buf {
     ($n:expr, |$b:ident| $body:expr) => {{
         let n = $n;
-        if n <= 48 {
+        if n <= 12 {
+            let mut a = [0.0f64; 12];
+            let $b = &mut a[..];
+            $body
+        } else if n <= 24 {
+            let mut a = [0.0f64; 24];
+            let $b = &mut a[..];
+            $body
+        } else if n <= 48 {
             let mut a = [0.0f64; 48];
             let $b = &mut a[..];
             $body
@@ -52,6 +60,7 @@ impl SurfaceCache {
         }
     }
 
+    #[inline(always)]
     pub fn is_cache_valid(&self, u: f64, v: f64) -> bool {
         self.params_u.is_cache_valid(u) && self.params_v.is_cache_valid(v)
     }
@@ -133,11 +142,31 @@ impl SurfaceCache {
     /// D0Local.
     #[inline]
     pub fn d0_local(&self, lu: f64, lv: f64) -> [f64; 3] {
-        let dim = if self.is_rational { 4 } else { 3 };
         let (du, dv) = (self.params_u.degree, self.params_v.degree);
         let is_max_u = du > dv;
         let (min_d, max_d) = (du.min(dv), du.max(dv));
         let (min_p, max_p) = if is_max_u { (lv, lu) } else { (lu, lv) };
+        if min_d == 1 {
+            if !self.is_rational {
+                let mut tc = [0.0f64; 6];
+                plib::eval_poly0_n::<6>(&mut tc, &self.poles_weights, max_d as usize * 6, max_d, max_p);
+                return [
+                    tc[3] * min_p + tc[0],
+                    tc[4] * min_p + tc[1],
+                    tc[5] * min_p + tc[2],
+                ];
+            } else {
+                let mut tc = [0.0f64; 8];
+                plib::eval_poly0_n::<8>(&mut tc, &self.poles_weights, max_d as usize * 8, max_d, max_p);
+                let w = tc[7] * min_p + tc[3];
+                return [
+                    (tc[4] * min_p + tc[0]) / w,
+                    (tc[5] * min_p + tc[1]) / w,
+                    (tc[6] * min_p + tc[2]) / w,
+                ];
+            }
+        }
+        let dim = if self.is_rational { 4 } else { 3 };
         let cols = self.cols as i32;
         let mut p = [0.0f64; 4];
         with_buf!(self.cols, |tc| {
@@ -212,13 +241,26 @@ impl SurfaceCache {
     }
 
     /// [P, Vu, Vv] before scaling.
+    #[inline(always)]
     fn d1_raw(&self, lu: f64, lv: f64) -> [[f64; 3]; 3] {
+        let (du, dv) = (self.params_u.degree, self.params_v.degree);
+        let is_max_u = du > dv;
+        let (min_d, max_d) = (du.min(dv), du.max(dv));
+        if min_d == 1 && !self.is_rational {
+            let (min_p, max_p) = if is_max_u { (lv, lu) } else { (lu, lv) };
+            let mut tc = [0.0f64; 12];
+            plib::eval_poly1_n::<6>(&mut tc, &self.poles_weights, max_d as usize * 6, max_d, max_p);
+            let p = [tc[3] * min_p + tc[0], tc[4] * min_p + tc[1], tc[5] * min_p + tc[2]];
+            let d_min = [tc[3], tc[4], tc[5]];
+            let d_max = [tc[9] * min_p + tc[6], tc[10] * min_p + tc[7], tc[11] * min_p + tc[8]];
+            return if is_max_u { [p, d_max, d_min] } else { [p, d_min, d_max] };
+        }
         let mut r = [0.0f64; 16];
         self.evaluate(lu, lv, 1, 1, &mut r);
         let p = [r[0], r[1], r[2]];
         let a = [r[3], r[4], r[5]];
         let b = [r[6], r[7], r[8]];
-        if self.params_u.degree > self.params_v.degree {
+        if is_max_u {
             [p, b, a]
         } else {
             [p, a, b]
@@ -242,6 +284,7 @@ impl SurfaceCache {
     }
 
     /// [P, Vu, Vv, Vuu, Vvv, Vuv] before scaling.
+    #[inline(always)]
     fn d2_raw(&self, lu: f64, lv: f64) -> [[f64; 3]; 6] {
         let mut r = [0.0f64; 36];
         self.evaluate(lu, lv, 2, 2, &mut r);

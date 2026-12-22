@@ -584,28 +584,35 @@ impl<'a> GenExtCS<'a> {
         if precision::is_infinite(g.vmin) {
             g.vmin = -vmaxpar;
         }
-        let du = (g.usup - g.umin) / BORDER_DIVISOR;
-        let dv = (g.vsup - g.vmin) / BORDER_DIVISOR;
-        let min_u = g.umin + du;
-        let min_v = g.vmin + dv;
-        let max_u = g.usup - du;
-        let max_v = g.vsup - dv;
-        let step_u = (max_u - min_u) / g.usample as f64;
-        let step_v = (max_v - min_v) / g.vsample as f64;
-        let mut us = Vec::with_capacity(g.usample as usize + 1);
+        Ok(g)
+    }
+
+    fn ensure_surf_pnts(&mut self) -> Result<()> {
+        if !self.surf_pnts.is_empty() {
+            return Ok(());
+        }
+        let du = (self.usup - self.umin) / BORDER_DIVISOR;
+        let dv = (self.vsup - self.vmin) / BORDER_DIVISOR;
+        let min_u = self.umin + du;
+        let min_v = self.vmin + dv;
+        let max_u = self.usup - du;
+        let max_v = self.vsup - dv;
+        let step_u = (max_u - min_u) / self.usample as f64;
+        let step_v = (max_v - min_v) / self.vsample as f64;
+        let mut us = Vec::with_capacity(self.usample as usize + 1);
         let mut a = min_u;
-        for _ in 0..=g.usample {
+        for _ in 0..=self.usample {
             us.push(a);
             a += step_u;
         }
-        let mut vs = Vec::with_capacity(g.vsample as usize + 1);
+        let mut vs = Vec::with_capacity(self.vsample as usize + 1);
         let mut a = min_v;
-        for _ in 0..=g.vsample {
+        for _ in 0..=self.vsample {
             vs.push(a);
             a += step_v;
         }
-        g.surf_pnts = surface_grid(s, &us, &vs)?;
-        Ok(g)
+        self.surf_pnts = surface_grid(self.s, &us, &vs)?;
+        Ok(())
     }
 
     /// Perform(C, NbT, Tol1): the curve's whole range.
@@ -689,7 +696,8 @@ impl<'a> GenExtCS<'a> {
         Ok(())
     }
 
-    fn glob_min_gen_cs<C: Curve3 + ?Sized>(&self, c: &C, nbp: usize, inf: &Vector, sup: &Vector) -> Result<Vector> {
+    fn glob_min_gen_cs<C: Curve3 + ?Sized>(&mut self, c: &C, nbp: usize, inf: &Vector, sup: &Vector) -> Result<Vector> {
+        self.ensure_surf_pnts()?;
         let mut pool = Pool::new(nbp, 3);
         let min_tuv: Vec<f64> = (1..=3).map(|i| inf[i] + (sup[i] - inf[i]) * (1.0 / BORDER_DIVISOR)).collect();
         let max_tuv: Vec<f64> = (1..=3).map(|i| sup[i] - (sup[i] - inf[i]) * (1.0 / BORDER_DIVISOR)).collect();

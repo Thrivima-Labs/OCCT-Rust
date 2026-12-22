@@ -171,31 +171,33 @@ impl<'a> ExtCS<'a> {
         }
         let sol_number = self.sq.len();
         let nbi = c.nb_intervals(occt_geom::Shape::C1)?;
-        let sharp = c.intervals(occt_geom::Shape::C1)?;
-        let mut proj = ExtPS::empty(s);
-        proj.initialize(s, s.first_u_parameter(), s.last_u_parameter(), s.first_v_parameter(), s.last_v_parameter(), self.tol_s, self.tol_s)?;
-        // SharpPoints(2 .. Upper - 1): the interior C1 breaks.
-        for i in 2..(nbi + 1) as usize {
-            let t = sharp[i - 1];
-            let p = c.value(t)?;
-            proj.perform(&p)?;
-            if !proj.is_done() {
-                continue;
-            }
-            let nbp = proj.nb_ext()?;
-            let mut jmin = 0;
-            let mut min = f64::MAX;
-            for j in 1..=nbp {
-                let d = proj.square_distance(j)?;
-                if d < min {
-                    min = d;
-                    jmin = j;
+        if nbi > 1 {
+            let sharp = c.intervals(occt_geom::Shape::C1)?;
+            let mut proj = ExtPS::empty(s);
+            proj.initialize(s, s.first_u_parameter(), s.last_u_parameter(), s.first_v_parameter(), s.last_v_parameter(), self.tol_s, self.tol_s)?;
+            // SharpPoints(2 .. Upper - 1): the interior C1 breaks.
+            for i in 2..(nbi + 1) as usize {
+                let t = sharp[i - 1];
+                let p = c.value(t)?;
+                proj.perform(&p)?;
+                if !proj.is_done() {
+                    continue;
                 }
-            }
-            if jmin != 0 {
-                let q = proj.point(jmin)?;
-                let (u, v) = q.parameter();
-                self.add_solution(c, t, u, v, p, q.value(), min)?;
+                let nbp = proj.nb_ext()?;
+                let mut jmin = 0;
+                let mut min = f64::MAX;
+                for j in 1..=nbp {
+                    let d = proj.square_distance(j)?;
+                    if d < min {
+                        min = d;
+                        jmin = j;
+                    }
+                }
+                if jmin != 0 {
+                    let q = proj.point(jmin)?;
+                    let (u, v) = q.parameter();
+                    self.add_solution(c, t, u, v, p, q.value(), min)?;
+                }
             }
         }
         let n = self.sq.len();

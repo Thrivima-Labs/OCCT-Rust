@@ -855,16 +855,21 @@ fn validate_offset_loop(
                 return false;
             }
         }
-        // Check distance to every kept original primitive.
-        for it in items {
-            if it.is_closing {
-                continue;
-            }
-            let req = it.offset.abs();
-            if req > dist_tol {
-                let d = point_to_prim_dist(m, it.prim);
-                if d + dist_tol * 2.0 < req {
-                    return false;
+        // Check distance to every kept original primitive when all kept edges move
+        // strictly in the same direction (uniform inward/outward offset). For selective
+        // per-face moves (e.g. moving one face with default_offset == 0), stationary
+        // adjacent edges are allowed to extend across the moved edge's original position.
+        if all_inward_kept || all_outward_kept {
+            for it in items {
+                if it.is_closing {
+                    continue;
+                }
+                let req = it.offset.abs();
+                if req > dist_tol {
+                    let d = point_to_prim_dist(m, it.prim);
+                    if d + dist_tol * 2.0 < req {
+                        return false;
+                    }
                 }
             }
         }
@@ -927,8 +932,54 @@ pub(crate) fn offset_ccw_loop(
 
     let mut off_items: Vec<OffItem> = Vec::with_capacity(items.len());
     let mut collapsed_prev = false;
-    for it in items {
-        if let Some(op) = offset_prim_ccw(it.prim, it.offset, tol) {
+    let is_selective = !all_inward_kept && !all_outward_kept;
+    let n_items = items.len();
+    for (idx, it) in items.iter().enumerate() {
+        // Direct-edit tangent fillet carry: when an un-offset circular arc connects
+        // two tangent segments with different offsets (e.g., moving a rounded block's
+        // top face up while keeping the adjacent side fixed), translate the fillet arc
+        // center so it remains tangent to both shifted lines with the same radius.
+        let mut carried_arc: Option<Prim> = None;
+        if is_selective && it.offset.abs() <= tol && n_items >= 3 {
+            if let Prim::Arc {
+                center: orig_c,
+                radius,
+                a0,
+                sweep,
+            } = it.prim
+            {
+                let prev = items[(idx + n_items - 1) % n_items];
+                let next = items[(idx + 1) % n_items];
+                if matches!(prev.prim, Prim::Seg { .. })
+                    && matches!(next.prim, Prim::Seg { .. })
+                    && (prev.offset - next.offset).abs() > tol
+                {
+                    let tan_tol = 1e-3;
+                    let t_prev_ok =
+                        prev.prim.end_tangent().dot(it.prim.start_tangent()) > 1.0 - tan_tol;
+                    let t_next_ok =
+                        it.prim.end_tangent().dot(next.prim.start_tangent()) > 1.0 - tan_tol;
+                    if t_prev_ok && t_next_ok {
+                        let s = if sweep >= 0.0 { -1.0 } else { 1.0 };
+                        if let (Some(l_prev), Some(l_next)) = (
+                            offset_prim_ccw(prev.prim, prev.offset + s * radius, tol),
+                            offset_prim_ccw(next.prim, next.offset + s * radius, tol),
+                        ) {
+                            if let Some(new_c) = closest_intersection(l_prev, l_next, orig_c) {
+                                carried_arc = Some(Prim::Arc {
+                                    center: new_c,
+                                    radius,
+                                    a0,
+                                    sweep,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(op) = carried_arc.or_else(|| offset_prim_ccw(it.prim, it.offset, tol)) {
             off_items.push(OffItem {
                 prim: op,
                 orig_start: it.prim.start(),

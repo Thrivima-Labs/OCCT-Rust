@@ -6,13 +6,15 @@
 //!
 //! Indices that cross the API (poles, knots, multiplicities) are 1-based like OCCT's.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use occt_bspl::bsplclib::{self as bsc, BSplKnotDistribution};
+use occt_bspl::cache::{CacheParams, CurveCache};
 use occt_bspl::MAX_DEGREE;
 use occt_gp::{elclib, gp, precision, Pnt, Trsf, Vec3};
 
-use crate::util::epsilon;
+use crate::util::{epsilon, SpanCacheTable};
 use crate::{CurveD1, CurveD2, CurveD3, Error, GeomCurve, Result, Shape};
 
 /// Geom_BSplineCurve.
@@ -30,6 +32,8 @@ pub struct BSplineCurve {
     smooth: Shape,
     /// myMaxDerivInv, computed on the first Resolution call (OCCT's myMaxDerivInvOk cache).
     max_deriv_inv: OnceLock<f64>,
+    /// Shared per-span Taylor polynomial caches built lazily on first evaluation of each span.
+    span_caches: SpanCacheTable<Box<CurveCache<3>>>,
 }
 
 impl PartialEq for BSplineCurve {
@@ -144,6 +148,7 @@ impl BSplineCurve {
             knot_set: BSplKnotDistribution::NonUniform,
             smooth: Shape::C0,
             max_deriv_inv: OnceLock::new(),
+            span_caches: SpanCacheTable::new(),
         }
     }
 
@@ -152,9 +157,54 @@ impl BSplineCurve {
         MAX_DEGREE as i32
     }
 
+    /// Returns the shared Taylor polynomial cache for the span containing `u` (0-ULP identical to
+    /// `CurveCache::build_cache`), using `last_slot` for O(1) same-span hits.
+    #[inline]
+    pub fn span_cache(&self, u: f64, last_slot: &Cell<usize>) -> Result<Option<&CurveCache<3>>> {
+        let prev = last_slot.get();
+        if prev != usize::MAX {
+            if let Some(slots) = self.span_caches.slots_if_init() {
+                if let Some(c) = slots.get(prev).and_then(|s| s.get()) {
+                    if c.is_cache_valid(u) {
+                        return Ok(Some(c));
+                    }
+                }
+            }
+        }
+        self.span_cache_slow(u, last_slot)
+    }
+
+    fn span_cache_slow(&self, u: f64, last_slot: &Cell<usize>) -> Result<Option<&CurveCache<3>>> {
+        let flat = &self.flat_knots;
+        let span_min = 1 + self.deg;
+        let span_max = flat.len() as i32 - self.deg - 1;
+        let nb_slots = (span_max - span_min + 1).max(0) as usize;
+        if nb_slots == 0 || nb_slots > 4096 {
+            return Ok(None);
+        }
+        let mut params = CacheParams::new(self.deg, self.periodic, flat);
+        let np = params.periodic_normalization(u);
+        params.locate_parameter(np, flat);
+        let slot = (params.span_index - span_min) as usize;
+        if slot >= nb_slots {
+            return Ok(None);
+        }
+        let slots = self.span_caches.slots(nb_slots);
+        if let Some(c) = slots[slot].get() {
+            last_slot.set(slot);
+            return Ok(Some(c));
+        }
+        let mut c = Box::new(CurveCache::new(self.deg, self.periodic, flat, self.is_rational()));
+        c.build_cache(u, flat, &self.poles, self.weights.as_deref())?;
+        let _ = slots[slot].set(c);
+        last_slot.set(slot);
+        Ok(slots[slot].get().map(|b| &**b))
+    }
+
     /// updateKnots: knot distribution, flat knots, continuity.
     fn update_knots(&mut self) {
         self.max_deriv_inv = OnceLock::new();
+        self.span_caches.clear();
         let (set, max_knot_mult) = bsc::knot_analysis(self.deg, self.periodic, &self.knots, &self.mults);
         self.knot_set = set;
         if set == BSplKnotDistribution::Uniform && !self.periodic {
@@ -892,6 +942,7 @@ impl BSplineCurve {
         }
         self.poles[(index - 1) as usize] = p;
         self.max_deriv_inv = OnceLock::new();
+        self.span_caches.clear();
         Ok(())
     }
     /// Geom_BSplineCurve::SetPole(Index, P, W).
@@ -919,6 +970,7 @@ impl BSplineCurve {
             }
         }
         self.max_deriv_inv = OnceLock::new();
+        self.span_caches.clear();
         Ok(())
     }
 }
@@ -1024,6 +1076,7 @@ impl GeomCurve for BSplineCurve {
             p.transform(t);
         }
         self.max_deriv_inv = OnceLock::new();
+        self.span_caches.clear();
         Ok(())
     }
 }

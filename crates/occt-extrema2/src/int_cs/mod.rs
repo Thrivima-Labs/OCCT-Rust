@@ -189,16 +189,24 @@ pub fn sample_pars<C: Curve + ?Sized>(c: &C, u0: f64, u1: f64, defl: f64, nb_min
     flg[n] = true;
     let mut j = 1usize;
     let mut cont = true;
-    let val = |t: f64| -> Result<Pnt> { Ok(occt_geom::GeomCurve::value(bc, t)?) };
+    let mut pts_cache: Vec<Option<Pnt>> = vec![None; n + 1];
+    let mut val = |idx: usize| -> Result<Pnt> {
+        if let Some(p) = pts_cache[idx] {
+            return Ok(p);
+        }
+        let p = occt_geom::GeomCurve::value(bc, apars[idx])?;
+        pts_cache[idx] = Some(p);
+        Ok(p)
+    };
     while j < n - 1 && cont {
         if flg[j + 1] {
             j += 1;
             continue;
         }
-        let p1 = val(apars[j])?;
+        let p1 = val(j)?;
         let mut k = j + 2;
         while k <= n {
-            let p2 = val(apars[k])?;
+            let p2 = val(k)?;
             if p1.square_distance(&p2) <= tol {
                 k += 1;
                 continue;
@@ -211,7 +219,7 @@ pub fn sample_pars<C: Curve + ?Sized>(c: &C, u0: f64, u1: f64, defl: f64, nb_min
                     ok = false;
                     break;
                 }
-                let pp = val(apars[l])?;
+                let pp = val(l)?;
                 if lin.square_distance(&pp) <= defl2 {
                     continue;
                 }
@@ -618,11 +626,20 @@ fn bspl_sample_pnts(
     let tol = (0.01 * defl2).max(1.0e-9);
     let nu = nbsu as usize;
     let nv = nbsv as usize;
+    let mut grid_cache: Vec<Option<Pnt>> = vec![None; nu * nv];
+    let mut eval_pt = |ui: usize, vi: usize| -> Result<Pnt> {
+        let idx = (ui - 1) * nv + (vi - 1);
+        if let Some(p) = grid_cache[idx] {
+            return Ok(p);
+        }
+        let p = s.value(upars[ui], vpars[vi])?;
+        grid_cache[idx] = Some(p);
+        Ok(p)
+    };
     uflg[1] = true;
     uflg[nu] = true;
     let mut last_j = 1usize;
     for i in 1..=nv {
-        let t1 = vpars[i];
         let mut j = 1usize;
         let mut cont = true;
         while j < nu - 1 && cont {
@@ -630,10 +647,10 @@ fn bspl_sample_pnts(
                 j += 1;
                 continue;
             }
-            let p1 = s.value(upars[j], t1)?;
+            let p1 = eval_pt(j, i)?;
             let mut k = j + 2;
             while k <= nu {
-                let p2 = s.value(upars[k], t1)?;
+                let p2 = eval_pt(k, i)?;
                 if p1.square_distance(&p2) <= tol {
                     k += 1;
                     continue;
@@ -645,7 +662,7 @@ fn bspl_sample_pnts(
                         ok = false;
                         break;
                     }
-                    let pp = s.value(upars[l], t1)?;
+                    let pp = eval_pt(l, i)?;
                     if lin.square_distance(&pp) > defl2 {
                         ok = false;
                         break;
@@ -692,7 +709,6 @@ fn bspl_sample_pnts(
     vflg[1] = true;
     vflg[nv] = true;
     for i in 1..=nu {
-        let t1 = upars[i];
         let mut j = 1usize;
         let mut cont = true;
         while j < nv - 1 && cont {
@@ -700,10 +716,10 @@ fn bspl_sample_pnts(
                 j += 1;
                 continue;
             }
-            let p1 = s.value(t1, vpars[j])?;
+            let p1 = eval_pt(i, j)?;
             let mut k = j + 2;
             while k <= nv {
-                let p2 = s.value(t1, vpars[k])?;
+                let p2 = eval_pt(i, k)?;
                 if p1.square_distance(&p2) <= tol {
                     k += 1;
                     continue;
@@ -715,7 +731,7 @@ fn bspl_sample_pnts(
                         ok = false;
                         break;
                     }
-                    let pp = s.value(t1, vpars[l])?;
+                    let pp = eval_pt(i, l)?;
                     if lin.square_distance(&pp) > defl2 {
                         ok = false;
                         break;
@@ -905,12 +921,23 @@ impl HInter {
         // CollectInterferencePoints, SortStartPoints
         let mut starts: Vec<(f64, f64, f64)> =
             itf.points.iter().map(|sp| section_point_to_parameters(sp, ph, pg)).collect();
+        if starts.is_empty() {
+            return Ok(());
+        }
         // std::sort on (W, U, V) with operator<: equal keys are identical, so any order of them agrees.
         starts.sort_by(|a, b| {
             let ka = (a.2, a.0, a.1);
             let kb = (b.2, b.0, b.1);
             ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
         });
+        let born_inf = occt_math::Vector::from_xyz([u0, v0, winf]);
+        let born_sup = occt_math::Vector::from_xyz([u1, v1, wsup]);
+        let tolerance = occt_math::Vector::from_xyz([
+            s.u_resolution(precision::confusion())?,
+            s.v_resolution(precision::confusion())?,
+            c.resolution(precision::confusion()),
+        ]);
+        rsnld.set_tolerance(&tolerance);
         // ProcessSortedPoints
         let ptol = 10.0 * precision::p_confusion();
         let (mut su, mut sv, mut sw) = (0.0, 0.0, 0.0);
@@ -920,7 +947,7 @@ impl HInter {
                 su = u - 1.0;
             }
             if (u - su).abs() > ptol || (v - sv).abs() > ptol || (w - sw).abs() > ptol {
-                exact.perform(u, v, w, &mut rsnld, u0, u1, v0, v1, winf, wsup)?;
+                exact.perform_prepared(u, v, w, &mut rsnld, &born_inf, &born_sup, winf, wsup)?;
                 if exact.is_done() && !exact.is_empty()? {
                     let w = exact.parameter_on_curve();
                     let (u, v) = exact.parameter_on_surface();
@@ -1070,10 +1097,30 @@ impl HInter {
                     let nbi = c.nb_intervals(Shape::C2)?;
                     if nbi > 1 {
                         let tw = c.intervals(Shape::C2)?;
+                        let ph = if st != SurfaceType::BSplineSurface {
+                            let nbsu = nb_samples_u(s, uu1, uu2)?.min(40);
+                            let nbsv = nb_samples_v(s, vv1, vv2)?.min(40);
+                            Polyhedron::new(s, nbsu, nbsv, uu1, vv1, uu2, vv2)?
+                        } else {
+                            let (up, vp) = bspl_sample_pnts(s, uu1, uu2, vv1, vv2, 0.1, 10, 10)?;
+                            Polyhedron::with_params(s, &up, &vp)?
+                        };
+                        let mut grid: Option<BoundSortBox> = None;
                         for i in 0..nbi as usize {
                             let pars = sample_pars(c, tw[i], tw[i + 1], 0.1, 10)?;
                             let pg = Polygon::with_params(c, &pars)?;
-                            self.polygon_bounds(c, &pg, s, uu1, vv1, uu2, vv2)?;
+                            if pg.bounding().is_out(ph.bounding()) {
+                                continue;
+                            }
+                            let bsb = match &grid {
+                                Some(g) => g,
+                                None => {
+                                    grid = Some(BoundSortBox::new(ph.bounding(), ph.components_bounding())?);
+                                    grid.as_ref().expect("just built")
+                                }
+                            };
+                            let itf = Interference::new_with_cached_grid(&pg, &ph, bsb)?;
+                            self.internal_perform(c, &pg, s, &ph, &itf, uu1, vv1, uu2, vv2)?;
                         }
                     } else {
                         let pars = sample_pars(c, c.first_parameter(), c.last_parameter(), 0.1, 10)?;

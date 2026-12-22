@@ -17,6 +17,7 @@ use occt_gp::{
 use occt_math::{Jacobi, Matrix};
 
 use crate::ext_pc::ExtPC;
+use crate::ext_pelc::ExtPElC;
 use crate::{Error, Result};
 
 /// ProjectPnt (static in ProjLib_ProjectOnPlane.cxx)
@@ -45,6 +46,54 @@ pub fn project_vec(plane: &Ax3, dir: &Dir, v: &Vec3) -> Vec3 {
 /// Extrema_ExtPC on the whole curve), if within MaxDist. U is 0 when it fails, as OCCT leaves it.
 pub fn geomlib_tool_parameter(curve: &HCurve, point: &Pnt, max_dist: f64) -> Result<(bool, f64)> {
     let tol = max_dist * max_dist;
+    match &**curve {
+        Curve::Circle(c) => {
+            let mut ext = ExtPElC::new();
+            let circ = c.circ();
+            let uinf = 0.0;
+            let usup = std::f64::consts::TAU;
+            ext.perform_circ(point, &circ, precision::confusion(), uinf, usup)?;
+            if !ext.is_done() {
+                return Ok((false, 0.0));
+            }
+            let tolu = precision::confusion() / circ.radius().max(precision::confusion());
+            let mut imin = 0;
+            let mut dist2_min = f64::MAX;
+            let mut best_u = 0.0;
+            for i in 1..=ext.nb_ext()? {
+                let mut u = ext.point(i)?.parameter();
+                u = elclib::in_period(u, uinf, uinf + std::f64::consts::TAU);
+                if u >= uinf - tolu && u <= usup + tolu {
+                    let d = ext.square_distance(i)?;
+                    if d < dist2_min {
+                        imin = i;
+                        dist2_min = d;
+                        best_u = u;
+                    }
+                }
+            }
+            return if imin != 0 && dist2_min <= tol {
+                Ok((true, best_u))
+            } else {
+                Ok((false, 0.0))
+            };
+        }
+        Curve::Line(l) => {
+            let mut ext = ExtPElC::new();
+            let lin = l.lin();
+            ext.perform_lin(point, &lin, precision::confusion(), -precision::infinite(), precision::infinite());
+            if !ext.is_done() || ext.nb_ext()? <= 0 {
+                return Ok((false, 0.0));
+            }
+            let d = ext.square_distance(1)?;
+            return if d <= tol {
+                Ok((true, ext.point(1)?.parameter()))
+            } else {
+                Ok((false, 0.0))
+            };
+        }
+        _ => {}
+    }
     let gac = GeomAdaptorCurve::new(curve)?;
     let ext = ExtPC::new(point, &gac, 1.0e-10)?;
     if !ext.is_done() {
@@ -346,16 +395,18 @@ impl ProjectOnPlane {
         if is_circle || is_ellipse {
             let g = result_curve.expect("circle or ellipse");
             self.set_result(g, None)?;
-            let h = self.result_geom.clone().expect("result");
-            let par_first = c.first_parameter();
-            let par_last = c.last_parameter();
-            let pnt_first = self.pp(&c.value(par_first)?);
-            let pnt_last = self.pp(&c.value(par_last)?);
-            self.first_par = geomlib_tool_parameter(&h, &pnt_first, precision::confusion())?.1;
-            self.last_par = geomlib_tool_parameter(&h, &pnt_last, precision::confusion())?.1;
-            let period = self.result.as_ref().expect("result").period()?;
-            while self.last_par <= self.first_par {
-                self.last_par += period;
+            if !self.keep_param {
+                let h = self.result_geom.clone().expect("result");
+                let par_first = c.first_parameter();
+                let par_last = c.last_parameter();
+                let pnt_first = self.pp(&c.value(par_first)?);
+                let pnt_last = self.pp(&c.value(par_last)?);
+                self.first_par = geomlib_tool_parameter(&h, &pnt_first, precision::confusion())?.1;
+                self.last_par = geomlib_tool_parameter(&h, &pnt_last, precision::confusion())?.1;
+                let period = self.result.as_ref().expect("result").period()?;
+                while self.last_par <= self.first_par {
+                    self.last_par += period;
+                }
             }
         }
         Ok(())

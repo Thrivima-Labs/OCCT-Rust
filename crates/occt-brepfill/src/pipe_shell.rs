@@ -12,6 +12,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use occt_bnd::brep_bnd_lib::add as bnd_add;
+use occt_bnd::BndBox;
 use occt_brepadaptor::wire_explorer::WireExplorer;
 use occt_brepbuilder2::modifier::api::Transform as BRepTransform;
 use occt_brepbuilder2::find_surface::make_face_wire;
@@ -186,6 +188,7 @@ pub struct PipeShell {
     my_tol3d: f64,
     my_bound_tol: f64,
     my_tol_angular: f64,
+    my_tol_custom: bool,
     angmin: f64,
     angmax: f64,
     my_max_degree: i32,
@@ -223,6 +226,7 @@ impl PipeShell {
             my_tol3d: 1.0e-4,
             my_bound_tol: 1.0e-4,
             my_tol_angular: 1.0e-2,
+            my_tol_custom: false,
             angmin: 1.0e-2,
             angmax: 6.0,
             my_max_degree: 11,
@@ -296,13 +300,25 @@ impl PipeShell {
 
     pub fn set_auxiliary_spine(
         &mut self,
-        _auxiliary_spine: &Wire,
-        _curvilinear_equivalence: bool,
-        _keep_contact: TypeOfContact,
+        auxiliary_spine: &Wire,
+        curvilinear_equivalence: bool,
+        keep_contact: TypeOfContact,
     ) -> Result<()> {
-        Err(Error::NotImplemented(
-            "BRepFill_PipeShell::Set(AuxiliarySpine) requires GeomFill_LocationGuide",
-        ))
+        let scale_contact = keep_contact == TypeOfContact::ContactOnBorder;
+        self.my_trihedron = match (curvilinear_equivalence, keep_contact) {
+            (true, TypeOfContact::NoContact) => TrihedronKind::GuideAC,
+            (false, TypeOfContact::NoContact) => TrihedronKind::GuidePlan,
+            (true, _) => TrihedronKind::GuideACWithContact,
+            (false, _) => TrihedronKind::GuidePlanWithContact,
+        };
+        self.my_location = Some(LocationLaw::guide_law(
+            &self.my_spine,
+            auxiliary_spine,
+            curvilinear_equivalence,
+            scale_contact,
+        )?);
+        self.my_section = None;
+        Ok(())
     }
 
     pub fn set_max_degree(&mut self, deg: i32) {
@@ -387,6 +403,7 @@ impl PipeShell {
         self.my_tol3d = tol3d;
         self.my_bound_tol = bound_tol;
         self.my_tol_angular = tol_angular;
+        self.my_tol_custom = true;
     }
 
     pub fn set_transition(&mut self, mode: TransitionStyle, angmin: f64, angmax: f64) {
@@ -737,11 +754,29 @@ impl PipeShell {
         let wf = topods::wire(&self.my_first).unwrap_or_default();
         let wl = topods::wire(&self.my_last).unwrap_or_default();
 
+        let (eff_tol3d, eff_bound_tol) = if !self.my_tol_custom {
+            let mut bb = BndBox::new();
+            for w in &self.w_seq {
+                let _ = bnd_add(w.as_shape(), &mut bb, false);
+            }
+            let diag = bb.get().ok().map_or(0.0, |(x0, y0, z0, x1, y1, z1)| {
+                ((x1 - x0).powi(2) + (y1 - y0).powi(2) + (z1 - z0).powi(2)).sqrt()
+            });
+            if diag > 0.0 && diag < 0.5 {
+                let t = (diag * 1.0e-5).clamp(1.0e-12, self.my_tol3d);
+                (t, t.min(self.my_bound_tol))
+            } else {
+                (self.my_tol3d, self.my_bound_tol)
+            }
+        } else {
+            (self.my_tol3d, self.my_bound_tol)
+        };
+
         let mut loc = self.my_location.take().unwrap();
         let mut sec = self.my_section.take().unwrap();
         let nb_sec = sec.nb_law();
         let mut sw = Sweep::new(sec.as_mut(), &mut loc, true);
-        sw.set_tolerance(self.my_tol3d, self.my_bound_tol, 1.0e-5, self.my_tol_angular);
+        sw.set_tolerance(eff_tol3d, eff_bound_tol, 1.0e-5, self.my_tol_angular);
         sw.set_angular_control(self.angmin, self.angmax);
         sw.set_force_approx_c1(self.my_force_approx_c1);
         sw.set_bounds(&wf, &wl);

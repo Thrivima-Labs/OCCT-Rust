@@ -8,13 +8,17 @@
 //!
 //! `Resolution` caches its result like OCCT (`myMaxDerivInvOk`) in a `OnceLock`, reset by every modification.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use occt_bspl::bsplclib::{self as cl, BSplKnotDistribution};
-use occt_bspl::bsplslib::{self as sl, Surface as SlSurface};
+use occt_bspl::bsplslib::{self as sl, PatchD1Prep, Surface as SlSurface};
+use occt_bspl::cache::CacheParams;
+use occt_bspl::scache::SurfaceCache;
 use occt_bspl::{epsilon, MAX_DEGREE};
 use occt_gp::{gp, precision, Pnt, Trsf, Vec3};
 
+use crate::util::SpanCacheTable;
 use crate::{BSplineCurve, Curve, Error, GeomSurface, Result, Shape, SurfD1, SurfD2, SurfD3};
 
 pub(crate) mod surf_util;
@@ -44,6 +48,10 @@ pub struct BSplineSurface {
     usmooth: Shape,
     vsmooth: Shape,
     max_deriv_inv: OnceLock<(f64, f64)>,
+    /// Shared per-patch Taylor polynomial caches built lazily on first evaluation of each (u, v) span.
+    patch_caches: SpanCacheTable<Box<SurfaceCache>>,
+    /// Shared per-patch prepared D1 data for `local_d1` / `d1` (0-ULP identical to `bsplslib::d1`).
+    d1_preps: SpanCacheTable<Box<PatchD1Prep>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -269,22 +277,135 @@ impl BSplineSurface {
             usmooth: Shape::C0,
             vsmooth: Shape::C0,
             max_deriv_inv: OnceLock::new(),
+            patch_caches: SpanCacheTable::new(),
+            d1_preps: SpanCacheTable::new(),
         };
         s.update_u_knots();
         s.update_v_knots();
         s
     }
 
+    /// Returns the shared Taylor polynomial cache for the (u, v) patch (0-ULP identical to
+    /// `SurfaceCache::build_cache`), using `last_slot` for O(1) same-patch hits.
+    #[inline]
+    pub fn patch_cache(&self, u: f64, v: f64, last_slot: &Cell<usize>) -> Result<Option<&SurfaceCache>> {
+        let prev = last_slot.get();
+        if prev != usize::MAX {
+            if let Some(slots) = self.patch_caches.slots_if_init() {
+                if let Some(c) = slots.get(prev).and_then(|s| s.get()) {
+                    if c.is_cache_valid(u, v) {
+                        return Ok(Some(c));
+                    }
+                }
+            }
+        }
+        self.patch_cache_slow(u, v, Some(last_slot))
+    }
+
+    /// Returns the shared Taylor polynomial cache for the patch containing `(u, v)` without
+    /// a per-caller last-slot hint (used by grid evaluators).
+    #[inline]
+    pub fn patch_cache_at(&self, u: f64, v: f64) -> Result<Option<&SurfaceCache>> {
+        self.patch_cache_slow(u, v, None)
+    }
+
+    fn patch_cache_slow(
+        &self,
+        u: f64,
+        v: f64,
+        last_slot: Option<&Cell<usize>>,
+    ) -> Result<Option<&SurfaceCache>> {
+        let uflat = &self.uflat;
+        let vflat = &self.vflat;
+        let u_min = 1 + self.udeg;
+        let u_max = uflat.len() as i32 - self.udeg - 1;
+        let v_min = 1 + self.vdeg;
+        let v_max = vflat.len() as i32 - self.vdeg - 1;
+        let nu = (u_max - u_min + 1).max(0) as usize;
+        let nv = (v_max - v_min + 1).max(0) as usize;
+        let total = nu.saturating_mul(nv);
+        if total == 0 || total > 4096 {
+            return Ok(None);
+        }
+        let mut pu = CacheParams::new(self.udeg, self.uperiodic, uflat);
+        let mut pv = CacheParams::new(self.vdeg, self.vperiodic, vflat);
+        let adj_u = pu.periodic_normalization(u);
+        let adj_v = pv.periodic_normalization(v);
+        pu.locate_parameter(adj_u, uflat);
+        pv.locate_parameter(adj_v, vflat);
+        let iu = (pu.span_index - u_min) as usize;
+        let iv = (pv.span_index - v_min) as usize;
+        if iu >= nu || iv >= nv {
+            return Ok(None);
+        }
+        let slot = iu * nv + iv;
+        let slots = self.patch_caches.slots(total);
+        if let Some(c) = slots[slot].get() {
+            if let Some(ls) = last_slot {
+                ls.set(slot);
+            }
+            return Ok(Some(c));
+        }
+        let w = self.weights_opt();
+        let mut c = Box::new(SurfaceCache::new(
+            self.udeg,
+            self.uperiodic,
+            uflat,
+            self.vdeg,
+            self.vperiodic,
+            vflat,
+            w.is_some(),
+        ));
+        c.build_cache(u, v, uflat, vflat, &self.poles, self.nb_v, w)?;
+        let _ = slots[slot].set(c);
+        if let Some(ls) = last_slot {
+            ls.set(slot);
+        }
+        Ok(slots[slot].get().map(|b| &**b))
+    }
+
     fn update_u_knots(&mut self) {
         self.max_deriv_inv = OnceLock::new();
+        self.patch_caches.clear();
+        self.d1_preps.clear();
         (self.uknot_set, self.uflat, self.usmooth) = update_knots(self.udeg, self.uperiodic, &self.uknots, &self.umults);
     }
     fn update_v_knots(&mut self) {
         self.max_deriv_inv = OnceLock::new();
+        self.patch_caches.clear();
+        self.d1_preps.clear();
         (self.vknot_set, self.vflat, self.vsmooth) = update_knots(self.vdeg, self.vperiodic, &self.vknots, &self.vmults);
     }
     fn invalidate(&mut self) {
         self.max_deriv_inv = OnceLock::new();
+        self.patch_caches.clear();
+        self.d1_preps.clear();
+    }
+
+    #[inline]
+    fn eval_d1_cached(&self, nu: f64, nv: f64, ui: i32, vi: i32) -> Result<SurfD1> {
+        let u_min = 1 + self.udeg;
+        let u_max = self.uflat.len() as i32 - self.udeg - 1;
+        let v_min = 1 + self.vdeg;
+        let v_max = self.vflat.len() as i32 - self.vdeg - 1;
+        if ui >= u_min && ui <= u_max && vi >= v_min && vi <= v_max {
+            let nu_s = (u_max - u_min + 1) as usize;
+            let nv_s = (v_max - v_min + 1) as usize;
+            let total = nu_s.saturating_mul(nv_s);
+            if total > 0 && total <= 4096 {
+                let slot = (ui - u_min) as usize * nv_s + (vi - v_min) as usize;
+                let slots = self.d1_preps.slots(total);
+                if let Some(prep) = slots[slot].get() {
+                    return Ok(d1_of(prep.eval_d1(nu, nv)));
+                }
+                let prep = Box::new(PatchD1Prep::new(ui, vi, &self.sl())?);
+                let _ = slots[slot].set(prep);
+                if let Some(prep) = slots[slot].get() {
+                    return Ok(d1_of(prep.eval_d1(nu, nv)));
+                }
+            }
+        }
+        Ok(d1_of(sl::d1(nu, nv, ui, vi, &self.sl())?))
     }
     #[inline]
     fn rat(&self) -> bool {
@@ -496,7 +617,7 @@ impl BSplineSurface {
     }
     pub fn local_d1(&self, u: f64, v: f64, fu1: i32, tu2: i32, fv1: i32, tv2: i32) -> Result<SurfD1> {
         let (ui, nu, vi, nv) = self.locate_local(u, v, fu1, tu2, fv1, tv2)?;
-        Ok(d1_of(sl::d1(nu, nv, ui, vi, &self.sl())?))
+        self.eval_d1_cached(nu, nv, ui, vi)
     }
     pub fn local_d2(&self, u: f64, v: f64, fu1: i32, tu2: i32, fv1: i32, tv2: i32) -> Result<SurfD2> {
         let (ui, nu, vi, nv) = self.locate_local(u, v, fu1, tu2, fv1, tv2)?;
@@ -1507,7 +1628,7 @@ impl GeomSurface for BSplineSurface {
         let (mut nu, mut nv) = (u, v);
         self.periodic_normalization(&mut nu, &mut nv)?;
         let (ui, nu, vi, nv) = self.locate_flat(u, v);
-        Ok(d1_of(sl::d1(nu, nv, ui, vi, &self.sl())?))
+        self.eval_d1_cached(nu, nv, ui, vi)
     }
     #[inline]
     fn d2(&self, u: f64, v: f64) -> Result<SurfD2> {

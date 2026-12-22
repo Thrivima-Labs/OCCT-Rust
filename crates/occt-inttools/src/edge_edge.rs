@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use occt_bnd::BndBox;
 use occt_brepadaptor::{BRepAdaptorCurve, CurveAdaptor};
 use occt_extrema::geom_api::ProjectPointOnCurve;
+use occt_extrema::ExtPC;
 use occt_extrema2::gen_ext_ps::{ExtAlgo, ExtFlag};
 use occt_extrema2::brep_extrema::DistShapeShape;
 use occt_geom::{Curve, CurveType, GeomAdaptorCurve, GeomCurve, HCurve};
@@ -284,6 +285,55 @@ impl EdgeEdge {
             return Ok(());
         }
 
+        // Fast exact analytic separation checks for Line/Circle and Circle/Circle.
+        if (ct1 == CurveType::Circle && ct2 == CurveType::Line)
+            || (ct1 == CurveType::Line && ct2 == CurveType::Circle)
+        {
+            let ca1 = CurveAdaptor::BRep(Box::new(self.my_curve1.as_ref().unwrap().clone()));
+            let ca2 = CurveAdaptor::BRep(Box::new(self.my_curve2.as_ref().unwrap().clone()));
+            let (circ, lin, (tl1, tl2)) = if ct1 == CurveType::Circle {
+                (ca1.circle()?, ca2.line()?, self.my_range2.range())
+            } else {
+                (ca2.circle()?, ca1.line()?, self.my_range1.range())
+            };
+            if lin.distance(circ.location()) > circ.radius() + self.my_tol {
+                return Ok(());
+            }
+            let n = Vec3::from_dir(circ.axis().direction());
+            let p1 = elclib::value_lin(tl1, &lin);
+            let p2 = elclib::value_lin(tl2, &lin);
+            let s1 = Vec3::from_points(circ.location(), &p1).dot(&n);
+            let s2 = Vec3::from_points(circ.location(), &p2).dot(&n);
+            if (s1 > self.my_tol && s2 > self.my_tol)
+                || (s1 < -self.my_tol && s2 < -self.my_tol)
+            {
+                return Ok(());
+            }
+        } else if ct1 == CurveType::Circle && ct2 == CurveType::Circle {
+            let ca1 = CurveAdaptor::BRep(Box::new(self.my_curve1.as_ref().unwrap().clone()));
+            let ca2 = CurveAdaptor::BRep(Box::new(self.my_curve2.as_ref().unwrap().clone()));
+            let c1 = ca1.circle()?;
+            let c2 = ca2.circle()?;
+            let r1 = c1.radius();
+            let r2 = c2.radius();
+            let dc = c1.location().distance(c2.location());
+            if dc > r1 + r2 + self.my_tol
+                || dc + r1 < r2 - self.my_tol
+                || dc + r2 < r1 - self.my_tol
+            {
+                return Ok(());
+            }
+            let n1 = Vec3::from_dir(c1.axis().direction());
+            let n2 = Vec3::from_dir(c2.axis().direction());
+            let sin_a = n1.crossed(&n2).magnitude();
+            let v12 = Vec3::from_points(c1.location(), c2.location());
+            if v12.dot(&n1).abs() > r2 * sin_a + self.my_tol
+                || v12.dot(&n2).abs() > r1 * sin_a + self.my_tol
+            {
+                return Ok(());
+            }
+        }
+
         if self.my_quick_coincidence_check && self.is_coincident()? {
             let (t11, t12) = self.my_range1.range();
             let (t21, t22) = self.my_range2.range();
@@ -334,16 +384,20 @@ impl EdgeEdge {
         let (t21, t22) = self.my_range2.range();
         let g1 = self.my_geom1.as_ref().unwrap();
         let g2 = self.my_geom2.as_ref().unwrap();
+        let gac2_opt = if matches!(g2.as_ref(), Curve::Line(_) | Curve::Circle(_)) {
+            None
+        } else {
+            Some(GeomAdaptorCurve::with_bounds(g2, t21, t22)?)
+        };
+        let mut proj = CurveProjector::new(g2, gac2_opt.as_ref(), t21, t22);
         let dt = (t12 - t11) / (nb_seg as f64);
         let mut cnt = 0i32;
         for i in 0..=nb_seg {
             let t1 = t11 + (i as f64) * dt;
             let p1 = g1.d0(t1)?;
-            let proj = ProjectPointOnCurve::with_range(&p1, g2, t21, t22)?;
-            if proj.nb_points() == 0 {
+            let Some((d, _)) = proj.project(&p1)? else {
                 continue;
-            }
-            let d = proj.lower_distance()?;
+            };
             if d < self.my_tol {
                 cnt += 1;
             }
@@ -716,18 +770,22 @@ impl EdgeEdge {
 
         let mut ranges = Vec::new();
         let nb_s = split_range_on_segments(t11, t12, 3.0 * res1, 10, &mut ranges);
+        let gac2_opt = if matches!(g2.as_ref(), Curve::Line(_) | Curve::Circle(_)) {
+            None
+        } else {
+            Some(GeomAdaptorCurve::with_bounds(g2, t21, t22)?)
+        };
+        let mut proj_c2 = CurveProjector::new(g2, gac2_opt.as_ref(), t21, t22);
         for i in 0..nb_s {
             let (t1a, t1b) = ranges[i].range();
             let mut d = self.my_tol;
             let mut t1_min = 0.0;
             let mut t2_min = 0.0;
-            let i_err = find_dist_pc(
+            let i_err = find_dist_pc_with_proj(
                 t1a,
                 t1b,
                 g1,
-                g2,
-                t21,
-                t22,
+                &mut proj_c2,
                 sol_criteria,
                 self.my_ptol1,
                 &mut d,
@@ -758,7 +816,8 @@ impl EdgeEdge {
         if !is_sol_found || b_touch_confirm {
             t1_out = (t11_touch + t12_touch) * 0.5;
             let mut d = 0.0;
-            let (i_err, t2_new) = dist_pc(t1_out, g1, g2, t21, t22, sol_criteria, &mut d, -1)?;
+            let (i_err, t2_new) =
+                dist_pc_with_proj(t1_out, g1, &mut proj_c2, sol_criteria, &mut d, -1)?;
             if i_err == 1 {
                 t2_out = (t21_touch + t22_touch) * 0.5;
             } else {
@@ -975,9 +1034,16 @@ impl EdgeEdge {
         let mut ranges = Vec::new();
         let nb1 = split_range_on_segments(t11, t12, curve_res1, nb, &mut ranges);
 
+        let gac2_opt = if matches!(g2.as_ref(), Curve::Line(_) | Curve::Circle(_)) {
+            None
+        } else {
+            Some(GeomAdaptorCurve::with_bounds(g2, t21, t22)?)
+        };
+        let mut proj = CurveProjector::new(g2, gac2_opt.as_ref(), t21, t22);
+
         for i in 0..nb1.saturating_sub(1) {
             let t1b = ranges[i].last();
-            let (i_err, _) = dist_pc(t1b, g1, g2, t21, t22, criteria, &mut d_max, 1)?;
+            let (i_err, _) = dist_pc_with_proj(t1b, g1, &mut proj, criteria, &mut d_max, 1)?;
             if i_err != 0 {
                 return Ok(i_err);
             }
@@ -989,8 +1055,8 @@ impl EdgeEdge {
             let (t1a, t1b) = ranges[i].range();
             let mut t1m = 0.0;
             let mut t2m = 0.0;
-            let i_err = find_dist_pc(
-                t1a, t1b, g1, g2, t21, t22, criteria, curve_res1, &mut d_max, &mut t1m, &mut t2m,
+            let i_err = find_dist_pc_with_proj(
+                t1a, t1b, g1, &mut proj, criteria, curve_res1, &mut d_max, &mut t1m, &mut t2m,
                 true,
             )?;
             if i_err != 0 {
@@ -1153,24 +1219,90 @@ fn find_parameters(
     Ok(Some((tb1, tb2)))
 }
 
+/// Reusable point-on-curve projector matching `ProjectPointOnCurve::with_range`
+/// bit-for-bit while reusing `ExtPC` initialization across repeated queries on
+/// non-elementary curves (BSpline, Bezier, Ellipse, etc.).
+enum CurveProjector<'a> {
+    FastElem {
+        curve: &'a HCurve,
+        t1: f64,
+        t2: f64,
+    },
+    Generic {
+        gac: &'a GeomAdaptorCurve,
+        t1: f64,
+        t2: f64,
+        ext: Option<Box<ExtPC<'a, GeomAdaptorCurve>>>,
+    },
+}
+
+impl<'a> CurveProjector<'a> {
+    fn new(curve: &'a HCurve, gac: Option<&'a GeomAdaptorCurve>, t1: f64, t2: f64) -> Self {
+        match gac {
+            Some(g) => Self::Generic {
+                gac: g,
+                t1,
+                t2,
+                ext: None,
+            },
+            None => Self::FastElem { curve, t1, t2 },
+        }
+    }
+
+    fn project(&mut self, p: &Pnt) -> Result<Option<(f64, f64)>> {
+        match self {
+            Self::FastElem { curve, t1, t2 } => {
+                let proj = ProjectPointOnCurve::with_range(p, curve, *t1, *t2)?;
+                if proj.nb_points() == 0 {
+                    Ok(None)
+                } else {
+                    Ok(Some((
+                        proj.lower_distance()?,
+                        proj.lower_distance_parameter()?,
+                    )))
+                }
+            }
+            Self::Generic { gac, t1, t2, ext } => {
+                if ext.is_none() {
+                    *ext = Some(Box::new(ExtPC::initialized(*gac, *t1, *t2, 1.0e-10)?));
+                }
+                let e = ext.as_deref_mut().unwrap();
+                e.perform(p)?;
+                if !e.is_done() {
+                    return Ok(None);
+                }
+                let n = e.nb_ext()?;
+                if n <= 0 {
+                    return Ok(None);
+                }
+                let mut dmin = e.square_distance(1)?;
+                let mut best = 1;
+                for i in 2..=n {
+                    let d = e.square_distance(i)?;
+                    if d < dmin {
+                        dmin = d;
+                        best = i;
+                    }
+                }
+                Ok(Some((dmin.sqrt(), e.point(best)?.parameter())))
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn dist_pc(
+fn dist_pc_with_proj(
     t1: f64,
     c1: &HCurve,
-    c2: &HCurve,
-    t21: f64,
-    t22: f64,
+    proj: &mut CurveProjector<'_>,
     criteria: f64,
     d_out: &mut f64,
     i_c: i32,
 ) -> Result<(i32, f64)> {
     let p1 = c1.d0(t1)?;
-    let proj = ProjectPointOnCurve::with_range(&p1, c2, t21, t22)?;
-    if proj.nb_points() == 0 {
+    let Some((d, t2)) = proj.project(&p1)? else {
         return Ok((1, 0.0));
-    }
-    let d = proj.lower_distance()?;
-    let t2 = proj.lower_distance_parameter()?;
+    };
     *d_out = d;
     if (i_c as f64) * (d - criteria) > 0.0 {
         return Ok((2, t2));
@@ -1179,12 +1311,10 @@ fn dist_pc(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dist_pc_max(
+fn dist_pc_max_with_proj(
     t1: f64,
     c1: &HCurve,
-    c2: &HCurve,
-    t21: f64,
-    t22: f64,
+    proj: &mut CurveProjector<'_>,
     criteria: f64,
     d_max: &mut f64,
     t1_max: &mut f64,
@@ -1192,7 +1322,7 @@ fn dist_pc_max(
     i_c: i32,
 ) -> Result<(i32, f64)> {
     let mut d = 0.0;
-    let (i_err, t2) = dist_pc(t1, c1, c2, t21, t22, criteria, &mut d, i_c)?;
+    let (i_err, t2) = dist_pc_with_proj(t1, c1, proj, criteria, &mut d, i_c)?;
     if i_err == 1 {
         return Ok((i_err, d));
     }
@@ -1219,27 +1349,53 @@ fn find_dist_pc(
     t2_max: &mut f64,
     b_max_dist: bool,
 ) -> Result<i32> {
+    let gac2_opt = if matches!(c2.as_ref(), Curve::Line(_) | Curve::Circle(_)) {
+        None
+    } else {
+        Some(GeomAdaptorCurve::with_bounds(c2, t21, t22)?)
+    };
+    let mut proj = CurveProjector::new(c2, gac2_opt.as_ref(), t21, t22);
+    find_dist_pc_with_proj(
+        t1a, t1b, c1, &mut proj, criteria, eps, d_max, t1_max, t2_max, b_max_dist,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_dist_pc_with_proj(
+    t1a: f64,
+    t1b: f64,
+    c1: &HCurve,
+    proj: &mut CurveProjector<'_>,
+    criteria: f64,
+    eps: f64,
+    d_max: &mut f64,
+    t1_max: &mut f64,
+    t2_max: &mut f64,
+    b_max_dist: bool,
+) -> Result<i32> {
     let i_c = if b_max_dist { 1 } else { -1 };
     let gs = 0.618_033_988_749_894_9;
     let mut a = t1a;
     let mut b = t1b;
 
-    let (i_err, _) = dist_pc_max(a, c1, c2, t21, t22, criteria, d_max, t1_max, t2_max, i_c)?;
+    let (i_err, _) = dist_pc_max_with_proj(a, c1, proj, criteria, d_max, t1_max, t2_max, i_c)?;
     if i_err == 2 {
         return Ok(i_err);
     }
-    let (i_err, _) = dist_pc_max(b, c1, c2, t21, t22, criteria, d_max, t1_max, t2_max, i_c)?;
+    let (i_err, _) = dist_pc_max_with_proj(b, c1, proj, criteria, d_max, t1_max, t2_max, i_c)?;
     if i_err == 2 {
         return Ok(i_err);
     }
 
     let mut xp = a + (b - a) * gs;
     let mut xl = b - (b - a) * gs;
-    let (i_err, mut yp) = dist_pc_max(xp, c1, c2, t21, t22, criteria, d_max, t1_max, t2_max, i_c)?;
+    let (i_err, mut yp) =
+        dist_pc_max_with_proj(xp, c1, proj, criteria, d_max, t1_max, t2_max, i_c)?;
     if i_err != 0 {
         return Ok(i_err);
     }
-    let (i_err, mut yl) = dist_pc_max(xl, c1, c2, t21, t22, criteria, d_max, t1_max, t2_max, i_c)?;
+    let (i_err, mut yl) =
+        dist_pc_max_with_proj(xl, c1, proj, criteria, d_max, t1_max, t2_max, i_c)?;
     if i_err != 0 {
         return Ok(i_err);
     }
@@ -1251,7 +1407,8 @@ fn find_dist_pc(
             xl = xp;
             yl = yp;
             xp = a + (b - a) * gs;
-            let (e, y) = dist_pc_max(xp, c1, c2, t21, t22, criteria, d_max, t1_max, t2_max, i_c)?;
+            let (e, y) =
+                dist_pc_max_with_proj(xp, c1, proj, criteria, d_max, t1_max, t2_max, i_c)?;
             yp = y;
             e
         } else {
@@ -1259,14 +1416,15 @@ fn find_dist_pc(
             xp = xl;
             yp = yl;
             xl = b - (b - a) * gs;
-            let (e, y) = dist_pc_max(xl, c1, c2, t21, t22, criteria, d_max, t1_max, t2_max, i_c)?;
+            let (e, y) =
+                dist_pc_max_with_proj(xl, c1, proj, criteria, d_max, t1_max, t2_max, i_c)?;
             yl = y;
             e
         };
         if i_err != 0 {
             if i_err == 2 && !b_max_dist {
                 let xm = (a + b) * 0.5;
-                let _ = dist_pc_max(xm, c1, c2, t21, t22, criteria, d_max, t1_max, t2_max, i_c)?;
+                let _ = dist_pc_max_with_proj(xm, c1, proj, criteria, d_max, t1_max, t2_max, i_c)?;
             }
             return Ok(i_err);
         }

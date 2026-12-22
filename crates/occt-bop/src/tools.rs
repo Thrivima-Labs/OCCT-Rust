@@ -16,10 +16,9 @@ use std::collections::{HashMap, HashSet};
 use occt_bnd::{brep_bnd_lib, BndBox};
 use occt_bopds::boptools::box_tree::{BoxTree, BvhBox3};
 use occt_bopds::boptools::{AlgoTools as BopdsAlgoTools, AlgoTools2D, AlgoTools3D, ConnexityBlock};
-use occt_extrema2::ext_ps::ProjectPointOnSurf;
 use occt_geom::geom2d::{Curve2d, GeomCurve2d, Line2d, TrimmedCurve2d};
-use occt_geom::{GeomCurve, GeomSurface, HSurface, Plane, Surface};
-use occt_gp::{precision, Ax3, Dir, Dir2d, Lin, Pnt, Pnt2d, Vec2d, Vec3};
+use occt_geom::{GeomCurve, GeomSurface, HSurface, Surface};
+use occt_gp::{precision, Dir, Dir2d, Lin, Pnt, Pnt2d, Vec2d, Vec3};
 use occt_inttools::{Context, Tools as IntTools};
 use occt_topo::brep::tool as brep_tool;
 use occt_topo::{
@@ -833,6 +832,20 @@ fn min_step_3d(
         if dt > dt_max {
             dt_max = dt;
         }
+        let (surf_opt, _) = brep_tool::surface(f);
+        if let Some(ref s) = surf_opt {
+            match s.as_ref() {
+                Surface::Plane(_) => continue,
+                Surface::Cylinder(c) => {
+                    let r = c.radius();
+                    if r > 0.0 && r < dt_max {
+                        small_faces = true;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
         let Ok(bas) = ctx.surface_adaptor(f) else {
             continue;
         };
@@ -864,6 +877,17 @@ fn min_step_3d(
     (dt, small_faces)
 }
 
+#[inline]
+fn project_onto_plane(pt: &Pnt, pl_orig: &Pnt, pl_norm: &Dir) -> Pnt {
+    let v = Vec3::from_points(pl_orig, pt);
+    let d = v.x() * pl_norm.x() + v.y() * pl_norm.y() + v.z() * pl_norm.z();
+    Pnt::new(
+        pt.x() - d * pl_norm.x(),
+        pt.y() - d * pl_norm.y(),
+        pt.z() - d * pl_norm.z(),
+    )
+}
+
 fn get_face_dir(
     e: &Edge,
     f: &Face,
@@ -872,9 +896,65 @@ fn get_face_dir(
     d_tgt: &Dir,
     small_faces: bool,
     ctx: &mut Context,
-    proj_pl: &mut ProjectPointOnSurf,
+    pl_orig: &Pnt,
+    pl_norm: &Dir,
     dt: f64,
 ) -> Option<(Dir, Dir, bool)> {
+    // Analytic fast path for Planes and axial-ruling Cylinders: compute normal directly
+    // from the surface geometry without pcurve lookup or ExtPS projection.
+    if !small_faces {
+        let (surf_opt, loc) = brep_tool::surface(f);
+        if let Some(ref s) = surf_opt {
+            match s.as_ref() {
+                Surface::Plane(pl) => {
+                    let ax = pl.position();
+                    let mut n = Vec3::from_dir(ax.x_direction())
+                        .crossed(&Vec3::from_dir(ax.y_direction()));
+                    if !loc.is_identity() {
+                        n.transform(loc.transformation());
+                    }
+                    let mut dn = Dir::from_xyz(n.xyz()).ok()?;
+                    if f.as_shape().orientation() == Orientation::Reversed {
+                        dn.reverse();
+                    }
+                    let mut db_xyz = dn.xyz();
+                    db_xyz.cross(d_tgt.xyz());
+                    let db = Dir::from_xyz(db_xyz).ok()?;
+                    return Some((dn, db, true));
+                }
+                Surface::Cylinder(cyl) => {
+                    let ax = cyl.position();
+                    let (orig, z_dir) = if loc.is_identity() {
+                        (*ax.location(), *ax.direction())
+                    } else {
+                        let tr = loc.transformation();
+                        (ax.location().transformed(tr), ax.direction().transformed(tr))
+                    };
+                    let v = Vec3::from_points(&orig, p);
+                    let zv = Vec3::from_dir(&z_dir);
+                    let rad = v.subtracted(&zv.multiplied(v.dot(&zv)));
+                    if rad.square_magnitude() > precision::square_confusion() {
+                        let mut dn = Dir::from_xyz(rad.xyz()).ok()?;
+                        if !ax.direct() {
+                            dn.reverse();
+                        }
+                        if f.as_shape().orientation() == Orientation::Reversed {
+                            dn.reverse();
+                        }
+                        let mut db_xyz = dn.xyz();
+                        db_xyz.cross(d_tgt.xyz());
+                        if let Ok(db) = Dir::from_xyz(db_xyz) {
+                            if db.dot(&z_dir).abs() > 1.0 - 1.0e-12 {
+                                return Some((dn, db, true));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut dn = AlgoTools3D::get_normal_to_face_on_edge_at(e, f, t, ctx).ok()?;
     if f.as_shape().orientation() == Orientation::Reversed {
         dn.reverse();
@@ -886,7 +966,7 @@ fn get_face_dir(
 
     let mut found = false;
     if !small_faces {
-        if let Some(new_db) = find_point_in_face(f, p, &db, ctx, proj_pl, dt, tol_e) {
+        if let Some(new_db) = find_point_in_face(f, p, &db, ctx, pl_orig, pl_norm, dt, tol_e) {
             db = new_db;
             found = true;
         }
@@ -894,14 +974,11 @@ fn get_face_dir(
     if !found {
         let step = AlgoTools3D::min_step_in_2d();
         if let Ok(Some((_, px))) = AlgoTools3D::point_near_edge_step(e, f, t, step) {
-            if proj_pl.perform(&px).is_ok() {
-                if let Ok(px_pl) = proj_pl.nearest_point() {
-                    let v = Vec3::from_points(p, &px_pl);
-                    if let Ok(nd) = Dir::from_xyz(v.xyz()) {
-                        db = nd;
-                        found = true;
-                    }
-                }
+            let px_pl = project_onto_plane(&px, pl_orig, pl_norm);
+            let v = Vec3::from_points(p, &px_pl);
+            if let Ok(nd) = Dir::from_xyz(v.xyz()) {
+                db = nd;
+                found = true;
             }
         }
     }
@@ -913,7 +990,8 @@ fn find_point_in_face(
     p: &Pnt,
     db_init: &Dir,
     ctx: &mut Context,
-    proj_pl: &mut ProjectPointOnSurf,
+    pl_orig: &Pnt,
+    pl_norm: &Dir,
     dt: f64,
     tol_e: f64,
 ) -> Option<Dir> {
@@ -925,36 +1003,20 @@ fn find_point_in_face(
     let eps = precision::square_confusion();
     let mut db = *db_init;
 
-    let proj = ctx.proj_ps(f).ok()?;
-    proj.perform(p).ok()?;
-    if proj.nb_points() == 0 {
-        return None;
-    }
-    let mut ps = proj.nearest_point().ok()?;
-    proj_pl.perform(&ps).ok()?;
-    ps = proj_pl.nearest_point().ok()?;
+    let (_, _, _, p_near) = ctx.project_point_on_face(p, f).ok()??;
+    let mut ps = project_onto_plane(&p_near, pl_orig, pl_norm);
 
     let p_shifted = Pnt::from_xyz(ps.xyz() + db.xyz() * (2.0 * tol_e));
-    proj.perform(&p_shifted).ok()?;
-    if proj.nb_points() == 0 {
-        return None;
-    }
-    ps = proj.nearest_point().ok()?;
-    proj_pl.perform(&ps).ok()?;
-    ps = proj_pl.nearest_point().ok()?;
+    let (_, _, _, p_near2) = ctx.project_point_on_face(&p_shifted, f).ok()??;
+    ps = project_onto_plane(&p_near2, pl_orig, pl_norm);
 
     let mut nb_it = 15;
     let mut dist;
     loop {
         let p1 = Pnt::from_xyz(ps.xyz() + db.xyz() * dt);
-        proj.perform(&p1).ok()?;
-        if proj.nb_points() == 0 {
-            return None;
-        }
-        let mut p_out = proj.nearest_point().ok()?;
-        dist = proj.lower_distance().ok()?;
-        proj_pl.perform(&p_out).ok()?;
-        p_out = proj_pl.nearest_point().ok()?;
+        let (_, _, d_cur, p_near3) = ctx.project_point_on_face(&p1, f).ok()??;
+        let p_out = project_onto_plane(&p_near3, pl_orig, pl_norm);
+        dist = d_cur;
         let v = Vec3::from_points(&ps, &p_out);
         if v.square_magnitude() < eps {
             return None;
@@ -981,7 +1043,7 @@ pub fn get_face_off(
 ) -> (bool, Option<Face>) {
     let mut angle_min = 100.0_f64;
     let two_pi = std::f64::consts::PI + std::f64::consts::PI;
-    let (Some(c3d), _, t1, t2) = brep_tool::curve(e1) else {
+    let Ok((Some(c3d), t1, t2)) = brep_tool::curve_transformed(e1) else {
         return (false, None);
     };
     let t = AlgoTools2D::intermediate_point(t1, t2);
@@ -996,22 +1058,9 @@ pub fn get_face_off(
     };
     let or1 = e1.as_shape().orientation();
 
-    let pl = Plane::new(Ax3::from_pnt_dir(px, d_tgt));
-    let h_pl = std::sync::Arc::new(Surface::Plane(pl));
-    let Ok(mut proj_pl) = ProjectPointOnSurf::with_bounds(
-        &px,
-        &h_pl,
-        -1e100,
-        1e100,
-        -1e100,
-        1e100,
-        occt_extrema2::gen_ext_ps::ExtAlgo::Grad,
-    ) else {
-        return (false, None);
-    };
-
     let (dt, small_faces) = min_step_3d(e1, f1, lcs, &px, ctx);
-    let Some((dn1, dbf, _)) = get_face_dir(e1, f1, &px, t, &d_tgt, small_faces, ctx, &mut proj_pl, dt)
+    let Some((dn1, dbf, _)) =
+        get_face_dir(e1, f1, &px, t, &d_tgt, small_faces, ctx, &px, &d_tgt, dt)
     else {
         return (false, None);
     };
@@ -1033,7 +1082,18 @@ pub fn get_face_off(
             r.reverse();
             r
         };
-        let (dbf2, is_comp) = match get_face_dir(e2, f2, &px, t, &d_tgt2, small_faces, ctx, &mut proj_pl, dt) {
+        let (dbf2, is_comp) = match get_face_dir(
+            e2,
+            f2,
+            &px,
+            t,
+            &d_tgt2,
+            small_faces,
+            ctx,
+            &px,
+            &d_tgt,
+            dt,
+        ) {
             Some((_, d, ok)) => (d, ok),
             None => continue,
         };
@@ -1093,12 +1153,12 @@ pub fn are_faces_same_domain(f1: &Face, f2: &Face, ctx: &mut Context, fuzz: f64)
 
 /// `BOPTools_AlgoTools::IsSplitToReverse` for faces.
 pub fn is_split_to_reverse_face(f_sp: &Face, f_sr: &Face, ctx: &mut Context) -> (bool, i32) {
-    let (s_sp_opt, _) = brep_tool::surface(f_sp);
-    let (s_sr_opt, _) = brep_tool::surface(f_sr);
+    let (s_sp_opt, loc_sp) = brep_tool::surface(f_sp);
+    let (s_sr_opt, loc_sr) = brep_tool::surface(f_sr);
     let (Some(s_sp), Some(s_sr)) = (s_sp_opt, s_sr_opt) else {
         return (false, 1);
     };
-    if same_surface_ptr(&s_sp, &s_sr) {
+    if same_surface_ptr(&s_sp, &s_sr) && loc_sp == loc_sr {
         return (f_sp.as_shape().orientation() != f_sr.as_shape().orientation(), 0);
     }
 
@@ -1110,20 +1170,20 @@ pub fn is_split_to_reverse_face(f_sp: &Face, f_sr: &Face, ctx: &mut Context) -> 
     else {
         return (false, 2);
     };
+    if !loc_sp.is_identity() {
+        dn_fsp = dn_fsp.transformed(loc_sp.transformation());
+    }
     if f_sp.as_shape().orientation() == Orientation::Reversed {
         dn_fsp.reverse();
     }
 
-    if let Ok(proj) = ctx.proj_ps(f_sr) {
-        if proj.perform(&p_fsp).is_err() || proj.nb_points() == 0 {
-            return (false, 3);
-        }
-        let Ok((u, v)) = proj.lower_distance_parameters() else {
-            return (false, 3);
-        };
+    if let Ok(Some((u, v, _, _))) = ctx.project_point_on_face(&p_fsp, f_sr) {
         let Some(mut dn_for) = AlgoTools3D::get_normal_to_surface(&s_sr, u, v) else {
             return (false, 4);
         };
+        if !loc_sr.is_identity() {
+            dn_for = dn_for.transformed(loc_sr.transformation());
+        }
         if f_sr.as_shape().orientation() == Orientation::Reversed {
             dn_for.reverse();
         }
@@ -1351,10 +1411,31 @@ pub fn is_internal_face_pair(
     f2: &Face,
     ctx: &mut Context,
 ) -> i32 {
-    let Some(mut e1) = BopdsAlgoTools::get_edge_on_face(edge, f1) else {
+    let Some(e1) = BopdsAlgoTools::get_edge_on_face(edge, f1) else {
         return 2;
     };
-    let mut e2;
+    let e2 = if e1.as_shape().orientation() == Orientation::Internal
+        || f1.as_shape().is_equal(f2.as_shape())
+    {
+        e1.clone()
+    } else {
+        let Some(found) = BopdsAlgoTools::get_edge_on_face(edge, f2) else {
+            return 2;
+        };
+        found
+    };
+    is_internal_face_pair_edges(face, edge, f1, e1, f2, e2, ctx)
+}
+
+fn is_internal_face_pair_edges(
+    face: &Face,
+    edge: &Edge,
+    f1: &Face,
+    mut e1: Edge,
+    f2: &Face,
+    mut e2: Edge,
+    ctx: &mut Context,
+) -> i32 {
     if e1.as_shape().orientation() == Orientation::Internal
         || f1.as_shape().is_equal(f2.as_shape())
     {
@@ -1369,11 +1450,6 @@ pub fn is_internal_face_pair(
             .oriented_shape(Orientation::Reversed)
             .as_edge()
             .unwrap();
-    } else {
-        let Some(found) = BopdsAlgoTools::get_edge_on_face(edge, f2) else {
-            return 2;
-        };
-        e2 = found;
     }
 
     let lcs = vec![(edge.clone(), face.clone()), (e2, f2.clone())];
@@ -1399,6 +1475,69 @@ pub fn is_internal_face(
     ctx: &mut Context,
 ) -> bool {
     is_internal_face_with_bounds(face, solid, mef, None, tol, ctx)
+}
+
+fn is_internal_face_with_edge_map(
+    face: &Face,
+    solid: &Solid,
+    mef_edges: &IndexedDataMap<ShapeKey, Vec<(Shape, Edge)>>,
+    solid_bounds: &IndexedSet<ShapeKey>,
+    tol: f64,
+    ctx: &mut Context,
+) -> bool {
+    let mut i_ret = 0;
+    let mut found_edge = false;
+
+    let mut exp = Explorer::find(face.as_shape(), ShapeEnum::Edge);
+    while exp.more() {
+        let es = exp.current();
+        if let Some(e) = es.as_edge() {
+            if let Some(lf) = mef_edges.get(&ShapeKey(es.clone())) {
+                if es.orientation() != Orientation::Internal && !brep_tool::degenerated(&e) {
+                    if lf.len() == 1 {
+                        if let Some(f1) = lf[0].0.as_face() {
+                            if lf[0].1.as_shape().orientation() == Orientation::Internal {
+                                i_ret = is_internal_face_pair_edges(
+                                    face,
+                                    &e,
+                                    &f1,
+                                    lf[0].1.clone(),
+                                    &f1,
+                                    lf[0].1.clone(),
+                                    ctx,
+                                );
+                                found_edge = true;
+                                break;
+                            }
+                        }
+                    } else if lf.len() == 2 {
+                        if let (Some(f1), Some(f2)) = (lf[0].0.as_face(), lf[1].0.as_face()) {
+                            i_ret = is_internal_face_pair_edges(
+                                face,
+                                &e,
+                                &f1,
+                                lf[0].1.clone(),
+                                &f2,
+                                lf[1].1.clone(),
+                                ctx,
+                            );
+                            if i_ret != 2 {
+                                found_edge = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        exp.next();
+    }
+
+    if found_edge && i_ret != 2 {
+        return i_ret == 1;
+    }
+
+    compute_state_face(face, solid, tol, solid_bounds, ctx) == State::In
 }
 
 fn is_internal_face_with_bounds(
@@ -1525,15 +1664,45 @@ pub fn classify_faces(
         }
         map_shapes_type(sol_s, ShapeEnum::Edge, &mut solid_edges);
 
-        // Build EF map of candidate faces (excluding solid's own faces and own_if).
+        // Build EF map of candidate faces (excluding solid's own faces, own_if, and any face
+        // that has a vertex strictly outside the solid's bounding box).
         let mut own_if_set: HashSet<ShapeKey> = own_if.iter().map(|s| ShapeKey(s.clone())).collect();
         let mut ef_map: IndexedDataMap<ShapeKey, Vec<Shape>> = IndexedDataMap::new();
         let mut cand_faces: Vec<Shape> = Vec::new();
+        let box_s_bounded = !box_s.is_whole();
+        let box_s_limits = if box_s_bounded { box_s.get().ok() } else { None };
         for &idx in &indices {
-            let f = &face_boxes[idx as usize].0;
+            let (f, bx_f) = &face_boxes[idx as usize];
             let fk = ShapeKey(f.clone());
             if own_faces.contains(&fk) || own_if_set.contains(&fk) {
                 continue;
+            }
+            // Fast reject: if the face's bbox extends beyond the solid's bbox, check whether
+            // any vertex of the face lies outside `box_s` before iterating all its edges
+            // (prevents O(N^2) scans of giant multi-hole planar faces against every small solid).
+            if let Some((sx0, sy0, sz0, sx1, sy1, sz1)) = box_s_limits {
+                let bx_inside = bx_f.get().is_ok_and(|(fx0, fy0, fz0, fx1, fy1, fz1)| {
+                    fx0 >= sx0 && fy0 >= sy0 && fz0 >= sz0 && fx1 <= sx1 && fy1 <= sy1 && fz1 <= sz1
+                });
+                if !bx_inside {
+                    let mut v_out = false;
+                    let mut exp_v = Explorer::find(f, ShapeEnum::Vertex);
+                    while exp_v.more() {
+                        if let Some(v) = exp_v.current().as_vertex() {
+                            let mut bbv = BndBox::new();
+                            bbv.add_pnt(&brep_tool::pnt(&v));
+                            bbv.set_gap(brep_tool::tolerance_vertex(&v));
+                            if box_s.is_out(&bbv) {
+                                v_out = true;
+                                break;
+                            }
+                        }
+                        exp_v.next();
+                    }
+                    if v_out {
+                        continue;
+                    }
+                }
             }
             cand_faces.push(f.clone());
             let mut it_f = occt_topo::topods::Iterator::new(f, true, true);
@@ -1558,7 +1727,7 @@ pub fn classify_faces(
 
         // Build connexity blocks of candidate faces bounded by solid edges and classify one face per block.
         let mut mf_done: HashSet<ShapeKey> = HashSet::new();
-        let mut mef_ds: IndexedDataMap<ShapeKey, Vec<Shape>> = IndexedDataMap::new();
+        let mut mef_ds: IndexedDataMap<ShapeKey, Vec<(Shape, Edge)>> = IndexedDataMap::new();
         let mut in_faces: Vec<Shape> = Vec::new();
 
         for f_start in &cand_faces {
@@ -1628,13 +1797,27 @@ pub fn classify_faces(
                 continue;
             };
             if mef_ds.is_empty() {
-                map_shapes_and_ancestors(sol_s, ShapeEnum::Edge, ShapeEnum::Face, &mut mef_ds);
+                let mut exp_f = Explorer::find(sol_s, ShapeEnum::Face);
+                while exp_f.more() {
+                    let fs = exp_f.current().clone();
+                    let mut exp_e = Explorer::find(&fs, ShapeEnum::Edge);
+                    while exp_e.more() {
+                        let es = exp_e.current();
+                        if let Some(e) = es.as_edge() {
+                            mef_ds
+                                .entry_or_default(ShapeKey(es.clone()))
+                                .push((fs.clone(), e));
+                        }
+                        exp_e.next();
+                    }
+                    exp_f.next();
+                }
             }
-            if is_internal_face_with_bounds(
+            if is_internal_face_with_edge_map(
                 &f_cls,
                 &solid,
                 &mef_ds,
-                Some(&solid_edges),
+                &solid_edges,
                 precision::confusion(),
                 ctx,
             ) {

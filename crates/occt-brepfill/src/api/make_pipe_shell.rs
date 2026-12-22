@@ -29,7 +29,6 @@ impl MakePipeShell {
             my_shape: Shape::default(),
             my_done: false,
         };
-        s.set_tolerance(1.0e-4, 1.0e-4, 1.0e-2);
         s.set_transition_mode(TransitionMode::Modified);
         s
     }

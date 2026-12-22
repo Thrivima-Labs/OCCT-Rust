@@ -160,8 +160,7 @@ impl ExtPExtS {
         self.sq_dist.clear();
         self.points.clear();
         if !self.analytic {
-            let s = self.s.clone();
-            self.ext_ps.perform(&s, p)?;
+            self.ext_ps.perform(&self.s, p)?;
             self.done = self.ext_ps.is_done();
             return Ok(());
         }
@@ -436,8 +435,7 @@ impl ExtPRevS {
         self.sq_dist.clear();
         self.points.clear();
         if !self.analytic {
-            let s = self.s.clone();
-            self.ext_ps.perform(&s, p)?;
+            self.ext_ps.perform(&self.s, p)?;
             self.done = self.ext_ps.is_done();
             return Ok(());
         }
@@ -701,6 +699,7 @@ pub struct ExtPS {
     ty: SurfaceType,
     ext_pels: ExtPElS,
     ext_ps: GenExtPS,
+    ext_ps_init: bool,
     ext_pexts: Option<ExtPExtS>,
     ext_prevs: Option<ExtPRevS>,
     points: Vec<POnSurf>,
@@ -751,6 +750,7 @@ impl ExtPS {
             ty: SurfaceType::OtherSurface,
             ext_pels: ExtPElS::new(),
             ext_ps: GenExtPS::new(),
+            ext_ps_init: false,
             ext_pexts: None,
             ext_prevs: None,
             points: Vec::new(),
@@ -776,13 +776,23 @@ impl ExtPS {
         self.tolu = tolu;
         self.tolv = tolv;
         self.ty = s.get_type()?;
+        self.ext_ps_init = false;
+        self.ext_pexts = None;
+        self.ext_prevs = None;
+        Ok(())
+    }
+
+    fn ensure_gen_ext_ps(&mut self) -> Result<()> {
+        if self.ext_ps_init {
+            return Ok(());
+        }
         let is_b = self.ty == SurfaceType::BSplineSurface || self.ty == SurfaceType::BezierSurface;
         let mut nbu = if is_b { 44 } else { 32 };
         let mut nbv = nbu;
         let (mut bu, mut bv) = (false, false);
         if self.ty != SurfaceType::Plane {
-            bu = iso_is_deg(s, self.uinf, Iso::U, 0., 1.0e-9)? || iso_is_deg(s, self.usup, Iso::U, 0., 1.0e-9)?;
-            bv = iso_is_deg(s, self.vinf, Iso::V, 0., 1.0e-9)? || iso_is_deg(s, self.vsup, Iso::V, 0., 1.0e-9)?;
+            bu = iso_is_deg(&self.s, self.uinf, Iso::U, 0., 1.0e-9)? || iso_is_deg(&self.s, self.usup, Iso::U, 0., 1.0e-9)?;
+            bv = iso_is_deg(&self.s, self.vinf, Iso::V, 0., 1.0e-9)? || iso_is_deg(&self.s, self.vsup, Iso::V, 0., 1.0e-9)?;
         }
         if bu {
             nbu = 300;
@@ -790,9 +800,8 @@ impl ExtPS {
         if bv {
             nbv = 300;
         }
-        self.ext_ps.initialize(s, nbu, nbv, self.uinf, self.usup, self.vinf, self.vsup, tolu, tolv)?;
-        self.ext_pexts = None;
-        self.ext_prevs = None;
+        self.ext_ps.initialize(&self.s, nbu, nbv, self.uinf, self.usup, self.vinf, self.vsup, self.tolu, self.tolv)?;
+        self.ext_ps_init = true;
         Ok(())
     }
 
@@ -865,8 +874,8 @@ impl ExtPS {
                 return r;
             }
             _ => {
-                let s = self.s.clone();
-                self.ext_ps.perform(&s, p)?;
+                self.ensure_gen_ext_ps()?;
+                self.ext_ps.perform(&self.s, p)?;
                 let e = std::mem::take(&mut self.ext_ps);
                 let r = self.collect(e.is_done(), |i| Ok((e.point(i)?, e.square_distance(i)?)), || e.nb_ext());
                 self.ext_ps = e;

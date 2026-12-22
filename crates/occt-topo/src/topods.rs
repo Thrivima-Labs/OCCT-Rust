@@ -220,7 +220,11 @@ impl TShape {
     }
     pub fn edge_data_mut(&self) -> Option<RwLockWriteGuard<'_, TEdge>> {
         match &self.data {
-            TData::Edge(e) => Some(e.write().unwrap()),
+            TData::Edge(e) => {
+                let g = e.write().unwrap();
+                g.plane_cache.clear();
+                Some(g)
+            }
             _ => None,
         }
     }
@@ -724,6 +728,9 @@ pub struct Iterator {
     current: Shape,
     orientation: Orientation,
     location: Location,
+    /// True when orientation is Forward and location is identity: children[index] can be returned directly
+    /// without cloning `Arc<TShape>` / `Location` on every step.
+    direct: bool,
 }
 
 impl Default for Iterator {
@@ -735,6 +742,7 @@ impl Default for Iterator {
             current: Shape::default(),
             orientation: Orientation::Forward,
             location: Location::default(),
+            direct: false,
         }
     }
 }
@@ -758,7 +766,8 @@ impl Iterator {
         self.children = s.tshape.as_ref().map(|t| t.children());
         self.len = self.children.as_ref().map_or(0, |c| c.len());
         self.index = 0;
-        if self.more() {
+        self.direct = self.orientation == Orientation::Forward && self.location.is_identity();
+        if self.more() && !self.direct {
             self.update_current();
         }
     }
@@ -775,14 +784,18 @@ impl Iterator {
     #[inline]
     fn advance(&mut self) {
         self.index += 1;
-        if self.more() {
+        if !self.direct && self.more() {
             self.update_current();
         }
     }
     /// TopoDS_Iterator::Value. Only meaningful while `more()`.
     #[inline]
     pub fn value(&self) -> &Shape {
-        &self.current
+        if self.direct && self.index < self.len {
+            &self.children.as_ref().unwrap()[self.index]
+        } else {
+            &self.current
+        }
     }
     #[inline]
     fn update_current(&mut self) {
@@ -803,7 +816,7 @@ impl std::iter::Iterator for Iterator {
         if !self.more() {
             return None;
         }
-        let v = self.current.clone();
+        let v = self.value().clone();
         self.advance();
         Some(v)
     }

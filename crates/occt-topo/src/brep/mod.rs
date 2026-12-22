@@ -470,18 +470,85 @@ const PARAMETER_MASK: i32 = 1;
 const RANGE_MASK: i32 = 2;
 const DEGENERATED_MASK: i32 = 4;
 
+/// Cache key for `BRep_Tool::curve_on_plane` results on a `TEdge`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlaneCurveKey {
+    pub(crate) c3d_ptr: usize,
+    pub(crate) first_bits: u64,
+    pub(crate) last_bits: u64,
+    pub(crate) is_identity: bool,
+    pub(crate) trsf_bits: [u64; 12],
+    pub(crate) plane_bits: [u64; 12],
+}
+
+#[derive(Default)]
+pub(crate) struct PlaneCurveCache(std::sync::Mutex<Vec<(PlaneCurveKey, HCurve2d)>>);
+
+impl Clone for PlaneCurveCache {
+    fn clone(&self) -> Self {
+        PlaneCurveCache::default()
+    }
+}
+
+impl std::fmt::Debug for PlaneCurveCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlaneCurveCache")
+    }
+}
+
+impl PlaneCurveCache {
+    #[inline]
+    pub(crate) fn get(&self, key: &PlaneCurveKey) -> Option<HCurve2d> {
+        let g = self.0.lock().unwrap();
+        for (k, c) in g.iter() {
+            if k == key {
+                return Some(c.clone());
+            }
+        }
+        None
+    }
+    #[inline]
+    pub(crate) fn insert(&self, key: PlaneCurveKey, pc: HCurve2d) {
+        let mut g = self.0.lock().unwrap();
+        for (k, c) in g.iter_mut() {
+            if *k == key {
+                *c = pc;
+                return;
+            }
+        }
+        if g.len() >= 4 {
+            g.remove(0);
+        }
+        g.push((key, pc));
+    }
+    #[inline]
+    pub(crate) fn clear(&self) {
+        if let Ok(mut g) = self.0.lock() {
+            if !g.is_empty() {
+                g.clear();
+            }
+        }
+    }
+}
+
 /// BRep_TEdge: tolerance, SameParameter/SameRange/Degenerated flags and the curve representations.
 #[derive(Clone, Debug)]
 pub struct TEdge {
     pub tolerance: f64,
     flags: i32,
     pub curves: Vec<CurveRepresentation>,
+    pub(crate) plane_cache: PlaneCurveCache,
 }
 
 impl Default for TEdge {
     /// `new BRep_TEdge()`: tolerance RealEpsilon, SameParameter and SameRange set.
     fn default() -> Self {
-        TEdge { tolerance: precision::REAL_EPSILON, flags: PARAMETER_MASK | RANGE_MASK, curves: Vec::new() }
+        TEdge {
+            tolerance: precision::REAL_EPSILON,
+            flags: PARAMETER_MASK | RANGE_MASK,
+            curves: Vec::new(),
+            plane_cache: PlaneCurveCache::default(),
+        }
     }
 }
 
@@ -526,7 +593,12 @@ impl TEdge {
     }
     /// BRep_TEdge::EmptyCopy: tolerance, copies of the GCurve and CurveOn2Surfaces representations, flags.
     pub(crate) fn empty_copy(&self) -> TEdge {
-        TEdge { tolerance: self.tolerance, flags: self.flags, curves: self.curves.iter().map(|c| c.copy()).collect() }
+        TEdge {
+            tolerance: self.tolerance,
+            flags: self.flags,
+            curves: self.curves.iter().map(|c| c.copy()).collect(),
+            plane_cache: PlaneCurveCache::default(),
+        }
     }
 }
 

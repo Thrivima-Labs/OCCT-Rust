@@ -42,6 +42,16 @@ impl<P: ParCurve + ?Sized> Function for ImpParFunction<'_, P> {
 
 impl<P: ParCurve + ?Sized> FunctionWithDerivative for ImpParFunction<'_, P> {
     fn derivative(&mut self, x: f64, d: &mut f64) -> bool {
+        if self.imp.conic_type() == crate::pconic::ConicType::Line {
+            match self.par.d1(x) {
+                Ok((_, tan)) => *d = self.imp.grad_distance(&Pnt2d::default()).dot(&tan),
+                Err(e) => {
+                    self.err.get_or_insert(e);
+                    *d = f64::NAN;
+                }
+            }
+            return true;
+        }
         let r = self.par.value(x).and_then(|p| Ok((p, self.par.d1(x)?)));
         match r {
             Ok((p, (_, tan))) => *d = self.imp.grad_distance(&p).dot(&tan),
@@ -277,133 +287,107 @@ impl ImpParIntersector {
                 self.base.insert(IntersectionPoint::new(pt1, param1, param2, trans1, trans2, rev));
             }
         }
-        let cap = 2 + 8 * nb_segments_solution;
-        let mut inter2_and_domaine2 = vec![0.0f64; cap];
-        let mut inter1 = vec![0.0f64; cap];
-        let mut nb_segments_crees = 0usize;
-        let mut j2 = 1usize;
-        for j in 1..=nb_segments_solution {
-            let (param2_inf, param2_sup) = sol.get_interval(j);
-            let (mut param1_inf, _) = Self::find_u(param2_inf, par, imp)?;
-            let (mut param1_sup, _) = Self::find_u(param2_sup, par, imp)?;
-            if imp_domain.is_closed() {
-                let (param1_origine, param1_fin) = imp_domain.equivalent_parameters();
-                let periode = param1_fin - param1_origine;
-                while param1_inf < param1_origine {
-                    param1_inf += periode;
-                }
-                while param1_sup < param1_origine {
-                    param1_sup += periode;
-                }
-                let mut n2 = Vec2d::new(0.0, 0.0);
-                let (_, mut t2) = par.d2(param2_inf, &mut n2)?;
-                let (_, mut t1, n1) = imp.d2(param1_inf);
-                if t1.magnitude() <= RESOLUTION {
-                    t1 = n1;
-                }
-                if t2.magnitude() <= RESOLUTION {
-                    t2 = n2;
-                }
-                if t1.dot(&t2) >= 0.0 {
-                    if param1_inf >= param1_sup {
+        if nb_segments_solution > 0 {
+            let cap = 2 + 8 * nb_segments_solution;
+            let mut inter2_and_domaine2 = vec![0.0f64; cap];
+            let mut inter1 = vec![0.0f64; cap];
+            let mut nb_segments_crees = 0usize;
+            let mut j2 = 1usize;
+            for j in 1..=nb_segments_solution {
+                let (param2_inf, param2_sup) = sol.get_interval(j);
+                let (mut param1_inf, _) = Self::find_u(param2_inf, par, imp)?;
+                let (mut param1_sup, _) = Self::find_u(param2_sup, par, imp)?;
+                if imp_domain.is_closed() {
+                    let (param1_origine, param1_fin) = imp_domain.equivalent_parameters();
+                    let periode = param1_fin - param1_origine;
+                    while param1_inf < param1_origine {
+                        param1_inf += periode;
+                    }
+                    while param1_sup < param1_origine {
                         param1_sup += periode;
                     }
-                } else if param1_inf <= param1_sup {
-                    param1_inf += periode;
+                    let mut n2 = Vec2d::new(0.0, 0.0);
+                    let (_, mut t2) = par.d2(param2_inf, &mut n2)?;
+                    let (_, mut t1, n1) = imp.d2(param1_inf);
+                    if t1.magnitude() <= RESOLUTION {
+                        t1 = n1;
+                    }
+                    if t2.magnitude() <= RESOLUTION {
+                        t2 = n2;
+                    }
+                    if t1.dot(&t2) >= 0.0 {
+                        if param1_inf >= param1_sup {
+                            param1_sup += periode;
+                        }
+                    } else if param1_inf <= param1_sup {
+                        param1_inf += periode;
+                    }
+                    let lp = imp_domain.lp();
+                    if lp > (if param1_inf > param1_sup { param1_sup + periode } else { param1_inf + periode }) {
+                        inter2_and_domaine2[j2 - 1] = param2_inf;
+                        inter1[j2 - 1] = param1_inf + periode;
+                        inter2_and_domaine2[j2] = param2_sup;
+                        inter1[j2] = param1_sup + periode;
+                        j2 += 2;
+                        nb_segments_crees += 1;
+                    }
+                    let fp = imp_domain.fp();
+                    if fp < (if param1_inf < param1_sup { param1_sup - periode } else { param1_inf - periode }) {
+                        inter2_and_domaine2[j2 - 1] = param2_inf;
+                        inter1[j2 - 1] = param1_inf - periode;
+                        inter2_and_domaine2[j2] = param2_sup;
+                        inter1[j2] = param1_sup - periode;
+                        j2 += 2;
+                        nb_segments_crees += 1;
+                    }
                 }
-                let lp = imp_domain.lp();
-                if lp > (if param1_inf > param1_sup { param1_sup + periode } else { param1_inf + periode }) {
-                    inter2_and_domaine2[j2 - 1] = param2_inf;
-                    inter1[j2 - 1] = param1_inf + periode;
-                    inter2_and_domaine2[j2] = param2_sup;
-                    inter1[j2] = param1_sup + periode;
-                    j2 += 2;
-                    nb_segments_crees += 1;
+                inter2_and_domaine2[j2 - 1] = param2_inf;
+                inter1[j2 - 1] = param1_inf;
+                inter2_and_domaine2[j2] = param2_sup;
+                inter1[j2] = param1_sup;
+                j2 += 2;
+            }
+            nb_segments_solution += nb_segments_crees;
+            let nb_resultats = nb_segments_solution * 2;
+            let mut resultat1 = Vec::with_capacity(nb_resultats);
+            let mut resultat2 = Vec::with_capacity(nb_resultats);
+            Self::and_domaine_objet1_intersections(
+                imp,
+                par,
+                imp_domain,
+                par_domain,
+                nb_resultats,
+                &inter2_and_domaine2,
+                &inter1,
+                &mut resultat1,
+                &mut resultat2,
+                eps_nul,
+            )?;
+            let dist_mini = eps_nul;
+            let mut k = 0;
+            while k + 1 < resultat1.len() {
+                let mut only_one_point = false;
+                let mut p1_on1 = resultat1[k];
+                let mut p1_on2 = resultat2[k];
+                let mut p2_on1 = resultat1[k + 1];
+                let mut p2_on2 = resultat2[k + 1];
+                let mut pt1_on1 = imp.value(p1_on1);
+                let pt2_on1 = imp.value(p2_on1);
+                let pt1_on2 = par.value(p1_on2)?;
+                let pt2_on2 = par.value(p2_on2)?;
+                if !imp_domain.is_closed()
+                    && pt1_on1.distance(&pt2_on1) <= dist_mini
+                    && pt1_on2.distance(&pt2_on2) <= dist_mini
+                {
+                    only_one_point = true;
                 }
-                let fp = imp_domain.fp();
-                if fp < (if param1_inf < param1_sup { param1_sup - periode } else { param1_inf - periode }) {
-                    inter2_and_domaine2[j2 - 1] = param2_inf;
-                    inter1[j2 - 1] = param1_inf - periode;
-                    inter2_and_domaine2[j2] = param2_sup;
-                    inter1[j2] = param1_sup - periode;
-                    j2 += 2;
-                    nb_segments_crees += 1;
-                }
-            }
-            inter2_and_domaine2[j2 - 1] = param2_inf;
-            inter1[j2 - 1] = param1_inf;
-            inter2_and_domaine2[j2] = param2_sup;
-            inter1[j2] = param1_sup;
-            j2 += 2;
-        }
-        nb_segments_solution += nb_segments_crees;
-        let nb_resultats = nb_segments_solution * 2;
-        let mut resultat1 = Vec::with_capacity(nb_resultats);
-        let mut resultat2 = Vec::with_capacity(nb_resultats);
-        Self::and_domaine_objet1_intersections(
-            imp,
-            par,
-            imp_domain,
-            par_domain,
-            nb_resultats,
-            &inter2_and_domaine2,
-            &inter1,
-            &mut resultat1,
-            &mut resultat2,
-            eps_nul,
-        )?;
-        let dist_mini = eps_nul;
-        let mut k = 0;
-        while k + 1 < resultat1.len() {
-            let mut only_one_point = false;
-            let mut p1_on1 = resultat1[k];
-            let mut p1_on2 = resultat2[k];
-            let mut p2_on1 = resultat1[k + 1];
-            let mut p2_on2 = resultat2[k + 1];
-            let mut pt1_on1 = imp.value(p1_on1);
-            let pt2_on1 = imp.value(p2_on1);
-            let pt1_on2 = par.value(p1_on2)?;
-            let pt2_on2 = par.value(p2_on2)?;
-            if !imp_domain.is_closed()
-                && pt1_on1.distance(&pt2_on1) <= dist_mini
-                && pt1_on2.distance(&pt2_on2) <= dist_mini
-            {
-                only_one_point = true;
-            }
-            p1_on1 = normalize_on_domain(p1_on1, imp_domain);
-            p1_on2 = normalize_on_domain(p1_on2, par_domain);
-            (pt1_on1, tan1, norm1) = imp.d2(p1_on1);
-            let pt1_on2;
-            (pt1_on2, tan2) = par.d2(p1_on2, &mut norm2)?;
-            let mut pos1 = determine_position(imp_domain, &pt1_on1, p1_on1);
-            let mut pos2 = determine_position(par_domain, &pt1_on2, p1_on2);
-            if pos1 == Position::End {
-                end_on_imp = true;
-            } else if pos1 == Position::Head {
-                head_on_imp = true;
-            }
-            if pos2 == Position::End {
-                end_on_par = true;
-            } else if pos2 == Position::Head {
-                head_on_par = true;
-            }
-            determine_transition(pos1, &mut tan1, &norm1, &mut trans1, pos2, &mut tan2, &norm2, &mut trans2);
-            if pos1 != Position::Middle && pos2 != Position::Middle {
-                let m = 0.5 * (pt1_on1.x() + pt1_on2.x());
-                pt1_on1.set_x(m);
-                let m = 0.5 * (pt1_on1.y() + pt1_on2.y());
-                pt1_on1.set_y(m);
-            }
-            let new_p1 = IntersectionPoint::new(pt1_on1, p1_on1, p1_on2, trans1, trans2, rev);
-            if !only_one_point {
-                p2_on1 = normalize_on_domain(p2_on1, imp_domain);
-                p2_on2 = normalize_on_domain(p2_on2, par_domain);
-                let mut pt2_on1;
-                (pt2_on1, tan1, norm1) = imp.d2(p2_on1);
-                let pt2_on2;
-                (pt2_on2, tan2) = par.d2(p2_on2, &mut norm2)?;
-                pos1 = determine_position(imp_domain, &pt2_on1, p2_on1);
-                pos2 = determine_position(par_domain, &pt2_on2, p2_on2);
+                p1_on1 = normalize_on_domain(p1_on1, imp_domain);
+                p1_on2 = normalize_on_domain(p1_on2, par_domain);
+                (pt1_on1, tan1, norm1) = imp.d2(p1_on1);
+                let pt1_on2;
+                (pt1_on2, tan2) = par.d2(p1_on2, &mut norm2)?;
+                let mut pos1 = determine_position(imp_domain, &pt1_on1, p1_on1);
+                let mut pos2 = determine_position(par_domain, &pt1_on2, p1_on2);
                 if pos1 == Position::End {
                     end_on_imp = true;
                 } else if pos1 == Position::Head {
@@ -416,18 +400,46 @@ impl ImpParIntersector {
                 }
                 determine_transition(pos1, &mut tan1, &norm1, &mut trans1, pos2, &mut tan2, &norm2, &mut trans2);
                 if pos1 != Position::Middle && pos2 != Position::Middle {
-                    let m = 0.5 * (pt2_on1.x() + pt2_on2.x());
-                    pt2_on1.set_x(m);
-                    let m = 0.5 * (pt2_on1.y() + pt2_on2.y());
-                    pt2_on1.set_y(m);
+                    let m = 0.5 * (pt1_on1.x() + pt1_on2.x());
+                    pt1_on1.set_x(m);
+                    let m = 0.5 * (pt1_on1.y() + pt1_on2.y());
+                    pt1_on1.set_y(m);
                 }
-                let new_p2 = IntersectionPoint::new(pt2_on1, p2_on1, p2_on2, trans1, trans2, rev);
-                let segopposite = tan1.dot(&tan2) < 0.0;
-                self.base.append_segment(IntersectionSegment::new(new_p1, new_p2, segopposite, rev));
-            } else {
-                self.base.insert(new_p1);
+                let new_p1 = IntersectionPoint::new(pt1_on1, p1_on1, p1_on2, trans1, trans2, rev);
+                if !only_one_point {
+                    p2_on1 = normalize_on_domain(p2_on1, imp_domain);
+                    p2_on2 = normalize_on_domain(p2_on2, par_domain);
+                    let mut pt2_on1;
+                    (pt2_on1, tan1, norm1) = imp.d2(p2_on1);
+                    let pt2_on2;
+                    (pt2_on2, tan2) = par.d2(p2_on2, &mut norm2)?;
+                    pos1 = determine_position(imp_domain, &pt2_on1, p2_on1);
+                    pos2 = determine_position(par_domain, &pt2_on2, p2_on2);
+                    if pos1 == Position::End {
+                        end_on_imp = true;
+                    } else if pos1 == Position::Head {
+                        head_on_imp = true;
+                    }
+                    if pos2 == Position::End {
+                        end_on_par = true;
+                    } else if pos2 == Position::Head {
+                        head_on_par = true;
+                    }
+                    determine_transition(pos1, &mut tan1, &norm1, &mut trans1, pos2, &mut tan2, &norm2, &mut trans2);
+                    if pos1 != Position::Middle && pos2 != Position::Middle {
+                        let m = 0.5 * (pt2_on1.x() + pt2_on2.x());
+                        pt2_on1.set_x(m);
+                        let m = 0.5 * (pt2_on1.y() + pt2_on2.y());
+                        pt2_on1.set_y(m);
+                    }
+                    let new_p2 = IntersectionPoint::new(pt2_on1, p2_on1, p2_on2, trans1, trans2, rev);
+                    let segopposite = tan1.dot(&tan2) < 0.0;
+                    self.base.append_segment(IntersectionSegment::new(new_p1, new_p2, segopposite, rev));
+                } else {
+                    self.base.insert(new_p1);
+                }
+                k += 2;
             }
-            k += 2;
         }
         // End points of the two domains that coincide and were not found above.
         let ends = [

@@ -1531,6 +1531,7 @@ impl Builder {
     // BOPAlgo_Builder_4.cxx (History)
     // -----------------------------------------------------------------------
 
+    #[allow(dead_code)]
     pub(crate) fn loc_generated(&self, s: &Shape) -> Vec<Shape> {
         let mut out = Vec::new();
         if s.is_null() {
@@ -1619,17 +1620,44 @@ impl Builder {
         self.shape_state.map_shape.clear();
         map_all_shapes(&self.shape_state.shape, &mut self.shape_state.map_shape);
 
-        let source_shapes: Vec<Shape> = match self.pave_filler {
+        let (source_shapes, ee_by_shape, ef_by_shape): (
+            Vec<Shape>,
+            HashMap<i32, Vec<i32>>,
+            HashMap<i32, Vec<i32>>,
+        ) = match self.pave_filler {
             Some(ref pf) => {
                 let ds = pf.ds();
-                (0..ds.nb_source_shapes())
+                let shapes: Vec<Shape> = (0..ds.nb_source_shapes())
                     .map(|i| ds.shape(i as i32).clone())
-                    .collect()
+                    .collect();
+                let mut ee_map: HashMap<i32, Vec<i32>> = HashMap::new();
+                for ee in ds.interf_ee() {
+                    if !ee.has_index_new() {
+                        continue;
+                    }
+                    let nv = ds.get_same_domain_index(ee.index_new());
+                    ee_map.entry(ee.index1()).or_default().push(nv);
+                    if ee.index2() != ee.index1() {
+                        ee_map.entry(ee.index2()).or_default().push(nv);
+                    }
+                }
+                let mut ef_map: HashMap<i32, Vec<i32>> = HashMap::new();
+                for ef in ds.interf_ef() {
+                    if !ef.has_index_new() {
+                        continue;
+                    }
+                    let nv = ds.get_same_domain_index(ef.index_new());
+                    ef_map.entry(ef.index1()).or_default().push(nv);
+                    if ef.index2() != ef.index1() {
+                        ef_map.entry(ef.index2()).or_default().push(nv);
+                    }
+                }
+                (shapes, ee_map, ef_map)
             }
             None => return,
         };
 
-        for s in source_shapes {
+        for (src_idx, s) in source_shapes.into_iter().enumerate() {
             if !History::is_supported_type(&s) {
                 continue;
             }
@@ -1670,10 +1698,50 @@ impl Builder {
                 }
             }
 
-            let gen_shapes = self.loc_generated(&s);
-            for g in &gen_shapes {
-                if self.shape_state.map_shape.contains(&ShapeKey(g.clone())) {
-                    hist.add_generated(&s, g);
+            let t = s.shape_type();
+            if t == ShapeEnum::Edge || t == ShapeEnum::Face {
+                let n_s = src_idx as i32;
+                let ds = self.pave_filler.as_ref().unwrap().ds();
+                if ds.shape_info(n_s).has_reference() {
+                    let mut fence: HashSet<i32> = HashSet::new();
+                    if t == ShapeEnum::Edge {
+                        if let Some(nvs) = ee_by_shape.get(&n_s) {
+                            for &nv in nvs {
+                                if fence.insert(nv) {
+                                    let v = ds.shape(nv);
+                                    if self.shape_state.map_shape.contains(&ShapeKey(v.clone())) {
+                                        hist.add_generated(&s, v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(nvs) = ef_by_shape.get(&n_s) {
+                        for &nv in nvs {
+                            if fence.insert(nv) {
+                                let v = ds.shape(nv);
+                                if self.shape_state.map_shape.contains(&ShapeKey(v.clone())) {
+                                    hist.add_generated(&s, v);
+                                }
+                            }
+                        }
+                    }
+                    if t == ShapeEnum::Face {
+                        if let Some(fi) = ds.face_info(n_s) {
+                            for pb in fi.pave_blocks_sc().iter() {
+                                let en = ds.shape(pb.borrow().edge());
+                                if self.shape_state.map_shape.contains(&ShapeKey(en.clone())) {
+                                    hist.add_generated(&s, en);
+                                }
+                            }
+                            for &nv in fi.vertices_sc() {
+                                let vn = ds.shape(nv);
+                                if self.shape_state.map_shape.contains(&ShapeKey(vn.clone())) {
+                                    hist.add_generated(&s, vn);
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

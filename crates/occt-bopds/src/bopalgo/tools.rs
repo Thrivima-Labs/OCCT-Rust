@@ -307,18 +307,14 @@ impl AlgoToolsBOP {
                 continue;
             };
             let tol = bt::tolerance_face(&f);
-            if let Ok(proj_ps) = ctx.proj_ps(&f) {
-                let mut t = t1;
-                for _ in 1..=NB_PNT {
-                    t += dt;
-                    if let Ok(p) = c3d.d0(t) {
-                        if proj_ps.perform(&p).is_ok() && proj_ps.nb_points() > 0 {
-                            if let Ok(d) = proj_ps.lower_distance() {
-                                let tol_new = tol + d;
-                                if tol_new > tol_max {
-                                    tol_max = tol_new;
-                                }
-                            }
+            let mut t = t1;
+            for _ in 1..=NB_PNT {
+                t += dt;
+                if let Ok(p) = c3d.d0(t) {
+                    if let Ok(Some((_, _, d, _))) = ctx.project_point_on_face(&p, &f) {
+                        let tol_new = tol + d;
+                        if tol_new > tol_max {
+                            tol_max = tol_new;
                         }
                     }
                 }

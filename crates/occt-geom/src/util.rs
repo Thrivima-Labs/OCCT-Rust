@@ -43,6 +43,48 @@ pub fn epsilon(x: f64) -> f64 {
     occt_bspl::epsilon(x)
 }
 
+/// Thread-safe lazy table of per-span polynomial caches stored on an immutable B-spline geometry.
+/// Cloning yields an empty table; calling `clear(&mut self)` resets it on any geometry mutation.
+pub(crate) struct SpanCacheTable<T>(std::sync::OnceLock<Box<[std::sync::OnceLock<T>]>>);
+
+impl<T> SpanCacheTable<T> {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.0 = std::sync::OnceLock::new();
+    }
+    #[inline]
+    pub(crate) fn slots(&self, len: usize) -> &[std::sync::OnceLock<T>] {
+        self.0.get_or_init(|| {
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                v.push(std::sync::OnceLock::new());
+            }
+            v.into_boxed_slice()
+        })
+    }
+    #[inline]
+    pub(crate) fn slots_if_init(&self) -> Option<&[std::sync::OnceLock<T>]> {
+        self.0.get().map(|b| &**b)
+    }
+}
+
+impl<T> Clone for SpanCacheTable<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl<T> std::fmt::Debug for SpanCacheTable<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpanCacheTable(..)")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::remainder;

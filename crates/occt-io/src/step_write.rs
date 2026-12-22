@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use occt_geom::geom2d::GeomCurve2d;
-use occt_geom::{Curve, GeomCurve, GeomSurface, Surface};
+use occt_geom::{
+    Curve, GeomCurve, GeomSurface, SphericalSurface, Surface, SurfaceOfRevolution,
+};
 use occt_gp::{precision, Ax1, Ax2, Ax3, Dir, Pnt, Vec3};
 use occt_shapeanalysis::shape_analysis::outer_wire;
 use occt_topo::brep::tool as bt;
@@ -449,6 +451,21 @@ impl StepWriter {
                     fmt_real(e.minor_radius())
                 )))
             }
+            Curve::Parabola(p) => {
+                let ax = self.write_axis2(p.position());
+                Ok(self.emit(&format!(
+                    "PARABOLA('',#{ax},{})",
+                    fmt_real(p.focal())
+                )))
+            }
+            Curve::Hyperbola(h) => {
+                let ax = self.write_axis2(h.position());
+                Ok(self.emit(&format!(
+                    "HYPERBOLA('',#{ax},{},{})",
+                    fmt_real(h.major_radius()),
+                    fmt_real(h.minor_radius())
+                )))
+            }
             Curve::BSpline(bs) => {
                 if bs.is_periodic() {
                     let mut unp = bs.clone();
@@ -492,9 +509,16 @@ impl StepWriter {
                 if unwrap_trimmed {
                     self.write_curve(tc.basis_curve(), true)
                 } else {
-                    let basis_id = self.write_curve(tc.basis_curve(), true)?;
-                    let u1 = tc.first_parameter();
-                    let u2 = tc.last_parameter();
+                    let basis = tc.basis_curve();
+                    let basis_id = self.write_curve(basis, true)?;
+                    // ISO 10303-42 PARABOLA uses P(t) = O + f*t^2*X + 2*f*t*Y, whereas OCCT uses
+                    // P(u) = O + (u^2/(4*f))*X + u*Y, so t = u / (2*f).
+                    let param_scale = match &**basis {
+                        Curve::Parabola(p) if p.focal() > 0.0 => 1.0 / (2.0 * p.focal()),
+                        _ => 1.0,
+                    };
+                    let u1 = tc.first_parameter() * param_scale;
+                    let u2 = tc.last_parameter() * param_scale;
                     let p1 = tc.start_point()?;
                     let p2 = tc.end_point()?;
                     let p1_id = self.write_point(&p1);
@@ -507,9 +531,10 @@ impl StepWriter {
                     Ok(self.emit(&body))
                 }
             }
-            Curve::Hyperbola(_) | Curve::Parabola(_) | Curve::Offset(_) => Err(
-                IoError::UnsupportedEntity(format!("curve type {} not supported in STEP writer", curve.type_name())),
-            ),
+            Curve::Offset(_) => Err(IoError::UnsupportedEntity(format!(
+                "curve type {} not supported in STEP writer",
+                curve.type_name()
+            ))),
         }
     }
 
@@ -729,6 +754,251 @@ impl StepWriter {
         }
     }
 
+    /// Collect tight `(u_min, u_max, v_min, v_max)` bounds of a face from its edge pcurves.
+    fn face_uv_bounds(face: &Face) -> Option<(f64, f64, f64, f64)> {
+        const SAMPLES: usize = 32;
+        let mut umin = f64::INFINITY;
+        let mut umax = f64::NEG_INFINITY;
+        let mut vmin = f64::INFINITY;
+        let mut vmax = f64::NEG_INFINITY;
+        let mut ex = Explorer::find(face.as_shape(), ShapeEnum::Edge);
+        while ex.more() {
+            let e = Edge::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            let (pc_opt, pf, pl, _) = bt::curve_on_surface(&e, face);
+            let Some(pc) = pc_opt else {
+                continue;
+            };
+            if !pf.is_finite() || !pl.is_finite() {
+                continue;
+            }
+            for k in 0..=SAMPLES {
+                let t = pf + (pl - pf) * (k as f64 / SAMPLES as f64);
+                if let Ok(p) = pc.value(t) {
+                    let (u, v) = (p.x(), p.y());
+                    if u.is_finite() && v.is_finite() {
+                        umin = umin.min(u);
+                        umax = umax.max(u);
+                        vmin = vmin.min(v);
+                        vmax = vmax.max(v);
+                    }
+                }
+            }
+        }
+        if umin.is_finite() && umax.is_finite() && vmin.is_finite() && vmax.is_finite() {
+            Some((umin, umax, vmin, vmax))
+        } else {
+            None
+        }
+    }
+
+    /// For a small spherical cap whose boundary lies near the sphere's poles, equator, or seam,
+    /// return a right-handed `Ax3` on the exact same sphere whose poles, equator, and seam all
+    /// stay far from the cap. Returns `None` if the original frame is already well-conditioned
+    /// or the face is not a small cap.
+    fn orient_sphere_frame_for_face(sph: &SphericalSurface, face: &Face) -> Option<Ax3> {
+        let center = *sph.location();
+        let radius = sph.radius();
+        if radius <= 1e-12 {
+            return None;
+        }
+        let mut dirs: Vec<Vec3> = Vec::new();
+        let mut ex = Explorer::find(face.as_shape(), ShapeEnum::Edge);
+        while ex.more() {
+            let e = Edge::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            if bt::degenerated(&e) {
+                let (vf, _) = top_exp::vertices(&e, false);
+                if !vf.is_null() {
+                    let v = Vec3::from_points(&center, &bt::pnt(&vf));
+                    if let Ok(u) = v.normalized() {
+                        dirs.push(u);
+                    }
+                }
+                continue;
+            }
+            let edge_fwd = e.oriented(Orientation::Forward);
+            if let Ok((Some(c), first, last)) = bt::curve_transformed(&edge_fwd) {
+                for k in 0..=4 {
+                    let t = first + (last - first) * (k as f64 / 4.0);
+                    if let Ok(p) = c.d0(t) {
+                        let v = Vec3::from_points(&center, &p);
+                        if let Ok(u) = v.normalized() {
+                            dirs.push(u);
+                        }
+                    }
+                }
+            }
+        }
+        if dirs.len() < 3 {
+            return None;
+        }
+        let mut sum = Vec3::new(0.0, 0.0, 0.0);
+        for d in &dirs {
+            sum = sum.added(d);
+        }
+        let m = sum.normalized().ok()?;
+        // Require all boundary samples to lie strictly inside a ~45° cone around `m`.
+        for d in &dirs {
+            if d.dot(&m) < 0.7 {
+                return None;
+            }
+        }
+        let pos = sph.position();
+        let z0 = Vec3::from_dir(pos.direction());
+        let x0 = Vec3::from_dir(pos.x_direction());
+        let y0 = Vec3::from_dir(pos.y_direction());
+        let near_pole = m.dot(&z0).abs() > 0.9;
+        let near_equator = m.dot(&z0).abs() < 0.25;
+        let near_seam = m.dot(&x0) > 0.0 && m.dot(&y0).abs() < 0.25;
+        if !near_pole && !near_equator && !near_seam {
+            return None;
+        }
+        // Build an orthonormal pair (e1, _) perpendicular to `m`.
+        let ref_v = if m.x().abs() < 0.8 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let e1 = ref_v.crossed(&m).normalized().ok()?;
+        // Z at ~53° from m (far from both poles and equator), X at ~143° from m (seam opposite cap).
+        let new_z = Dir::from_vec(m.multiplied(0.6).added(&e1.multiplied(0.8))).ok()?;
+        let new_x = Dir::from_vec(m.multiplied(-0.8).added(&e1.multiplied(0.6))).ok()?;
+        Ax3::new(center, new_z, new_x).ok()
+    }
+
+    /// Recognize a `SurfaceOfRevolution` whose basis curve is a circle whose axis intersects the
+    /// revolution axis (sweeping an exact sphere), returning `(SphericalSurface, flip_sense)`.
+    fn revolution_as_sphere(
+        rev: &SurfaceOfRevolution,
+        face: &Face,
+    ) -> Option<(SphericalSurface, bool)> {
+        let mut basis = rev.basis_curve().clone();
+        while let Curve::Trimmed(tc) = &*basis {
+            basis = tc.basis_curve().clone();
+        }
+        let Curve::Circle(circ) = &*basis else {
+            return None;
+        };
+        let c_pos = *circ.location();
+        let n = Vec3::from_dir(circ.axis().direction());
+        let r_circ = circ.radius();
+        let ax_orig = *rev.axis().location();
+        let ax_dir = *rev.axis().direction();
+        let d = Vec3::from_dir(&ax_dir);
+
+        let co = Vec3::from_points(&ax_orig, &c_pos);
+        let d_cross_n = d.crossed(&n);
+        let dn_sq = d_cross_n.square_magnitude();
+        if dn_sq <= 1e-18 {
+            return None;
+        }
+        let scale = 1.0 + co.magnitude() + r_circ;
+        if co.dot(&d_cross_n).abs() > 1e-7 * dn_sq.sqrt() * scale {
+            return None;
+        }
+        let h = co.crossed(&n).dot(&d_cross_n) / dn_sq;
+        let center = Pnt::new(
+            ax_orig.x() + h * d.x(),
+            ax_orig.y() + h * d.y(),
+            ax_orig.z() + h * d.z(),
+        );
+        let cs = Vec3::from_points(&center, &c_pos);
+        if cs.crossed(&n).magnitude() > 1e-7 * (1.0 + cs.magnitude() + r_circ) {
+            return None;
+        }
+        let sphere_r = (cs.square_magnitude() + r_circ * r_circ).sqrt();
+        if sphere_r <= 1e-9 {
+            return None;
+        }
+
+        // Compare `rev`'s surface normal `d1u x d1v` against the sphere's outward radial normal
+        // at interior samples of the face's boundary pcurves (the sign is independent of `u`).
+        let mut dot_sum = 0.0;
+        let mut ex = Explorer::find(face.as_shape(), ShapeEnum::Edge);
+        while ex.more() {
+            let e = Edge::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            if bt::degenerated(&e) {
+                continue;
+            }
+            let (pc_opt, pf, pl, _) = bt::curve_on_surface(&e, face);
+            let Some(pc) = pc_opt else {
+                continue;
+            };
+            if !pf.is_finite() || !pl.is_finite() {
+                continue;
+            }
+            for &frac in &[0.25, 0.5, 0.75] {
+                let t = pf + (pl - pf) * frac;
+                if let Ok(uv) = pc.value(t) {
+                    if let Ok(d1) = rev.d1(uv.x(), uv.y()) {
+                        let n_rev = d1.d1u.crossed(&d1.d1v);
+                        let radial = Vec3::from_points(&center, &d1.p);
+                        dot_sum += n_rev.dot(&radial);
+                    }
+                }
+            }
+        }
+        if dot_sum.abs() <= 1e-18 {
+            return None;
+        }
+        let flip_sense = dot_sum < 0.0;
+        let ax3 = Ax3::from_pnt_dir(center, ax_dir);
+        let sph = SphericalSurface::new(ax3, sphere_r).ok()?;
+        Some((sph, flip_sense))
+    }
+
+    /// Face-aware surface writer: trims folded/oversized Bezier/BSpline patches to the face's
+    /// UV bounds, converts exact spherical surfaces of revolution to `SPHERICAL_SURFACE`, and
+    /// avoids placing sphere poles/equator/seam across tiny spherical caps.
+    fn write_face_surface(&mut self, face: &Face, surf: &Surface) -> Result<(u64, bool)> {
+        match surf {
+            Surface::RectangularTrimmed(rt) => self.write_face_surface(face, rt.basis_surface()),
+            Surface::Sphere(s) => {
+                let orig_pos = *s.position();
+                let flip = !orig_pos.direct();
+                let pos = Self::orient_sphere_frame_for_face(s, face).unwrap_or(orig_pos);
+                let ax = self.write_axis2_from_ax3(&pos);
+                let id = self.emit(&format!(
+                    "SPHERICAL_SURFACE('',#{ax},{})",
+                    fmt_real(s.radius())
+                ));
+                Ok((id, flip))
+            }
+            Surface::Revolution(rev) => {
+                if let Some((sph, flip)) = Self::revolution_as_sphere(rev, face) {
+                    let pos = Self::orient_sphere_frame_for_face(&sph, face)
+                        .unwrap_or(*sph.position());
+                    let ax = self.write_axis2_from_ax3(&pos);
+                    let id = self.emit(&format!(
+                        "SPHERICAL_SURFACE('',#{ax},{})",
+                        fmt_real(sph.radius())
+                    ));
+                    return Ok((id, flip));
+                }
+                self.write_surface(surf)
+            }
+            Surface::Bezier(bz) => {
+                if let Some((umin, umax, vmin, vmax)) = Self::face_uv_bounds(face) {
+                    let u0 = umin.clamp(0.0, 1.0);
+                    let u1 = umax.clamp(0.0, 1.0);
+                    let v0 = vmin.clamp(0.0, 1.0);
+                    let v1 = vmax.clamp(0.0, 1.0);
+                    let strict = u0 > 1e-5 || u1 < 1.0 - 1e-5 || v0 > 1e-5 || v1 < 1.0 - 1e-5;
+                    if strict && (u1 - u0) > 1e-7 && (v1 - v0) > 1e-7 {
+                        let mut seg = bz.clone();
+                        if seg.segment(u0, u1, v0, v1).is_ok() {
+                            return self.write_surface(&Surface::Bezier(seg));
+                        }
+                    }
+                }
+                self.write_surface(surf)
+            }
+            _ => self.write_surface(surf),
+        }
+    }
+
     fn write_edge_curve(&mut self, edge: &Edge) -> Result<Option<(u64, u64, u64)>> {
         if bt::degenerated(edge) {
             return Ok(None);
@@ -868,7 +1138,7 @@ impl StepWriter {
         let Some(surf) = bt::surface_transformed(face)? else {
             return Ok(None);
         };
-        let (surf_id, flip_sense) = self.write_surface(&surf)?;
+        let (surf_id, flip_sense) = self.write_face_surface(face, &surf)?;
 
         // Identify the outer wire when the face has multiple wires.
         let mut raw_wires: Vec<Wire> = Vec::new();

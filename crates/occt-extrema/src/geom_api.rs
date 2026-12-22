@@ -3,10 +3,11 @@
 //!
 //! The results are copied out of the extrema (OCCT keeps the Extrema_ExtPC inside; `Extrema()` is not offered).
 
-use occt_geom::{GeomAdaptorCurve, HCurve};
-use occt_gp::Pnt;
+use occt_geom::{Curve, GeomAdaptorCurve, HCurve};
+use occt_gp::{elclib, precision, Pnt};
 
 use crate::ext_pc::ExtPC;
+use crate::ext_pelc::ExtPElC;
 use crate::{Error, POnCurv, Result};
 
 /// GeomAPI_ProjectPointOnCurve
@@ -21,14 +22,87 @@ pub struct ProjectPointOnCurve {
 impl ProjectPointOnCurve {
     /// GeomAPI_ProjectPointOnCurve(P, Curve) = Init(P, Curve)
     pub fn new(p: &Pnt, curve: &HCurve) -> Result<Self> {
+        if let Some(res) = Self::try_fast_elementary(p, curve, None)? {
+            return Ok(res);
+        }
         let c = GeomAdaptorCurve::new(curve)?;
         Self::run(p, &c)
     }
 
     /// GeomAPI_ProjectPointOnCurve(P, Curve, Umin, Usup) = Init(P, Curve, Umin, Usup)
     pub fn with_range(p: &Pnt, curve: &HCurve, umin: f64, usup: f64) -> Result<Self> {
+        if umin <= usup + precision::confusion() {
+            if let Some(res) = Self::try_fast_elementary(p, curve, Some((umin, usup)))? {
+                return Ok(res);
+            }
+        }
         let c = GeomAdaptorCurve::with_bounds(curve, umin, usup)?;
         Self::run(p, &c)
+    }
+
+    /// Direct `ExtPElC` path for `Line` and `Circle` (0-ULP identical to `ExtPC::perform`,
+    /// avoiding `GeomAdaptorCurve` and `ExtPC` setup).
+    fn try_fast_elementary(
+        p: &Pnt,
+        curve: &HCurve,
+        bounds: Option<(f64, f64)>,
+    ) -> Result<Option<Self>> {
+        let t3d = precision::confusion();
+        match &**curve {
+            Curve::Line(l) => {
+                let (uinf, usup) = bounds.unwrap_or((-precision::infinite(), precision::infinite()));
+                let lin = l.lin();
+                let mut ext = ExtPElC::new();
+                ext.perform_lin(p, &lin, t3d, uinf, usup);
+                let mut r = ProjectPointOnCurve::default();
+                if ext.is_done() {
+                    let tolu = t3d;
+                    let mut dist2_min = f64::MAX;
+                    for i in 1..=ext.nb_ext()? {
+                        let pc = ext.point(i)?;
+                        let u = pc.parameter();
+                        if u >= uinf - tolu && u <= usup + tolu {
+                            let d = ext.square_distance(i)?;
+                            r.sq_dist.push(d);
+                            r.points.push(pc);
+                            if r.index == 0 || d < dist2_min {
+                                dist2_min = d;
+                                r.index = r.sq_dist.len();
+                            }
+                        }
+                    }
+                    r.done = !r.sq_dist.is_empty();
+                }
+                Ok(Some(r))
+            }
+            Curve::Circle(c) => {
+                let (uinf, usup) = bounds.unwrap_or((0.0, std::f64::consts::TAU));
+                let circ = c.circ();
+                let mut ext = ExtPElC::new();
+                ext.perform_circ(p, &circ, t3d, uinf, usup)?;
+                let mut r = ProjectPointOnCurve::default();
+                if ext.is_done() {
+                    let tolu = t3d / circ.radius().max(t3d);
+                    let mut dist2_min = f64::MAX;
+                    for i in 1..=ext.nb_ext()? {
+                        let pc0 = ext.point(i)?;
+                        let u = elclib::in_period(pc0.parameter(), uinf, uinf + std::f64::consts::TAU);
+                        if u >= uinf - tolu && u <= usup + tolu {
+                            let d = ext.square_distance(i)?;
+                            r.sq_dist.push(d);
+                            r.points.push(POnCurv::new(u, pc0.value()));
+                            if r.index == 0 || d < dist2_min {
+                                dist2_min = d;
+                                r.index = r.sq_dist.len();
+                            }
+                        }
+                    }
+                    r.done = !r.sq_dist.is_empty();
+                }
+                Ok(Some(r))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn run(p: &Pnt, c: &GeomAdaptorCurve) -> Result<Self> {

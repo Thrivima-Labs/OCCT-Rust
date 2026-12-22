@@ -20,6 +20,7 @@
 pub mod analyse;
 pub mod api;
 pub mod brep_offset;
+pub(crate) mod curved_offsets;
 pub mod enums;
 pub mod error;
 pub mod inter2d;
@@ -37,7 +38,8 @@ pub mod tool;
 
 pub use analyse::Analyse;
 pub use api::{
-    DraftAngle, MakeDraft, MakeOffsetShape, MakePipe, MakeThickSolid, MakeWireOffset, MiddlePath,
+    DraftAngle, DraftErrorStatus, MakeDraft, MakeOffsetShape, MakePipe, MakeThickSolid,
+    MakeWireOffset, MiddlePath,
 };
 pub use enums::{JoinType, OffsetAlgoKind, OffsetMode, OffsetStatus, TypeOfConcavity};
 pub use error::{Error, OffsetError, Result, SimpleOffsetStatus};

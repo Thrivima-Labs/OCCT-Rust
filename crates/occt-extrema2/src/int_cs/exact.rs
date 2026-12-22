@@ -132,7 +132,6 @@ impl<'a, C: Curve + ?Sized> ExactInter<'a, C> {
         w0: f64,
         w1: f64,
     ) -> Result<()> {
-        let mut uvap = Vector::from_xyz([u, v, w]);
         let born_inf = Vector::from_xyz([u0, v0, w0]);
         let born_sup = Vector::from_xyz([u1, v1, w1]);
         let s = self.function.surface;
@@ -142,6 +141,22 @@ impl<'a, C: Curve + ?Sized> ExactInter<'a, C> {
             self.function.curve.resolution(precision::confusion()),
         ]);
         rsnld.set_tolerance(&tolerance);
+        self.perform_prepared(u, v, w, rsnld, &born_inf, &born_sup, w0, w1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn perform_prepared(
+        &mut self,
+        u: f64,
+        v: f64,
+        w: f64,
+        rsnld: &mut FunctionSetRoot,
+        born_inf: &Vector,
+        born_sup: &Vector,
+        w0: f64,
+        w1: f64,
+    ) -> Result<()> {
+        let mut uvap = Vector::from_xyz([u, v, w]);
         let mut autre = 0;
         self.done = false;
         loop {
@@ -151,15 +166,15 @@ impl<'a, C: Curve + ?Sized> ExactInter<'a, C> {
                 uvap[3] = w1;
             }
             autre += 1;
-            rsnld.perform_bounded(&mut self.function, &uvap, &born_inf, &born_sup, false);
+            rsnld.perform_bounded(&mut self.function, &uvap, born_inf, born_sup, false);
             if let Some(e) = self.function.err.take() {
                 return Err(e);
             }
             if rsnld.is_done() && self.function.root().abs() <= self.tol {
-                uvap = rsnld.root()?.clone();
-                self.u = uvap[1];
-                self.v = uvap[2];
-                self.w = uvap[3];
+                let root = rsnld.root()?;
+                self.u = root[1];
+                self.v = root[2];
+                self.w = root[3];
                 self.empty = false;
                 self.done = true;
             }

@@ -12,45 +12,44 @@ use occt_gp::Pnt;
 use std::cell::Cell;
 
 thread_local! {
-    static COUNTS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
-}
-
-#[inline]
-fn bump(i: usize) {
-    COUNTS.with(|c| {
-        let mut a = c.get();
-        a[i] += 1;
-        c.set(a);
-    });
+    static COUNT_D0: Cell<u64> = const { Cell::new(0) };
+    static COUNT_D1: Cell<u64> = const { Cell::new(0) };
+    static COUNT_D2: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The counts on this thread since the last reset: [Value/D0, D1, D2].
 pub fn counts() -> [u64; 3] {
-    COUNTS.with(|c| c.get())
+    [
+        COUNT_D0.with(Cell::get),
+        COUNT_D1.with(Cell::get),
+        COUNT_D2.with(Cell::get),
+    ]
 }
 
 /// Sets this thread's counts to zero.
 pub fn reset_counts() {
-    COUNTS.with(|c| c.set([0; 3]));
+    COUNT_D0.with(|c| c.set(0));
+    COUNT_D1.with(|c| c.set(0));
+    COUNT_D2.with(|c| c.set(0));
 }
 
 /// Adaptor3d_HSurfaceTool::Value / Adaptor3d_Surface::Value.
-#[inline]
+#[inline(always)]
 pub fn value(s: &Surface, u: f64, v: f64) -> Result<Pnt> {
-    bump(0);
+    COUNT_D0.with(|c| c.set(c.get() + 1));
     Ok(s.value(u, v)?)
 }
 
 /// Adaptor3d_HSurfaceTool::D1 / Adaptor3d_Surface::D1.
-#[inline]
+#[inline(always)]
 pub fn d1(s: &Surface, u: f64, v: f64) -> Result<SurfD1> {
-    bump(1);
+    COUNT_D1.with(|c| c.set(c.get() + 1));
     Ok(s.d1(u, v)?)
 }
 
 /// Adaptor3d_Surface::D2.
-#[inline]
+#[inline(always)]
 pub fn d2(s: &Surface, u: f64, v: f64) -> Result<SurfD2> {
-    bump(2);
+    COUNT_D2.with(|c| c.set(c.get() + 1));
     Ok(s.d2(u, v)?)
 }

@@ -221,31 +221,29 @@ pub fn rational_derivatives(derivative_request: i32, dimension: i32, poles: &[f6
 // ---------------------------------------------------------------------------------------------------------------
 
 #[inline(always)]
-fn eval_poly0_n<const D: usize>(res: &mut [f64], c: &[f64], top: usize, degree: i32, par: f64) {
+pub(crate) fn eval_poly0_n<const D: usize>(res: &mut [f64], c: &[f64], top: usize, _degree: i32, par: f64) {
+    let c = &c[..top + D];
     let mut l = [0.0f64; D];
     l.copy_from_slice(&c[top..top + D]);
-    let mut k = top;
-    for _ in 0..degree {
-        k -= D;
+    for row in c[..top].as_chunks::<D>().0.iter().rev() {
         for i in 0..D {
-            l[i] = l[i] * par + c[k + i];
+            l[i] = l[i] * par + row[i];
         }
     }
     res[..D].copy_from_slice(&l);
 }
 
 #[inline(always)]
-fn eval_poly1_n<const D: usize>(res: &mut [f64], c: &[f64], top: usize, degree: i32, par: f64) {
+pub(crate) fn eval_poly1_n<const D: usize>(res: &mut [f64], c: &[f64], top: usize, _degree: i32, par: f64) {
+    let c = &c[..top + D];
     let mut l0 = [0.0f64; D];
     let mut l1 = [0.0f64; D];
     l0.copy_from_slice(&c[top..top + D]);
-    let mut k = top;
-    for _ in 0..degree {
-        k -= D;
+    for row in c[..top].as_chunks::<D>().0.iter().rev() {
         for i in 0..D {
             let v = l0[i];
             l1[i] = l1[i] * par + v;
-            l0[i] = v * par + c[k + i];
+            l0[i] = v * par + row[i];
         }
     }
     res[..D].copy_from_slice(&l0);
@@ -253,20 +251,19 @@ fn eval_poly1_n<const D: usize>(res: &mut [f64], c: &[f64], top: usize, degree: 
 }
 
 #[inline(always)]
-fn eval_poly2_n<const D: usize>(res: &mut [f64], c: &[f64], top: usize, degree: i32, par: f64) {
+fn eval_poly2_n<const D: usize>(res: &mut [f64], c: &[f64], top: usize, _degree: i32, par: f64) {
+    let c = &c[..top + D];
     let mut l0 = [0.0f64; D];
     let mut l1 = [0.0f64; D];
     let mut l2 = [0.0f64; D];
     l0.copy_from_slice(&c[top..top + D]);
-    let mut k = top;
-    for _ in 0..degree {
-        k -= D;
+    for row in c[..top].as_chunks::<D>().0.iter().rev() {
         for i in 0..D {
             let d1 = l1[i];
             let v = l0[i];
             l2[i] = l2[i] * par + d1 * 2.0;
             l1[i] = d1 * par + v;
-            l0[i] = v * par + c[k + i];
+            l0[i] = v * par + row[i];
         }
     }
     res[..D].copy_from_slice(&l0);
@@ -274,51 +271,47 @@ fn eval_poly2_n<const D: usize>(res: &mut [f64], c: &[f64], top: usize, degree: 
     res[2 * D..3 * D].copy_from_slice(&l2);
 }
 
-fn eval_poly0_rt(res: &mut [f64], c: &[f64], top: usize, degree: i32, par: f64, dim: usize) {
-    res[..dim].copy_from_slice(&c[top..top + dim]);
-    let mut k = top;
-    for _ in 0..degree {
-        k -= dim;
-        for (r, ci) in res[..dim].iter_mut().zip(&c[k..k + dim]) {
-            *r = *r * par + *ci;
+fn eval_poly0_rt(res: &mut [f64], c: &[f64], top: usize, _degree: i32, par: f64, dim: usize) {
+    let c = &c[..top + dim];
+    let r = &mut res[..dim];
+    r.copy_from_slice(&c[top..top + dim]);
+    for row in c[..top].chunks_exact(dim).rev() {
+        for (ri, &ci) in r.iter_mut().zip(row) {
+            *ri = *ri * par + ci;
         }
     }
 }
 
-fn eval_poly1_rt(res: &mut [f64], c: &[f64], top: usize, degree: i32, par: f64, dim: usize) {
-    let (r0, r1) = res.split_at_mut(dim);
-    r0.copy_from_slice(&c[top..top + dim]);
-    for x in r1[..dim].iter_mut() {
-        *x = 0.0;
-    }
-    let mut k = top;
-    for _ in 0..degree {
-        k -= dim;
-        for i in 0..dim {
-            let v = r0[i];
-            r1[i] = r1[i] * par + v;
-            r0[i] = v * par + c[k + i];
-        }
-    }
-}
-
-fn eval_poly2_rt(res: &mut [f64], c: &[f64], top: usize, degree: i32, par: f64, dim: usize) {
+fn eval_poly1_rt(res: &mut [f64], c: &[f64], top: usize, _degree: i32, par: f64, dim: usize) {
+    let c = &c[..top + dim];
     let (r0, rest) = res.split_at_mut(dim);
-    let (r1, r2) = rest.split_at_mut(dim);
+    let r1 = &mut rest[..dim];
     r0.copy_from_slice(&c[top..top + dim]);
-    for i in 0..dim {
-        r1[i] = 0.0;
-        r2[i] = 0.0;
+    r1.fill(0.0);
+    for row in c[..top].chunks_exact(dim).rev() {
+        for ((a, b), &ci) in r0.iter_mut().zip(r1.iter_mut()).zip(row) {
+            let v = *a;
+            *b = *b * par + v;
+            *a = v * par + ci;
+        }
     }
-    let mut k = top;
-    for _ in 0..degree {
-        k -= dim;
-        for i in 0..dim {
-            let d1 = r1[i];
-            let v = r0[i];
-            r2[i] = r2[i] * par + d1 * 2.0;
-            r1[i] = d1 * par + v;
-            r0[i] = v * par + c[k + i];
+}
+
+fn eval_poly2_rt(res: &mut [f64], c: &[f64], top: usize, _degree: i32, par: f64, dim: usize) {
+    let c = &c[..top + dim];
+    let (r0, rest) = res.split_at_mut(dim);
+    let (r1, rest2) = rest.split_at_mut(dim);
+    let r2 = &mut rest2[..dim];
+    r0.copy_from_slice(&c[top..top + dim]);
+    r1.fill(0.0);
+    r2.fill(0.0);
+    for row in c[..top].chunks_exact(dim).rev() {
+        for (((a, b), d), &ci) in r0.iter_mut().zip(r1.iter_mut()).zip(r2.iter_mut()).zip(row) {
+            let d1 = *b;
+            let v = *a;
+            *d = *d * par + d1 * 2.0;
+            *b = d1 * par + v;
+            *a = v * par + ci;
         }
     }
 }
@@ -332,10 +325,14 @@ macro_rules! dispatch_dim {
             4 => $f::<4>($res, $c, $top, $deg, $par),
             6 => $f::<6>($res, $c, $top, $deg, $par),
             8 => $f::<8>($res, $c, $top, $deg, $par),
-            // rows of surface caches: (min degree + 1) x 3 or 4 (bicubic 12/16, biquadratic 9/12)
+            // rows of surface caches: (min degree + 1) x 3 or 4
             9 => $f::<9>($res, $c, $top, $deg, $par),
             12 => $f::<12>($res, $c, $top, $deg, $par),
+            15 => $f::<15>($res, $c, $top, $deg, $par),
             16 => $f::<16>($res, $c, $top, $deg, $par),
+            18 => $f::<18>($res, $c, $top, $deg, $par),
+            20 => $f::<20>($res, $c, $top, $deg, $par),
+            24 => $f::<24>($res, $c, $top, $deg, $par),
             d => $rt($res, $c, $top, $deg, $par, d),
         }
     };

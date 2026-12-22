@@ -185,6 +185,55 @@ pub fn curve_on_plane(e: &Edge, s: Option<&HSurface>, l: &Location) -> std::resu
     };
     let cloc = cloc.predivided(l);
     let (first, last) = (f, la);
+    let pos = *gp.pln().position();
+    let trsf_bits = if cloc.is_identity() {
+        [0u64; 12]
+    } else {
+        let t_ref = cloc.transformation();
+        [
+            t_ref.value(1, 1).unwrap_or(0.0).to_bits(),
+            t_ref.value(1, 2).unwrap_or(0.0).to_bits(),
+            t_ref.value(1, 3).unwrap_or(0.0).to_bits(),
+            t_ref.value(1, 4).unwrap_or(0.0).to_bits(),
+            t_ref.value(2, 1).unwrap_or(0.0).to_bits(),
+            t_ref.value(2, 2).unwrap_or(0.0).to_bits(),
+            t_ref.value(2, 3).unwrap_or(0.0).to_bits(),
+            t_ref.value(2, 4).unwrap_or(0.0).to_bits(),
+            t_ref.value(3, 1).unwrap_or(0.0).to_bits(),
+            t_ref.value(3, 2).unwrap_or(0.0).to_bits(),
+            t_ref.value(3, 3).unwrap_or(0.0).to_bits(),
+            t_ref.value(3, 4).unwrap_or(0.0).to_bits(),
+        ]
+    };
+    let loc = pos.location();
+    let dir = pos.direction();
+    let xd = pos.x_direction();
+    let yd = pos.y_direction();
+    let plane_bits = [
+        loc.x().to_bits(),
+        loc.y().to_bits(),
+        loc.z().to_bits(),
+        dir.x().to_bits(),
+        dir.y().to_bits(),
+        dir.z().to_bits(),
+        xd.x().to_bits(),
+        xd.y().to_bits(),
+        xd.z().to_bits(),
+        yd.x().to_bits(),
+        yd.y().to_bits(),
+        yd.z().to_bits(),
+    ];
+    let key = super::PlaneCurveKey {
+        c3d_ptr: Arc::as_ptr(&c3d) as usize,
+        first_bits: first.to_bits(),
+        last_bits: last.to_bits(),
+        is_identity: cloc.is_identity(),
+        trsf_bits,
+        plane_bits,
+    };
+    if let Some(cached) = tedge(e, |te| te.plane_cache.get(&key)) {
+        return Ok((Some(cached), first, last));
+    }
     let (mut f, mut la) = (f, la);
     if !cloc.is_identity() {
         let t = cloc.transformation();
@@ -197,7 +246,6 @@ pub fn curve_on_plane(e: &Edge, s: Option<&HSurface>, l: &Location) -> std::resu
         return Ok((None, first, last));
     }
     let trimmed: HCurve = Arc::new(occt_geom::TrimmedCurve::new(c3d, f, la, true, false)?.into());
-    let pos = *gp.pln().position();
     let Some(proj) = occt_extrema::geom_proj_lib::project_on_plane(&trimmed, &pos, pos.direction(), true)? else {
         // OCCT goes on with a null curve (and dereferences it).
         return Err(occt_extrema::Error::NotImplemented("BRep_Tool::CurveOnPlane: no projected curve"));
@@ -210,6 +258,7 @@ pub fn curve_on_plane(e: &Edge, s: Option<&HSurface>, l: &Location) -> std::resu
     if let occt_geom::geom2d::Curve2d::Trimmed(t) = &*pc {
         pc = t.basis_curve().clone();
     }
+    tedge(e, |te| te.plane_cache.insert(key, pc.clone()));
     Ok((Some(pc), first, last))
 }
 

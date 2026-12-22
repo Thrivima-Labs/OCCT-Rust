@@ -134,25 +134,93 @@ impl PaveFiller {
 
         for task in tasks {
             let te0 = std::time::Instant::now();
-            let mut ef = EdgeFace::new();
-            ef.set_edge(task.e.clone());
-            ef.set_face(task.f.clone());
-            ef.set_range(task.pb_range);
-            ef.set_fuzzy_value(fuzz);
-            ef.use_quick_coincidence_check(task.quick);
-
-            if ef.perform(&mut self.context).is_err() || !ef.is_done() {
-                ef_perf_ns += te0.elapsed().as_nanos();
-                self.add_intersection_failed_warning();
-                continue;
-            }
-            ef_perf_ns += te0.elapsed().as_nanos();
-
             let tol_e = bt::tolerance_edge(&task.e);
             let tol_f = bt::tolerance_face(&task.f);
-            let cprts = ef.common_parts().to_vec();
+
+            // Fast exact analytic Line-Plane transverse intersection (avoids constructing full
+            // EdgeFace/IntCurveSurface adaptors on thousands of simple transverse line-plane pairs).
+            let mut fast_result: Option<(Vec<occt_inttools::CommonPrt>, f64)> = None;
+            if !task.quick {
+                let plane_opt = self
+                    .context
+                    .surface_adaptor(&task.f)
+                    .ok()
+                    .filter(|bas| bas.get_type() == SurfaceType::Plane)
+                    .and_then(|bas| bas.plane().ok());
+                if let Some(plane) = plane_opt {
+                    let line_opt = bt::curve_transformed(&task.e).ok().and_then(|(c_opt, _, _)| {
+                        c_opt.and_then(|c3d| match c3d.as_ref() {
+                            occt_geom::Curve::Line(l) => Some(*l),
+                            occt_geom::Curve::Trimmed(tc) => match tc.basis_curve().as_ref() {
+                                occt_geom::Curve::Line(l) => Some(*l),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                    });
+                    if let Some(line) = line_opt {
+                        let d_dir = occt_gp::Vec3::from_dir(line.position().direction());
+                        let n_dir = occt_gp::Vec3::from_dir(plane.axis().direction());
+                        let denom = d_dir.dot(&n_dir);
+                        if denom.abs() > 1.0e-2 {
+                            let v0 = occt_gp::Vec3::from_points(line.position().location(), plane.location());
+                            let t_int = v0.dot(&n_dir) / denom;
+                            let tol_sum = tol_e + tol_f + fuzz + precision::confusion();
+                            let dt = tol_sum / denom.abs();
+                            let (rf, rl) = task.pb_range.range();
+                            let margin = (dt * 4.0).max(1.0e-4);
+                            if t_int > rf + margin && t_int < rl - margin {
+                                let p_int = line
+                                    .position()
+                                    .location()
+                                    .translated(&d_dir.multiplied(t_int));
+                                let p2d = {
+                                    let ax = plane.position();
+                                    let vp = occt_gp::Vec3::from_points(ax.location(), &p_int);
+                                    Pnt2d::new(
+                                        vp.dot(&occt_gp::Vec3::from_dir(ax.x_direction())),
+                                        vp.dot(&occt_gp::Vec3::from_dir(ax.y_direction())),
+                                    )
+                                };
+                                // Only take the fast path when FClass2d cleanly classifies strictly
+                                // IN (well away from boundary edges); otherwise fall back to EdgeFace.
+                                if let Ok(fc2d) = self.context.fclass2d(&task.f) {
+                                    if matches!(fc2d.perform(&p2d), Ok(occt_topo::State::In)) {
+                                        let mut cp = occt_inttools::CommonPrt::new();
+                                        cp.set_edge1(task.e.clone());
+                                        cp.set_type(ShapeEnum::Vertex);
+                                        cp.set_range1(Range::new(t_int - dt, t_int + dt));
+                                        cp.set_vertex_parameter1(t_int);
+                                        fast_result = Some((vec![cp], 0.0));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (cprts, min_d) = if let Some(res) = fast_result {
+                ef_perf_ns += te0.elapsed().as_nanos();
+                res
+            } else {
+                let mut ef = EdgeFace::new();
+                ef.set_edge(task.e.clone());
+                ef.set_face(task.f.clone());
+                ef.set_range(task.pb_range);
+                ef.set_fuzzy_value(fuzz);
+                ef.use_quick_coincidence_check(task.quick);
+
+                if ef.perform(&mut self.context).is_err() || !ef.is_done() {
+                    ef_perf_ns += te0.elapsed().as_nanos();
+                    self.add_intersection_failed_warning();
+                    continue;
+                }
+                ef_perf_ns += te0.elapsed().as_nanos();
+                (ef.common_parts().to_vec(), ef.minimal_distance())
+            };
+
             if cprts.is_empty() {
-                let min_d = ef.minimal_distance();
                 if min_d < precision::infinite() && min_d > tol_e + tol_f {
                     let (t1, t2) = task.pb.borrow().range();
                     self.distances
@@ -237,15 +305,13 @@ impl PaveFiller {
 
                         if on_pave[0] || on_pave[1] {
                             let pnew = bt::pnt(&vnew);
-                            let min_dist = if let Ok(proj) = self.context.proj_ps(&task.f) {
-                                if proj.perform(&pnew).is_ok() && proj.nb_points() > 0 {
-                                    proj.lower_distance().unwrap_or(precision::infinite())
-                                } else {
-                                    precision::infinite()
-                                }
-                            } else {
-                                precision::infinite()
-                            };
+                            let min_dist = self
+                                .context
+                                .project_point_on_face(&pnew, &task.f)
+                                .ok()
+                                .flatten()
+                                .map(|(_, _, d, _)| d)
+                                .unwrap_or(precision::infinite());
                             if min_dist >= precision::intersection() {
                                 continue;
                             }
@@ -610,23 +676,10 @@ impl PaveFiller {
                     2.0 * bt::tolerance_vertex(&v1).max(bt::tolerance_vertex(&v2))
                 };
 
-                let (dist_mid, u, v_p, p_on_s) = {
-                    let Ok(proj) = self.context.proj_ps(&f) else {
-                        continue;
-                    };
-                    if proj.perform(&p_on_e).is_err() || proj.nb_points() == 0 {
-                        continue;
-                    }
-                    let Ok(d) = proj.lower_distance() else {
-                        continue;
-                    };
-                    let Ok((u, v_p)) = proj.lower_distance_parameters() else {
-                        continue;
-                    };
-                    let Ok(ps) = proj.nearest_point() else {
-                        continue;
-                    };
-                    (d, u, v_p, ps)
+                let (dist_mid, u, v_p, p_on_s) = match self.context.project_point_on_face(&p_on_e, &f)
+                {
+                    Ok(Some((u, v_p, d, ps))) => (d, u, v_p, ps),
+                    _ => continue,
                 };
                 if dist_mid > tol_check + fuzz {
                     continue;
@@ -654,15 +707,13 @@ impl PaveFiller {
 
                 let mut tol_add = 0.0;
                 if use_add {
-                    if let Ok(proj) = self.context.proj_ps(&f) {
-                        for t_end in [ts0, ts1] {
-                            if let Ok(p) = bac.d0(t_end) {
-                                if proj.perform(&p).is_ok() && proj.nb_points() > 0 {
-                                    if let Ok(d) = proj.lower_distance() {
-                                        if d < tol_check && d > tol_add {
-                                            tol_add = d;
-                                        }
-                                    }
+                    for t_end in [ts0, ts1] {
+                        if let Ok(p) = bac.d0(t_end) {
+                            if let Ok(Some((_, _, d, _))) =
+                                self.context.project_point_on_face(&p, &f)
+                            {
+                                if d < tol_check && d > tol_add {
+                                    tol_add = d;
                                 }
                             }
                         }

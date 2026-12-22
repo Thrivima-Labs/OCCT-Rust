@@ -14,7 +14,8 @@ use occt_extrema::ext_pc::ExtPC;
 use occt_geom::geom2d::{BSplineCurve2d, Curve2d, GeomCurve2d, HCurve2d, Line2d};
 use occt_geom::{
     BSplineCurve, BSplineSurface, Circle, ConicalSurface, Curve, CylindricalSurface, Ellipse,
-    GeomAdaptorCurve, GeomCurve, GeomSurface, HCurve, HSurface, Line, Plane, SphericalSurface,
+    GeomAdaptorCurve, GeomCurve, GeomSurface, HCurve, HSurface, Hyperbola, Line, Parabola, Plane,
+    SphericalSurface,
     Surface, SurfaceOfLinearExtrusion, SurfaceOfRevolution, ToroidalSurface, TrimmedCurve,
 };
 use occt_gp::{elclib, elslib, precision, Ax1, Ax2, Ax2d, Ax3, Dir, Dir2d, Pnt, Pnt2d, Trsf, Vec3};
@@ -902,6 +903,33 @@ impl<'a> StepContext<'a> {
                 (r2, r1)
             };
             return Ok((Arc::new(Curve::Ellipse(Ellipse::new(ax2, maj, min)?)), 1.0));
+        }
+
+        if let Some(args) = ent.simple_args("PARABOLA") {
+            let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} PARABOLA missing axis"))
+            })?;
+            let focal = args.get(2).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} PARABOLA missing focal_dist"))
+            })? * self.scale;
+            let ax2 = self.axis2(ax_id)?;
+            // ISO 10303-42 PARABOLA parameter t relates to OCCT parameter u by u = 2 * focal * t.
+            let pscale = if focal > 0.0 { 2.0 * focal } else { 1.0 };
+            return Ok((Arc::new(Curve::Parabola(Parabola::new(ax2, focal)?)), pscale));
+        }
+
+        if let Some(args) = ent.simple_args("HYPERBOLA") {
+            let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} HYPERBOLA missing axis"))
+            })?;
+            let maj = args.get(2).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} HYPERBOLA missing semi_axis"))
+            })? * self.scale;
+            let min = args.get(3).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} HYPERBOLA missing semi_imag_axis"))
+            })? * self.scale;
+            let ax2 = self.axis2(ax_id)?;
+            return Ok((Arc::new(Curve::Hyperbola(Hyperbola::new(ax2, maj, min)?)), 1.0));
         }
 
         if let Some(args) = ent.simple_args("POLYLINE") {
@@ -1813,6 +1841,13 @@ fn project_point_on_curve(p: &Pnt, curve: &HCurve) -> Result<f64> {
             e.position(),
             e.major_radius(),
             e.minor_radius(),
+            p,
+        )),
+        Curve::Parabola(par) => Ok(elclib::parabola_parameter(par.position(), p)),
+        Curve::Hyperbola(hyp) => Ok(elclib::hyperbola_parameter(
+            hyp.position(),
+            hyp.major_radius(),
+            hyp.minor_radius(),
             p,
         )),
         Curve::Trimmed(tc) => project_point_on_curve(p, tc.basis_curve()),

@@ -96,6 +96,87 @@ pub fn conic_conic(
     Ok(ii)
 }
 
+/// Exact convex-hull rejection for a line domain against a 2D BSpline or Bezier curve's control poles.
+#[inline]
+fn line_rejects_poles_xy(
+    lin: &Lin2d,
+    d1: &Domain,
+    poles: &[[f64; 2]],
+    d2: &Domain,
+    tol_conf: f64,
+    tol: f64,
+) -> bool {
+    if poles.is_empty() || !d2.has_first_point() || !d2.has_last_point() {
+        return false;
+    }
+    let (a, b, c) = lin.coefficients();
+    let loc = lin.location();
+    let dir = lin.direction();
+    let (lx, ly) = (loc.x(), loc.y());
+    let (dx, dy) = (dir.x(), dir.y());
+    let d1_tol = (if d1.has_first_point() { d1.ft() } else { 0.0 })
+        .max(if d1.has_last_point() { d1.lt() } else { 0.0 });
+    let d2_tol = d2.ft().max(d2.lt());
+    let margin = tol_conf.max(tol).max(d1_tol).max(d2_tol).max(1.0e-7) * 2.0 + 1.0e-6;
+    if !margin.is_finite() {
+        return false;
+    }
+
+    let mut s_min = f64::INFINITY;
+    let mut s_max = f64::NEG_INFINITY;
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    for &[px, py] in poles {
+        let s = a * px + b * py + c;
+        if s < s_min {
+            s_min = s;
+        }
+        if s > s_max {
+            s_max = s;
+        }
+        let t = (px - lx) * dx + (py - ly) * dy;
+        if t < t_min {
+            t_min = t;
+        }
+        if t > t_max {
+            t_max = t;
+        }
+    }
+    if !(s_min.is_finite() && s_max.is_finite() && t_min.is_finite() && t_max.is_finite()) {
+        return false;
+    }
+    if s_min > margin || s_max < -margin {
+        return true;
+    }
+    if d1.has_first_point() && t_max < d1.fp() - margin {
+        return true;
+    }
+    if d1.has_last_point() && t_min > d1.lp() + margin {
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn line_rejects_curve(
+    lin: &Lin2d,
+    d1: &Domain,
+    c2: &Geom2dAdaptorCurve,
+    d2: &Domain,
+    tol_conf: f64,
+    tol: f64,
+) -> bool {
+    let poles = match c2.get_type() {
+        CurveType::BSplineCurve => c2.bspline().map(|bs| bs.poles_xy()),
+        CurveType::BezierCurve => c2.bezier().map(|bz| bz.poles_xy()),
+        _ => None,
+    };
+    match poles {
+        Some(p) => line_rejects_poles_xy(lin, d1, p, d2, tol_conf, tol),
+        None => false,
+    }
+}
+
 /// Geom2dInt_TheIntConicCurveOfGInter::Perform(conic, D1, PCurve, D2, TolConf, Tol): a circle or ellipse gets an
 /// equivalent-parameter period on a non-closed domain, then IntImpParGen_Intersector runs with the conic implicit.
 pub fn conic_curve_gen(
@@ -107,6 +188,14 @@ pub fn conic_curve_gen(
     tol: f64,
     reversed: bool,
 ) -> Result<Intersection> {
+    if let Conic2d::Lin(lin) = conic {
+        if line_rejects_curve(lin, d1, pcurve.0, d2, tol_conf, tol) {
+            let mut inter = Intersection::default();
+            inter.set_reversed_parameters(reversed);
+            inter.done = true;
+            return Ok(inter);
+        }
+    }
     let itool = conic.itool();
     let d = match conic {
         Conic2d::Circ(_) | Conic2d::Elips(_) => closed_copy(d1)?,
@@ -283,6 +372,67 @@ impl GInter {
         let d1 = Self::compute_domain(c1, tol_domain)?;
         let d2 = Self::compute_domain(c2, tol_domain)?;
         self.perform_domains(c1, &d1, c2, &d2, tol_conf, tol)
+    }
+
+    /// Fast zero-allocation Perform for a straight line `lin` with domain `d1` against `c2` with domain `d2`.
+    /// Semantically identical to wrapping `lin` in `Geom2dAdaptorCurve` and calling `perform_domains`.
+    pub fn perform_lin_domains(
+        &mut self,
+        lin: &Lin2d,
+        d1: &Domain,
+        c2: &Geom2dAdaptorCurve,
+        d2: &Domain,
+        tol_conf: f64,
+        tol: f64,
+    ) -> Result<()> {
+        self.base.reset_fields();
+        self.param1inf = if d1.has_first_point() { d1.first_parameter()? } else { -precision::infinite() };
+        self.param1sup = if d1.has_last_point() { d1.last_parameter()? } else { precision::infinite() };
+        if line_rejects_curve(lin, d1, c2, d2, tol_conf, tol) {
+            self.base.done = true;
+            return Ok(());
+        }
+        let t2 = CurveTool(c2);
+        let nbi2 = t2.nb_intervals()?;
+        let k1 = Conic2d::Lin(*lin);
+        if nbi2 > 1 {
+            self.param2inf = t2.first_parameter();
+            self.param2sup = t2.last_parameter();
+            let tab2 = t2.intervals()?;
+            let d2_first = d2.first_parameter()?;
+            let d2_last = d2.last_parameter()?;
+            let ft = d2.first_tolerance()?;
+            let lt = d2.last_tolerance()?;
+            for num_c2 in 1..=nbi2 {
+                let mut pinf = tab2[num_c2 as usize - 1];
+                let mut psup = tab2[num_c2 as usize];
+                if pinf < d2_first {
+                    pinf = d2_first;
+                }
+                if psup > d2_last {
+                    psup = d2_last;
+                }
+                if psup - pinf > 1e-10 {
+                    let mut dc2 = Domain::default();
+                    dc2.set_values(&c2.value(pinf)?, pinf, ft, &c2.value(psup)?, psup, lt);
+                    let r = match Conic2d::of(&t2)? {
+                        Some(b) => conic_conic(&k1, d1, &b, &dc2, tol_conf, tol)?.base,
+                        None => conic_curve_gen(&k1, d1, &t2, &dc2, tol_conf, tol, false)?,
+                    };
+                    self.base.append_inter(&r, self.param1inf, self.param1sup, self.param2inf, self.param2sup)?;
+                }
+            }
+            Ok(())
+        } else {
+            self.param2inf = if d2.has_first_point() { d2.first_parameter()? } else { -precision::infinite() };
+            self.param2sup = if d2.has_last_point() { d2.last_parameter()? } else { precision::infinite() };
+            let r = match Conic2d::of(&t2)? {
+                Some(b) => conic_conic(&k1, d1, &b, d2, tol_conf, tol)?.base,
+                None => conic_curve_gen(&k1, d1, &t2, d2, tol_conf, tol, false)?,
+            };
+            self.base.set_values(&r);
+            Ok(())
+        }
     }
 
     /// Perform(C1, D1, C2, D2, TolConf, Tol)

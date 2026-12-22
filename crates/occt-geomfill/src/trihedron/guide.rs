@@ -331,6 +331,7 @@ pub struct GuideTrihedronPlan {
     x_tol: f64,
     inf: f64,
     sup: f64,
+    cur_point_on_guide: Option<Pnt>,
     my_status: PipeError,
 }
 
@@ -349,12 +350,17 @@ impl GuideTrihedronPlan {
             x_tol,
             inf: 0.0,
             sup: 0.0,
+            cur_point_on_guide: None,
             my_status: PipeError::PipeOk,
         }
     }
 
     pub fn guide(&self) -> &GeomAdaptorCurve {
         &self.my_guide
+    }
+
+    pub fn current_point_on_guide(&self) -> Option<Pnt> {
+        self.cur_point_on_guide
     }
 
     fn init(&mut self) -> Result<()> {
@@ -485,6 +491,7 @@ impl TrihedronLaw for GuideTrihedronPlan {
         if root.is_done() {
             let res = root.root()?;
             let pprime = self.my_trim_g.d0(res)?;
+            self.cur_point_on_guide = Some(pprime);
             d0.normal = Vec3::from_points(&p, &pprime).normalized()?;
             d0.binormal = d0.tangent.crossed(&d0.normal).normalized()?;
             Ok(Some(d0))
@@ -506,6 +513,7 @@ impl TrihedronLaw for GuideTrihedronPlan {
         if root.is_done() {
             let res = root.root()?;
             let rg = self.my_trim_g.d1(res)?;
+            self.cur_point_on_guide = Some(rg.p);
             let mut n = Vec3::from_points(&rc.p, &rg.p);
             let mut norm = n.magnitude();
             if norm < 1.0e-12 {

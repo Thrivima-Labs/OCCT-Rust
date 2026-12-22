@@ -374,6 +374,7 @@ impl PaveFiller {
     }
 
     /// `BOPAlgo_PaveFiller::PostTreatFF`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn post_treat_ff(
         &mut self,
         mscpb: &Mscpb,
@@ -381,6 +382,8 @@ impl PaveFiller {
         dm_new_sd: &mut BTreeMap<i32, i32>,
         micro_pb: &[PaveBlockHandle],
         verts_on_rejected_pb: &[Shape],
+        stick_adj: &HashMap<i32, Vec<(i32, i32, bool)>>,
+        self_rank_sticks: &[(i32, i32, i32, bool)],
     ) {
         let nb_s = mscpb.len();
         if nb_s == 0 {
@@ -397,7 +400,15 @@ impl PaveFiller {
             let mut mv = BTreeSet::new();
             let mut mv_ef = BTreeSet::new();
             let mut mi = BTreeSet::new();
-            self.get_stick_vertices(nf1, nf2, &mut mv, &mut mv_ef, &mut mi);
+            self.get_stick_vertices_indexed(
+                nf1,
+                nf2,
+                stick_adj,
+                self_rank_sticks,
+                &mut mv,
+                &mut mv_ef,
+                &mut mi,
+            );
             self.remove_used_vertices(i, &mut mv);
             for ind_v in mv {
                 let vertex = self.ds().shape(ind_v).clone();

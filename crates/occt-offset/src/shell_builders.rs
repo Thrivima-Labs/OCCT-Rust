@@ -2164,13 +2164,24 @@ pub(crate) fn thick_solid_revolved(
     offset: f64,
     face_offset: &HashMap<ShapeKey, f64>,
     join: JoinType,
+    inter: bool,
     tol: f64,
 ) -> std::result::Result<Shape, OffsetError> {
     let ext = offset.abs().max(1.0);
     if offset < 0.0 {
         let loops =
             build_revolved_offset_loops(info, offset, closing, face_offset, ext, join, tol);
-        let cavities = revolve_meridian_loops(&loops, info, tol)?;
+        if loops.is_empty() {
+            if inter {
+                return Ok(input.clone());
+            }
+            return Err(OffsetError::UnknownError);
+        }
+        let cavities = match revolve_meridian_loops(&loops, info, tol) {
+            Ok(c) => c,
+            Err(_) if inter => return Ok(input.clone()),
+            Err(e) => return Err(e),
+        };
         let mut res = input.clone();
         for cav in cavities {
             let mut cut = Cut::new(res, cav);
@@ -2259,44 +2270,24 @@ pub(crate) fn is_convex_polyhedron(shape: &Shape, tol: f64) -> bool {
 }
 
 /// Exact 3D half-space intersection of shifted planar faces of a convex polyhedron.
-pub(crate) fn offset_convex_polyhedron(
-    shape: &Shape,
-    default_offset: f64,
-    closing: &HashSet<ShapeKey>,
-    face_offset: &HashMap<ShapeKey, f64>,
-    closing_extend: f64,
+pub(crate) fn build_convex_polyhedron_from_halfspaces(
+    halfspaces: &[(Vec3, f64)],
+    ref_bbox: &BndBox,
+    extra_pad: f64,
     tol: f64,
 ) -> std::result::Result<Shape, OffsetError> {
-    let mut halfspaces: Vec<(Vec3, f64)> = Vec::new();
-    let mut exp_f = Explorer::find(shape, ShapeEnum::Face);
-    while exp_f.more() {
-        let f = Face::try_from(exp_f.current().clone()).map_err(|_| OffsetError::UnknownError)?;
-        let (n, p) = face_outward_plane(&f).ok_or(OffsetError::UnknownError)?;
-        let fk = ShapeKey(f.as_shape().clone());
-        let shift = if closing.contains(&fk) {
-            closing_extend
-        } else {
-            face_offset.get(&fk).copied().unwrap_or(default_offset)
-        };
-        let d = n.x() * p.x() + n.y() * p.y() + n.z() * p.z() + shift;
-        halfspaces.push((n, d));
-        exp_f.next();
-    }
     if halfspaces.len() < 4 {
         return Err(OffsetError::UnknownError);
     }
 
-    // Start from an initial bounding box expanded safely around `shape`.
-    let mut bbox = BndBox::new();
-    let _ = brep_bnd_lib::add(shape, &mut bbox, false);
-    let (xmin, ymin, zmin, xmax, ymax, zmax) = bbox.get().map_err(|_| OffsetError::UnknownError)?;
+    let (xmin, ymin, zmin, xmax, ymax, zmax) =
+        ref_bbox.get().map_err(|_| OffsetError::UnknownError)?;
     let pad = (xmax - xmin)
         .max(ymax - ymin)
         .max(zmax - zmin)
-        .max(default_offset.abs())
-        .max(closing_extend.abs())
-        * 2.0
-        + 10.0;
+        .max(extra_pad)
+        * 3.0
+        + 20.0;
     let bx0 = xmin - pad;
     let by0 = ymin - pad;
     let bz0 = zmin - pad;
@@ -2313,7 +2304,6 @@ pub(crate) fn offset_convex_polyhedron(
     let p111 = Pnt::new(bx1, by1, bz1);
     let p011 = Pnt::new(bx0, by1, bz1);
 
-    // Each polygon face has outward normal `n` and vertices ordered CCW around `n`.
     let mut polys: Vec<(Vec3, f64, Vec<Pnt>)> = vec![
         (Vec3::new(0.0, 0.0, -1.0), -bz0, vec![p000, p010, p110, p100]),
         (Vec3::new(0.0, 0.0, 1.0), bz1, vec![p001, p101, p111, p011]),
@@ -2323,10 +2313,9 @@ pub(crate) fn offset_convex_polyhedron(
         (Vec3::new(1.0, 0.0, 0.0), bx1, vec![p100, p110, p111, p101]),
     ];
 
-    let clip_tol = tol.max(1e-8);
+    let clip_tol = 1e-10;
 
-    // Clip polyhedron sequentially by each half-space n · p <= d.
-    for &(cn, cd) in &halfspaces {
+    for &(cn, cd) in halfspaces {
         let mut next_polys: Vec<(Vec3, f64, Vec<Pnt>)> = Vec::with_capacity(polys.len() + 1);
         let mut cap_pts: Vec<Pnt> = Vec::new();
 
@@ -2373,7 +2362,6 @@ pub(crate) fn offset_convex_polyhedron(
             }
         }
 
-        // Deduplicate cap_pts and order CCW around `cn` to form the new cap face.
         let mut uniq_cap: Vec<Pnt> = Vec::new();
         for p in cap_pts {
             if !uniq_cap.iter().any(|q| q.distance(&p) <= clip_tol * 5.0) {
@@ -2410,7 +2398,6 @@ pub(crate) fn offset_convex_polyhedron(
         }
     }
 
-    // Build BRep solid from clipped faces via shared vertices + Sewing.
     let bb = Builder;
     let merge_tol = tol.max(1e-5);
     let mut shared_verts: Vec<(Pnt, Vertex)> = Vec::new();
@@ -2481,6 +2468,39 @@ pub(crate) fn offset_convex_polyhedron(
     }
 }
 
+pub(crate) fn offset_convex_polyhedron(
+    shape: &Shape,
+    default_offset: f64,
+    closing: &HashSet<ShapeKey>,
+    face_offset: &HashMap<ShapeKey, f64>,
+    closing_extend: f64,
+    tol: f64,
+) -> std::result::Result<Shape, OffsetError> {
+    let mut halfspaces: Vec<(Vec3, f64)> = Vec::new();
+    let mut exp_f = Explorer::find(shape, ShapeEnum::Face);
+    while exp_f.more() {
+        let f = Face::try_from(exp_f.current().clone()).map_err(|_| OffsetError::UnknownError)?;
+        let (n, p) = face_outward_plane(&f).ok_or(OffsetError::UnknownError)?;
+        let fk = ShapeKey(f.as_shape().clone());
+        let shift = if closing.contains(&fk) {
+            closing_extend
+        } else {
+            face_offset.get(&fk).copied().unwrap_or(default_offset)
+        };
+        let d = n.x() * p.x() + n.y() * p.y() + n.z() * p.z() + shift;
+        halfspaces.push((n, d));
+        exp_f.next();
+    }
+    let mut bbox = BndBox::new();
+    let _ = brep_bnd_lib::add(shape, &mut bbox, false);
+    build_convex_polyhedron_from_halfspaces(
+        &halfspaces,
+        &bbox,
+        default_offset.abs().max(closing_extend.abs()),
+        tol,
+    )
+}
+
 /// Exact 3D Minkowski sum `P ⊕ B_r` (`r > 0`) for any convex planar polyhedron `P`
 /// (tetrahedra, disphenoids, drafted/tapered blocks, prisms, general convex polytopes).
 pub(crate) fn offset_convex_polyhedron_arc(
@@ -2500,10 +2520,9 @@ pub(crate) fn offset_convex_polyhedron_arc(
         let f = Face::try_from(exp_f.current().clone()).map_err(|_| OffsetError::UnknownError)?;
         let (n, p) = face_outward_plane(&f).ok_or(OffsetError::UnknownError)?;
         let d = n.x() * p.x() + n.y() * p.y() + n.z() * p.z();
-        if !halfspaces
-            .iter()
-            .any(|&(en, ed)| en.dot(&n) > 1.0 - 1e-7 && (ed - d).abs() <= tol.max(1e-5))
-        {
+        if !halfspaces.iter().any(|&(en, ed)| {
+            en.dot(&n) > 0.0 && en.crossed(&n).magnitude() < 1e-11 && (ed - d).abs() <= 1e-11
+        }) {
             halfspaces.push((n, d));
         }
         exp_f.next();
@@ -2537,7 +2556,7 @@ pub(crate) fn offset_convex_polyhedron_arc(
         (Vec3::new(1.0, 0.0, 0.0), bx1, vec![p100, p110, p111, p101]),
     ];
 
-    let clip_tol = tol.max(1e-8);
+    let clip_tol = 1e-10;
     for &(cn, cd) in &halfspaces {
         let mut next_polys: Vec<(Vec3, f64, Vec<Pnt>)> = Vec::with_capacity(polys.len() + 1);
         let mut cap_pts: Vec<Pnt> = Vec::new();
@@ -2706,8 +2725,9 @@ pub(crate) fn offset_convex_polyhedron_arc(
         } else {
             let n1 = polys[f_lo].0;
             let n2 = polys[f_hi].0;
-            let alpha = n1.dot(&n2).clamp(-1.0, 1.0).acos();
             let mut cn = n1.crossed(&n2);
+            let sin_a = cn.magnitude();
+            let alpha = sin_a.atan2(n1.dot(&n2));
             cn.normalize().map_err(|_| OffsetError::UnknownError)?;
             let cn_dir = Dir::from_vec(cn).map_err(|_| OffsetError::UnknownError)?;
             let x_dir = Dir::from_vec(n1).map_err(|_| OffsetError::UnknownError)?;
@@ -2764,8 +2784,8 @@ pub(crate) fn offset_convex_polyhedron_arc(
         }
         let n1 = polys[fi].0;
         let n2 = polys[fj].0;
-        let alpha = n1.dot(&n2).clamp(-1.0, 1.0).acos();
-        if alpha <= 1e-7 {
+        let alpha = n1.crossed(&n2).magnitude().atan2(n1.dot(&n2));
+        if alpha <= 1e-11 {
             continue;
         }
         let pi = uniq_verts[vi];
@@ -2777,8 +2797,17 @@ pub(crate) fn offset_convex_polyhedron_arc(
         }
         d_vec.normalize().map_err(|_| OffsetError::UnknownError)?;
         // In CCW face `fi`, `vi -> vj` has `(n1 x n2) · (pj - pi) > 0`.
+        // Place the cylinder seam `u = 0 / 2*PI` directly opposite the midpoint normal
+        // `normalize(n1 + n2)` so the patch sits strictly inside `u in (0, 2*PI)`,
+        // avoiding any periodic seam ambiguity in pcurve projection or surface integration!
         let ax_dir = Dir::from_vec(d_vec).map_err(|_| OffsetError::UnknownError)?;
-        let x_dir = Dir::from_vec(n1).map_err(|_| OffsetError::UnknownError)?;
+        let mut mid_n = n1.added(&n2);
+        let x_dir = if mid_n.normalize().is_ok() {
+            mid_n.reverse();
+            Dir::from_vec(mid_n).map_err(|_| OffsetError::UnknownError)?
+        } else {
+            Dir::from_vec(n1).map_err(|_| OffsetError::UnknownError)?
+        };
         let ax3 = Ax3::new(pi, ax_dir, x_dir).map_err(|_| OffsetError::UnknownError)?;
         let cyl = CylindricalSurface::new(ax3, r).map_err(|_| OffsetError::UnknownError)?;
         let surf: Arc<Surface> = Arc::new(Surface::Cylinder(cyl));
@@ -2824,16 +2853,34 @@ pub(crate) fn offset_convex_polyhedron_arc(
         }
     }
 
+    // Compute strict interior point of the convex polyhedron (average of unique vertices)
+    // so that for every vertex `v`, `v - p_int` lies strictly inside the open hemisphere
+    // of all face normals incident to `v` (guaranteed by convexity: `n_i · (v - p_int) > 0`),
+    // even for very thin/flat/slender disphenoids where `sum(n_i)` could fail!
+    let p_int = {
+        let inv = 1.0 / (uniq_verts.len() as f64);
+        Pnt::new(
+            uniq_verts.iter().map(|p| p.x()).sum::<f64>() * inv,
+            uniq_verts.iter().map(|p| p.y()).sum::<f64>() * inv,
+            uniq_verts.iter().map(|p| p.z()).sum::<f64>() * inv,
+        )
+    };
+
     for (vi, f_list) in vert_faces.iter().enumerate() {
         if f_list.len() < 3 {
             continue;
         }
         let vp = uniq_verts[vi];
-        let mut mean_n = Vec3::default();
-        for &fi in f_list {
-            mean_n = mean_n.added(&polys[fi].0);
+        let mut mean_n = Vec3::from_points(&p_int, &vp);
+        if mean_n.normalize().is_err()
+            || !f_list.iter().all(|&fi| polys[fi].0.dot(&mean_n) > 1e-12)
+        {
+            mean_n = Vec3::default();
+            for &fi in f_list {
+                mean_n = mean_n.added(&polys[fi].0);
+            }
+            mean_n.normalize().map_err(|_| OffsetError::UnknownError)?;
         }
-        mean_n.normalize().map_err(|_| OffsetError::UnknownError)?;
         let mean_dir = Dir::from_vec(mean_n).map_err(|_| OffsetError::UnknownError)?;
         let order_frame =
             PlaneFrame::from_origin_dir(vp, mean_dir).ok_or(OffsetError::UnknownError)?;
@@ -2854,8 +2901,8 @@ pub(crate) fn offset_convex_polyhedron_arc(
         let fy = order_frame.ydir;
         let mut best_pole = fx;
         let mut best_max_dot = f64::INFINITY;
-        for step in 0..36 {
-            let ang = (step as f64) * PI / 36.0;
+        for step in 0..72 {
+            let ang = (step as f64) * PI / 72.0;
             let cand = fx.multiplied(ang.cos()).added(&fy.multiplied(ang.sin()));
             let md = ordered
                 .iter()
@@ -3270,7 +3317,14 @@ pub(crate) fn offset_general_bop(
         exp_f.next();
     }
 
-    if enlarged_faces.len() < 4 {
+    let has_curved = orig_faces.iter().any(|(f, _, _)| {
+        bt::surface_transformed(f)
+            .ok()
+            .flatten()
+            .is_some_and(|s| !matches!(unwrap_surface(s.as_ref()), Surface::Plane(_)))
+    });
+    let min_faces = if has_curved { 2 } else { 4 };
+    if enlarged_faces.len() < min_faces {
         return Err(OffsetError::UnknownError);
     }
 
@@ -3294,7 +3348,7 @@ pub(crate) fn offset_general_bop(
         split_faces.push(exp_sf.current().clone());
         exp_sf.next();
     }
-    if split_faces.len() < 4 {
+    if split_faces.len() < min_faces {
         return Err(OffsetError::UnknownError);
     }
 

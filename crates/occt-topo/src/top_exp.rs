@@ -5,11 +5,15 @@ use crate::top_abs::{Orientation, ShapeEnum};
 use crate::top_tools::{IndexedDataMapOfShapeListOfShape, IndexedMapOfShape, MapOfShape};
 use crate::topods::{Edge, Iterator as TIterator, Shape, Vertex, Wire};
 
+const INLINE_DEPTH: usize = 5;
+
 /// TopExp_Explorer: depth-first visit of the sub-shapes of type `to_find`, not entering shapes of type `to_avoid`
 /// (`ShapeEnum::Shape` = avoid nothing). Every occurrence is visited (a box gives 48 edges, each shared edge twice),
 /// with orientations and locations composed down the path, in OCCT's order.
 pub struct Explorer {
-    stack: Vec<TIterator>,
+    inline: [Option<TIterator>; INLINE_DEPTH],
+    inline_len: usize,
+    overflow: Vec<TIterator>,
     shape: Shape,
     to_find: ShapeEnum,
     to_avoid: ShapeEnum,
@@ -19,7 +23,9 @@ pub struct Explorer {
 impl Default for Explorer {
     fn default() -> Self {
         Explorer {
-            stack: Vec::new(),
+            inline: [const { None }; INLINE_DEPTH],
+            inline_len: 0,
+            overflow: Vec::new(),
             shape: Shape::default(),
             to_find: ShapeEnum::Shape,
             to_avoid: ShapeEnum::Shape,
@@ -29,9 +35,51 @@ impl Default for Explorer {
 }
 
 impl Explorer {
+    #[inline]
+    fn stack_is_empty(&self) -> bool {
+        self.inline_len == 0
+    }
+    #[inline]
+    fn stack_push(&mut self, it: TIterator) {
+        if self.inline_len < INLINE_DEPTH {
+            self.inline[self.inline_len] = Some(it);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(it);
+        }
+    }
+    #[inline]
+    fn stack_pop(&mut self) {
+        if !self.overflow.is_empty() {
+            self.overflow.pop();
+        } else if self.inline_len > 0 {
+            self.inline_len -= 1;
+            self.inline[self.inline_len] = None;
+        }
+    }
+    #[inline]
+    fn stack_last(&self) -> Option<&TIterator> {
+        if !self.overflow.is_empty() {
+            self.overflow.last()
+        } else if self.inline_len > 0 {
+            self.inline[self.inline_len - 1].as_ref()
+        } else {
+            None
+        }
+    }
+    #[inline]
+    fn stack_last_mut(&mut self) -> Option<&mut TIterator> {
+        if !self.overflow.is_empty() {
+            self.overflow.last_mut()
+        } else if self.inline_len > 0 {
+            self.inline[self.inline_len - 1].as_mut()
+        } else {
+            None
+        }
+    }
     /// TopExp_Explorer(S, ToFind, ToAvoid)
     pub fn new(s: &Shape, to_find: ShapeEnum, to_avoid: ShapeEnum) -> Explorer {
-        let mut e = Explorer { stack: Vec::with_capacity(8), ..Explorer::default() };
+        let mut e = Explorer::default();
         e.init(s, to_find, to_avoid);
         e
     }
@@ -73,18 +121,18 @@ impl Explorer {
     pub fn next(&mut self) {
         let (to_find, to_avoid) = (self.to_find, self.to_avoid);
         let avoid = |ty: ShapeEnum| to_avoid != ShapeEnum::Shape && to_avoid == ty;
-        if self.stack.is_empty() {
+        if self.stack_is_empty() {
             let ty = self.shape.shape_type();
             if ty == to_find || avoid(ty) {
                 self.has_more = false;
                 return;
             }
-            self.stack.push(TIterator::of(&self.shape));
+            self.stack_push(TIterator::of(&self.shape));
         } else {
-            self.stack.last_mut().unwrap().next();
+            self.stack_last_mut().unwrap().next();
         }
         loop {
-            let top = self.stack.last_mut().unwrap();
+            let top = self.stack_last_mut().unwrap();
             if top.more() {
                 let ty = top.value().shape_type();
                 if ty == to_find {
@@ -92,13 +140,13 @@ impl Explorer {
                     return;
                 } else if to_find > ty && !avoid(ty) {
                     let it = TIterator::of(top.value());
-                    self.stack.push(it);
+                    self.stack_push(it);
                 } else {
                     top.next();
                 }
             } else {
-                self.stack.pop();
-                match self.stack.last_mut() {
+                self.stack_pop();
+                match self.stack_last_mut() {
                     None => break,
                     Some(t) => t.next(),
                 }
@@ -109,7 +157,7 @@ impl Explorer {
     /// TopExp_Explorer::Current / Value
     #[inline]
     pub fn current(&self) -> &Shape {
-        match self.stack.last() {
+        match self.stack_last() {
             None => &self.shape,
             Some(t) => t.value(),
         }
@@ -131,11 +179,15 @@ impl Explorer {
     /// TopExp_Explorer::Depth
     #[inline]
     pub fn depth(&self) -> usize {
-        self.stack.len()
+        self.inline_len + self.overflow.len()
     }
     /// TopExp_Explorer::Clear
     pub fn clear(&mut self) {
-        self.stack.clear();
+        for slot in &mut self.inline[..self.inline_len] {
+            *slot = None;
+        }
+        self.inline_len = 0;
+        self.overflow.clear();
         self.has_more = false;
     }
 }

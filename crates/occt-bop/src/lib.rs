@@ -25,11 +25,12 @@ pub mod tools;
 
 pub use bopalgo::{
     Bop, Builder, BuilderAreaState, BuilderFace, BuilderShapeState, BuilderSolid, CellsBuilder,
-    EdgeInfo, Operation, Section, ShellSplitter, Splitter, ToolsProvider, WireEdgeSet,
-    WireSplitter,
+    EdgeInfo, Operation, RemoveFeatures, Section, ShellSplitter, Splitter, ToolsProvider,
+    WireEdgeSet, WireSplitter,
 };
 pub use brepalgoapi::{
-    AlgoState, BooleanOperation, BuilderAlgo, Common, Cut, Fuse, SectionApi, SplitterApi,
+    AlgoState, BooleanOperation, BuilderAlgo, Common, Cut, Defeaturing, Fuse, SectionApi,
+    SplitterApi,
 };
 pub use error::{BopAlert, BopAlertKind, BopReport, Error, Result};
 pub use history::{History, RelationType};

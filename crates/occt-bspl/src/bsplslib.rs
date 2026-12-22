@@ -56,15 +56,23 @@ impl<const NP: usize, const NK: usize> Dc<NP, NK> {
     }
 }
 
-/// Runs `$body` with a data container sized for the larger degree (small degrees avoid clearing 21 KB).
+/// Runs `$body` with a data container sized for the actual `(udeg + 1) * (vdeg + 1)` patch
+/// (avoids zeroing the 21 KB `BigDc` for ruled / helical degree-10..12 surfaces).
 macro_rules! with_dc {
     ($udeg:expr, $vdeg:expr, |$dc:ident| $body:expr) => {{
         let m = if $udeg > $vdeg { $udeg } else { $vdeg };
-        if m <= 3 {
+        let np = 4 * ($udeg + 1) * ($vdeg + 1);
+        if m <= 3 && np <= 64 {
             let mut $dc = Dc::<64, 6>::new();
             $body
-        } else if m <= 9 {
-            let mut $dc = Dc::<400, 18>::new();
+        } else if m <= 12 && np <= 128 {
+            let mut $dc = Dc::<128, 24>::new();
+            $body
+        } else if m <= 12 && np <= 400 {
+            let mut $dc = Dc::<400, 24>::new();
+            $body
+        } else if m <= 15 && np <= 676 {
+            let mut $dc = Dc::<676, 30>::new();
             $body
         } else {
             big_dc(|$dc: &mut BigDc| $body)
@@ -379,6 +387,108 @@ pub fn d1<P: Coords<3>>(u: f64, v: f64, uindex: i32, vindex: i32, s: &Surface<P>
             [p3(r), p3(&r[vu..]), p3(&r[vv..])]
         }
     }))
+}
+
+/// Precomputed per-patch data for [`d1`] on a fixed `(uindex, vindex)` flat-knot span: stores the
+/// local poles after `prepare_eval` + `bohm` Loop 1 along the smaller-degree direction, plus the
+/// precomputed `1 / (kj - kk)` reciprocals for the larger-degree direction. Evaluating at any
+/// `(u, v)` in the span is 0-ULP bit-identical to [`d1`] while eliminating `prepare_eval`,
+/// `bohm_rows` Loop 1, and all divisions in `bohm` Loop 1.
+#[derive(Clone, Debug)]
+pub struct PatchD1Prep {
+    ufirst: bool,
+    d1: i32,
+    d2: i32,
+    rational: bool,
+    knots1: Box<[f64]>,
+    knots2: Box<[f64]>,
+    inv_k2: Box<[f64]>,
+    poles_u_dd: Box<[f64]>,
+}
+
+impl PatchD1Prep {
+    /// Build the prepared data for flat-knot spans `(uindex, vindex)`.
+    pub fn new<P: Coords<3>>(uindex: i32, vindex: i32, s: &Surface<P>) -> Result<Self, Error> {
+        validate(s.udegree, s.vdegree)?;
+        Ok(with_dc!(s.udegree, s.vdegree, |dc| {
+            let (ufirst, _, _, d1, d2, rational) =
+                prepare_eval(0.0, 0.0, uindex, vindex, s, &mut dc.poles, &mut dc.knots1, &mut dc.knots2);
+            let dim = if rational { 4 } else { 3 };
+            let dim2 = (d2 as usize + 1) * dim;
+            let np = (d1 as usize + 1) * dim2;
+            cl::bohm_loop1(d1, &dc.knots1, dim2, &mut dc.poles[..np]);
+            let k1_len = (2 * d1) as usize;
+            let k2_len = (2 * d2) as usize;
+            let inv_k2 = cl::bohm_inv_knots(d2, &dc.knots2[..k2_len]);
+            PatchD1Prep {
+                ufirst,
+                d1,
+                d2,
+                rational,
+                knots1: dc.knots1[..k1_len].to_vec().into_boxed_slice(),
+                knots2: dc.knots2[..k2_len].to_vec().into_boxed_slice(),
+                inv_k2,
+                poles_u_dd: dc.poles[..np].to_vec().into_boxed_slice(),
+            }
+        }))
+    }
+
+    /// Evaluate `[P, dS/du, dS/dv]` at `(u, v)` (0-ULP identical to [`d1`]).
+    #[inline]
+    pub fn eval_d1(&self, u: f64, v: f64) -> [[f64; 3]; 3] {
+        use std::mem::MaybeUninit;
+        let (u1, u2) = if self.ufirst { (u, v) } else { (v, u) };
+        let dim = if self.rational { 4 } else { 3 };
+        let dim2 = (self.d2 as usize + 1) * dim;
+        // Left-clamped fast path along d1: all (u1 - knots1[i]) == 0, so only rows 0 and 1 are needed.
+        if self.d1 >= 1 && self.knots1[0] == u1 && self.knots1[self.d1 as usize - 1] == u1 {
+            let need = 2 * dim2;
+            let mut raw = [MaybeUninit::<f64>::uninit(); 2 * 4 * (MAX_DEGREE + 1)];
+            let poles = raw[..need].write_copy_of_slice(&self.poles_u_dd[..need]);
+            if self.d1 > 1 {
+                let df = self.d1 as f64;
+                for x in &mut poles[dim2..need] {
+                    *x *= df;
+                }
+            }
+            return self.finish_d1(u2, dim, dim2, poles);
+        }
+        let np = self.poles_u_dd.len();
+        if np <= 128 {
+            let mut raw = [MaybeUninit::<f64>::uninit(); 128];
+            let poles = raw[..np].write_copy_of_slice(&self.poles_u_dd);
+            self.eval_d1_buf(u1, u2, dim, dim2, poles)
+        } else if np <= 676 {
+            let mut raw = [MaybeUninit::<f64>::uninit(); 676];
+            let poles = raw[..np].write_copy_of_slice(&self.poles_u_dd);
+            self.eval_d1_buf(u1, u2, dim, dim2, poles)
+        } else {
+            let mut buf = self.poles_u_dd.to_vec();
+            self.eval_d1_buf(u1, u2, dim, dim2, &mut buf)
+        }
+    }
+
+    #[inline(always)]
+    fn eval_d1_buf(&self, u1: f64, u2: f64, dim: usize, dim2: usize, poles: &mut [f64]) -> [[f64; 3]; 3] {
+        cl::bohm_loop2_3(u1, self.d1, 1, &self.knots1, dim2, poles);
+        self.finish_d1(u2, dim, dim2, poles)
+    }
+
+    #[inline(always)]
+    fn finish_d1(&self, u2: f64, dim: usize, dim2: usize, poles: &mut [f64]) -> [[f64; 3]; 3] {
+        cl::bohm_with_inv(u2, self.d2, 1, &self.knots2, &self.inv_k2, dim, poles);
+        cl::eval(u2, self.d2, &self.knots2, dim, &mut poles[dim2..]);
+        if self.rational {
+            let mut ders = [0.0f64; 12];
+            rational_derivative(self.d1, self.d2, 1, 1, poles, &mut ders, true);
+            let r = &ders;
+            let (vu, vv) = if self.ufirst { (6, 3) } else { (3, 6) };
+            [p3(r), p3(&r[vu..]), p3(&r[vv..])]
+        } else {
+            let (vu, vv) = if self.ufirst { (dim2, 3) } else { (3, dim2) };
+            [p3(poles), p3(&poles[vu..]), p3(&poles[vv..])]
+        }
+    }
 }
 
 /// BSplSLib::HomogeneousD1: ([N, Nu, Nv], [D, Du, Dv]).

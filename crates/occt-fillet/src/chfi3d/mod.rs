@@ -18,6 +18,7 @@ pub mod builder;
 pub mod ch_builder;
 pub mod fil_builder;
 pub(crate) mod general_builder;
+pub(crate) mod polyhedron_fillet;
 pub(crate) mod rolling_ball;
 pub mod solid_builder;
 

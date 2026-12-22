@@ -224,47 +224,6 @@ impl GenExtPS {
         Ok(())
     }
 
-    /// ComputeEdgeParameters
-    fn compute_edge_parameters(
-        &mut self,
-        s: &SurfaceAdaptor,
-        is_u_edge: bool,
-        p0: &POnSurfParams,
-        p1: &POnSurfParams,
-        point: &Pnt,
-        diff_tol: f64,
-    ) -> Result<POnSurfParams> {
-        let sqr_dist01 = p0.value().square_distance(&p1.value());
-        if sqr_dist01 <= diff_tol {
-            return Ok(*p0);
-        }
-        let diff_dist = (p0.sqr_distance - p1.sqr_distance).abs();
-        if diff_dist >= sqr_dist01 - diff_tol {
-            if p0.sqr_distance > p1.sqr_distance {
-                Ok(*p1)
-            } else {
-                Ok(*p0)
-            }
-        } else {
-            let pop = point.xyz().subtracted(p0.value().xyz());
-            let pop1 = p1.value().xyz().subtracted(p0.value().xyz());
-            let ratio = pop.dot(pop1) / sqr_dist01;
-            let mut upar = p0.u;
-            let mut vpar = p0.v;
-            if is_u_edge {
-                upar += ratio * (p1.u - p0.u);
-            } else {
-                vpar += ratio * (p1.v - p0.v);
-            }
-            let mut g = POnSurfParams::new(upar, vpar, self.value(s, upar, vpar)?);
-            g.element_type = if is_u_edge { ElementType::UIsoEdge } else { ElementType::VIsoEdge };
-            g.sqr_distance = point.square_distance(&g.value());
-            g.index_u = p0.index_u;
-            g.index_v = p0.index_v;
-            Ok(g)
-        }
-    }
-
     /// BuildGrid
     fn build_grid(&mut self, s: &SurfaceAdaptor, point: &Pnt) -> Result<()> {
         if !self.init {
@@ -314,27 +273,72 @@ impl GenExtPS {
         }
         if self.flag == ExtFlag::Min || self.flag == ExtFlag::MinMax {
             let diff_tol = self.tolu + self.tolv;
+            let pts = &self.points;
+            let uedges = &mut self.uedge_params;
+            let vedges = &mut self.vedge_params;
+            let nb_evals = &mut self.nb_evals.0;
             for nou in 1..=nu {
                 for nov in 1..=nv {
-                    let p0 = *self.points.at(nou, nov);
+                    let p0 = pts.at(nou, nov);
+                    let p0_val = p0.value();
+                    let p0_d2 = p0.sqr_distance;
                     if nou < nu {
-                        let p1 = *self.points.at(nou + 1, nov);
-                        let e = self.compute_edge_parameters(s, true, &p0, &p1, point, diff_tol)?;
-                        *self.uedge_params.at_mut(nou, nov) = e;
+                        let p1 = pts.at(nou + 1, nov);
+                        let p1_val = p1.value();
+                        let sqr_dist01 = p0_val.square_distance(&p1_val);
+                        let dst = uedges.at_mut(nou, nov);
+                        if sqr_dist01 <= diff_tol {
+                            *dst = *p0;
+                        } else if (p0_d2 - p1.sqr_distance).abs() >= sqr_dist01 - diff_tol {
+                            *dst = if p0_d2 > p1.sqr_distance { *p1 } else { *p0 };
+                        } else {
+                            let pop = point.xyz().subtracted(p0_val.xyz());
+                            let pop1 = p1_val.xyz().subtracted(p0_val.xyz());
+                            let ratio = pop.dot(pop1) / sqr_dist01;
+                            let upar = p0.u + ratio * (p1.u - p0.u);
+                            let vpar = p0.v;
+                            *nb_evals += 1;
+                            let mut g = POnSurfParams::new(upar, vpar, s.value(upar, vpar)?);
+                            g.element_type = ElementType::UIsoEdge;
+                            g.sqr_distance = point.square_distance(&g.value());
+                            g.index_u = p0.index_u;
+                            g.index_v = p0.index_v;
+                            *dst = g;
+                        }
                     }
                     if nov < nv {
-                        let p1 = *self.points.at(nou, nov + 1);
-                        let e = self.compute_edge_parameters(s, false, &p0, &p1, point, diff_tol)?;
-                        *self.vedge_params.at_mut(nou, nov) = e;
+                        let p1 = pts.at(nou, nov + 1);
+                        let p1_val = p1.value();
+                        let sqr_dist01 = p0_val.square_distance(&p1_val);
+                        let dst = vedges.at_mut(nou, nov);
+                        if sqr_dist01 <= diff_tol {
+                            *dst = *p0;
+                        } else if (p0_d2 - p1.sqr_distance).abs() >= sqr_dist01 - diff_tol {
+                            *dst = if p0_d2 > p1.sqr_distance { *p1 } else { *p0 };
+                        } else {
+                            let pop = point.xyz().subtracted(p0_val.xyz());
+                            let pop1 = p1_val.xyz().subtracted(p0_val.xyz());
+                            let ratio = pop.dot(pop1) / sqr_dist01;
+                            let upar = p0.u;
+                            let vpar = p0.v + ratio * (p1.v - p0.v);
+                            *nb_evals += 1;
+                            let mut g = POnSurfParams::new(upar, vpar, s.value(upar, vpar)?);
+                            g.element_type = ElementType::VIsoEdge;
+                            g.sqr_distance = point.square_distance(&g.value());
+                            g.index_u = p0.index_u;
+                            g.index_v = p0.index_v;
+                            *dst = g;
+                        }
                     }
                 }
             }
+            let faces = &mut self.face_params;
             for nou in 1..nu {
                 for nov in 1..nv {
-                    let ue0 = *self.uedge_params.at(nou, nov);
-                    let ue1 = *self.uedge_params.at(nou, nov + 1);
-                    let ve0 = *self.vedge_params.at(nou, nov);
-                    let ve1 = *self.vedge_params.at(nou + 1, nov);
+                    let ue0 = uedges.at(nou, nov);
+                    let ue1 = uedges.at(nou, nov + 1);
+                    let ve0 = vedges.at(nou, nov);
+                    let ve1 = vedges.at(nou + 1, nov);
                     let mut sqr_dist01 = ue0.value().square_distance(&ue1.value());
                     let mut diff_dist = (ue0.sqr_distance - ue1.sqr_distance).abs();
                     let mut is_out = false;
@@ -351,16 +355,17 @@ impl GenExtPS {
                         let uemin = if ue0.sqr_distance < ue1.sqr_distance { ue0 } else { ue1 };
                         let vemin = if ve0.sqr_distance < ve1.sqr_distance { ve0 } else { ve1 };
                         let emin = if uemin.sqr_distance < vemin.sqr_distance { uemin } else { vemin };
-                        *self.face_params.at_mut(nou, nov) = emin;
+                        *faces.at_mut(nou, nov) = *emin;
                     } else {
                         let upar = 0.5 * (ue0.u + ue1.u);
                         let vpar = 0.5 * (ve0.v + ve1.v);
-                        let mut a = POnSurfParams::new(upar, vpar, self.value(s, upar, vpar)?);
+                        *nb_evals += 1;
+                        let mut a = POnSurfParams::new(upar, vpar, s.value(upar, vpar)?);
                         a.element_type = ElementType::Face;
                         a.sqr_distance = point.square_distance(&a.value());
                         a.index_u = nou;
                         a.index_v = nov;
-                        *self.face_params.at_mut(nou, nov) = a;
+                        *faces.at_mut(nou, nov) = a;
                     }
                 }
             }
@@ -481,27 +486,44 @@ impl GenExtPS {
         Ok(len)
     }
 
+    /// FindSolution using a pre-allocated solver and bound vectors.
+    #[inline]
+    fn find_solution_with(
+        &mut self,
+        f: &mut FuncPSNorm<'_>,
+        root: &mut Option<FunctionSetRoot>,
+        inf: &Vector,
+        sup: &Vector,
+        u: f64,
+        v: f64,
+    ) -> Result<()> {
+        let mut uv = Vector::new(1, 2);
+        uv[1] = u;
+        uv[2] = v;
+        let r = root.get_or_insert_with(|| {
+            let mut tol = Vector::new(1, 2);
+            tol[1] = self.tolu;
+            tol[2] = self.tolv;
+            FunctionSetRoot::with_tolerance(f, &tol, 100)
+        });
+        r.perform_bounded(f, &uv, inf, sup, false);
+        if let Some(e) = f.err.take() {
+            return Err(e);
+        }
+        self.done = true;
+        Ok(())
+    }
+
     /// FindSolution
     fn find_solution(&mut self, f: &mut FuncPSNorm<'_>, params: &POnSurfParams) -> Result<()> {
-        let mut tol = Vector::new(1, 2);
-        tol[1] = self.tolu;
-        tol[2] = self.tolv;
-        let mut uv = Vector::new(1, 2);
-        uv[1] = params.u;
-        uv[2] = params.v;
         let mut inf = Vector::new(1, 2);
         let mut sup = Vector::new(1, 2);
         inf[1] = self.umin;
         inf[2] = self.vmin;
         sup[1] = self.usup;
         sup[2] = self.vsup;
-        let mut root = FunctionSetRoot::with_tolerance(f, &tol, 100);
-        root.perform_bounded(f, &uv, &inf, &sup, false);
-        if let Some(e) = f.err.take() {
-            return Err(e);
-        }
-        self.done = true;
-        Ok(())
+        let mut root = None;
+        self.find_solution_with(f, &mut root, &inf, &sup, params.u, params.v)
     }
 
     /// Perform(P)
@@ -520,10 +542,17 @@ impl GenExtPS {
         if self.algo == ExtAlgo::Grad {
             self.build_grid(s, p)?;
             let (nu, nv) = (self.usample, self.vsample);
+            let mut inf = Vector::new(1, 2);
+            let mut sup = Vector::new(1, 2);
+            inf[1] = self.umin;
+            inf[2] = self.vmin;
+            sup[1] = self.usup;
+            sup[2] = self.vsup;
+            let mut root: Option<FunctionSetRoot> = None;
             if self.flag == ExtFlag::Min || self.flag == ExtFlag::MinMax {
                 for nou in 1..nu {
                     for nov in 1..nv {
-                        let a = *self.face_params.at(nou, nov);
+                        let a = self.face_params.at(nou, nov);
                         let mut is_min = false;
                         let et = a.element_type;
                         if et == ElementType::Face {
@@ -549,26 +578,24 @@ impl GenExtPS {
                                         is_min = iu == right.index_u && iv == right.index_v;
                                     }
                                 } else if iu == nou && iv == nov {
-                                    is_min = true;
-                                    let others = [
-                                        *self.face_params.at(nou, nov - 1),
-                                        *self.face_params.at(nou - 1, nov - 1),
-                                        *self.face_params.at(nou - 1, nov),
-                                    ];
-                                    let mut i = 0;
-                                    while i < 3 && is_min {
-                                        if others[i].element_type == ElementType::Node {
-                                            is_min = iu == others[i].index_u && iv == others[i].index_v;
-                                        } else {
-                                            is_min = false;
-                                        }
-                                        i += 1;
-                                    }
+                                    let o0 = self.face_params.at(nou, nov - 1);
+                                    let o1 = self.face_params.at(nou - 1, nov - 1);
+                                    let o2 = self.face_params.at(nou - 1, nov);
+                                    is_min = o0.element_type == ElementType::Node
+                                        && iu == o0.index_u
+                                        && iv == o0.index_v
+                                        && o1.element_type == ElementType::Node
+                                        && iu == o1.index_u
+                                        && iv == o1.index_v
+                                        && o2.element_type == ElementType::Node
+                                        && iu == o2.index_u
+                                        && iv == o2.index_v;
                                 }
                             }
                         }
                         if is_min {
-                            self.find_solution(f, &a)?;
+                            let (au, av) = (a.u, a.v);
+                            self.find_solution_with(f, &mut root, &inf, &sup, au, av)?;
                         }
                     }
                 }
@@ -576,7 +603,8 @@ impl GenExtPS {
             if self.flag == ExtFlag::Max || self.flag == ExtFlag::MinMax {
                 for nou in 1..=nu {
                     for nov in 1..=nv {
-                        let d = self.points.at(nou, nov).sqr_distance;
+                        let pt = self.points.at(nou, nov);
+                        let d = pt.sqr_distance;
                         let n = |du: i32, dv: i32| self.points.at(nou + du, nov + dv).sqr_distance;
                         if n(-1, -1) <= d
                             && n(-1, 0) <= d
@@ -587,8 +615,8 @@ impl GenExtPS {
                             && n(1, 0) <= d
                             && n(1, 1) <= d
                         {
-                            let a = *self.points.at(nou, nov);
-                            self.find_solution(f, &a)?;
+                            let (au, av) = (pt.u, pt.v);
+                            self.find_solution_with(f, &mut root, &inf, &sup, au, av)?;
                         }
                     }
                 }

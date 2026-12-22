@@ -253,6 +253,58 @@ impl PaveFiller {
         let mut verts_on_rejected_pb: Vec<occt_topo::Shape> = Vec::new();
         let mut verts_on_rejected_set: HashSet<ShapeKey> = HashSet::new();
 
+        // Pre-index VV/VE/EE/VF/EF stick interferences once (O(total_interfs)) instead of
+        // scanning all interferences on every FF pair (which was O(N_ff * N_ef)).
+        let mut stick_adj: HashMap<i32, Vec<(i32, i32, bool)>> = HashMap::new();
+        let mut self_rank_sticks: Vec<(i32, i32, i32, bool)> = Vec::new();
+        {
+            let ds = self.ds();
+            let mut push_stick = |i1: i32, i2: i32, nv: i32, is_ef: bool| {
+                let sd = ds.get_same_domain_index(nv);
+                stick_adj.entry(i1).or_default().push((i2, sd, is_ef));
+                if i2 != i1 {
+                    stick_adj.entry(i2).or_default().push((i1, sd, is_ef));
+                }
+                if ds.rank(i1) == ds.rank(i2) {
+                    self_rank_sticks.push((i1, i2, sd, is_ef));
+                }
+            };
+            for vv in ds.interf_vv() {
+                if let Some(nv) = vv.get_index_new() {
+                    push_stick(vv.index1(), vv.index2(), nv, false);
+                }
+            }
+            for ve in ds.interf_ve() {
+                if let Some(nv) = ve.get_index_new() {
+                    push_stick(ve.index1(), ve.index2(), nv, false);
+                }
+            }
+            for ee in ds.interf_ee() {
+                if let Some(nv) = ee.get_index_new() {
+                    push_stick(ee.index1(), ee.index2(), nv, false);
+                }
+            }
+            for vf in ds.interf_vf() {
+                if let Some(nv) = vf.get_index_new() {
+                    push_stick(vf.index1(), vf.index2(), nv, false);
+                }
+            }
+            for ef in ds.interf_ef() {
+                if let Some(nv) = ef.get_index_new() {
+                    push_stick(ef.index1(), ef.index2(), nv, true);
+                }
+            }
+        }
+
+        // Per-face BVH caches for large faces (e.g. a plate face with thousands of IN vertices/edges),
+        // turning O(N_ff * N_v) copies & scans into O(N_ff * log N_v) spatial queries.
+        const LARGE_FACE_THRESH: usize = 64;
+        let mut face_v_cache: HashMap<i32, (Vec<i32>, BoxTree)> = HashMap::new();
+        let mut face_pb_cache: HashMap<i32, (Vec<PaveBlockHandle>, BoxTree)> = HashMap::new();
+        let mut v_sel_buf: Vec<i32> = Vec::new();
+        let mut pb_sel_buf: Vec<i32> = Vec::new();
+        let fuzz_global = self.options.fuzzy_value();
+
         let mut i = 0;
         while i < total_ff {
             let cur_ind = if i < nb_ff_init {
@@ -283,14 +335,133 @@ impl PaveFiller {
             let mut mv_common = BTreeSet::new();
             let mut mpb_on_in = IndexedPbSet::new();
             let mut mpb_common = HashSet::new();
-            self.ds().sub_shapes_on_in(
-                nf1,
-                nf2,
-                &mut mv_on_in,
-                &mut mv_common,
-                &mut mpb_on_in,
-                &mut mpb_common,
-            );
+
+            let (n1_v, n1_pb, n2_v, n2_pb) = {
+                let ds = self.ds();
+                let (fi1, fi2) = (ds.face_info(nf1).unwrap(), ds.face_info(nf2).unwrap());
+                (
+                    fi1.vertices_on().len() + fi1.vertices_in().len(),
+                    fi1.pave_blocks_on().len() + fi1.pave_blocks_in().len(),
+                    fi2.vertices_on().len() + fi2.vertices_in().len(),
+                    fi2.pave_blocks_on().len() + fi2.pave_blocks_in().len(),
+                )
+            };
+
+            if n1_v <= LARGE_FACE_THRESH
+                && n2_v <= LARGE_FACE_THRESH
+                && n1_pb <= LARGE_FACE_THRESH
+                && n2_pb <= LARGE_FACE_THRESH
+            {
+                self.ds().sub_shapes_on_in(
+                    nf1,
+                    nf2,
+                    &mut mv_on_in,
+                    &mut mv_common,
+                    &mut mpb_on_in,
+                    &mut mpb_common,
+                );
+            } else {
+                // Build union bounding box of this FF pair's curves and points.
+                let mut pair_box = BndBox::new();
+                {
+                    let ff = &self.ds().interf_ff()[cur_ind];
+                    for nc in ff.curves() {
+                        pair_box.add(nc.bnd_box());
+                    }
+                    for pt in ff.points() {
+                        pair_box.add_pnt(pt.pnt());
+                    }
+                }
+                pair_box.enlarge(tol_ff + fuzz_global + 1.0e-4);
+                let pair_bvh = BvhBox3::from_bnd(&pair_box);
+
+                let ds = self.ds();
+                let fi1 = ds.face_info(nf1).unwrap();
+                let fi2 = ds.face_info(nf2).unwrap();
+
+                // Common vertices: iterate the smaller face's vertices.
+                let (fi_vs, fi_vb) = if n1_v <= n2_v { (fi1, fi2) } else { (fi2, fi1) };
+                for vs in [fi_vs.vertices_on(), fi_vs.vertices_in()] {
+                    for &nv in vs {
+                        if fi_vb.vertices_on().contains(&nv) || fi_vb.vertices_in().contains(&nv) {
+                            mv_common.insert(nv);
+                            mv_on_in.insert(nv);
+                        }
+                    }
+                }
+                // Common pave blocks: iterate the smaller face's pave blocks.
+                let (fi_ps, fi_pb) = if n1_pb <= n2_pb { (fi1, fi2) } else { (fi2, fi1) };
+                for pbs in [fi_ps.pave_blocks_on(), fi_ps.pave_blocks_in()] {
+                    for pb in pbs.iter() {
+                        if fi_pb.pave_blocks_on().contains(pb) || fi_pb.pave_blocks_in().contains(pb) {
+                            mpb_common.insert(pb.clone());
+                            mpb_on_in.add(pb.clone());
+                        }
+                    }
+                }
+
+                // Collect local vertices & pave blocks from each face (using cached BVH for large faces).
+                for (nf, nv_cnt, npb_cnt) in [(nf1, n1_v, n1_pb), (nf2, n2_v, n2_pb)] {
+                    let fi = ds.face_info(nf).unwrap();
+                    if nv_cnt <= LARGE_FACE_THRESH {
+                        for vs in [fi.vertices_on(), fi.vertices_in()] {
+                            mv_on_in.extend(vs.iter().copied());
+                        }
+                    } else if let Some(ref qbox) = pair_bvh {
+                        let (v_list, v_tree) = face_v_cache.entry(nf).or_insert_with(|| {
+                            let mut vl = Vec::with_capacity(nv_cnt);
+                            let mut vt = BoxTree::with_capacity(nv_cnt);
+                            for vs in [fi.vertices_on(), fi.vertices_in()] {
+                                for &nv in vs {
+                                    let idx = vl.len() as i32;
+                                    vl.push(nv);
+                                    vt.add_bnd(idx, ds.shape_info(nv).bnd_box());
+                                }
+                            }
+                            vt.build();
+                            (vl, vt)
+                        });
+                        v_sel_buf.clear();
+                        v_tree.select_box(qbox, &mut v_sel_buf);
+                        for &k in &v_sel_buf {
+                            mv_on_in.insert(v_list[k as usize]);
+                        }
+                    }
+
+                    if npb_cnt <= LARGE_FACE_THRESH {
+                        for pbs in [fi.pave_blocks_on(), fi.pave_blocks_in()] {
+                            for pb in pbs.iter() {
+                                mpb_on_in.add(pb.clone());
+                            }
+                        }
+                    } else if let Some(ref qbox) = pair_bvh {
+                        let (pb_list, pb_t) = face_pb_cache.entry(nf).or_insert_with(|| {
+                            let mut pl = Vec::with_capacity(npb_cnt);
+                            let mut pt = BoxTree::with_capacity(npb_cnt);
+                            for pbs in [fi.pave_blocks_on(), fi.pave_blocks_in()] {
+                                for pb in pbs.iter() {
+                                    let ne = pb.borrow().edge();
+                                    let orig = pb.borrow().original_edge();
+                                    let idx = pl.len() as i32;
+                                    pl.push(pb.clone());
+                                    if ne >= 0 {
+                                        pt.add_bnd(idx, ds.shape_info(ne).bnd_box());
+                                    } else if orig >= 0 {
+                                        pt.add_bnd(idx, ds.shape_info(orig).bnd_box());
+                                    }
+                                }
+                            }
+                            pt.build();
+                            (pl, pt)
+                        });
+                        pb_sel_buf.clear();
+                        pb_t.select_box(qbox, &mut pb_sel_buf);
+                        for &k in &pb_sel_buf {
+                            mpb_on_in.add(pb_list[k as usize].clone());
+                        }
+                    }
+                }
+            }
             let mut lse = Vec::new();
             self.ds().shared_edges(nf1, nf2, &mut lse);
 
@@ -319,7 +490,15 @@ impl PaveFiller {
             let mut mv_stick = BTreeSet::new();
             let mut mv_ef = BTreeSet::new();
             let mut mi = BTreeSet::new();
-            self.get_stick_vertices(nf1, nf2, &mut mv_stick, &mut mv_ef, &mut mi);
+            self.get_stick_vertices_indexed(
+                nf1,
+                nf2,
+                &stick_adj,
+                &self_rank_sticks,
+                &mut mv_stick,
+                &mut mv_ef,
+                &mut mi,
+            );
 
             let mut mv_tol: BTreeMap<i32, f64> = BTreeMap::new();
             for j in 0..nb_c {
@@ -612,24 +791,45 @@ impl PaveFiller {
             );
         }
 
+        let prof_mb = std::env::var_os("BOP_PROFILE").is_some();
+        let t_mb0 = std::time::Instant::now();
         // Remove micro section edges
         self.remove_micro_section_edges(&mut mscpb, &mut micro_pb);
+        let t_mb1 = std::time::Instant::now();
 
         // Post treatment matching OCCT BOPAlgo_PaveFiller_6.cxx:1128-1151
         self.make_sd_vertices_ff(&dm_vlv, &mut dm_new_sd);
+        let t_mb2 = std::time::Instant::now();
         self.post_treat_ff(
             &mscpb,
             &mut dm_ex_edges,
             &mut dm_new_sd,
             &micro_pb,
             &verts_on_rejected_pb,
+            &stick_adj,
+            &self_rank_sticks,
         );
+        let t_mb3 = std::time::Instant::now();
         if self.has_errors() {
             return;
         }
         self.update_face_info(&mut dm_ex_edges, &dm_new_sd, &pb_faces_map);
+        let t_mb4 = std::time::Instant::now();
         self.update_pave_blocks(&dm_new_sd);
+        let t_mb5 = std::time::Instant::now();
         self.put_se_in_other_faces();
+        let t_mb6 = std::time::Instant::now();
+        if prof_mb && (t_mb6 - t_mb0).as_secs_f64() * 1e3 >= 5.0 {
+            eprintln!(
+                "    [MB post] micro={:.1}ms sd_v={:.1}ms post_ff={:.1}ms upd_fi={:.1}ms upd_pb={:.1}ms put_se={:.1}ms",
+                (t_mb1 - t_mb0).as_secs_f64() * 1e3,
+                (t_mb2 - t_mb1).as_secs_f64() * 1e3,
+                (t_mb3 - t_mb2).as_secs_f64() * 1e3,
+                (t_mb4 - t_mb3).as_secs_f64() * 1e3,
+                (t_mb5 - t_mb4).as_secs_f64() * 1e3,
+                (t_mb6 - t_mb5).as_secs_f64() * 1e3,
+            );
+        }
     }
 
     fn update_saved_tolerance(
@@ -793,6 +993,64 @@ impl PaveFiller {
         best
     }
 
+    pub(crate) fn get_stick_vertices_indexed(
+        &self,
+        nf1: i32,
+        nf2: i32,
+        stick_adj: &HashMap<i32, Vec<(i32, i32, bool)>>,
+        self_rank_sticks: &[(i32, i32, i32, bool)],
+        mv_stick: &mut BTreeSet<i32>,
+        mv_ef: &mut BTreeSet<i32>,
+        mi: &mut BTreeSet<i32>,
+    ) {
+        let ds = self.ds();
+        mi.clear();
+        let mut s1 = Vec::with_capacity(1 + ds.shape_info(nf1).sub_shapes().len());
+        s1.push(nf1);
+        s1.extend_from_slice(ds.shape_info(nf1).sub_shapes());
+        let mut s2 = Vec::with_capacity(1 + ds.shape_info(nf2).sub_shapes().len());
+        s2.push(nf2);
+        s2.extend_from_slice(ds.shape_info(nf2).sub_shapes());
+        for &s in &s1 {
+            mi.insert(s);
+        }
+        for &s in &s2 {
+            mi.insert(s);
+        }
+
+        let deg1: usize = s1
+            .iter()
+            .map(|s| stick_adj.get(s).map_or(0, Vec::len))
+            .sum();
+        let deg2: usize = s2
+            .iter()
+            .map(|s| stick_adj.get(s).map_or(0, Vec::len))
+            .sum();
+
+        let smaller = if deg1 <= deg2 { &s1 } else { &s2 };
+        for &s in smaller {
+            if let Some(neigh) = stick_adj.get(&s) {
+                for &(other, sd, is_ef) in neigh {
+                    if mi.contains(&other) {
+                        mv_stick.insert(sd);
+                        if is_ef {
+                            mv_ef.insert(sd);
+                        }
+                    }
+                }
+            }
+        }
+        for &(i1, i2, sd, is_ef) in self_rank_sticks {
+            if mi.contains(&i1) && mi.contains(&i2) {
+                mv_stick.insert(sd);
+                if is_ef {
+                    mv_ef.insert(sd);
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn get_stick_vertices(
         &self,
         nf1: i32,
@@ -1400,10 +1658,17 @@ impl PaveFiller {
                 let (Some(fi1), Some(fi2)) = (ds.face_info(nf1), ds.face_info(nf2)) else {
                     continue;
                 };
-                for vs in [fi1.vertices_on(), fi1.vertices_in()] {
+                let (fi_s, fi_b) = if fi1.vertices_on().len() + fi1.vertices_in().len()
+                    <= fi2.vertices_on().len() + fi2.vertices_in().len()
+                {
+                    (fi1, fi2)
+                } else {
+                    (fi2, fi1)
+                };
+                for vs in [fi_s.vertices_on(), fi_s.vertices_in()] {
                     for &nv in vs {
                         if !ds.is_new_shape(nv)
-                            && (fi2.vertices_on().contains(&nv) || fi2.vertices_in().contains(&nv))
+                            && (fi_b.vertices_on().contains(&nv) || fi_b.vertices_in().contains(&nv))
                         {
                             mi.insert(nv);
                         }

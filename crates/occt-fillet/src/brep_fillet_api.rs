@@ -90,9 +90,20 @@ impl MakeFillet {
         self.my_builder.add_const(radius, e.clone());
     }
 
-    /// `Add(R1, R2, E)`: add an edge with linearly/S-law varying radius from `R1` to `R2`.
+    /// `Add(R1, R2, E)`: add an edge with OCCT's cubic `Law_S` varying radius from `R1` to `R2`.
     pub fn add_variable(&mut self, r1: f64, r2: f64, e: &Edge) {
         self.my_builder.add_variable(r1, r2, e.clone());
+    }
+
+    /// Add an edge with linearly varying radius from `R1` to `R2` by normalized parameter `u ∈ [0, 1]`,
+    /// matching OCCT's `Add(TColgp_Array1OfPnt2d, E)` with endpoints `[(0, R1), (1, R2)]`.
+    pub fn add_variable_linear(&mut self, r1: f64, r2: f64, e: &Edge) {
+        self.my_builder.add_variable_linear(r1, r2, e.clone());
+    }
+
+    /// `Add(UandR, E)`: add an edge with a piecewise-linear / interpolated `(param, radius)` law.
+    pub fn add_par_and_rad(&mut self, par_and_rad: &[(f64, f64)], e: &Edge) {
+        self.my_builder.add_par_and_rad(par_and_rad, e.clone());
     }
 
     pub fn contour(&self, e: &Edge) -> usize {

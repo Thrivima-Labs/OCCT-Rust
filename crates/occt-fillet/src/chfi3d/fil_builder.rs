@@ -11,7 +11,7 @@ use occt_blend::chfids::{ChFiDSStripe, ErrorStatus};
 use occt_topo::{top_exp, Edge, Shape, Vertex};
 
 use crate::chfi3d::builder::{ChFi3dBuilder, FilletShape};
-use crate::chfi3d::solid_builder::{build_fillet, FilletEdgeSpec};
+use crate::chfi3d::solid_builder::{build_fillet, FilletEdgeSpec, RadiusLaw};
 use crate::error::{Error, Result};
 
 /// Port of `ChFi3d_FilBuilder`.
@@ -47,6 +47,7 @@ impl ChFi3dFilBuilder {
             r1: 0.0,
             r2: 0.0,
             variable: false,
+            law: RadiusLaw::Constant,
         });
         self.contour_set.push(false);
         let st = ChFiDSStripe::new();
@@ -59,17 +60,77 @@ impl ChFi3dFilBuilder {
             r1: radius,
             r2: radius,
             variable: false,
+            law: RadiusLaw::Constant,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
     }
 
     pub fn add_variable(&mut self, r1: f64, r2: f64, e: Edge) {
+        let variable = (r1 - r2).abs() > 1e-12;
         self.specs.push(FilletEdgeSpec {
             edge: e,
             r1,
             r2,
-            variable: (r1 - r2).abs() > 1e-12,
+            variable,
+            law: if variable {
+                RadiusLaw::CubicS
+            } else {
+                RadiusLaw::Constant
+            },
+        });
+        self.contour_set.push(true);
+        self.base.my_list_stripe.push(ChFiDSStripe::new());
+    }
+
+    pub fn add_variable_linear(&mut self, r1: f64, r2: f64, e: Edge) {
+        let variable = (r1 - r2).abs() > 1e-12;
+        self.specs.push(FilletEdgeSpec {
+            edge: e,
+            r1,
+            r2,
+            variable,
+            law: if variable {
+                RadiusLaw::Linear
+            } else {
+                RadiusLaw::Constant
+            },
+        });
+        self.contour_set.push(true);
+        self.base.my_list_stripe.push(ChFiDSStripe::new());
+    }
+
+    pub fn add_par_and_rad(&mut self, par_and_rad: &[(f64, f64)], e: Edge) {
+        if par_and_rad.is_empty() {
+            self.specs.push(FilletEdgeSpec {
+                edge: e,
+                r1: -1.0,
+                r2: -1.0,
+                variable: false,
+                law: RadiusLaw::Constant,
+            });
+            self.contour_set.push(true);
+            self.base.my_list_stripe.push(ChFiDSStripe::new());
+            return;
+        }
+        let mut pts = par_and_rad.to_vec();
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let r1 = pts.first().unwrap().1;
+        let r2 = pts.last().unwrap().1;
+        let is_const = pts.iter().all(|&(_, r)| (r - r1).abs() <= 1e-12);
+        let law = if is_const {
+            RadiusLaw::Constant
+        } else if pts.len() == 2 && pts[0].0.abs() <= 1e-9 && (pts[1].0 - 1.0).abs() <= 1e-9 {
+            RadiusLaw::Linear
+        } else {
+            RadiusLaw::ParAndRad(pts)
+        };
+        self.specs.push(FilletEdgeSpec {
+            edge: e,
+            r1,
+            r2,
+            variable: !is_const,
+            law,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -91,6 +152,7 @@ impl ChFi3dFilBuilder {
         self.specs[ic - 1].r1 = 0.0;
         self.specs[ic - 1].r2 = 0.0;
         self.specs[ic - 1].variable = false;
+        self.specs[ic - 1].law = RadiusLaw::Constant;
         self.contour_set[ic - 1] = false;
         self.base.my_done = false;
         self.base.my_r_shape = None;
@@ -108,6 +170,7 @@ impl ChFi3dFilBuilder {
         self.specs[ic - 1].r1 = r;
         self.specs[ic - 1].r2 = r;
         self.specs[ic - 1].variable = false;
+        self.specs[ic - 1].law = RadiusLaw::Constant;
         self.contour_set[ic - 1] = true;
         self.base.my_done = false;
         Ok(())
@@ -134,9 +197,15 @@ impl ChFi3dFilBuilder {
                 "ChFi3dFilBuilder::set_radius_variable: radii must be non-negative and not both zero",
             ));
         }
+        let variable = (r1 - r2).abs() > 1e-12;
         self.specs[ic - 1].r1 = r1;
         self.specs[ic - 1].r2 = r2;
-        self.specs[ic - 1].variable = (r1 - r2).abs() > 1e-12;
+        self.specs[ic - 1].variable = variable;
+        self.specs[ic - 1].law = if variable {
+            RadiusLaw::CubicS
+        } else {
+            RadiusLaw::Constant
+        };
         self.contour_set[ic - 1] = true;
         self.base.my_done = false;
         Ok(())

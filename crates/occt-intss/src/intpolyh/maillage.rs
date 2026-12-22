@@ -1035,6 +1035,68 @@ fn bvh_is_out(a: &BvhBox, b: &BvhBox) -> bool {
     false
 }
 
+struct BvhNode {
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    /// When `len > 0`, leaf covering `s2[start..start+len]`.
+    /// When `len == 0`, internal node with left child `idx + 1` and right child `right`.
+    start: u32,
+    len: u32,
+    right: u32,
+}
+
+fn build_bvh(items: &mut [(i32, BvhBox)], start: usize, len: usize, nodes: &mut Vec<BvhNode>) -> usize {
+    let idx = nodes.len();
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for (_, (lo, hi)) in &items[start..start + len] {
+        for a in 0..3 {
+            if lo[a] < bmin[a] {
+                bmin[a] = lo[a];
+            }
+            if hi[a] > bmax[a] {
+                bmax[a] = hi[a];
+            }
+        }
+    }
+    if len <= 8 {
+        nodes.push(BvhNode { bmin, bmax, start: start as u32, len: len as u32, right: 0 });
+        return idx;
+    }
+    let mut cmin = [f64::INFINITY; 3];
+    let mut cmax = [f64::NEG_INFINITY; 3];
+    for (_, (lo, hi)) in &items[start..start + len] {
+        for a in 0..3 {
+            let c = lo[a] + hi[a];
+            if c < cmin[a] {
+                cmin[a] = c;
+            }
+            if c > cmax[a] {
+                cmax[a] = c;
+            }
+        }
+    }
+    let sx = cmax[0] - cmin[0];
+    let sy = cmax[1] - cmin[1];
+    let sz = cmax[2] - cmin[2];
+    let ax = if sx >= sy && sx >= sz {
+        0
+    } else if sy >= sz {
+        1
+    } else {
+        2
+    };
+    let mid = len / 2;
+    items[start..start + len].select_nth_unstable_by(mid, |a, b| {
+        (a.1 .0[ax] + a.1 .1[ax]).total_cmp(&(b.1 .0[ax] + b.1 .1[ax]))
+    });
+    nodes.push(BvhNode { bmin, bmax, start: 0, len: 0, right: 0 });
+    build_bvh(items, start, mid, nodes);
+    let right = build_bvh(items, start + mid, len - mid, nodes);
+    nodes[idx].right = right as u32;
+    idx
+}
+
 /// GetInterferingTriangles: for every triangle of surface 1 (ascending) that may intersect, the triangles of
 /// surface 2 (ascending) whose boxes overlap its box. The boxes are computed (and cached in the triangles) for
 /// surface 1 first; OCCT stops before surface 2 when surface 1 has no candidate.
@@ -1042,6 +1104,7 @@ fn interfering_triangles(m1: &mut Mesh, m2: &mut Mesh) -> Vec<(i32, Vec<i32>)> {
     let mut sets: [Vec<(i32, BvhBox)>; 2] = [Vec::new(), Vec::new()];
     for (k, m) in [m1, m2].into_iter().enumerate() {
         let n = m.triangles.nb_items();
+        sets[k].reserve(n.max(0) as usize);
         for j in 0..n {
             let t = &mut m.triangles[j];
             if !t.is_intersection_possible || t.is_degenerated {
@@ -1055,18 +1118,45 @@ fn interfering_triangles(m1: &mut Mesh, m2: &mut Mesh) -> Vec<(i32, Vec<i32>)> {
             return Vec::new();
         }
     }
-    // Sweep along X: set 2 sorted by min X.
-    let mut s2: Vec<&(i32, BvhBox)> = sets[1].iter().collect();
-    s2.sort_by(|a, b| a.1 .0[0].total_cmp(&b.1 .0[0]));
+    let [set0, mut s2] = sets;
+    let s2_len = s2.len();
+    let mut nodes: Vec<BvhNode> = Vec::with_capacity((s2_len / 4).max(1) * 2);
+    build_bvh(&mut s2, 0, s2_len, &mut nodes);
+
     let mut out: Vec<(i32, Vec<i32>)> = Vec::new();
-    for (i, bi) in &sets[0] {
+    let mut stack = [0usize; 64];
+    for (i, bi) in &set0 {
+        if !(bi.0[0] <= bi.1[0]) {
+            continue;
+        }
         let mut js: Vec<i32> = Vec::new();
-        for (j, bj) in &s2 {
-            if bj.0[0] > bi.1[0] {
-                break;
+        let mut sp = 1usize;
+        stack[0] = 0;
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp];
+            let node = &nodes[ni];
+            if bi.0[0] > node.bmax[0]
+                || bi.1[0] < node.bmin[0]
+                || bi.0[1] > node.bmax[1]
+                || bi.1[1] < node.bmin[1]
+                || bi.0[2] > node.bmax[2]
+                || bi.1[2] < node.bmin[2]
+            {
+                continue;
             }
-            if !bvh_is_out(bi, bj) {
-                js.push(*j);
+            if node.len > 0 {
+                let st = node.start as usize;
+                let en = st + node.len as usize;
+                for (j, bj) in &s2[st..en] {
+                    if !bvh_is_out(bi, bj) {
+                        js.push(*j);
+                    }
+                }
+            } else {
+                stack[sp] = node.right as usize;
+                stack[sp + 1] = ni + 1;
+                sp += 2;
             }
         }
         if !js.is_empty() {

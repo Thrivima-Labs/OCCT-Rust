@@ -25,7 +25,7 @@
 //! which release OCCT compiles out; `std::get` then throws `std::bad_variant_access`, so they fail there too (not with
 //! a Standard_Failure): here `Err(NoSuchObject)`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use occt_bspl::bsplclib as bsc;
@@ -65,6 +65,24 @@ const POS_TOL: f64 = precision::p_confusion() / 2.0;
 
 type Cache = RefCell<Option<Box<CurveCache<3>>>>;
 
+#[derive(Debug)]
+struct BSplineSlot {
+    last_slot: Cell<usize>,
+    fallback: Cache,
+}
+
+impl BSplineSlot {
+    #[inline]
+    fn new() -> Self {
+        Self { last_slot: Cell::new(usize::MAX), fallback: RefCell::new(None) }
+    }
+    #[inline]
+    fn reset(&self) {
+        self.last_slot.set(usize::MAX);
+        *self.fallback.borrow_mut() = None;
+    }
+}
+
 /// GeomAdaptor_Curve::OffsetData.
 #[derive(Debug)]
 struct OffsetData {
@@ -84,7 +102,7 @@ enum CurveData {
     Parabola(Parab),
     Offset(OffsetData),
     Bezier(Cache),
-    BSpline(Cache),
+    BSpline(BSplineSlot),
 }
 
 /// GeomAdaptor_Curve.
@@ -124,7 +142,7 @@ impl Clone for GeomAdaptorCurve {
                 CurveData::Offset(OffsetData { basis: o.basis.clone(), offset: o.offset, direction: o.direction })
             }
             CurveData::Bezier(_) => CurveData::Bezier(RefCell::new(None)),
-            CurveData::BSpline(_) => CurveData::BSpline(RefCell::new(None)),
+            CurveData::BSpline(_) => CurveData::BSpline(BSplineSlot::new()),
         };
         GeomAdaptorCurve { curve: self.curve.clone(), type_curve: self.type_curve, first: self.first, last: self.last, data }
     }
@@ -216,7 +234,7 @@ impl GeomAdaptorCurve {
                 }
                 Curve::BSpline(_) => {
                     self.type_curve = CurveType::BSplineCurve;
-                    self.data = CurveData::BSpline(RefCell::new(None));
+                    self.data = CurveData::BSpline(BSplineSlot::new());
                 }
                 Curve::Offset(oc) => {
                     self.type_curve = CurveType::OffsetCurve;
@@ -232,7 +250,8 @@ impl GeomAdaptorCurve {
             }
         } else {
             match &self.data {
-                CurveData::BSpline(c) | CurveData::Bezier(c) => *c.borrow_mut() = None,
+                CurveData::BSpline(s) => s.reset(),
+                CurveData::Bezier(c) => *c.borrow_mut() = None,
                 _ => {}
             }
         }
@@ -586,9 +605,22 @@ impl GeomAdaptorCurve {
         Ok(std::cell::Ref::map(cache.borrow(), |c| &**c.as_ref().expect("cache built")))
     }
 
+    #[inline]
+    fn with_bspline_cache<R>(&self, slot: &BSplineSlot, u: f64, f: impl FnOnce(&CurveCache<3>) -> R) -> Result<R> {
+        let bs = self.bspline_ref().expect("B-spline type");
+        if let Some(c) = bs.span_cache(u, &slot.last_slot)? {
+            return Ok(f(c));
+        }
+        Ok(f(&*self.bspline_cache(&slot.fallback, u)?))
+    }
+
     /// GeomAdaptor_Curve::IsBoundary: at exactly First or Last of a B-spline, the knot span (start, finish) for the
     /// local evaluation.
+    #[inline]
     fn is_boundary(&self, u: f64) -> Option<(i32, i32)> {
+        if u != self.first && u != self.last {
+            return None;
+        }
         let bs = self.bspline_ref()?;
         if u == self.first {
             let (mut s, mut f) = bs.locate_u(self.first, POS_TOL, false);
@@ -599,7 +631,7 @@ impl GeomAdaptorCurve {
                 f = s + 1;
             }
             Some((s, f))
-        } else if u == self.last {
+        } else {
             let (mut s, mut f) = bs.locate_u(self.last, POS_TOL, false);
             if f > bs.nb_knots() {
                 f = bs.nb_knots();
@@ -608,8 +640,6 @@ impl GeomAdaptorCurve {
                 s = f - 1;
             }
             Some((s, f))
-        } else {
-            None
         }
     }
 
@@ -626,7 +656,7 @@ impl GeomAdaptorCurve {
                 if let Some((s, f)) = self.is_boundary(u) {
                     self.bspline_ref().expect("B-spline type").local_d0(u, s, f)
                 } else {
-                    Ok(pnt(self.bspline_cache(cache, u)?.d0(u)))
+                    Ok(pnt(self.with_bspline_cache(cache, u, |c| c.d0(u))?))
                 }
             }
             CurveData::Offset(o) => {
@@ -663,7 +693,7 @@ impl GeomAdaptorCurve {
                 if let Some((s, f)) = self.is_boundary(u) {
                     return self.bspline_ref().expect("B-spline type").local_d1(u, s, f);
                 }
-                let (p, v) = self.bspline_cache(cache, u)?.d1(u);
+                let (p, v) = self.with_bspline_cache(cache, u, |c| c.d1(u))?;
                 (pnt(p), vec3(v))
             }
             CurveData::Offset(o) => {
@@ -699,7 +729,7 @@ impl GeomAdaptorCurve {
                 if let Some((s, f)) = self.is_boundary(u) {
                     return self.bspline_ref().expect("B-spline type").local_d2(u, s, f);
                 }
-                let (p, v1, v2) = self.bspline_cache(cache, u)?.d2(u);
+                let (p, v1, v2) = self.with_bspline_cache(cache, u, |c| c.d2(u))?;
                 (pnt(p), vec3(v1), vec3(v2))
             }
             CurveData::Offset(o) => {
@@ -743,7 +773,7 @@ impl GeomAdaptorCurve {
                 if let Some((s, f)) = self.is_boundary(u) {
                     return self.bspline_ref().expect("B-spline type").local_d3(u, s, f);
                 }
-                let (p, v1, v2, v3) = self.bspline_cache(cache, u)?.d3(u);
+                let (p, v1, v2, v3) = self.with_bspline_cache(cache, u, |c| c.d3(u))?;
                 (pnt(p), vec3(v1), vec3(v2), vec3(v3))
             }
             CurveData::Offset(o) => {

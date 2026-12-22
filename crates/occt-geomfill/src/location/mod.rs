@@ -3,7 +3,9 @@
 //! and `GeomFill_LocFunction`.
 
 pub mod draft;
+pub mod guide;
 pub use draft::{FunctionDraft, LocationDraft, Tensor};
+pub use guide::{GuideTrihedron, LocationGuide};
 
 use occt_approx2::geomlib::tools::fuse_intervals;
 use occt_geom::{CurveType, GeomAdaptorCurve, Shape};

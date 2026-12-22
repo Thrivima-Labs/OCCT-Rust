@@ -3,7 +3,6 @@
 //! `occt-int2d/src/poly_poly.rs` (verified there), made generic over this crate's [`Polygon2d`] trait.
 
 use crate::intpatch::poly::Polygon2d;
-use occt_bnd::BndBox2d;
 use occt_gp::{Pnt2d, XY};
 use occt_math::epsilon;
 
@@ -161,23 +160,109 @@ impl InterferencePolygon2d {
     fn interference(&mut self, o1: &dyn Polygon2d, o2: &dyn Polygon2d) {
         let n1 = o1.nb_segments();
         let n2 = o2.nb_segments();
+        if n1 <= 0 || n2 <= 0 {
+            return;
+        }
+        let Ok((o1_x0, o1_y0, o1_x1, o1_y1)) = o1.bounding().get() else {
+            return;
+        };
+        let Ok((o2_x0, o2_y0, o2_x1, o2_y1)) = o2.bounding().get() else {
+            return;
+        };
         let d1 = o1.deflection_over_estimation();
         let d2 = o2.deflection_over_estimation();
+
+        // Precompute `o2` segments and enlarged AABBs once (filtering against `o1.bounding()`),
+        // preserving exact ascending `i2` order for 0-ULP identity.
+        struct Seg2 {
+            idx: i32,
+            p0: Pnt2d,
+            p1: Pnt2d,
+            x0: f64,
+            y0: f64,
+            x1: f64,
+            y1: f64,
+        }
+        let mut segs2: Vec<Seg2> = Vec::with_capacity(n2 as usize);
+        for i2 in 1..=n2 {
+            let (p2b, p2e) = o2.segment(i2);
+            let x0 = p2b.x().min(p2e.x()) - d2;
+            let x1 = p2b.x().max(p2e.x()) + d2;
+            let y0 = p2b.y().min(p2e.y()) - d2;
+            let y1 = p2b.y().max(p2e.y()) + d2;
+            if x1 < o1_x0 || o1_x1 < x0 || y1 < o1_y0 || o1_y1 < y0 {
+                continue;
+            }
+            segs2.push(Seg2 { idx: i2, p0: p2b, p1: p2e, x0, y0, x1, y1 });
+        }
+        if segs2.is_empty() {
+            return;
+        }
+
+        // Build 2-level contiguous chunk AABBs (leaf chunks of 8, super-chunks of 64) when `segs2`
+        // is large so non-overlapping ranges skip in O(1) while strictly keeping ascending `i2` order.
+        const CHUNK: usize = 8;
+        const SUPER: usize = 8; // 8 * 8 = 64 segments per super-chunk
+        let use_chunks = segs2.len() > 24;
+        let mut chunks: Vec<[f64; 4]> = Vec::new();
+        let mut supers: Vec<[f64; 4]> = Vec::new();
+        if use_chunks {
+            for ch in segs2.chunks(CHUNK) {
+                let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                for s in ch {
+                    if s.x0 < b[0] { b[0] = s.x0; }
+                    if s.y0 < b[1] { b[1] = s.y0; }
+                    if s.x1 > b[2] { b[2] = s.x1; }
+                    if s.y1 > b[3] { b[3] = s.y1; }
+                }
+                chunks.push(b);
+            }
+            for sc in chunks.chunks(SUPER) {
+                let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                for c in sc {
+                    if c[0] < b[0] { b[0] = c[0]; }
+                    if c[1] < b[1] { b[1] = c[1]; }
+                    if c[2] > b[2] { b[2] = c[2]; }
+                    if c[3] > b[3] { b[3] = c[3]; }
+                }
+                supers.push(b);
+            }
+        }
+
         for i1 in 1..=n1 {
-            let mut bso = BndBox2d::default();
             let (p1b, p1e) = o1.segment(i1);
-            bso.add_pnt(&p1b);
-            bso.add_pnt(&p1e);
-            bso.enlarge(d1);
-            if !o2.bounding().is_out(&bso) {
-                for i2 in 1..=n2 {
-                    let mut bst = BndBox2d::default();
-                    let (p2b, p2e) = o2.segment(i2);
-                    bst.add_pnt(&p2b);
-                    bst.add_pnt(&p2e);
-                    bst.enlarge(d2);
-                    if !bso.is_out(&bst) {
-                        self.intersect(i1, i2, &p1b, &p1e, &p2b, &p2e);
+            let x0 = p1b.x().min(p1e.x()) - d1;
+            let x1 = p1b.x().max(p1e.x()) + d1;
+            let y0 = p1b.y().min(p1e.y()) - d1;
+            let y1 = p1b.y().max(p1e.y()) + d1;
+            if x1 < o2_x0 || o2_x1 < x0 || y1 < o2_y0 || o2_y1 < y0 {
+                continue;
+            }
+            if !use_chunks {
+                for s in &segs2 {
+                    if !(x1 < s.x0 || s.x1 < x0 || y1 < s.y0 || s.y1 < y0) {
+                        self.intersect(i1, s.idx, &p1b, &p1e, &s.p0, &s.p1);
+                    }
+                }
+            } else {
+                for (si, sb) in supers.iter().enumerate() {
+                    if x1 < sb[0] || sb[2] < x0 || y1 < sb[1] || sb[3] < y0 {
+                        continue;
+                    }
+                    let c_start = si * SUPER;
+                    let c_end = (c_start + SUPER).min(chunks.len());
+                    for ci in c_start..c_end {
+                        let cb = chunks[ci];
+                        if x1 < cb[0] || cb[2] < x0 || y1 < cb[1] || cb[3] < y0 {
+                            continue;
+                        }
+                        let s_start = ci * CHUNK;
+                        let s_end = (s_start + CHUNK).min(segs2.len());
+                        for s in &segs2[s_start..s_end] {
+                            if !(x1 < s.x0 || s.x1 < x0 || y1 < s.y0 || s.y1 < y0) {
+                                self.intersect(i1, s.idx, &p1b, &p1e, &s.p0, &s.p1);
+                            }
+                        }
                     }
                 }
             }

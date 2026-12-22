@@ -36,7 +36,7 @@
 //! the wrong type, the G1/G2 interval requests of offsets, failed swept/offset evaluations). UPeriod/VPeriod's
 //! check is compiled out of release OCCT; here they fail like Geom_Surface's on a non-periodic surface.
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::sync::Arc;
 
 use occt_bspl::scache::SurfaceCache;
@@ -74,6 +74,19 @@ impl SurfaceType {
 
 type Cache = RefCell<Option<Box<SurfaceCache>>>;
 
+#[derive(Debug)]
+struct BSplineSlot {
+    last_slot: Cell<usize>,
+    fallback: Cache,
+}
+
+impl BSplineSlot {
+    #[inline]
+    fn new() -> Self {
+        Self { last_slot: Cell::new(usize::MAX), fallback: RefCell::new(None) }
+    }
+}
+
 /// GeomAdaptor_Surface::OffsetData.
 #[derive(Debug)]
 struct OffsetData {
@@ -99,7 +112,7 @@ enum SurfaceData {
     Revolution { basis: Box<GeomAdaptorCurve>, axis: Ax1 },
     Offset(Box<OffsetData>),
     Bezier(Cache),
-    BSpline(Cache),
+    BSpline(BSplineSlot),
 }
 
 /// GeomAdaptor_Surface.
@@ -160,7 +173,7 @@ impl Clone for GeomAdaptorSurface {
                 osculating: o.osculating,
             })),
             SurfaceData::Bezier(_) => SurfaceData::Bezier(RefCell::new(None)),
-            SurfaceData::BSpline(_) => SurfaceData::BSpline(RefCell::new(None)),
+            SurfaceData::BSpline(_) => SurfaceData::BSpline(BSplineSlot::new()),
         };
         GeomAdaptorSurface {
             surface: self.surface.clone(),
@@ -462,7 +475,7 @@ impl GeomAdaptorSurface {
             }
             Surface::BSpline(_) => {
                 self.surface_type = SurfaceType::BSplineSurface;
-                self.data = SurfaceData::BSpline(RefCell::new(None));
+                self.data = SurfaceData::BSpline(BSplineSlot::new());
             }
             Surface::Offset(o) => {
                 self.surface_type = SurfaceType::OffsetSurface;
@@ -1005,6 +1018,21 @@ impl GeomAdaptorSurface {
         Ok(Ref::map(cache.borrow(), |c| &**c.as_ref().expect("cache built")))
     }
 
+    #[inline]
+    fn with_bspline_cache<R>(
+        &self,
+        slot: &BSplineSlot,
+        u: f64,
+        v: f64,
+        f: impl FnOnce(&SurfaceCache) -> R,
+    ) -> Result<R> {
+        let bs = self.bspline_ref().expect("B-spline type");
+        if let Some(c) = bs.patch_cache(u, v, &slot.last_slot)? {
+            return Ok(f(c));
+        }
+        Ok(f(&*self.bspline_cache(&slot.fallback, u, v)?))
+    }
+
     /// The parameters snapped onto a bound within ToleranceU/V, with the sides (1 = first, -1 = last, 0 = none).
     #[inline]
     fn sides(&self, uu: f64, vv: f64) -> (f64, f64, i32, i32) {
@@ -1027,6 +1055,7 @@ impl GeomAdaptorSurface {
     }
 
     /// GeomAdaptor_Surface::EvalD0 (Value / D0): no snapping onto the bounds.
+    #[inline]
     pub fn d0(&self, u: f64, v: f64) -> Result<Pnt> {
         match &self.data {
             SurfaceData::Plane(p) => Ok(elslib::d0_pln(u, v, p)),
@@ -1035,7 +1064,7 @@ impl GeomAdaptorSurface {
             SurfaceData::Sphere(s) => Ok(elslib::d0_sphere(u, v, s)),
             SurfaceData::Torus(t) => Ok(elslib::d0_torus(u, v, t)),
             SurfaceData::Bezier(cache) => Ok(pnt(self.bezier_cache(cache, u, v)?.d0(u, v))),
-            SurfaceData::BSpline(cache) => Ok(pnt(self.bspline_cache(cache, u, v)?.d0(u, v))),
+            SurfaceData::BSpline(cache) => Ok(pnt(self.with_bspline_cache(cache, u, v, |c| c.d0(u, v))?)),
             SurfaceData::Extrusion { basis, direction } => {
                 let c = basis.d0(u)?;
                 Ok(Pnt(c.xyz() + v * *direction))
@@ -1063,6 +1092,7 @@ impl GeomAdaptorSurface {
     }
 
     /// GeomAdaptor_Surface::EvalD1.
+    #[inline]
     pub fn d1(&self, uu: f64, vv: f64) -> Result<SurfD1> {
         let (mut u, mut v, us, vs) = self.sides(uu, vv);
         let (p, d1u, d1v) = match &self.data {
@@ -1082,7 +1112,7 @@ impl GeomAdaptorSurface {
                         return bs.local_d1(u, v, u1, u2, v1, v2);
                     }
                 }
-                let [p, a, b] = self.bspline_cache(cache, uu, vv)?.d1(uu, vv);
+                let [p, a, b] = self.with_bspline_cache(cache, uu, vv, |c| c.d1(uu, vv))?;
                 (pnt(p), vec3(a), vec3(b))
             }
             SurfaceData::Extrusion { basis, direction } => {
@@ -1130,7 +1160,7 @@ impl GeomAdaptorSurface {
                         return bs.local_d2(u, v, u1, u2, v1, v2);
                     }
                 }
-                Ok(d2_of(self.bspline_cache(cache, uu, vv)?.d2(uu, vv)))
+                Ok(d2_of(self.with_bspline_cache(cache, uu, vv, |c| c.d2(uu, vv))?))
             }
             SurfaceData::Extrusion { basis, direction } => {
                 let c = basis.d2(u)?;

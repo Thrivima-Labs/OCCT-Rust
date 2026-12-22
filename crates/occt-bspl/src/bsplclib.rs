@@ -576,58 +576,75 @@ fn validate_degree(degree: i32) -> Result<(), Error> {
 #[inline]
 pub fn eval(u: f64, degree: i32, knots: &[f64], dim: usize, poles: &mut [f64]) {
     match dim {
-        1 => eval_g(u, degree, knots, 1, poles),
-        2 => eval_g(u, degree, knots, 2, poles),
-        3 => eval_g(u, degree, knots, 3, poles),
-        4 => eval_g(u, degree, knots, 4, poles),
+        1 => eval_const::<1>(u, degree, knots, poles),
+        2 => eval_const::<2>(u, degree, knots, poles),
+        3 => eval_const::<3>(u, degree, knots, poles),
+        4 => eval_const::<4>(u, degree, knots, poles),
         d => eval_rows(u, degree, knots, d, poles),
     }
 }
 
 #[inline(always)]
-fn eval_g(u: f64, degree: i32, knots: &[f64], dim: usize, poles: &mut [f64]) {
-    let dm1 = degree - 1;
-    let mut dms = degree + 1;
-    let mut step = -1;
-    while step < dm1 {
-        dms -= 1;
-        let mut p = 0usize;
-        let mut dpi = dm1;
-        let mut sti = step;
-        for _ in 0..dms {
-            dpi += 1;
-            sti += 1;
-            let kd = knots[dpi as usize];
-            let x = (kd - u) / (kd - knots[sti as usize]);
-            let y = 1.0 - x;
-            for k in 0..dim {
-                poles[p + k] *= x;
-                poles[p + k] += y * poles[p + k + dim];
-            }
-            p += dim;
+fn eval_const<const D: usize>(u: f64, degree: i32, knots: &[f64], poles: &mut [f64]) {
+    let deg = degree as usize;
+    if deg == 0 {
+        return;
+    }
+    let knots = &knots[..2 * deg];
+    let poles = &mut poles[..(deg + 1) * D];
+    // Clamped endpoint fast paths (0-ULP identical: x = 1, y = 0 or x = 0, y = 1).
+    if knots[0] == u && knots[deg - 1] == u {
+        return;
+    }
+    if knots[deg] == u && knots[2 * deg - 1] == u {
+        let src = deg * D;
+        for k in 0..D {
+            poles[k] = poles[src + k];
         }
-        step += 1;
+        return;
+    }
+    for step in 0..deg {
+        let dms = deg - step;
+        let k_hi = deg - 1;
+        for j in 0..dms {
+            let kd = knots[k_hi + j + 1];
+            let ks = knots[step + j];
+            let x = (kd - u) / (kd - ks);
+            let y = 1.0 - x;
+            let p = j * D;
+            for k in 0..D {
+                poles[p + k] *= x;
+                poles[p + k] += y * poles[p + D + k];
+            }
+        }
     }
 }
 
-/// Eval for long rows, written with slices (same operations as [`eval_g`]).
+/// Eval for long rows, written with slices (same operations as [`eval_const`]).
 #[inline(always)]
 fn eval_rows(u: f64, degree: i32, knots: &[f64], dim: usize, poles: &mut [f64]) {
-    let dm1 = degree - 1;
-    let mut dms = degree + 1;
-    let mut step = -1;
-    while step < dm1 {
-        dms -= 1;
+    let deg = degree as usize;
+    if deg == 0 {
+        return;
+    }
+    let knots = &knots[..2 * deg];
+    let poles = &mut poles[..(deg + 1) * dim];
+    if knots[0] == u && knots[deg - 1] == u {
+        return;
+    }
+    if knots[deg] == u && knots[2 * deg - 1] == u {
+        poles.copy_within(deg * dim..(deg + 1) * dim, 0);
+        return;
+    }
+    for step in 0..deg {
+        let dms = deg - step;
+        let k_hi = deg - 1;
         let mut p = 0usize;
-        let mut dpi = dm1;
-        let mut sti = step;
-        for _ in 0..dms {
-            dpi += 1;
-            sti += 1;
-            let kd = knots[dpi as usize];
-            let x = (kd - u) / (kd - knots[sti as usize]);
+        for j in 0..dms {
+            let kd = knots[k_hi + j + 1];
+            let ks = knots[step + j];
+            let x = (kd - u) / (kd - ks);
             let y = 1.0 - x;
-            // slices: no bounds checks in the inner loop, same operations
             let (a, b) = poles[p..p + 2 * dim].split_at_mut(dim);
             for (pa, pb) in a.iter_mut().zip(b.iter()) {
                 *pa *= x;
@@ -635,7 +652,6 @@ fn eval_rows(u: f64, degree: i32, knots: &[f64], dim: usize, poles: &mut [f64]) 
             }
             p += dim;
         }
-        step += 1;
     }
 }
 
@@ -734,9 +750,9 @@ pub fn derivative(degree: i32, knots: &[f64], dim: usize, length: i32, order: i3
 pub fn bohm(u: f64, degree: i32, n: i32, knots: &[f64], dim: usize, poles: &mut [f64]) {
     match dim {
         1 => bohm1(u, degree, n, knots, poles),
-        2 => bohm_g(u, degree, n, knots, 2, poles),
-        3 => bohm_g(u, degree, n, knots, 3, poles),
-        4 => bohm_g(u, degree, n, knots, 4, poles),
+        2 => bohm_const::<2>(u, degree, n, knots, poles),
+        3 => bohm_const::<3>(u, degree, n, knots, poles),
+        4 => bohm_const::<4>(u, degree, n, knots, poles),
         d => bohm_rows(u, degree, n, knots, d, poles),
     }
 }
@@ -744,107 +760,88 @@ pub fn bohm(u: f64, degree: i32, n: i32, knots: &[f64], dim: usize, poles: &mut 
 /// Bohm, Dimension 1: OCCT divides by the knot difference here (other dimensions multiply by its inverse).
 #[inline(always)]
 fn bohm1(u: f64, degree: i32, n: i32, knot: &[f64], poles: &mut [f64]) {
-    let min = if n < degree { n } else { degree };
-    let degm1 = degree - 1;
-    let mut ddmi = (degree << 1) + 1;
-    let ps_dd = degree as isize;
-    for i in 0..degree {
-        ddmi -= 1;
-        let mut pole = ps_dd;
-        let mut tbis = ps_dd - 1;
-        let mut jdmi = ddmi;
-        let mut j = degm1;
-        while j >= i {
+    let deg = degree as usize;
+    let min = (if n < degree { n } else { degree }) as usize;
+    let knot = &knot[..2 * deg];
+    let poles = &mut poles[..deg + 1];
+    for i in 0..deg {
+        let mut jdmi = 2 * deg - i;
+        let mut j = deg;
+        while j > i {
             jdmi -= 1;
-            let pv = poles[pole as usize] - poles[tbis as usize];
-            let kj = knot[jdmi as usize];
-            let kk = knot[j as usize];
-            poles[pole as usize] = if kj == kk { 0.0 } else { pv / (kj - kk) };
-            pole -= 1;
-            tbis -= 1;
+            let pv = poles[j] - poles[j - 1];
+            let kj = knot[jdmi];
+            let kk = knot[j - 1];
+            poles[j] = if kj == kk { 0.0 } else { pv / (kj - kk) };
             j -= 1;
         }
     }
-    let mut idim: isize = -1;
-    for i in 0..degree {
-        idim += 1;
-        let mut pole = idim;
-        let mut tbis = pole + 1;
-        let coef = u - knot[i as usize];
-        let mut j = i;
-        while j >= 0 {
-            poles[pole as usize] += coef * poles[tbis as usize];
-            pole -= 1;
-            tbis -= 1;
-            j -= 1;
+    for i in 0..deg {
+        let coef = u - knot[i];
+        for j in (0..=i).rev() {
+            poles[j] += coef * poles[j + 1];
         }
     }
     let mut coef = degree as f64;
     let mut dmi = degree;
-    let mut pole = 1usize;
-    for _ in 1..=min {
-        poles[pole] *= coef;
-        pole += 1;
+    for pole in poles.iter_mut().take(min + 1).skip(1) {
+        *pole *= coef;
         dmi -= 1;
         coef *= dmi as f64;
     }
 }
 
 #[inline(always)]
-fn bohm_g(u: f64, degree: i32, n: i32, knot: &[f64], dim: usize, poles: &mut [f64]) {
-    let min = if n < degree { n } else { degree };
-    let degm1 = degree - 1;
-    let mut ddmi = (degree << 1) + 1;
-    let d = dim as isize;
-    let dim2 = 2 * d;
-    let ps_dd = degree as isize * d;
-    for i in 0..degree {
-        ddmi -= 1;
-        let mut pole = ps_dd;
-        let mut tbis = ps_dd - d;
-        let mut jdmi = ddmi;
-        let mut j = degm1;
-        while j >= i {
+fn bohm_const<const D: usize>(u: f64, degree: i32, n: i32, knot: &[f64], poles: &mut [f64]) {
+    let deg = degree as usize;
+    let min = (if n < degree { n } else { degree }) as usize;
+    let knot = &knot[..2 * deg];
+    let poles = &mut poles[..(deg + 1) * D];
+    // Left-clamped endpoint fast path for D1 (0-ULP identical: u - knot[i] == 0 for all i < deg).
+    if min == 1 && deg >= 1 && knot[0] == u && knot[deg - 1] == u {
+        let kj = knot[deg];
+        let coef = if kj == u { 0.0 } else { 1.0 / (kj - u) };
+        let df = degree as f64;
+        for k in 0..D {
+            poles[D + k] = ((poles[D + k] - poles[k]) * coef) * df;
+        }
+        return;
+    }
+    for i in 0..deg {
+        let mut jdmi = 2 * deg - i;
+        let mut j = deg;
+        while j > i {
             jdmi -= 1;
-            let kj = knot[jdmi as usize];
-            let kk = knot[j as usize];
+            let kj = knot[jdmi];
+            let kk = knot[j - 1];
             let coef = if kj == kk { 0.0 } else { 1.0 / (kj - kk) };
-            for _ in 0..dim {
-                let v = poles[pole as usize] - poles[tbis as usize];
-                poles[pole as usize] = v * coef;
-                pole += 1;
-                tbis += 1;
+            let hi = j * D;
+            let lo = hi - D;
+            for k in 0..D {
+                let v = poles[hi + k] - poles[lo + k];
+                poles[hi + k] = v * coef;
             }
-            pole -= dim2;
-            tbis -= dim2;
             j -= 1;
         }
     }
-    let mut idim: isize = -d;
-    for i in 0..degree {
-        idim += d;
-        let mut pole = idim;
-        let mut tbis = pole + d;
-        let coef = u - knot[i as usize];
-        let mut j = i;
-        while j >= 0 {
-            for _ in 0..dim {
-                poles[pole as usize] += coef * poles[tbis as usize];
-                pole += 1;
-                tbis += 1;
+    for i in 0..deg {
+        let coef = u - knot[i];
+        if coef != 0.0 {
+            for j in (0..=i).rev() {
+                let lo = j * D;
+                let hi = lo + D;
+                for k in 0..D {
+                    poles[lo + k] += coef * poles[hi + k];
+                }
             }
-            pole -= dim2;
-            tbis -= dim2;
-            j -= 1;
         }
     }
     let mut coef = degree as f64;
     let mut dmi = degree;
-    let mut pole = dim;
-    for _ in 1..=min {
-        for _ in 0..dim {
-            poles[pole] *= coef;
-            pole += 1;
+    for p in 1..=min {
+        let off = p * D;
+        for k in 0..D {
+            poles[off + k] *= coef;
         }
         dmi -= 1;
         coef *= dmi as f64;
@@ -852,50 +849,50 @@ fn bohm_g(u: f64, degree: i32, n: i32, knot: &[f64], dim: usize, poles: &mut [f6
 }
 
 /// Bohm for long rows (surface evaluation: dimension times poles per row), written with slices so the inner
-/// loops have no bounds checks; the operations are those of [`bohm_g`].
+/// loops have no bounds checks; the operations are those of [`bohm_const`].
 #[inline(always)]
 fn bohm_rows(u: f64, degree: i32, n: i32, knot: &[f64], dim: usize, poles: &mut [f64]) {
-    let min = if n < degree { n } else { degree };
-    let degm1 = degree - 1;
-    let mut ddmi = (degree << 1) + 1;
-    let d = dim as isize;
-    let ps_dd = degree as isize * d;
-    for i in 0..degree {
-        ddmi -= 1;
-        let mut pole = ps_dd;
-        let mut tbis = ps_dd - d;
-        let mut jdmi = ddmi;
-        let mut j = degm1;
-        while j >= i {
+    let deg = degree as usize;
+    let min = (if n < degree { n } else { degree }) as usize;
+    let knot = &knot[..2 * deg];
+    let poles = &mut poles[..(deg + 1) * dim];
+    if min == 1 && deg >= 1 && knot[0] == u && knot[deg - 1] == u {
+        let kj = knot[deg];
+        let coef = if kj == u { 0.0 } else { 1.0 / (kj - u) };
+        let df = degree as f64;
+        let (lo, hi) = poles[..2 * dim].split_at_mut(dim);
+        for (h, l) in hi.iter_mut().zip(lo.iter()) {
+            *h = ((*h - *l) * coef) * df;
+        }
+        return;
+    }
+    for i in 0..deg {
+        let mut jdmi = 2 * deg - i;
+        let mut j = deg;
+        while j > i {
             jdmi -= 1;
-            let kj = knot[jdmi as usize];
-            let kk = knot[j as usize];
+            let kj = knot[jdmi];
+            let kk = knot[j - 1];
             let coef = if kj == kk { 0.0 } else { 1.0 / (kj - kk) };
-            let (lo, hi) = poles[tbis as usize..(pole + d) as usize].split_at_mut(dim);
+            let lo_idx = (j - 1) * dim;
+            let (lo, hi) = poles[lo_idx..lo_idx + 2 * dim].split_at_mut(dim);
             for (h, l) in hi.iter_mut().zip(lo.iter()) {
                 let v = *h - *l;
                 *h = v * coef;
             }
-            pole -= d;
-            tbis -= d;
             j -= 1;
         }
     }
-    let mut idim: isize = -d;
-    for i in 0..degree {
-        idim += d;
-        let mut pole = idim;
-        let mut tbis = pole + d;
-        let coef = u - knot[i as usize];
-        let mut j = i;
-        while j >= 0 {
-            let (lo, hi) = poles[pole as usize..(tbis + d) as usize].split_at_mut(dim);
-            for (l, h) in lo.iter_mut().zip(hi.iter()) {
-                *l += coef * *h;
+    for i in 0..deg {
+        let coef = u - knot[i];
+        if coef != 0.0 {
+            for j in (0..=i).rev() {
+                let lo_idx = j * dim;
+                let (lo, hi) = poles[lo_idx..lo_idx + 2 * dim].split_at_mut(dim);
+                for (l, h) in lo.iter_mut().zip(hi.iter()) {
+                    *l += coef * *h;
+                }
             }
-            pole -= d;
-            tbis -= d;
-            j -= 1;
         }
     }
     let mut coef = degree as f64;
@@ -906,6 +903,155 @@ fn bohm_rows(u: f64, degree: i32, n: i32, knot: &[f64], dim: usize, poles: &mut 
             *x *= coef;
         }
         pole += dim;
+        dmi -= 1;
+        coef *= dmi as f64;
+    }
+}
+
+/// Precompute the `degree * (degree + 1) / 2` reciprocal knot differences `1.0 / (kj - kk)` in the exact
+/// traversal order of [`bohm`] Loop 1 (0-ULP identical).
+pub(crate) fn bohm_inv_knots(degree: i32, knot: &[f64]) -> Box<[f64]> {
+    let deg = degree as usize;
+    let knot = &knot[..2 * deg];
+    let mut out = Vec::with_capacity(deg * (deg + 1) / 2);
+    for i in 0..deg {
+        let mut jdmi = 2 * deg - i;
+        let mut j = deg;
+        while j > i {
+            jdmi -= 1;
+            let kj = knot[jdmi];
+            let kk = knot[j - 1];
+            out.push(if kj == kk { 0.0 } else { 1.0 / (kj - kk) });
+            j -= 1;
+        }
+    }
+    out.into_boxed_slice()
+}
+
+/// Run only Loop 1 of [`bohm`] (the u-independent divided differences) on `poles` of stride `dim`.
+pub(crate) fn bohm_loop1(degree: i32, knot: &[f64], dim: usize, poles: &mut [f64]) {
+    let deg = degree as usize;
+    let knot = &knot[..2 * deg];
+    let poles = &mut poles[..(deg + 1) * dim];
+    for i in 0..deg {
+        let mut jdmi = 2 * deg - i;
+        let mut j = deg;
+        while j > i {
+            jdmi -= 1;
+            let kj = knot[jdmi];
+            let kk = knot[j - 1];
+            let coef = if kj == kk { 0.0 } else { 1.0 / (kj - kk) };
+            let lo_idx = (j - 1) * dim;
+            let (lo, hi) = poles[lo_idx..lo_idx + 2 * dim].split_at_mut(dim);
+            for (h, l) in hi.iter_mut().zip(lo.iter()) {
+                *h = (*h - *l) * coef;
+            }
+            j -= 1;
+        }
+    }
+}
+
+/// Run Loop 2 + Loop 3 of [`bohm`] given poles that already underwent [`bohm_loop1`].
+#[inline]
+pub(crate) fn bohm_loop2_3(u: f64, degree: i32, n: i32, knot: &[f64], dim: usize, poles: &mut [f64]) {
+    let deg = degree as usize;
+    let min = (if n < degree { n } else { degree }) as usize;
+    let knot = &knot[..2 * deg];
+    let poles = &mut poles[..(deg + 1) * dim];
+    if deg == 1 {
+        let coef = u - knot[0];
+        if coef != 0.0 {
+            let (lo, hi) = poles.split_at_mut(dim);
+            for (l, h) in lo.iter_mut().zip(hi.iter()) {
+                *l += coef * *h;
+            }
+        }
+        return;
+    }
+    for i in 0..deg {
+        let coef = u - knot[i];
+        if coef != 0.0 {
+            for j in (0..=i).rev() {
+                let lo_idx = j * dim;
+                let (lo, hi) = poles[lo_idx..lo_idx + 2 * dim].split_at_mut(dim);
+                for (l, h) in lo.iter_mut().zip(hi.iter()) {
+                    *l += coef * *h;
+                }
+            }
+        }
+    }
+    let mut coef = degree as f64;
+    let mut dmi = degree;
+    let mut pole = dim;
+    for _ in 1..=min {
+        for x in poles[pole..pole + dim].iter_mut() {
+            *x *= coef;
+        }
+        pole += dim;
+        dmi -= 1;
+        coef *= dmi as f64;
+    }
+}
+
+/// [`bohm`] for `dim = 3` or `4` using precomputed `inv_k` from [`bohm_inv_knots`] (zero divisions, 0-ULP identical).
+#[inline]
+pub(crate) fn bohm_with_inv(u: f64, degree: i32, n: i32, knot: &[f64], inv_k: &[f64], dim: usize, poles: &mut [f64]) {
+    match dim {
+        3 => bohm_with_inv_const::<3>(u, degree, n, knot, inv_k, poles),
+        4 => bohm_with_inv_const::<4>(u, degree, n, knot, inv_k, poles),
+        _ => bohm(u, degree, n, knot, dim, poles),
+    }
+}
+
+#[inline(always)]
+fn bohm_with_inv_const<const D: usize>(u: f64, degree: i32, n: i32, knot: &[f64], inv_k: &[f64], poles: &mut [f64]) {
+    let deg = degree as usize;
+    let min = (if n < degree { n } else { degree }) as usize;
+    let knot = &knot[..2 * deg];
+    let poles = &mut poles[..(deg + 1) * D];
+    let inv_k = &inv_k[..deg * (deg + 1) / 2];
+    if min == 1 && deg >= 1 && knot[0] == u && knot[deg - 1] == u {
+        let coef = inv_k[deg - 1];
+        let df = degree as f64;
+        for k in 0..D {
+            poles[D + k] = ((poles[D + k] - poles[k]) * coef) * df;
+        }
+        return;
+    }
+    let mut ik = 0usize;
+    for i in 0..deg {
+        let mut j = deg;
+        while j > i {
+            let coef = inv_k[ik];
+            ik += 1;
+            let hi = j * D;
+            let lo = hi - D;
+            for k in 0..D {
+                let v = poles[hi + k] - poles[lo + k];
+                poles[hi + k] = v * coef;
+            }
+            j -= 1;
+        }
+    }
+    for i in 0..deg {
+        let coef = u - knot[i];
+        if coef != 0.0 {
+            for j in (0..=i).rev() {
+                let lo = j * D;
+                let hi = lo + D;
+                for k in 0..D {
+                    poles[lo + k] += coef * poles[hi + k];
+                }
+            }
+        }
+    }
+    let mut coef = degree as f64;
+    let mut dmi = degree;
+    for p in 1..=min {
+        let off = p * D;
+        for k in 0..D {
+            poles[off + k] *= coef;
+        }
         dmi -= 1;
         coef *= dmi as f64;
     }

@@ -8,13 +8,13 @@ use occt_brepadaptor::{BRepAdaptorSurface, SurfaceAdaptor};
 use occt_classify::brep_class3d::SolidClassifier;
 use occt_extrema::geom_api::ProjectPointOnCurve;
 use occt_extrema::pon::POnCurv;
+use occt_extrema::{ExtPC, ExtPElS};
 use occt_extrema2::brep_bnd;
 use occt_extrema2::ext_ps::{ExtPS, ProjectPointOnSurf};
 use occt_extrema2::gen_ext_ps::{ExtAlgo, ExtFlag};
 use occt_extrema2::locate_ext_pc::LocateExtPC;
-use occt_extrema::ExtPC;
-use occt_geom::{Curve, CurveType, GeomAdaptorCurve, GeomAdaptorSurface, GeomCurve, HCurve};
-use occt_gp::{precision, Pnt, Pnt2d};
+use occt_geom::{Curve, CurveType, GeomAdaptorCurve, GeomAdaptorSurface, GeomCurve, HCurve, SurfaceType};
+use occt_gp::{elclib, precision, Cone, Cylinder, Pln, Pnt, Pnt2d, Sphere, Torus};
 use occt_topo::brep::tool as bt;
 use occt_topo::{
     Edge, Explorer, Face, IndexedDataMapOfShape, Orientation, Shape, ShapeEnum, Solid, State,
@@ -28,11 +28,57 @@ use crate::helpers::cmax;
 use crate::range_sample::SurfaceRangeLocalizeData;
 use crate::tools::Tools;
 
+enum FaceProjCache {
+    Plane {
+        pln: Pln,
+        uinf: f64,
+        usup: f64,
+        vinf: f64,
+        vsup: f64,
+        tol: f64,
+    },
+    Cylinder {
+        cyl: Cylinder,
+        uinf: f64,
+        usup: f64,
+        vinf: f64,
+        vsup: f64,
+        tol: f64,
+    },
+    Cone {
+        cone: Cone,
+        uinf: f64,
+        usup: f64,
+        vinf: f64,
+        vsup: f64,
+        tol: f64,
+    },
+    Sphere {
+        sph: Sphere,
+        uinf: f64,
+        usup: f64,
+        vinf: f64,
+        vsup: f64,
+        tol: f64,
+    },
+    Torus {
+        tor: Torus,
+        uinf: f64,
+        usup: f64,
+        vinf: f64,
+        vsup: f64,
+        tol: f64,
+    },
+    General(Box<ExtPS>),
+}
+
 /// Cached geometric tools and intersection helpers (`IntTools_Context`).
 pub struct Context {
     fclass2d_map: IndexedDataMapOfShape<FClass2d>,
     proj_ps_map: IndexedDataMapOfShape<ProjectPointOnSurf>,
+    face_proj_map: IndexedDataMapOfShape<FaceProjCache>,
     proj_pc_map: IndexedDataMapOfShape<ProjectPointOnCurve>,
+    edge_curve_map: IndexedDataMapOfShape<(HCurve, f64, f64)>,
     sclass_map: IndexedDataMapOfShape<SolidClassifier>,
     proj_pt_map: HashMap<usize, ProjectPointOnCurve>,
     proj_s_data_map: IndexedDataMapOfShape<SurfaceRangeLocalizeData>,
@@ -52,7 +98,9 @@ impl Context {
         Self {
             fclass2d_map: IndexedDataMapOfShape::new(),
             proj_ps_map: IndexedDataMapOfShape::new(),
+            face_proj_map: IndexedDataMapOfShape::new(),
             proj_pc_map: IndexedDataMapOfShape::new(),
+            edge_curve_map: IndexedDataMapOfShape::new(),
             sclass_map: IndexedDataMapOfShape::new(),
             proj_pt_map: HashMap::new(),
             proj_s_data_map: IndexedDataMapOfShape::new(),
@@ -69,6 +117,7 @@ impl Context {
     pub fn set_p_on_s_projection_tolerance(&mut self, value: f64) {
         self.my_p_on_s_tolerance = value;
         self.proj_ps_map.clear();
+        self.face_proj_map.clear();
     }
 
     pub fn bnd_box(&mut self, s: &Shape) -> Result<&BndBox> {
@@ -155,10 +204,10 @@ impl Context {
         let idx = self.proj_ps_map.find_index(f.as_shape());
         if idx == 0 {
             let (umin, usup, vmin, vsup) = self.uv_bounds(f)?;
-            let (s_opt, _) = bt::surface(f);
-            let s = s_opt.ok_or(crate::error::Error::NoSuchObject("ProjPS: null surface"))?;
+            let s = bt::surface_transformed(f)?
+                .ok_or(crate::error::Error::NoSuchObject("ProjPS: null surface"))?;
             let tol = self.my_p_on_s_tolerance;
-            let mut ps = ProjectPointOnSurf::with_bounds_tol(
+            let ps = ProjectPointOnSurf::with_bounds_tol(
                 &Pnt::default(),
                 &s,
                 umin,
@@ -168,12 +217,196 @@ impl Context {
                 tol,
                 ExtAlgo::Grad,
             )?;
-            let _ = &mut ps;
-            // Note: we rebuild with ExtFlag::Min on perform inside helper below
             let idx = self.proj_ps_map.add(f.as_shape(), ps);
             return Ok(self.proj_ps_map.change_from_index(idx));
         }
         Ok(self.proj_ps_map.change_from_index(idx))
+    }
+
+    /// Perform cached world-space point-on-surface projection matching
+    /// `IntTools_Context::ProjPS` (`Extrema_ExtFlag_MIN`).
+    ///
+    /// Uses closed-form `ExtPElS` directly for elementary surfaces (`Plane`,
+    /// `Cylinder`, `Cone`, `Sphere`, `Torus`) without building an unused
+    /// `GenExtPS` sampling grid, and caches the initialized `ExtPS` for general
+    /// surfaces (BSpline, Bezier, Revolution, Extrusion, Offset).
+    ///
+    /// Returns `Some((u, v, distance, nearest_point))` in world coordinates.
+    pub fn project_point_on_face(
+        &mut self,
+        p: &Pnt,
+        f: &Face,
+    ) -> Result<Option<(f64, f64, f64, Pnt)>> {
+        let idx = self.face_proj_map.find_index(f.as_shape());
+        let idx = if idx == 0 {
+            let (umin, usup, vmin, vsup) = self.uv_bounds(f)?;
+            let uinf = if precision::is_negative_infinite(umin) {
+                -1.0e10
+            } else {
+                umin
+            };
+            let usup_c = if precision::is_positive_infinite(usup) {
+                1.0e10
+            } else {
+                usup
+            };
+            let vinf = if precision::is_negative_infinite(vmin) {
+                -1.0e10
+            } else {
+                vmin
+            };
+            let vsup_c = if precision::is_positive_infinite(vsup) {
+                1.0e10
+            } else {
+                vsup
+            };
+            let tol = self.my_p_on_s_tolerance;
+            let bas = self.surface_adaptor(f)?;
+            let entry = match bas.get_type() {
+                SurfaceType::Plane => FaceProjCache::Plane {
+                    pln: bas.plane()?,
+                    uinf,
+                    usup: usup_c,
+                    vinf,
+                    vsup: vsup_c,
+                    tol,
+                },
+                SurfaceType::Cylinder => FaceProjCache::Cylinder {
+                    cyl: bas.cylinder()?,
+                    uinf,
+                    usup: usup_c,
+                    vinf,
+                    vsup: vsup_c,
+                    tol,
+                },
+                SurfaceType::Cone => FaceProjCache::Cone {
+                    cone: bas.cone()?,
+                    uinf,
+                    usup: usup_c,
+                    vinf,
+                    vsup: vsup_c,
+                    tol,
+                },
+                SurfaceType::Sphere => FaceProjCache::Sphere {
+                    sph: bas.sphere()?,
+                    uinf,
+                    usup: usup_c,
+                    vinf,
+                    vsup: vsup_c,
+                    tol,
+                },
+                SurfaceType::Torus => FaceProjCache::Torus {
+                    tor: bas.torus()?,
+                    uinf,
+                    usup: usup_c,
+                    vinf,
+                    vsup: vsup_c,
+                    tol,
+                },
+                _ => {
+                    let s = bt::surface_transformed(f)?
+                        .ok_or(crate::error::Error::NoSuchObject("ProjPS: null surface"))?;
+                    let a = SurfaceAdaptor::Geom(GeomAdaptorSurface::with_bounds(
+                        &s, umin, usup, vmin, vsup, 0.0, 0.0,
+                    )?);
+                    let mut ext = ExtPS::empty(&a);
+                    ext.set_algo(ExtAlgo::Grad);
+                    ext.set_flag(ExtFlag::Min);
+                    ext.initialize(&a, umin, usup, vmin, vsup, tol, tol)?;
+                    FaceProjCache::General(Box::new(ext))
+                }
+            };
+            self.face_proj_map.add(f.as_shape(), entry)
+        } else {
+            idx
+        };
+
+        let conf = precision::confusion();
+        let cache = self.face_proj_map.change_from_index(idx);
+        match cache {
+            FaceProjCache::Plane {
+                pln,
+                uinf,
+                usup,
+                vinf,
+                vsup,
+                tol,
+            } => {
+                let mut ext = ExtPElS::new();
+                ext.perform_plane(p, pln, conf);
+                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, *tol, false, false)
+            }
+            FaceProjCache::Cylinder {
+                cyl,
+                uinf,
+                usup,
+                vinf,
+                vsup,
+                tol,
+            } => {
+                let mut ext = ExtPElS::new();
+                ext.perform_cylinder(p, cyl, conf)?;
+                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, *tol, true, false)
+            }
+            FaceProjCache::Cone {
+                cone,
+                uinf,
+                usup,
+                vinf,
+                vsup,
+                tol,
+            } => {
+                let mut ext = ExtPElS::new();
+                ext.perform_cone(p, cone, conf)?;
+                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, *tol, true, false)
+            }
+            FaceProjCache::Sphere {
+                sph,
+                uinf,
+                usup,
+                vinf,
+                vsup,
+                tol,
+            } => {
+                let mut ext = ExtPElS::new();
+                ext.perform_sphere(p, sph, conf)?;
+                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, *tol, true, false)
+            }
+            FaceProjCache::Torus {
+                tor,
+                uinf,
+                usup,
+                vinf,
+                vsup,
+                tol,
+            } => {
+                let mut ext = ExtPElS::new();
+                ext.perform_torus(p, tor, conf)?;
+                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, *tol, true, true)
+            }
+            FaceProjCache::General(ext) => {
+                ext.perform(p)?;
+                if !ext.is_done() {
+                    return Ok(None);
+                }
+                let nb = ext.nb_ext()?;
+                if nb <= 0 {
+                    return Ok(None);
+                }
+                let mut dmin = ext.square_distance(1)?;
+                let mut best = 1;
+                for i in 2..=nb {
+                    let d = ext.square_distance(i)?;
+                    if d < dmin {
+                        dmin = d;
+                        best = i;
+                    }
+                }
+                let pon = ext.point(best)?;
+                let (u, v) = pon.parameter();
+                Ok(Some((u, v, dmin.sqrt(), pon.value())))
+            }
+        }
     }
 
     /// Perform point-on-surface projection matching `IntTools_Context::ProjPS`
@@ -191,36 +424,22 @@ impl Context {
         p: &Pnt,
         f: &Face,
     ) -> Result<Option<(f64, f64, f64)>> {
-        let (umin, usup, vmin, vsup) = self.uv_bounds(f)?;
-        let s = bt::surface_transformed(f)?
-            .ok_or(crate::error::Error::NoSuchObject("ProjPS: null surface"))?;
-        let tol = self.my_p_on_s_tolerance;
-        let a = SurfaceAdaptor::Geom(GeomAdaptorSurface::with_bounds(
-            &s, umin, usup, vmin, vsup, 0.0, 0.0,
-        )?);
-        let mut ext = ExtPS::empty(&a);
-        ext.set_algo(ExtAlgo::Grad);
-        ext.set_flag(ExtFlag::Min);
-        ext.initialize(&a, umin, usup, vmin, vsup, tol, tol)?;
-        ext.perform(p)?;
-        if !ext.is_done() {
-            return Ok(None);
+        Ok(self.project_point_on_face(p, f)?.map(|(u, v, d, _)| (u, v, d)))
+    }
+
+    fn edge_curve_cached(&mut self, e: &Edge) -> Result<Option<(HCurve, f64, f64)>> {
+        let idx = self.edge_curve_map.find_index(e.as_shape());
+        if idx == 0 {
+            let (c_opt, f, l) = bt::curve_transformed(e)?;
+            let Some(c) = c_opt else {
+                return Ok(None);
+            };
+            let idx = self.edge_curve_map.add(e.as_shape(), (c, f, l));
+            let (c, f, l) = self.edge_curve_map.find_from_index(idx);
+            return Ok(Some((c.clone(), *f, *l)));
         }
-        let nb = ext.nb_ext()?;
-        if nb <= 0 {
-            return Ok(None);
-        }
-        let mut dmin = ext.square_distance(1)?;
-        let mut best = 1;
-        for i in 2..=nb {
-            let d = ext.square_distance(i)?;
-            if d < dmin {
-                dmin = d;
-                best = i;
-            }
-        }
-        let (u, v) = ext.point(best)?.parameter();
-        Ok(Some((u, v, dmin.sqrt())))
+        let (c, f, l) = self.edge_curve_map.find_from_index(idx);
+        Ok(Some((c.clone(), *f, *l)))
     }
 
     pub fn proj_pc(&mut self, e: &Edge) -> Result<&mut ProjectPointOnCurve> {
@@ -252,8 +471,9 @@ impl Context {
         if !bt::is_geometric_edge(e2) {
             return Ok((-2, 0.0, 0.0));
         }
-        let (c_opt, f, l) = bt::curve_transformed(e2)?;
-        let c = c_opt.ok_or(crate::error::Error::NoSuchObject("ComputePE: null curve"))?;
+        let (c, f, l) = self
+            .edge_curve_cached(e2)?
+            .ok_or(crate::error::Error::NoSuchObject("ComputePE: null curve"))?;
         let proj = ProjectPointOnCurve::with_range(p1, &c, f, l)?;
         if proj.nb_points() > 0 {
             let dist = proj.lower_distance()?;
@@ -306,8 +526,9 @@ impl Context {
             return Ok((-2, 0.0, 0.0));
         }
         let p = bt::pnt(v);
-        let (c_opt, f, l) = bt::curve_transformed(e)?;
-        let c = c_opt.ok_or(crate::error::Error::NoSuchObject("ComputeVE: null curve"))?;
+        let (c, f, l) = self
+            .edge_curve_cached(e)?
+            .ok_or(crate::error::Error::NoSuchObject("ComputeVE: null curve"))?;
         let proj = ProjectPointOnCurve::with_range(&p, &c, f, l)?;
         if proj.nb_points() == 0 {
             return Ok((-3, 0.0, 0.0));
@@ -442,8 +663,9 @@ impl Context {
     }
 
     pub fn project_point_on_edge(&mut self, p: &Pnt, e: &Edge) -> Result<Option<f64>> {
-        let (c_opt, f, l) = bt::curve_transformed(e)?;
-        let c = c_opt.ok_or(crate::error::Error::NoSuchObject("ProjectPointOnEdge: null curve"))?;
+        let (c, f, l) = self
+            .edge_curve_cached(e)?
+            .ok_or(crate::error::Error::NoSuchObject("ProjectPointOnEdge: null curve"))?;
         let proj = ProjectPointOnCurve::with_range(p, &c, f, l)?;
         if proj.nb_points() > 0 {
             Ok(Some(proj.lower_distance_parameter()?))
@@ -596,4 +818,56 @@ fn refine_vertex_on_curve_end(
         }
     }
     Ok(end_par)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_best_pels(
+    ext: &ExtPElS,
+    uinf: f64,
+    usup: f64,
+    vinf: f64,
+    vsup: f64,
+    tol: f64,
+    u_periodic: bool,
+    v_periodic: bool,
+) -> Result<Option<(f64, f64, f64, Pnt)>> {
+    if !ext.is_done() {
+        return Ok(None);
+    }
+    let nb = ext.nb_ext()?;
+    if nb <= 0 {
+        return Ok(None);
+    }
+    let tau = std::f64::consts::TAU;
+    let mut best: Option<(f64, f64, f64, Pnt)> = None;
+    for i in 1..=nb {
+        let ps = ext.point(i)?;
+        let val = ext.square_distance(i)?;
+        let (mut u, mut v) = ps.parameter();
+        if u_periodic {
+            u = elclib::in_period(u, uinf, uinf + tau);
+            if u > usup + tol {
+                u -= tau;
+            }
+            if u < uinf - tol {
+                u += tau;
+            }
+        }
+        if v_periodic {
+            v = elclib::in_period(v, vinf, vinf + tau);
+            if v > vsup + tol {
+                v -= tau;
+            }
+            if v < vinf - tol {
+                v += tau;
+            }
+        }
+        if (uinf - u) <= tol && (u - usup) <= tol && (vinf - v) <= tol && (v - vsup) <= tol {
+            match best {
+                Some((_, _, dmin, _)) if val >= dmin => {}
+                _ => best = Some((u, v, val, ps.value())),
+            }
+        }
+    }
+    Ok(best.map(|(u, v, d2, pt)| (u, v, d2.sqrt(), pt)))
 }

@@ -12,7 +12,7 @@ use occt_bspl::bsplclib;
 use occt_convert::comp_bezier::CompBezierCurves2dToBSplineCurve2d;
 use occt_geom::geom2d::{BSplineCurve2d, BezierCurve2d, GeomCurve2d};
 use occt_geom::{CurveType, SurfaceType};
-use occt_gp::{elclib, elslib, precision, Ax2d, Ax3, Dir2d, Lin, Pln, Pnt, Pnt2d, Trsf, Vec2d, Vec3};
+use occt_gp::{elclib, elslib, precision, Ax2d, Ax3, Cone, Cylinder, Dir2d, Lin, Pln, Pnt, Pnt2d, Sphere, Torus, Trsf, Vec2d, Vec3};
 
 use crate::app_cont::{cmax, AppContFunction};
 use crate::compute_cline::ComputeCLine;
@@ -85,42 +85,6 @@ fn el_parameters(s: &SurfaceAdaptor, stype: SurfaceType, p: &Pnt) -> Result<(f64
 #[inline]
 fn is_equal(check: f64, with: f64, toler: f64) -> bool {
     (check - with).abs() < toler
-}
-
-/// Function_Value
-#[allow(clippy::too_many_arguments)]
-fn function_value<C: Curve3d + ?Sized>(
-    u: f64,
-    c: &C,
-    s: &SurfaceAdaptor,
-    stype: SurfaceType,
-    u1: f64,
-    u2: f64,
-    v1: f64,
-    v2: f64,
-    ucouture: bool,
-    vcouture: bool,
-) -> Result<Pnt2d> {
-    let p3d = c.value(u)?;
-    let (mut ss, mut t) = el_parameters(s, stype, &p3d)?;
-    if ucouture && (ss < u1 || ss > u2) {
-        ss = elclib::in_period(ss, u1, u2);
-    }
-    if vcouture {
-        if stype == SurfaceType::Sphere {
-            if (ss - u1).abs() > PI {
-                t = PI - t;
-                ss += PI;
-            }
-            if ss > u1 || ss < u2 {
-                ss = elclib::in_period(ss, u1, u2);
-            }
-        }
-        if t < v1 || t > v2 {
-            t = elclib::in_period(t, v1, v2);
-        }
-    }
-    Ok(Pnt2d::new(ss, t))
 }
 
 /// Function_ComputeStep
@@ -677,11 +641,48 @@ fn function_set_uv_bounds<C: Curve3d + ?Sized>(c: &C, s: &SurfaceAdaptor, b: &mu
     Ok(())
 }
 
+/// Cached elementary surface geometry for `ProjLibFunction` (avoids re-extracting/transforming per sample).
+#[derive(Clone, Copy)]
+enum ElSurf {
+    Plane(Pln),
+    Cylinder(Cylinder),
+    Cone(Cone),
+    Sphere(Sphere),
+    Torus(Torus),
+    Other,
+}
+
+impl ElSurf {
+    fn extract(s: &SurfaceAdaptor, stype: SurfaceType) -> Result<Self> {
+        Ok(match stype {
+            SurfaceType::Plane => ElSurf::Plane(s.plane()?),
+            SurfaceType::Cylinder => ElSurf::Cylinder(s.cylinder()?),
+            SurfaceType::Cone => ElSurf::Cone(s.cone()?),
+            SurfaceType::Sphere => ElSurf::Sphere(s.sphere()?),
+            SurfaceType::Torus => ElSurf::Torus(s.torus()?),
+            _ => ElSurf::Other,
+        })
+    }
+
+    #[inline(always)]
+    fn parameters(&self, p: &Pnt) -> Result<(f64, f64)> {
+        Ok(match self {
+            ElSurf::Plane(pl) => elslib::plane_parameters(pl.position(), p),
+            ElSurf::Cylinder(c) => elslib::cylinder_parameters(c.position(), c.radius(), p),
+            ElSurf::Cone(c) => elslib::cone_parameters(c.position(), c.ref_radius(), c.semi_angle(), p),
+            ElSurf::Sphere(c) => elslib::sphere_parameters(c.position(), c.radius(), p),
+            ElSurf::Torus(c) => elslib::torus_parameters(c.position(), c.major_radius(), c.minor_radius(), p),
+            ElSurf::Other => return Err(Error::NoSuchObject("ProjLib_ComputeApprox::Value")),
+        })
+    }
+}
+
 /// ProjLib_Function (the AppCont_Function of ProjLib_ComputeApprox).
 pub(crate) struct ProjLibFunction<'a, C: Curve3d + ?Sized> {
     curve: &'a C,
     surface: &'a SurfaceAdaptor,
     stype: SurfaceType,
+    el_surf: ElSurf,
     is_periodic: [bool; 2],
     period: [f64; 2],
     pub b: UVBounds,
@@ -696,11 +697,33 @@ impl<'a, C: Curve3d + ?Sized> ProjLibFunction<'a, C> {
             if is_periodic[0] { s.u_period()? } else { 0.0 },
             if is_periodic[1] { s.v_period()? } else { 0.0 },
         ];
-        Ok(ProjLibFunction { curve: c, surface: s, stype: s.get_type()?, is_periodic, period, b })
+        let stype = s.get_type()?;
+        let el_surf = ElSurf::extract(s, stype)?;
+        Ok(ProjLibFunction { curve: c, surface: s, stype, el_surf, is_periodic, period, b })
     }
+    #[inline]
     pub(crate) fn value2d(&self, t: f64) -> Result<Pnt2d> {
         let b = &self.b;
-        function_value(t, self.curve, self.surface, self.stype, b.u1, b.u2, b.v1, b.v2, b.ucouture, b.vcouture)
+        let p3d = self.curve.value(t)?;
+        let (mut ss, mut tv) = self.el_surf.parameters(&p3d)?;
+        if b.ucouture && (ss < b.u1 || ss > b.u2) {
+            ss = elclib::in_period(ss, b.u1, b.u2);
+        }
+        if b.vcouture {
+            if self.stype == SurfaceType::Sphere {
+                if (ss - b.u1).abs() > PI {
+                    tv = PI - tv;
+                    ss += PI;
+                }
+                if ss > b.u1 || ss < b.u2 {
+                    ss = elclib::in_period(ss, b.u1, b.u2);
+                }
+            }
+            if tv < b.v1 || tv > b.v2 {
+                tv = elclib::in_period(tv, b.v1, b.v2);
+            }
+        }
+        Ok(Pnt2d::new(ss, tv))
     }
 }
 

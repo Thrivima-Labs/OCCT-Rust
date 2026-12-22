@@ -474,6 +474,7 @@ fn cvtt(x: f64) -> i32 {
 pub struct BoundSortBox {
     boxes: Vec<BndBox>,
     enclosing: BndBox,
+    start: [f64; 3],
     coeff: [f64; 3],
     resolution: i32,
     large: Vec<i32>,
@@ -508,6 +509,7 @@ impl BoundSortBox {
             return Ok(me);
         }
         let (xmin, ymin, zmin, xmax, ymax, zmax) = me.enclosing.get().map_err(|_| Error::Construction("Bnd_Box"))?;
+        me.start = [xmin, ymin, zmin];
         let r = me.resolution as f64;
         me.coeff[0] = if xmax - xmin == 0.0 { 0.0 } else { r / (xmax - xmin) };
         me.coeff[1] = if ymax - ymin == 0.0 { 0.0 } else { r / (ymax - ymin) };
@@ -525,18 +527,18 @@ impl BoundSortBox {
         Ok(me)
     }
 
+    #[inline]
     fn bounding_voxels(&self, b: &BndBox) -> Result<[i32; 6]> {
-        let start = self.enclosing.corner_min().map_err(|_| Error::Construction("Bnd_Box::CornerMin"))?;
         let (x0, y0, z0, x1, y1, z1) = b.get().map_err(|_| Error::Construction("Bnd_Box::Get"))?;
         let hi = self.resolution - 1;
         let f = |v: f64, s: f64, c: f64, d: i32| cvtt((v - s) * c).wrapping_add(d).clamp(0, hi);
         Ok([
-            f(x0, start.x(), self.coeff[0], -1),
-            f(y0, start.y(), self.coeff[1], -1),
-            f(z0, start.z(), self.coeff[2], -1),
-            f(x1, start.x(), self.coeff[0], 1),
-            f(y1, start.y(), self.coeff[1], 1),
-            f(z1, start.z(), self.coeff[2], 1),
+            f(x0, self.start[0], self.coeff[0], -1),
+            f(y0, self.start[1], self.coeff[1], -1),
+            f(z0, self.start[2], self.coeff[2], -1),
+            f(x1, self.start[0], self.coeff[0], 1),
+            f(y1, self.start[1], self.coeff[1], 1),
+            f(z1, self.start[2], self.coeff[2], 1),
         ])
     }
 
@@ -561,8 +563,17 @@ impl BoundSortBox {
     /// Compare(Box): the indices of the boxes not out of `b`, large boxes first.
     pub fn compare(&self, b: &BndBox) -> Result<Vec<i32>> {
         let mut res = Vec::new();
+        let mut flags = vec![0u8; self.boxes.len() + 1];
+        let mut touched = Vec::new();
+        self.compare_into(b, &mut flags, &mut touched, &mut res)?;
+        Ok(res)
+    }
+
+    /// Compare(Box) reusing caller-owned scratch buffers (`flags` must be all zeros with len >= `boxes.len() + 1`).
+    pub fn compare_into(&self, b: &BndBox, flags: &mut Vec<u8>, touched: &mut Vec<i32>, res: &mut Vec<i32>) -> Result<()> {
+        res.clear();
         if b.is_void() || b.is_out(&self.enclosing) {
-            return Ok(res);
+            return Ok(());
         }
         for &i in &self.large {
             if !self.boxes[i as usize - 1].is_out(b) {
@@ -570,31 +581,45 @@ impl BoundSortBox {
             }
         }
         if !self.initialized {
-            return Ok(res);
+            return Ok(());
+        }
+        if flags.len() <= self.boxes.len() {
+            flags.resize(self.boxes.len() + 1, 0);
         }
         let v = self.bounding_voxels(b)?;
-        let mut flags = vec![0u8; self.boxes.len() + 1];
+        touched.clear();
         for x in v[0]..=v[3] {
             for &i in &self.slices[0][x as usize] {
-                flags[i as usize] |= 1;
+                let idx = i as usize;
+                if flags[idx] == 0 {
+                    touched.push(i);
+                }
+                flags[idx] |= 1;
             }
         }
         for y in v[1]..=v[4] {
             for &i in &self.slices[1][y as usize] {
-                flags[i as usize] |= 2;
+                let idx = i as usize;
+                if flags[idx] == 1 {
+                    flags[idx] = 3;
+                }
             }
         }
         for z in v[2]..=v[5] {
             for &i in &self.slices[2][z as usize] {
-                if flags[i as usize] == 3 {
-                    flags[i as usize] = 0;
-                    if !self.boxes[i as usize - 1].is_out(b) {
+                let idx = i as usize;
+                if flags[idx] == 3 {
+                    flags[idx] = 0;
+                    if !self.boxes[idx - 1].is_out(b) {
                         res.push(i);
                     }
                 }
             }
         }
-        Ok(res)
+        for &i in touched.iter() {
+            flags[i as usize] = 0;
+        }
+        Ok(())
     }
 }
 
@@ -644,7 +669,17 @@ impl Interference {
     pub fn new(pg: &Polygon, ph: &Polyhedron) -> Result<Interference> {
         let mut me = Interference { tolerance: Self::tol(pg, ph), ..Default::default() };
         if !pg.bounding().is_out(ph.bounding()) {
-            me.interference(pg, ph)?;
+            let grid = BoundSortBox::new(ph.bounding(), ph.components_bounding())?;
+            me.interference_using_grid(pg, ph, &grid)?;
+        }
+        Ok(me)
+    }
+
+    /// Same algorithm as `Interference::new`, reusing an already-built `BoundSortBox` for `ph`.
+    pub(crate) fn new_with_cached_grid(pg: &Polygon, ph: &Polyhedron, grid: &BoundSortBox) -> Result<Interference> {
+        let mut me = Interference { tolerance: Self::tol(pg, ph), ..Default::default() };
+        if !pg.bounding().is_out(ph.bounding()) {
+            me.interference_using_grid(pg, ph, grid)?;
         }
         Ok(me)
     }
@@ -658,17 +693,20 @@ impl Interference {
         Ok(me)
     }
 
-    fn interference(&mut self, pg: &Polygon, ph: &Polyhedron) -> Result<()> {
-        let grid = BoundSortBox::new(ph.bounding(), ph.components_bounding())?;
+    fn interference_using_grid(&mut self, pg: &Polygon, ph: &Polyhedron, grid: &BoundSortBox) -> Result<()> {
         self.begin_of_closed_polygon = pg.closed();
         let def_ph = ph.deflection_over_estimation();
+        let mut flags = Vec::new();
+        let mut touched = Vec::new();
+        let mut liste = Vec::new();
         self.i_lin = 1;
         while self.i_lin <= pg.nb_segments() {
             let mut bof_seg = BndBox::default();
             bof_seg.add_pnt(&pg.begin_of_seg(self.i_lin));
             bof_seg.add_pnt(&pg.end_of_seg(self.i_lin));
             bof_seg.enlarge(pg.deflection_over_estimation());
-            for ind_tri in grid.compare(&bof_seg)? {
+            grid.compare_into(&bof_seg, &mut flags, &mut touched, &mut liste)?;
+            for &ind_tri in &liste {
                 let p1 = pg.begin_of_seg(self.i_lin);
                 let p2 = pg.end_of_seg(self.i_lin);
                 let (t0, t1, t2) = ph.triangle(ind_tri);
@@ -699,6 +737,9 @@ impl Interference {
     fn interference_grid(&mut self, pg: &Polygon, ph: &Polyhedron, grid: &BoundSortBox) -> Result<()> {
         self.begin_of_closed_polygon = pg.closed();
         let nbseg = pg.nb_segments();
+        let mut flags = Vec::new();
+        let mut touched = Vec::new();
+        let mut liste = Vec::new();
         self.i_lin = 1;
         while self.i_lin <= nbseg {
             let mut bof_seg = BndBox::default();
@@ -706,7 +747,7 @@ impl Interference {
             bof_seg.add_pnt(&pg.end_of_seg(self.i_lin));
             bof_seg.enlarge(pg.deflection_over_estimation());
             let def_ph = ph.deflection_over_estimation();
-            let liste = grid.compare(&bof_seg)?;
+            grid.compare_into(&bof_seg, &mut flags, &mut touched, &mut liste)?;
             let (mut p1, mut p2, mut beg0, mut end0) = (Pnt::default(), Pnt::default(), Pnt::default(), Pnt::default());
             if !liste.is_empty() {
                 p1 = pg.begin_of_seg(self.i_lin);
@@ -714,7 +755,7 @@ impl Interference {
                 beg0 = p1;
                 end0 = p2;
             }
-            for ind_tri in liste {
+            for &ind_tri in &liste {
                 let (t0, t1, t2) = ph.triangle(ind_tri);
                 let (tri_nor, tri_dp) = plane_equation(&ph.point(t0), &ph.point(t1), &ph.point(t2));
                 if self.i_lin == 1 {

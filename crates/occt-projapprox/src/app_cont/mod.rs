@@ -128,7 +128,8 @@ pub struct LeastSquare {
     done: bool,
 }
 
-/// FixSingleBorderPoint
+/// FixSingleBorderPoint: writes fixed border points into `out_p2d` and `out_p`.
+#[allow(clippy::too_many_arguments)]
 fn fix_single_border_point<F: AppContFunction + ?Sized>(
     ssp: &F,
     nb_p: i32,
@@ -136,14 +137,28 @@ fn fix_single_border_point<F: AppContFunction + ?Sized>(
     the_u: f64,
     the_u0: f64,
     the_u1: f64,
-) -> Result<(Vec<Pnt2d>, Vec<Pnt>)> {
+    out_p2d: &mut [Pnt2d],
+    out_p: &mut [Pnt],
+) -> Result<()> {
     let max_iter = 15;
     let n3 = nb_p.max(1) as usize;
     let n2 = nb_p2d.max(1) as usize;
-    let mut tab_p = vec![Pnt::default(); n3];
-    let mut prev_p = vec![Pnt::default(); n3];
-    let mut tab_p2d = vec![Pnt2d::default(); n2];
-    let mut prev_p2d = vec![Pnt2d::default(); n2];
+    let mut stack_p = [Pnt::default(); 4];
+    let mut stack_p2d = [Pnt2d::default(); 4];
+    let mut heap_p: Vec<Pnt>;
+    let mut heap_p2d: Vec<Pnt2d>;
+    let tab_p: &mut [Pnt] = if n3 <= 4 {
+        &mut stack_p[..n3]
+    } else {
+        heap_p = vec![Pnt::default(); n3];
+        &mut heap_p
+    };
+    let tab_p2d: &mut [Pnt2d] = if n2 <= 4 {
+        &mut stack_p2d[..n2]
+    } else {
+        heap_p2d = vec![Pnt2d::default(); n2];
+        &mut heap_p2d
+    };
     let mult = if (the_u - the_u0) > (the_u1 - the_u) { 1.0 } else { -1.0 };
     let start_param = the_u;
     let mut prev_dist = 1.0;
@@ -155,27 +170,27 @@ fn fix_single_border_point<F: AppContFunction + ?Sized>(
     for an_iter in 1..max_iter {
         dd *= dec;
         let curr_param = start_param + dd;
-        ssp.value(curr_param, &mut tab_p2d, &mut tab_p)?;
+        ssp.value(curr_param, tab_p2d, tab_p)?;
         if an_iter > 1 {
             curr_dist = 0.0;
             for j in 0..nb_p as usize {
-                curr_dist += tab_p[j].distance(&prev_p[j]);
+                curr_dist += tab_p[j].distance(&out_p[j]);
             }
             for j in 0..nb_p2d as usize {
-                curr_dist += tab_p2d[j].distance(&prev_p2d[j]);
+                curr_dist += tab_p2d[j].distance(&out_p2d[j]);
             }
             if an_iter > 2 && curr_dist / prev_dist > 10.0 {
                 break;
             }
         }
-        prev_p.copy_from_slice(&tab_p);
-        prev_p2d.copy_from_slice(&tab_p2d);
+        out_p[..n3].copy_from_slice(tab_p);
+        out_p2d[..n2].copy_from_slice(tab_p2d);
         prev_dist = curr_dist;
         if prev_dist <= eps {
             break;
         }
     }
-    Ok((prev_p2d, prev_p))
+    Ok(())
 }
 
 impl LeastSquare {
@@ -219,6 +234,8 @@ impl LeastSquare {
         let n2 = nb_p2d.max(1) as usize;
         let mut tab_p = vec![Pnt::default(); n3];
         let mut tab_p2d = vec![Pnt2d::default(); n2];
+        let mut fix_p = vec![Pnt::default(); n3];
+        let mut fix_p2d = vec![Pnt2d::default(); n2];
         let mut tab_v = vec![Vec3::default(); n3];
         let mut tab_v2d = vec![Vec2d::default(); n2];
 
@@ -339,17 +356,17 @@ impl LeastSquare {
 
             if my_first_c == Constraint::PassPoint || my_first_c == Constraint::TangencyPoint {
                 ssp.value(u0, &mut tab_p2d, &mut tab_p)?;
-                let (fix2d, fix) = fix_single_border_point(ssp, nb_p, nb_p2d, u0, u0, u1)?;
+                fix_single_border_point(ssp, nb_p, nb_p2d, u0, u0, u1, &mut fix_p2d, &mut fix_p)?;
                 let mut i2 = 0;
                 for k in 0..nb_p as usize {
-                    let q = if fix[k].distance(&tab_p[k]) > 0.1 { fix[k] } else { tab_p[k] };
+                    let q = if fix_p[k].distance(&tab_p[k]) > 0.1 { fix_p[k] } else { tab_p[k] };
                     ls.poles[i2] = q.x();
                     ls.poles[i2 + 1] = q.y();
                     ls.poles[i2 + 2] = q.z();
                     i2 += 3;
                 }
                 for k in 0..nb_p2d as usize {
-                    let q = if fix2d[k].distance(&tab_p2d[k]) > 0.1 { fix2d[k] } else { tab_p2d[k] };
+                    let q = if fix_p2d[k].distance(&tab_p2d[k]) > 0.1 { fix_p2d[k] } else { tab_p2d[k] };
                     ls.poles[i2] = q.x();
                     ls.poles[i2 + 1] = q.y();
                     i2 += 2;
@@ -366,17 +383,17 @@ impl LeastSquare {
             let lastrow = (cls - 1) * nbcol;
             if my_last_c == Constraint::PassPoint || my_last_c == Constraint::TangencyPoint {
                 ssp.value(u1, &mut tab_p2d, &mut tab_p)?;
-                let (fix2d, fix) = fix_single_border_point(ssp, nb_p, nb_p2d, u1, u0, u1)?;
+                fix_single_border_point(ssp, nb_p, nb_p2d, u1, u0, u1, &mut fix_p2d, &mut fix_p)?;
                 let mut i2 = lastrow;
                 for k in 0..nb_p as usize {
-                    let q = if fix[k].distance(&tab_p[k]) > 0.1 { fix[k] } else { tab_p[k] };
+                    let q = if fix_p[k].distance(&tab_p[k]) > 0.1 { fix_p[k] } else { tab_p[k] };
                     ls.poles[i2] = q.x();
                     ls.poles[i2 + 1] = q.y();
                     ls.poles[i2 + 2] = q.z();
                     i2 += 3;
                 }
                 for k in 0..nb_p2d as usize {
-                    let q = if fix2d[k].distance(&tab_p2d[k]) > 0.1 { fix2d[k] } else { tab_p2d[k] };
+                    let q = if fix_p2d[k].distance(&tab_p2d[k]) > 0.1 { fix_p2d[k] } else { tab_p2d[k] };
                     ls.poles[i2] = q.x();
                     ls.poles[i2 + 1] = q.y();
                     i2 += 2;

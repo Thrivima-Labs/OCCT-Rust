@@ -53,7 +53,7 @@ impl CacheParams {
     }
 
     /// IsCacheValid.
-    #[inline]
+    #[inline(always)]
     pub fn is_cache_valid(&self, p: f64) -> bool {
         let np = self.periodic_normalization(p);
         let delta = np - self.span_start;
@@ -100,6 +100,7 @@ impl<const D: usize> CurveCache<D> {
         }
     }
 
+    #[inline(always)]
     pub fn is_cache_valid(&self, p: f64) -> bool {
         self.params.is_cache_valid(p)
     }
@@ -171,16 +172,18 @@ impl<const D: usize> CurveCache<D> {
     /// D0Local.
     #[inline]
     pub fn d0_local(&self, local: f64) -> [f64; D] {
-        let mut pt = [0.0; 4];
         let deg = self.params.degree;
+        if !self.is_rational {
+            let mut r = [0.0; D];
+            plib::eval_poly0_n::<D>(&mut r, &self.buf, deg as usize * D, deg, local);
+            return r;
+        }
+        let mut pt = [0.0; 4];
         let rl = self.row_length as i32;
         plib::no_derivative_eval_polynomial(local, deg, rl, deg * rl, &self.buf, &mut pt);
         let mut r = [0.0; D];
-        r.copy_from_slice(&pt[..D]);
-        if self.is_rational {
-            for x in r.iter_mut() {
-                *x /= pt[D];
-            }
+        for k in 0..D {
+            r[k] = pt[k] / pt[D];
         }
         r
     }

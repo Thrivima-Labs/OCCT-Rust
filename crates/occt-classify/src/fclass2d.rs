@@ -10,7 +10,10 @@ use occt_topo::top_abs::{Orientation, ShapeEnum, State};
 use occt_topo::top_exp::{self, Explorer};
 use occt_topo::topods::{Edge, Face, Wire};
 
-use crate::brep_class::FaceClassifier;
+use std::cell::OnceCell;
+use std::rc::Rc;
+
+use crate::brep_class::{CachedFace, FaceClassifier};
 use crate::util::{dir2d_nc, BRepAdaptorSurface, REAL_LAST};
 use crate::{Error, Result};
 
@@ -372,11 +375,21 @@ pub struct FClass2d {
     umax: f64,
     vmin: f64,
     vmax: f64,
+    is_uper: bool,
+    is_vper: bool,
+    uperiod: f64,
+    vperiod: f64,
+    cached_face: OnceCell<Rc<CachedFace>>,
 }
 
 impl FClass2d {
     /// BRepTopAdaptor_FClass2d(F, TolUV)
     pub fn new(face: &Face, toluv: f64) -> Result<FClass2d> {
+        let surf = BRepAdaptorSurface::new(face, false)?;
+        let is_uper = surf.is_u_periodic();
+        let is_vper = surf.is_v_periodic();
+        let uperiod = if is_uper { surf.u_period()? } else { 0.0 };
+        let vperiod = if is_vper { surf.v_period()? } else { 0.0 };
         let mut me = FClass2d {
             tab_class: Vec::new(),
             tab_orien: Vec::new(),
@@ -390,8 +403,12 @@ impl FClass2d {
             umax: -0.0,
             vmin: 0.0,
             vmax: -0.0,
+            is_uper,
+            is_vper,
+            uperiod,
+            vperiod,
+            cached_face: OnceCell::new(),
         };
-        let surf = BRepAdaptorSurface::new(face, false)?;
         let f = me.face.clone();
         let mut nb_e;
         const EPS: f64 = 1.0e-10;
@@ -699,6 +716,20 @@ impl FClass2d {
         self.run(puv, recadre, Some(tol))
     }
 
+    fn classify_with_cache(&self, p: &Pnt2d, tol: f64) -> Result<State> {
+        let cf = match self.cached_face.get() {
+            Some(c) => c,
+            None => {
+                let built = Rc::new(CachedFace::build(&self.face, false)?);
+                let _ = self.cached_face.set(built);
+                self.cached_face.get().expect("just initialized")
+            }
+        };
+        let mut fc = FaceClassifier::new();
+        fc.perform_with_cache(cf, p, tol, false, 0.1)?;
+        Ok(fc.state())
+    }
+
     fn run(&self, puv: &Pnt2d, recadre: bool, on_tol: Option<f64>) -> Result<State> {
         let n = self.tab_class.len();
         if n == 0 {
@@ -706,11 +737,10 @@ impl FClass2d {
         }
         let (mut u, mut v) = (puv.x(), puv.y());
         let (mut uu, mut vv) = (u, v);
-        let surf = BRepAdaptorSurface::new(&self.face, false)?;
-        let is_uper = surf.is_u_periodic();
-        let is_vper = surf.is_v_periodic();
-        let uperiod = if is_uper { surf.u_period()? } else { 0.0 };
-        let vperiod = if is_vper { surf.v_period()? } else { 0.0 };
+        let is_uper = self.is_uper;
+        let is_vper = self.is_vper;
+        let uperiod = self.uperiod;
+        let vperiod = self.vperiod;
         let mut status;
         let (mut urecadre, mut vrecadre) = (false, false);
         if recadre {
@@ -799,10 +829,8 @@ impl FClass2d {
                 status = match dedans {
                     0 => match on_tol {
                         None => {
-                            let mut fc = FaceClassifier::new();
                             let t = if self.toluv > 4.0 { 4.0 } else { self.toluv };
-                            fc.perform(&self.face, &p, t, false, 0.1)?;
-                            fc.state()
+                            self.classify_with_cache(&p, t)?
                         }
                         Some(_) => State::On,
                     },
@@ -810,9 +838,7 @@ impl FClass2d {
                     _ => State::Out,
                 };
             } else {
-                let mut fc = FaceClassifier::new();
-                fc.perform(&self.face, &p, on_tol.unwrap_or(self.toluv), false, 0.1)?;
-                status = fc.state();
+                status = self.classify_with_cache(&p, on_tol.unwrap_or(self.toluv))?;
             }
             if !recadre || (!is_uper && !is_vper) {
                 return Ok(status);

@@ -398,7 +398,8 @@ pub struct ExtPC<'a, C: CurveTool + ?Sized> {
     done: bool,
     dist1: f64,
     dist2: f64,
-    ext_pc: GenExtPC<'a, C>,
+    ext_pc: Option<GenExtPC<'a, C>>,
+    ext_pc_ready: bool,
     tolu: f64,
     tolf: f64,
     sample: i32,
@@ -435,7 +436,8 @@ impl<'a, C: CurveTool + ?Sized> ExtPC<'a, C> {
             done: false,
             dist1: f64::MAX,
             dist2: f64::MAX,
-            ext_pc: GenExtPC::with_curve(c)?,
+            ext_pc: None,
+            ext_pc_ready: false,
             tolu: c.resolution(precision::confusion()),
             tolf: tol_f,
             sample: 17,
@@ -460,6 +462,7 @@ impl<'a, C: CurveTool + ?Sized> ExtPC<'a, C> {
         self.tolu = c.resolution(precision::confusion());
         self.ty = c.get_type();
         self.done = false;
+        self.ext_pc_ready = false;
         self.dist1 = f64::MAX;
         self.dist2 = f64::MAX;
         self.sample = 17;
@@ -498,7 +501,7 @@ impl<'a, C: CurveTool + ?Sized> ExtPC<'a, C> {
                 self.intuinf = self.uinf;
                 self.intusup = self.usup;
                 self.sample = c.bezier()?.nb_poles() * 2;
-                self.ext_pc.initialize_curve(c)?;
+                self.ensure_ext_pc()?;
                 self.interval_perform(&p)?;
                 return Ok(());
             }
@@ -605,7 +608,7 @@ impl<'a, C: CurveTool + ?Sized> ExtPC<'a, C> {
             let mut distmin = f64::MAX;
             let mut min1;
             let mut min2 = 0.0;
-            self.ext_pc.initialize_curve(c)?;
+            self.ensure_ext_pc()?;
             for idx in first_used..last_used {
                 let mut af = k(idx) + period_jump;
                 let mut al = k(idx + 1) + period_jump;
@@ -684,7 +687,7 @@ impl<'a, C: CurveTool + ?Sized> ExtPC<'a, C> {
             val[vi] = c.value(self.usup)?.square_distance(p);
             param[vi] = self.usup;
 
-            self.ext_pc.initialize_curve(c)?;
+            self.ensure_ext_pc()?;
 
             for idx in 1..n - 1 {
                 if val[idx] <= precision::square_confusion() {
@@ -764,7 +767,7 @@ impl<'a, C: CurveTool + ?Sized> ExtPC<'a, C> {
         let periodic = c.is_periodic()?;
         let mut s1;
         let mut s2 = 0.0;
-        self.ext_pc.initialize_curve(c)?;
+        self.ensure_ext_pc()?;
         for i in 1..=n {
             self.intuinf = inter[i as usize - 1];
             self.intusup = inter[i as usize];
@@ -810,23 +813,41 @@ impl<'a, C: CurveTool + ?Sized> ExtPC<'a, C> {
         Ok(())
     }
 
+    fn ensure_ext_pc(&mut self) -> Result<()> {
+        if self.ext_pc_ready {
+            return Ok(());
+        }
+        match self.ext_pc {
+            Some(ref mut g) => g.initialize_curve(self.c)?,
+            None => self.ext_pc = Some(GenExtPC::with_curve(self.c)?),
+        }
+        self.ext_pc_ready = true;
+        Ok(())
+    }
+
     fn interval_perform(&mut self, p: &Pnt) -> Result<()> {
-        self.ext_pc.initialize(self.sample, self.intuinf, self.intusup, self.tolu, self.tolf);
-        self.ext_pc.perform(*p)?;
-        self.done = self.ext_pc.is_done();
+        self.ensure_ext_pc()?;
+        let ext_pc = self.ext_pc.as_mut().expect("ext_pc initialized");
+        ext_pc.initialize(self.sample, self.intuinf, self.intusup, self.tolu, self.tolf);
+        ext_pc.perform(*p)?;
+        self.done = ext_pc.is_done();
         if self.done {
-            let nb = self.ext_pc.nb_ext()?;
+            let nb = ext_pc.nb_ext()?;
             let periodic = tool_is_periodic(self.c)?;
+            let period = if periodic { self.c.period()? } else { 0.0 };
+            let mut sols = Vec::with_capacity(nb.max(0) as usize);
             for i in 1..=nb {
-                let pc = self.ext_pc.point(i);
+                let pc = ext_pc.point(i);
                 let mut u = pc.parameter();
                 if periodic {
-                    u = elclib::in_period(u, self.uinf, self.uinf + self.c.period()?);
+                    u = elclib::in_period(u, self.uinf, self.uinf + period);
                 }
                 if u >= self.uinf - self.tolu && u <= self.usup + self.tolu {
-                    let (sd, im) = (self.ext_pc.square_distance(i), self.ext_pc.is_min(i));
-                    self.add_sol(u, pc.value(), sd, im);
+                    sols.push((u, pc.value(), ext_pc.square_distance(i), ext_pc.is_min(i)));
                 }
+            }
+            for (u, v, sd, im) in sols {
+                self.add_sol(u, v, sd, im);
             }
         }
         Ok(())

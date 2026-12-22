@@ -99,7 +99,6 @@ impl BeanFaceIntersector {
     pub fn init_edge_face(&mut self, edge: &Edge, face: &Face, ctx: &mut Context) -> Result<()> {
         let bac = BRepAdaptorCurve::new(edge)?;
         let bas = ctx.surface_adaptor(face)?.clone();
-        let trsf_s = bt::surface_transformed(face)?;
         let sa = bas.to_surface();
         let bean_tol = bt::tolerance_edge(edge);
         let face_tol = bt::tolerance_face(face);
@@ -117,7 +116,7 @@ impl BeanFaceIntersector {
         self.my_v_max = sa.last_v_parameter();
         self.my_curve = Some(bac);
         self.my_surface = Some(bas);
-        self.my_trsf_surface = trsf_s;
+        self.my_trsf_surface = None;
         self.my_results.clear();
         self.my_is_done = false;
         self.my_min_sq_distance = f64::MAX;
@@ -131,7 +130,6 @@ impl BeanFaceIntersector {
         bean_tol: f64,
         face_tol: f64,
     ) -> Result<()> {
-        let trsf_s = bt::surface_transformed(surface.face())?;
         let sa = surface.to_surface();
         let ca = CurveAdaptor::BRep(Box::new(curve.clone()));
         self.my_bean_tolerance = bean_tol;
@@ -144,7 +142,7 @@ impl BeanFaceIntersector {
         self.my_v_max = sa.last_v_parameter();
         self.my_curve = Some(curve);
         self.my_surface = Some(surface);
-        self.my_trsf_surface = trsf_s;
+        self.my_trsf_surface = None;
         self.my_results.clear();
         self.my_is_done = false;
         self.my_min_sq_distance = f64::MAX;
@@ -325,26 +323,34 @@ impl BeanFaceIntersector {
 
         if st == SurfaceType::Plane {
             let pln = sa.plane()?;
-            let (dir, p_loc) = match ct {
+            let (dir, p_loc, r_circ) = match ct {
                 CurveType::Circle => {
                     let c = ca.circle()?;
-                    (*c.axis().direction(), *c.location())
+                    (*c.axis().direction(), *c.location(), Some(c.radius()))
                 }
                 CurveType::Ellipse => {
                     let e = ca.ellipse()?;
-                    (*e.axis().direction(), *e.location())
+                    (*e.axis().direction(), *e.location(), None)
                 }
                 CurveType::Hyperbola => {
                     let h = ca.hyperbola()?;
-                    (*h.axis().direction(), *h.location())
+                    (*h.axis().direction(), *h.location(), None)
                 }
                 CurveType::Parabola => {
                     let p = ca.parabola()?;
-                    (*p.axis().direction(), *p.location())
+                    (*p.axis().direction(), *p.location(), None)
                 }
                 _ => return Ok(false),
             };
             if dir.angle(pln.axis().direction()) > precision::angular() {
+                if let Some(rc) = r_circ {
+                    let sin_a = Vec3::from_dir(&dir)
+                        .crossed(&Vec3::from_dir(pln.axis().direction()))
+                        .magnitude();
+                    if pln.distance(&p_loc) > rc * sin_a + self.my_criteria {
+                        return Ok(true);
+                    }
+                }
                 return Ok(false);
             }
             has_intersection = false;
@@ -357,6 +363,18 @@ impl BeanFaceIntersector {
             if ct == CurveType::Line {
                 let lin = ca.line()?;
                 if !lin.direction().is_parallel(&cyl_dir, precision::angular()) {
+                    // Skew/non-parallel line: exact minimum distance to cylinder axis.
+                    let cross = Vec3::from_dir(lin.direction()).crossed(&Vec3::from_dir(&cyl_dir));
+                    let cm = cross.magnitude();
+                    if cm > 1.0e-12 {
+                        let d_axis = Vec3::from_points(cyl_axis.location(), lin.location())
+                            .dot(&cross)
+                            .abs()
+                            / cm;
+                        if d_axis > cyl_r + self.my_criteria {
+                            return Ok(true);
+                        }
+                    }
                     return Ok(false);
                 }
                 has_intersection = false;
@@ -364,10 +382,16 @@ impl BeanFaceIntersector {
                 is_coincide = dist < self.my_criteria;
             } else if ct == CurveType::Circle {
                 let circ = ca.circle()?;
+                let dist_loc = Lin::new(*cyl_axis).distance(circ.location());
                 if cyl_dir.angle(circ.axis().direction()) > precision::angular() {
+                    let rc = circ.radius();
+                    if dist_loc - rc > cyl_r + self.my_criteria
+                        || dist_loc + rc < cyl_r - self.my_criteria
+                    {
+                        return Ok(true);
+                    }
                     return Ok(false);
                 }
-                let dist_loc = Lin::new(*cyl_axis).distance(circ.location());
                 let dist = dist_loc + (circ.radius() - cyl_r).abs();
                 is_coincide = dist < self.my_criteria;
                 if !is_coincide {
@@ -381,6 +405,56 @@ impl BeanFaceIntersector {
                 let lin = ca.line()?;
                 let dist = lin.distance(sph.location()) - sph.radius();
                 has_intersection = dist < self.my_criteria;
+            } else if ct == CurveType::Circle {
+                let circ = ca.circle()?;
+                let rc = circ.radius();
+                let rs = sph.radius();
+                let dc = sph.location().distance(circ.location());
+                let dp = Vec3::from_points(circ.location(), sph.location())
+                    .dot(&Vec3::from_dir(circ.axis().direction()))
+                    .abs();
+                if dp > rs + self.my_criteria
+                    || dc - rc > rs + self.my_criteria
+                    || dc + rc < rs - self.my_criteria
+                {
+                    has_intersection = false;
+                }
+            }
+        } else if st == SurfaceType::Torus {
+            let tor = sa.torus()?;
+            let rmaj = tor.major_radius();
+            let rmin = tor.minor_radius();
+            let tz = Vec3::from_dir(tor.axis().direction());
+            if ct == CurveType::Line {
+                let lin = ca.line()?;
+                if lin.distance(tor.location()) > rmaj + rmin + self.my_criteria {
+                    has_intersection = false;
+                } else {
+                    let p1 = elclib::value_lin(self.my_first_parameter, &lin);
+                    let p2 = elclib::value_lin(self.my_last_parameter, &lin);
+                    let z1 = Vec3::from_points(tor.location(), &p1).dot(&tz);
+                    let z2 = Vec3::from_points(tor.location(), &p2).dot(&tz);
+                    let zlim = rmin + self.my_criteria;
+                    if (z1 > zlim && z2 > zlim) || (z1 < -zlim && z2 < -zlim) {
+                        has_intersection = false;
+                    }
+                }
+            } else if ct == CurveType::Circle {
+                let circ = ca.circle()?;
+                let rc = circ.radius();
+                let dc = tor.location().distance(circ.location());
+                let sin_a = Vec3::from_dir(circ.axis().direction())
+                    .crossed(&tz)
+                    .magnitude();
+                let h = Vec3::from_points(tor.location(), circ.location())
+                    .dot(&tz)
+                    .abs();
+                if dc - rc > rmaj + rmin + self.my_criteria
+                    || (rmaj > rmin && dc + rc < rmaj - rmin - self.my_criteria)
+                    || h > rmin + rc * sin_a + self.my_criteria
+                {
+                    has_intersection = false;
+                }
             }
         }
 
@@ -416,7 +490,11 @@ impl BeanFaceIntersector {
         }
 
         if !found {
-            if let Some(ref trsf_s) = self.my_trsf_surface {
+            let trsf_s_opt = match self.my_trsf_surface {
+                Some(ref s) => Some(s.clone()),
+                None => bt::surface_transformed(bas.face())?,
+            };
+            if let Some(ref trsf_s) = trsf_s_opt {
                 for i in 0..4 {
                     let iso_par = match i {
                         0 => self.my_u_min,
@@ -959,6 +1037,9 @@ impl BeanFaceIntersector {
         };
 
         if sa.get_type()? == SurfaceType::BSplineSurface {
+            if self.my_trsf_surface.is_none() {
+                self.my_trsf_surface = bt::surface_transformed(bas.face())?;
+            }
             if let Some(ref ts) = self.my_trsf_surface {
                 if let Surface::BSpline(ref bs) = ts.as_ref() {
                     compute_grid_points(

@@ -767,3 +767,77 @@ fn occt_issue_1856_unify_same_domain_safe_input_mode_no_mutation() {
         );
     }
 }
+
+#[test]
+fn edit_block_top_moved_up_unify_same_domain() {
+    use occt_bop::brepalgoapi::Cut;
+    use occt_gp::Vec3;
+    use occt_prim::prism::MakePrism;
+    use occt_topo::brep::tool as bt;
+    use occt_topo::topods::face as to_face;
+
+    // Reproduce brep-bench edit/block-top-moved-up:
+    // block 40x30x10 with r=5 through-hole at (20, 15), top face extruded by +6, fused.
+    let block: Shape = MakeBox::from_pnt(&Pnt::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0)
+        .solid()
+        .unwrap()
+        .into();
+    let cyl_ax = Ax2::from_pnt_dir(Pnt::new(20.0, 15.0, -1.0), Dir::DZ);
+    let drill: Shape = MakeOneAxis::cylinder_axes(cyl_ax, 5.0, 12.0)
+        .solid()
+        .unwrap()
+        .into();
+    let mut cut_op = Cut::new(block, drill);
+    cut_op.build();
+    let drilled = cut_op.shape().clone();
+
+    // Find top face (z = 10, planar).
+    let mut fm = IndexedMapOfShape::new();
+    top_exp::map_shapes(&drilled, ShapeEnum::Face, &mut fm);
+    let mut top_face = None;
+    for i in 1..=fm.extent() {
+        let f = to_face(fm.find_key(i)).unwrap();
+        let (surf, loc) = bt::surface(&f);
+        if let Some(s) = surf {
+            if let Surface::Plane(pl) = s.as_ref() {
+                let p = pl.location().transformed(loc.transformation());
+                if (p.z() - 10.0).abs() < 1e-5 {
+                    top_face = Some(f);
+                    break;
+                }
+            }
+        }
+    }
+    let top_face = top_face.expect("top face at z=10");
+    let prism = MakePrism::new(top_face.as_shape(), &Vec3::new(0.0, 0.0, 6.0), false, true)
+        .unwrap()
+        .shape;
+    let mut fuse_op = Fuse::new(drilled, prism);
+    fuse_op.build();
+    let fused = fuse_op.shape().clone();
+
+    let expected_vol = 40.0 * 30.0 * 16.0 - PI * 25.0 * 16.0;
+    let vol_before = shape_vol(&fused);
+    let area_before = shape_area(&fused);
+
+    let mut usd = UnifySameDomain::from_shape(fused.clone(), true, true, false);
+    usd.build();
+    let unified = usd.shape().clone();
+    let vol_after = shape_vol(&unified);
+    let area_after = shape_area(&unified);
+
+    assert_eq!(count_sub(&unified, ShapeEnum::Face), 7);
+    assert!(
+        (vol_before - expected_vol).abs() < 1e-2,
+        "before USD vol {vol_before} vs {expected_vol}"
+    );
+    assert!(
+        (vol_after - expected_vol).abs() < 1e-2,
+        "after USD vol {vol_after} vs {expected_vol}"
+    );
+    assert!(
+        (area_after - area_before).abs() < 1e-2,
+        "after USD area {area_after} vs {area_before}"
+    );
+    assert_brep_valid("block_top_moved_up unified", &unified);
+}

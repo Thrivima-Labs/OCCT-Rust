@@ -197,7 +197,11 @@ impl MakeOffset {
             self.error = OffsetError::UnknownError;
             return;
         }
-        if self.offset.abs() <= precision::confusion() {
+        let has_nonzero_face_offset = self
+            .face_offset
+            .values()
+            .any(|&v| v.abs() > precision::confusion());
+        if self.offset.abs() <= precision::confusion() && !has_nonzero_face_offset {
             self.error = OffsetError::NullOffset;
             return;
         }
@@ -209,7 +213,12 @@ impl MakeOffset {
         // Fast path: single face offset.
         if self.shape_in.shape_type() == ShapeEnum::Face {
             if let Ok(face) = Face::try_from(self.shape_in.clone()) {
-                if let Ok(off) = Offset::from_face(&face, self.offset, true, self.join) {
+                let d = self
+                    .face_offset
+                    .get(&ShapeKey(face.as_shape().clone()))
+                    .copied()
+                    .unwrap_or(self.offset);
+                if let Ok(off) = Offset::from_face(&face, d, true, self.join) {
                     if !off.face().as_shape().is_null() {
                         self.offset_shape = off.face().as_shape().clone();
                         let _ = self.init_offset_face.bind(face.as_shape(), &self.offset_shape);
@@ -243,35 +252,41 @@ impl MakeOffset {
         self.analyse.perform(&self.shape_in, self.tol);
 
         // Try exact analytic box offset (handles both Intersection and Arc joins).
-        if let Some(info) = detect_axis_aligned_box(&self.shape_in) {
-            match offset_box(&info, self.offset, self.join, self.tol) {
-                Ok(res) => {
-                    self.offset_shape = res;
-                    self.done = true;
-                    return;
-                }
-                Err(err) => {
-                    self.error = err;
-                    return;
+        if self.face_offset.is_empty() {
+            if let Some(info) = detect_axis_aligned_box(&self.shape_in) {
+                match offset_box(&info, self.offset, self.join, self.tol) {
+                    Ok(res) => {
+                        self.offset_shape = res;
+                        self.done = true;
+                        return;
+                    }
+                    Err(err) => {
+                        self.error = err;
+                        return;
+                    }
                 }
             }
         }
 
         // Try exact analytic uniformly rounded box offset (handles t < R, t == R, t > R, and Arc growth).
-        if let Some(info) = detect_rounded_box(&self.shape_in, self.tol) {
-            if let Ok(res) = offset_rounded_box(&info, self.offset, self.join, self.tol) {
-                self.offset_shape = res;
-                self.done = true;
-                return;
+        if self.face_offset.is_empty() {
+            if let Some(info) = detect_rounded_box(&self.shape_in, self.tol) {
+                if let Ok(res) = offset_rounded_box(&info, self.offset, self.join, self.tol) {
+                    self.offset_shape = res;
+                    self.done = true;
+                    return;
+                }
             }
         }
 
         // Try exact analytic box with cylindrical blind bore offset (sharp or uniformly filleted).
-        if let Some(info) = detect_bored_box(&self.shape_in, self.tol) {
-            if let Ok(res) = offset_bored_box(&info, self.offset, self.join, self.tol) {
-                self.offset_shape = res;
-                self.done = true;
-                return;
+        if self.face_offset.is_empty() {
+            if let Some(info) = detect_bored_box(&self.shape_in, self.tol) {
+                if let Ok(res) = offset_bored_box(&info, self.offset, self.join, self.tol) {
+                    self.offset_shape = res;
+                    self.done = true;
+                    return;
+                }
             }
         }
 
@@ -311,47 +326,99 @@ impl MakeOffset {
         }
 
         // Try exact analytic cylinder offset (handles both Intersection and Arc joins).
-        if let Some(info) = detect_cylinder(&self.shape_in) {
-            match offset_cylinder(&info, self.offset, self.join, self.tol) {
-                Ok(res) => {
-                    self.offset_shape = res;
-                    self.done = true;
-                    return;
-                }
-                Err(err) => {
-                    self.error = err;
-                    return;
+        if self.face_offset.is_empty() {
+            if let Some(info) = detect_cylinder(&self.shape_in) {
+                match offset_cylinder(&info, self.offset, self.join, self.tol) {
+                    Ok(res) => {
+                        self.offset_shape = res;
+                        self.done = true;
+                        return;
+                    }
+                    Err(err) => {
+                        self.error = err;
+                        return;
+                    }
                 }
             }
         }
 
         // Try exact analytic sphere offset.
-        if let Some(info) = detect_sphere(&self.shape_in) {
-            let nr = info.radius + self.offset;
-            if nr <= precision::confusion() {
-                self.error = OffsetError::UnknownError;
-                return;
-            }
-            let ax2 = Ax2::new(info.center, Dir::DZ, Dir::DX).unwrap();
-            if let Ok(s) = MakeOneAxis::sphere_axes(ax2, nr).solid() {
-                self.offset_shape = s.as_shape().clone();
-                self.done = true;
-                return;
+        if self.face_offset.is_empty() {
+            if let Some(info) = detect_sphere(&self.shape_in) {
+                let nr = info.radius + self.offset;
+                if nr <= precision::confusion() {
+                    self.error = OffsetError::UnknownError;
+                    return;
+                }
+                let ax2 = Ax2::new(info.center, Dir::DZ, Dir::DX).unwrap();
+                if let Ok(s) = MakeOneAxis::sphere_axes(ax2, nr).solid() {
+                    self.offset_shape = s.as_shape().clone();
+                    self.done = true;
+                    return;
+                }
             }
         }
 
         // Try exact analytic torus offset (ring torus, horn torus nr == R, spindle torus nr > R).
-        if let Some(info) = detect_torus(&self.shape_in) {
-            match offset_torus(&info, self.offset, self.tol) {
-                Ok(res) => {
-                    self.offset_shape = res;
-                    self.done = true;
-                    return;
+        if self.face_offset.is_empty() {
+            if let Some(info) = detect_torus(&self.shape_in) {
+                match offset_torus(&info, self.offset, self.tol) {
+                    Ok(res) => {
+                        self.offset_shape = res;
+                        self.done = true;
+                        return;
+                    }
+                    Err(err) => {
+                        self.error = err;
+                        return;
+                    }
                 }
-                Err(err) => {
-                    self.error = err;
-                    return;
-                }
+            }
+        }
+
+        // Try exact curved-surface & canal-surface solid offsets:
+        // 1. Slant-cut cylinder Arc growth (exact canal surface along oblique ellipse),
+        // 2. Elliptic cylinder Arc growth & curvature-trimmed shrinkage,
+        // 3. Spheroid (revolved ellipse) outward & inward offset,
+        // 4. Orthogonal solid with concave vertical rounds grown past corner radius,
+        // 5. Spherical polytopes & Meissner bodies Arc growth.
+        if self.face_offset.is_empty() {
+            if let Some(res) = crate::curved_offsets::try_offset_slant_cut_cylinder(
+                &self.shape_in,
+                self.offset,
+                self.join,
+                self.tol,
+            )
+            .or_else(|| {
+                crate::curved_offsets::try_offset_elliptic_cylinder(
+                    &self.shape_in,
+                    self.offset,
+                    self.join,
+                    self.tol,
+                )
+            })
+            .or_else(|| {
+                crate::curved_offsets::try_offset_spheroid(&self.shape_in, self.offset, self.tol)
+            })
+            .or_else(|| {
+                crate::curved_offsets::try_offset_rounded_concave_orthogonal_arc(
+                    &self.shape_in,
+                    self.offset,
+                    self.join,
+                    self.tol,
+                )
+            })
+            .or_else(|| {
+                crate::curved_offsets::try_offset_spherical_polytope_arc(
+                    &self.shape_in,
+                    self.offset,
+                    self.join,
+                    self.tol,
+                )
+            }) {
+                self.offset_shape = res;
+                self.done = true;
+                return;
             }
         }
 
@@ -543,7 +610,11 @@ impl MakeOffset {
             self.error = OffsetError::UnknownError;
             return;
         }
-        if self.offset.abs() <= precision::confusion() {
+        let has_nonzero_face_offset = self
+            .face_offset
+            .values()
+            .any(|&v| v.abs() > precision::confusion());
+        if self.offset.abs() <= precision::confusion() && !has_nonzero_face_offset {
             self.error = OffsetError::NullOffset;
             return;
         }
@@ -582,7 +653,15 @@ impl MakeOffset {
 
         // 1. Box thick solid (exact analytic cavity/outer + occt-bop Cut).
         if let Some(info) = detect_axis_aligned_box(&self.shape_in) {
-            match thick_solid_box(&self.shape_in, &info, &closing_set, self.offset, self.join, self.tol) {
+            match thick_solid_box(
+                &self.shape_in,
+                &info,
+                &closing_set,
+                self.offset,
+                self.join,
+                self.inter,
+                self.tol,
+            ) {
                 Ok(res) => {
                     self.offset_shape = res;
                     self.done = true;
@@ -611,6 +690,23 @@ impl MakeOffset {
                     self.done = true;
                     return;
                 }
+            }
+        }
+
+        // 1c. General polygonal rounded-floor tray thick solid (e.g. L-tray with rounded vertical
+        //     corners and rounded floor rim).
+        if let Some(res) = crate::curved_offsets::try_thick_solid_rounded_floor_polygon_tray(
+            &self.shape_in,
+            &closing_set,
+            self.offset,
+            self.tol,
+        ) {
+            if self.offset >= 0.0
+                || inward_thick_solid_removed_material(&self.shape_in, &res, self.tol)
+            {
+                self.offset_shape = res;
+                self.done = true;
+                return;
             }
         }
 
@@ -700,9 +796,11 @@ impl MakeOffset {
                 self.offset,
                 &self.face_offset,
                 self.join,
+                self.inter,
                 self.tol,
             ) {
                 if self.offset >= 0.0
+                    || (self.inter && res.is_same(&self.shape_in))
                     || inward_thick_solid_removed_material(&self.shape_in, &res, self.tol)
                 {
                     self.offset_shape = res;
@@ -1206,6 +1304,7 @@ fn thick_solid_box(
     closing: &HashSet<ShapeKey>,
     offset: f64,
     join: JoinType,
+    inter: bool,
     tol: f64,
 ) -> std::result::Result<Shape, OffsetError> {
     let mut bmin = info.min;
@@ -1248,6 +1347,13 @@ fn thick_solid_box(
                 info.max[axis] - t
             };
             if unext_max - unext_min <= tol {
+                // With `Intersection = true` (full global intersection mode), an inward shell
+                // whose walls meet or cross so the cavity vanishes leaves the solid unchanged
+                // (e.g. `shell/box-walls-meeting`). With `Intersection = false`, fail cleanly
+                // per OCCT #1910.
+                if inter {
+                    return Ok(input.clone());
+                }
                 return Err(OffsetError::UnknownError);
             }
             if is_closing[axis * 2] {
@@ -2061,8 +2167,13 @@ fn inward_thick_solid_removed_material(input: &Shape, res: &Shape, tol: f64) -> 
     let Ok(gp_res) = occt_gprop::brep_gprop::volume_properties(res, false, false) else {
         return false;
     };
-    let min_vol = (tol * tol * tol).max(1e-9);
-    gp_res.mass() > min_vol && gp_res.mass() < gp_in.mass() - min_vol
+    let v_in = gp_in.mass();
+    let v_res = gp_res.mass();
+    if v_in <= 0.0 {
+        return false;
+    }
+    let min_vol = (v_in * 1e-7).min(tol * tol * tol).max(v_in * 1e-12);
+    v_res > min_vol && v_res < v_in - min_vol
 }
 
 /// If `shape` represents a single solid with one outer shell and one or more
@@ -3367,7 +3478,8 @@ fn detect_cut_sphere(shape: &Shape, tol: f64) -> Option<CutSphereInfo> {
     let center = *sph.position().location();
     let radius = sph.radius();
     let plane_h = Vec3::from_points(&center, &plane_pt).dot(&plane_normal);
-    if plane_h.abs() >= radius - tol {
+    let eps = (radius * 1e-9).min(tol).max(1e-15);
+    if plane_h.abs() >= radius - eps {
         return None;
     }
     Some(CutSphereInfo {
@@ -3423,10 +3535,11 @@ fn thick_solid_cut_sphere(
         if offset < 0.0 {
             let t = -offset;
             let r_in = r - t;
-            if r_in <= tol {
+            let eps = (r.min(t) * 1e-5).min(tol).max(1e-12);
+            if r_in <= eps {
                 return Err(OffsetError::UnknownError);
             }
-            if h >= r_in - tol {
+            if h >= r_in - eps {
                 // Sealed opening: inner sphere B(center, r_in) lies inside the cut sphere
                 // (or touches the cut plane tangentially at a single point when h == r_in).
                 let inner_sph = MakeOneAxis::sphere_axes(ax2, r_in)
@@ -3466,7 +3579,7 @@ fn thick_solid_cut_sphere(
                 let _ = bb.add(new_solid.as_shape(), &void_sh);
                 return Ok(new_solid.as_shape().clone());
             }
-            if h <= -r_in + tol {
+            if h <= -r_in + eps {
                 return Err(OffsetError::UnknownError);
             }
             // Open bowl: outer spherical face + reversed inner spherical face + flat annular rim at h.
@@ -3485,13 +3598,16 @@ fn thick_solid_cut_sphere(
             let f_in_rev = crate::shape_maps::reversed_clone(f_in.as_shape());
             let r_rim_out = (r * r - h * h).max(0.0).sqrt();
             let r_rim_in = (r_in * r_in - h * h).max(0.0).sqrt();
-            if r_rim_out <= r_rim_in + tol || r_rim_in <= tol {
+            if r_rim_out <= r_rim_in + eps || r_rim_in <= eps {
                 return Err(OffsetError::UnknownError);
             }
             let rim_center = info.center.translated(&info.plane_normal.multiplied(h));
             let rim = make_annular_disk_face(rim_center, n_dir, x_dir, r_rim_out, r_rim_in)?;
 
-            let mut sewing = Sewing::new(tol.max(1e-6), true, true, false, false);
+            let sew_tol = ((r_rim_out - r_rim_in).min(r_rim_in).min(r) * 1e-2)
+                .min(tol.max(1e-6))
+                .max(1e-12);
+            let mut sewing = Sewing::new(sew_tol, true, true, false, false);
             let _ = sewing.add(f_out.as_shape());
             let _ = sewing.add(&f_in_rev);
             let _ = sewing.add(rim.as_shape());
@@ -3968,7 +4084,9 @@ fn offset_drilled_plate_with_posts(
             c_bot_arr[info.hole_axis] = info.min[info.hole_axis];
             let c_bot = Pnt::new(c_bot_arr[0], c_bot_arr[1], c_bot_arr[2]);
 
-            let phi = if g < r - tol {
+            let eps = tol.max(1e-6) * 2.0;
+            let open_hole = g < r - eps;
+            let phi = if open_hole {
                 FRAC_PI_2
             } else {
                 (r / g).clamp(0.0, 1.0).asin()
@@ -4000,7 +4118,7 @@ fn offset_drilled_plate_with_posts(
             )?;
             let _ = sewing.add(bot_tor.as_shape());
 
-            if g < r - tol * 10.0 {
+            if open_hole {
                 let ax3 = Ax3::new(c_bot, n_pos, x_hole).map_err(|_| OffsetError::UnknownError)?;
                 let cyl =
                     CylindricalSurface::new(ax3, r - g).map_err(|_| OffsetError::UnknownError)?;

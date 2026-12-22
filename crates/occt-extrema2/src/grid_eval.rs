@@ -414,7 +414,7 @@ fn bspline_surface_grid(bs: &BSplineSurface, us: &[f64], vs: &[f64]) -> Result<G
     let (udeg, vdeg) = (bs.u_degree(), bs.v_degree());
     let (uper, vper) = (bs.is_u_periodic(), bs.is_v_periodic());
     let w = bs.weights_opt();
-    let mut cache = SurfaceCache::new(udeg, uper, uflat, vdeg, vper, vflat, w.is_some());
+    let mut fallback_cache: Option<SurfaceCache> = None;
     let fl = |a: &[f64], i: i32| a[(i - 1) as usize];
     let mut prev_us = -1;
     let mut us_size = 0;
@@ -439,6 +439,7 @@ fn bspline_surface_grid(bs: &BSplineSurface, us: &[f64], vs: &[f64]) -> Result<G
         let mut vs_mid = 0.0;
         let mut vs_half = 1.0;
         let mut use_cache = false;
+        let mut shared_cache: Option<&SurfaceCache> = None;
         let mut vs_end = 0.0;
         for (vi, &v) in vs.iter().enumerate() {
             let (vspan, adj_v) = if !vper && prev_vs >= 0 && v < vs_end {
@@ -455,13 +456,25 @@ fn bspline_surface_grid(bs: &BSplineSurface, us: &[f64], vs: &[f64]) -> Result<G
                 vs_mid = start + vs_half;
                 use_cache = us_size * vs_size >= THE_CACHE_THRESHOLD;
                 if use_cache {
-                    cache.build_cache(adj_u, adj_v, uflat, vflat, bs.poles(), bs.nb_v_poles() as usize, w)?;
+                    shared_cache = bs
+                        .patch_cache_at(adj_u, adj_v)?
+                        .filter(|sc| sc.params_u.span_index == uspan && sc.params_v.span_index == vspan);
+                    if shared_cache.is_none() {
+                        let c = fallback_cache.get_or_insert_with(|| {
+                            SurfaceCache::new(udeg, uper, uflat, vdeg, vper, vflat, w.is_some())
+                        });
+                        c.build_cache(adj_u, adj_v, uflat, vflat, bs.poles(), bs.nb_v_poles() as usize, w)?;
+                    }
                 }
             }
             let p = if use_cache {
                 let lu = (adj_u - us_mid) / us_half;
                 let lv = (adj_v - vs_mid) / vs_half;
-                cache.d0_local(lu, lv)
+                if let Some(sc) = shared_cache {
+                    sc.d0_local(lu, lv)
+                } else {
+                    fallback_cache.as_ref().unwrap().d0_local(lu, lv)
+                }
             } else {
                 bsplslib::d0(adj_u, adj_v, uspan, vspan, &sl)?
             };
@@ -514,7 +527,7 @@ fn bspline_surface_grid_d1(bs: &BSplineSurface, us: &[f64], vs: &[f64]) -> Resul
     let (udeg, vdeg) = (bs.u_degree(), bs.v_degree());
     let (uper, vper) = (bs.is_u_periodic(), bs.is_v_periodic());
     let w = bs.weights_opt();
-    let mut cache = SurfaceCache::new(udeg, uper, uflat, vdeg, vper, vflat, w.is_some());
+    let mut fallback_cache: Option<SurfaceCache> = None;
     let fl = |a: &[f64], i: i32| a[(i - 1) as usize];
     let mut prev_us = -1;
     let mut us_size = 0;
@@ -539,6 +552,7 @@ fn bspline_surface_grid_d1(bs: &BSplineSurface, us: &[f64], vs: &[f64]) -> Resul
         let mut vs_mid = 0.0;
         let mut vs_half = 1.0;
         let mut use_cache = false;
+        let mut shared_cache: Option<&SurfaceCache> = None;
         let mut vs_end = 0.0;
         for (vi, &v) in vs.iter().enumerate() {
             let (vspan, adj_v) = if !vper && prev_vs >= 0 && v < vs_end {
@@ -555,13 +569,25 @@ fn bspline_surface_grid_d1(bs: &BSplineSurface, us: &[f64], vs: &[f64]) -> Resul
                 vs_mid = start + vs_half;
                 use_cache = us_size * vs_size >= THE_CACHE_THRESHOLD;
                 if use_cache {
-                    cache.build_cache(adj_u, adj_v, uflat, vflat, bs.poles(), bs.nb_v_poles() as usize, w)?;
+                    shared_cache = bs
+                        .patch_cache_at(adj_u, adj_v)?
+                        .filter(|sc| sc.params_u.span_index == uspan && sc.params_v.span_index == vspan);
+                    if shared_cache.is_none() {
+                        let c = fallback_cache.get_or_insert_with(|| {
+                            SurfaceCache::new(udeg, uper, uflat, vdeg, vper, vflat, w.is_some())
+                        });
+                        c.build_cache(adj_u, adj_v, uflat, vflat, bs.poles(), bs.nb_v_poles() as usize, w)?;
+                    }
                 }
             }
             let d = if use_cache {
                 let lu = (adj_u - us_mid) / us_half;
                 let lv = (adj_v - vs_mid) / vs_half;
-                cache.d1_local(lu, lv)
+                if let Some(sc) = shared_cache {
+                    sc.d1_local(lu, lv)
+                } else {
+                    fallback_cache.as_ref().unwrap().d1_local(lu, lv)
+                }
             } else {
                 bsplslib::d1(adj_u, adj_v, uspan, vspan, &sl)?
             };
@@ -701,12 +727,14 @@ fn bspline_curve_grid(bs: &BSplineCurve, ps: &[f64], out: &mut Vec<Pnt>) -> Resu
     let deg = bs.degree();
     let per = bs.is_periodic();
     let w = bs.weights_opt();
-    let mut cache = CurveCache::<3>::new(deg, per, flat, w.is_some());
+    let last_slot = std::cell::Cell::new(usize::MAX);
+    let mut fallback_cache: Option<CurveCache<3>> = None;
     let fl = |i: i32| flat[(i - 1) as usize];
     let mut prev = -1;
     let mut start = 0.0;
     let mut len = 1.0;
     let mut use_cache = false;
+    let mut shared_cache: Option<&CurveCache<3>> = None;
     let mut end = 0.0;
     for (i, &p) in ps.iter().enumerate() {
         let (span, adj) = if !per && prev >= 0 && p < end { (prev, p) } else { locate_span(p, flat, deg, per) };
@@ -718,12 +746,20 @@ fn bspline_curve_grid(bs: &BSplineCurve, ps: &[f64], out: &mut Vec<Pnt>) -> Resu
             len = fl(span + 1) - start;
             use_cache = size >= THE_CACHE_THRESHOLD;
             if use_cache {
-                cache.build_cache(adj, flat, bs.poles(), w)?;
+                shared_cache = bs.span_cache(adj, &last_slot)?.filter(|sc| sc.params.span_index == span);
+                if shared_cache.is_none() {
+                    let c = fallback_cache.get_or_insert_with(|| CurveCache::<3>::new(deg, per, flat, w.is_some()));
+                    c.build_cache(adj, flat, bs.poles(), w)?;
+                }
             }
         }
         let q = if use_cache {
             let local = if len > 0.0 { (adj - start) / len } else { 0.0 };
-            cache.d0_local(local)
+            if let Some(sc) = shared_cache {
+                sc.d0_local(local)
+            } else {
+                fallback_cache.as_ref().unwrap().d0_local(local)
+            }
         } else {
             bsplclib::d0::<Pnt, 3>(adj, span, deg, per, bs.poles(), w, flat, None)?
         };

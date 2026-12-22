@@ -685,24 +685,28 @@ impl UnifySameDomain {
                 {
                     let new_face_s: Shape = full_cyl_face.into();
                     self.context.merge(&faces, &new_face_s);
-                    if !bot_old.is_empty() {
-                        let ori = match_edge_orientation(&bot_old[0], &bot_new, cyl_surf);
-                        self.context.replace(
-                            &bot_old[0].oriented(Orientation::Forward).into(),
-                            bot_new.oriented(ori).as_shape(),
-                        );
-                        for oe in &bot_old[1..] {
-                            self.context.remove(oe.as_shape());
+                    if let Some(ref b_new) = bot_new {
+                        if !bot_old.is_empty() {
+                            let ori = match_edge_orientation(&bot_old[0], b_new);
+                            self.context.replace(
+                                &bot_old[0].oriented(Orientation::Forward).into(),
+                                b_new.oriented(ori).as_shape(),
+                            );
+                            for oe in &bot_old[1..] {
+                                self.context.remove(oe.as_shape());
+                            }
                         }
                     }
-                    if !top_old.is_empty() {
-                        let ori = match_edge_orientation(&top_old[0], &top_new, cyl_surf);
-                        self.context.replace(
-                            &top_old[0].oriented(Orientation::Forward).into(),
-                            top_new.oriented(ori).as_shape(),
-                        );
-                        for oe in &top_old[1..] {
-                            self.context.remove(oe.as_shape());
+                    if let Some(ref t_new) = top_new {
+                        if !top_old.is_empty() {
+                            let ori = match_edge_orientation(&top_old[0], t_new);
+                            self.context.replace(
+                                &top_old[0].oriented(Orientation::Forward).into(),
+                                t_new.oriented(ori).as_shape(),
+                            );
+                            for oe in &top_old[1..] {
+                                self.context.remove(oe.as_shape());
+                            }
                         }
                     }
                     for f in &faces {
@@ -1732,17 +1736,17 @@ fn is_same_domain(
     ang_tol: f64,
     face_plane_map: &mut HashMap<ShapeKey, Arc<Plane>>,
 ) -> bool {
-    let (s1_opt, l1) = tool::surface(a_face);
-    let (s2_opt, l2) = tool::surface(checked_face);
-    let (Some(s1_raw), Some(s2_raw)) = (s1_opt, s2_opt) else {
+    let (s1_raw_opt, l1) = tool::surface(a_face);
+    let (s2_raw_opt, l2) = tool::surface(checked_face);
+    let (Some(s1_raw), Some(s2_raw)) = (s1_raw_opt, s2_raw_opt) else {
         return false;
     };
     if Arc::ptr_eq(&s1_raw, &s2_raw) && l1 == l2 {
         return true;
     }
 
-    let s1 = clear_rts(s1_raw);
-    let s2 = clear_rts(s2_raw);
+    let s1 = clear_rts(tool::surface_transformed(a_face).ok().flatten().unwrap_or(s1_raw));
+    let s2 = clear_rts(tool::surface_transformed(checked_face).ok().flatten().unwrap_or(s2_raw));
 
     // 1. Planar check (including planar B-spline / Bezier surfaces).
     if let (Some(pln1), Some(pln2)) = (
@@ -1970,24 +1974,30 @@ fn _use_shape_analysis(w: &Wire) -> f64 {
     shape_analysis::contour_area(w)
 }
 
-fn match_edge_orientation(
-    old_e: &Edge,
-    new_e: &Edge,
-    cyl_surf: &occt_geom::CylindricalSurface,
-) -> Orientation {
-    let (Some(c_old), _, fo, lo) = tool::curve(old_e) else {
+fn match_edge_orientation(old_e: &Edge, new_e: &Edge) -> Orientation {
+    let Ok((Some(c_old), fo, lo)) = tool::curve_transformed(old_e) else {
         return Orientation::Forward;
     };
-    let (Some(c_new), _, _, _) = tool::curve(new_e) else {
+    let Ok((Some(c_new), fn_, ln_)) = tool::curve_transformed(new_e) else {
         return Orientation::Forward;
     };
     let Ok(d_old) = c_old.d1(0.5 * (fo + lo)) else {
         return Orientation::Forward;
     };
-    let surf_arc: HSurface = Arc::new(Surface::Cylinder(*cyl_surf));
-    let mut sas = ShapeAnalysisSurface::new(surf_arc);
-    let uv = sas.value_of_uv(d_old.p, precision::confusion());
-    let Ok(d_new) = c_new.d1(uv.x()) else {
+    // Project midpoint of old edge onto new circle/curve by finding closest parameter.
+    let mut best_t = 0.5 * (fn_ + ln_);
+    let mut best_d = f64::INFINITY;
+    for k in 0..32 {
+        let t = fn_ + (ln_ - fn_) * (k as f64) / 32.0;
+        if let Ok(p) = c_new.d0(t) {
+            let d = p.distance(&d_old.p);
+            if d < best_d {
+                best_d = d;
+                best_t = t;
+            }
+        }
+    }
+    let Ok(d_new) = c_new.d1(best_t) else {
         return Orientation::Forward;
     };
     if d_old.d1.dot(&d_new.d1) < 0.0 {
@@ -1998,7 +2008,12 @@ fn match_edge_orientation(
 }
 
 /// Attempts to reconstruct a closed 2π cylindrical face with a seam edge when
-/// unifying partial cylindrical faces (such as two 180° halves) into a full cylinder.
+/// unifying partial or stacked cylindrical faces (such as two 180° halves or two
+/// coaxial full cylinders) into a single closed cylinder face.
+///
+/// Returns `(face, bot_old, bot_new_opt, top_old, top_new_opt)`. When `bot_new_opt`
+/// or `top_new_opt` is `None`, the single existing full-circle boundary edge was
+/// reused in place (preserving exact sharing and locations with adjacent faces).
 fn try_build_closed_cylinder_face(
     cyl_surf: &occt_geom::CylindricalSurface,
     loc: &Location,
@@ -2006,45 +2021,69 @@ fn try_build_closed_cylinder_face(
     boundary_edges: &[Shape],
     ref_face_ori: Orientation,
     lin_tol: f64,
-) -> Option<(Face, Vec<Edge>, Edge, Vec<Edge>, Edge)> {
-    let surf_arc: HSurface = Arc::new(Surface::Cylinder(*cyl_surf));
-    // Collect distinct V values across all vertices of the merged cylindrical faces.
+) -> Option<(Face, Vec<Edge>, Option<Edge>, Vec<Edge>, Option<Edge>)> {
+    let tau = std::f64::consts::TAU;
+    let tol = lin_tol.max(precision::confusion());
+
+    // Transform the cylinder surface into world space (identity location) and
+    // normalize to a right-handed (direct) Ax3 so u_iso / v_iso parameterizations
+    // match d0(u, v) identically. Flip face orientation if handedness changed.
+    let mut world_pos = *cyl_surf.position();
+    if !loc.is_identity() {
+        world_pos.transform(loc.transformation());
+    }
+    let mut face_ori = ref_face_ori;
+    if !world_pos.direct() {
+        world_pos.y_reverse();
+        face_ori = face_ori.reverse();
+    }
+    let radius = cyl_surf.radius();
+    let cyl_world = occt_geom::CylindricalSurface::new(world_pos, radius).ok()?;
+    let surf_tmp: HSurface = Arc::new(Surface::Cylinder(cyl_world));
+
+    let project_uv = |p: Pnt, pos: &occt_gp::Ax3| -> (f64, f64) {
+        let v = Vec3::from_points(pos.location(), &p);
+        let x = v.dot(&Vec3::from_dir(pos.x_direction()));
+        let y = v.dot(&Vec3::from_dir(pos.y_direction()));
+        let z = v.dot(&Vec3::from_dir(pos.direction()));
+        (y.atan2(x).rem_euclid(tau), z)
+    };
+
+    // Collect circular boundary edges using transformed 3D curves (respecting edge Location).
     let mut v_min = f64::INFINITY;
     let mut v_max = f64::NEG_INFINITY;
-    let mut sas = ShapeAnalysisSurface::new(surf_arc.clone());
     let mut circ_edges: Vec<(f64, Edge)> = Vec::new();
     let mut u_total = 0.0_f64;
 
     for be in boundary_edges {
         let Some(e) = crate::as_edge(be) else { continue };
-        let (c3_opt, _, f, l) = tool::curve(&e);
-        let Some(c3) = c3_opt else { continue };
+        let Ok((Some(c3), f, l)) = tool::curve_transformed(&e) else {
+            continue;
+        };
         let mut basis = c3.as_ref();
         while let Curve::Trimmed(tc) = basis {
             basis = tc.basis_curve().as_ref();
         }
         if matches!(basis, Curve::Circle(_)) {
             let p_mid = c3.d0((f + l) * 0.5).ok()?;
-            let uv = sas.value_of_uv(p_mid, lin_tol.max(precision::confusion()));
-            v_min = v_min.min(uv.y());
-            v_max = v_max.max(uv.y());
-            circ_edges.push((uv.y(), e));
+            let (_, v) = project_uv(p_mid, &world_pos);
+            v_min = v_min.min(v);
+            v_max = v_max.max(v);
+            circ_edges.push((v, e));
             u_total += (l - f).abs();
         }
     }
 
     // Only trigger when we have circular boundary edges summing to ~2 full circles (4π).
-    let expected_two_circles = 2.0 * std::f64::consts::TAU;
+    let expected_two_circles = 2.0 * tau;
     if (u_total - expected_two_circles).abs() > 1e-2 || !(v_max > v_min + lin_tol) {
         return None;
     }
 
     let bb = Builder;
-    let tol = lin_tol.max(precision::confusion());
     let v_mid = 0.5 * (v_min + v_max);
-    let _ = orig_faces;
+    let _ = (orig_faces, surf_tmp);
 
-    // Pick one vertex on bottom circle and one on top circle to anchor the seam.
     let mut bot_verts: Vec<Vertex> = Vec::new();
     let mut top_verts: Vec<Vertex> = Vec::new();
     let mut bot_edges: Vec<Edge> = Vec::new();
@@ -2064,64 +2103,146 @@ fn try_build_closed_cylinder_face(
             tv.push(vb);
         }
     }
-    let v_bot = bot_verts.first()?.clone();
-    let v_top = top_verts.first()?.clone();
+    if bot_verts.is_empty() || top_verts.is_empty() {
+        return None;
+    }
 
-    // Build canonical full bottom & top circular edges sharing v_bot / v_top.
-    let v_iso_bot = surf_arc.v_iso(v_min).ok()?;
-    let e_bot = bb.make_edge_loc(Some(Arc::new(v_iso_bot)), loc, tol);
-    let _ = bb.range(&e_bot, 0.0, std::f64::consts::TAU, true);
-    let _ = bb.add(e_bot.as_shape(), v_bot.oriented(Orientation::Forward).as_shape());
-    let _ = bb.add(e_bot.as_shape(), v_bot.oriented(Orientation::Reversed).as_shape());
-    let l2d_bot = Line2d::from_pnt_dir(Pnt2d::new(0.0, v_min), occt_gp::Dir2d::new(1.0, 0.0).ok()?);
-    let _ = bb.update_edge_pcurve(&e_bot, Some(Arc::new(Curve2d::Line(l2d_bot))), Some(&surf_arc), loc, tol);
-    let _ = bb.range_on_surface(&e_bot, Some(&surf_arc), loc, 0.0, std::f64::consts::TAU);
+    // Pick a (v_bot, v_top) pair that shares the same azimuth u on the cylinder so
+    // the seam edge u_iso(0) passes cleanly through both vertices.
+    let mut chosen: Option<(Vertex, Vertex, f64)> = None;
+    for vb in &bot_verts {
+        let (ub, _) = project_uv(tool::pnt(vb), &world_pos);
+        for vt in &top_verts {
+            let (ut, _) = project_uv(tool::pnt(vt), &world_pos);
+            let mut du = (ub - ut).abs();
+            if du > std::f64::consts::PI {
+                du = tau - du;
+            }
+            if du < 1e-4 {
+                chosen = Some((vb.clone(), vt.clone(), ub));
+                break;
+            }
+        }
+        if chosen.is_some() {
+            break;
+        }
+    }
 
-    let v_iso_top = surf_arc.v_iso(v_max).ok()?;
-    let e_top = bb.make_edge_loc(Some(Arc::new(v_iso_top)), loc, tol);
-    let _ = bb.range(&e_top, 0.0, std::f64::consts::TAU, true);
-    let _ = bb.add(e_top.as_shape(), v_top.oriented(Orientation::Forward).as_shape());
-    let _ = bb.add(e_top.as_shape(), v_top.oriented(Orientation::Reversed).as_shape());
-    let l2d_top = Line2d::from_pnt_dir(Pnt2d::new(0.0, v_max), occt_gp::Dir2d::new(1.0, 0.0).ok()?);
-    let _ = bb.update_edge_pcurve(&e_top, Some(Arc::new(Curve2d::Line(l2d_top))), Some(&surf_arc), loc, tol);
-    let _ = bb.range_on_surface(&e_top, Some(&surf_arc), loc, 0.0, std::f64::consts::TAU);
+    let (v_bot, v_top, u_seam, aligned_pair) = if let Some((vb, vt, u)) = chosen {
+        (vb, vt, u, true)
+    } else {
+        let vb = bot_verts[0].clone();
+        let (ub, _) = project_uv(tool::pnt(&vb), &world_pos);
+        let vt = top_verts[0].clone();
+        (vb, vt, ub, false)
+    };
 
-    // Build seam edge connecting v_bot -> v_top with u=0 and u=2π pcurves.
+    // Rotate world_pos around its Z axis by u_seam so the seam sits cleanly at u = 0 (and u = 2π).
+    let (su, cu) = u_seam.sin_cos();
+    let xd = Vec3::from_dir(world_pos.x_direction());
+    let yd = Vec3::from_dir(world_pos.y_direction());
+    let new_x_vec = xd.multiplied(cu).added(&yd.multiplied(su));
+    let new_x_dir = Dir::from_vec(new_x_vec).ok()?;
+    let aligned_pos = occt_gp::Ax3::new(*world_pos.location(), *world_pos.direction(), new_x_dir).ok()?;
+    let cyl_aligned = occt_geom::CylindricalSurface::new(aligned_pos, radius).ok()?;
+    let surf_arc: HSurface = Arc::new(Surface::Cylinder(cyl_aligned));
+    let id_loc = Location::default();
+
+    let nf = bb.make_face_loc(Some(surf_arc.clone()), &id_loc, tol);
+
+    // Helper: attach an exact same-parameter pcurve on `nf` for an existing full-circle edge
+    // whose start/end vertex sits at u = 0, returning its orientation along +u.
+    let attach_existing_circle = |edge: &Edge, v_const: f64| -> Option<Orientation> {
+        let (c3_t, f, l) = tool::curve_transformed(edge).ok()?;
+        let c3 = c3_t?;
+        if ((l - f).abs() - tau).abs() > 1e-2 {
+            return None;
+        }
+        let d_mid = c3.d1(0.5 * (f + l)).ok()?;
+        let (u_mid, _) = project_uv(d_mid.p, &aligned_pos);
+        let s_d1 = surf_arc.d1(u_mid, v_const).ok()?;
+        let goes_plus_u = d_mid.d1.dot(&s_d1.d1u) >= 0.0;
+        let pcurve = if goes_plus_u {
+            // At parameter t in [f, l], u(t) = t - f goes from 0 to 2π.
+            Line2d::from_pnt_dir(Pnt2d::new(-f, v_const), occt_gp::Dir2d::new(1.0, 0.0).ok()?)
+        } else {
+            // At parameter t in [f, l], u(t) = l - t goes from 2π down to 0.
+            Line2d::from_pnt_dir(Pnt2d::new(l, v_const), occt_gp::Dir2d::new(-1.0, 0.0).ok()?)
+        };
+        let _ = bb.update_edge_pcurve_face(edge, Some(Arc::new(Curve2d::Line(pcurve))), &nf, tol);
+        let _ = bb.range_face(edge, &nf, f, l);
+        Some(if goes_plus_u {
+            Orientation::Forward
+        } else {
+            Orientation::Reversed
+        })
+    };
+
+    // Bottom circular edge: reuse in place if already a single full-circle edge at u = 0.
+    let (e_bot_for_wire, bot_replacement) = if bot_edges.len() == 1 {
+        let ori = attach_existing_circle(&bot_edges[0], v_min)?;
+        (bot_edges[0].oriented(ori), None)
+    } else {
+        let v_iso_bot = surf_arc.v_iso(v_min).ok()?;
+        let e_bot = bb.make_edge_loc(Some(Arc::new(v_iso_bot)), &id_loc, tol);
+        let _ = bb.range(&e_bot, 0.0, tau, true);
+        let _ = bb.add(e_bot.as_shape(), v_bot.oriented(Orientation::Forward).as_shape());
+        let _ = bb.add(e_bot.as_shape(), v_bot.oriented(Orientation::Reversed).as_shape());
+        let l2d_bot = Line2d::from_pnt_dir(Pnt2d::new(0.0, v_min), occt_gp::Dir2d::new(1.0, 0.0).ok()?);
+        let _ = bb.update_edge_pcurve_face(&e_bot, Some(Arc::new(Curve2d::Line(l2d_bot))), &nf, tol);
+        let _ = bb.range_face(&e_bot, &nf, 0.0, tau);
+        (e_bot.oriented(Orientation::Forward), Some(e_bot))
+    };
+
+    // Top circular edge: reuse in place if already a single full-circle edge aligned with v_bot.
+    let (e_top_for_wire, top_replacement, v_top_final) = if top_edges.len() == 1 && aligned_pair {
+        let ori_plus_u = attach_existing_circle(&top_edges[0], v_max)?;
+        // On the top of the [0, 2π] x [v_min, v_max] UV rectangle, the CCW wire traverses -u.
+        (top_edges[0].oriented(ori_plus_u.reverse()), None, v_top)
+    } else {
+        let vt_use = if aligned_pair {
+            v_top
+        } else {
+            let p_top = surf_arc.d0(0.0, v_max).ok()?;
+            bb.make_vertex(&p_top, tol)
+        };
+        let v_iso_top = surf_arc.v_iso(v_max).ok()?;
+        let e_top = bb.make_edge_loc(Some(Arc::new(v_iso_top)), &id_loc, tol);
+        let _ = bb.range(&e_top, 0.0, tau, true);
+        let _ = bb.add(e_top.as_shape(), vt_use.oriented(Orientation::Forward).as_shape());
+        let _ = bb.add(e_top.as_shape(), vt_use.oriented(Orientation::Reversed).as_shape());
+        let l2d_top = Line2d::from_pnt_dir(Pnt2d::new(0.0, v_max), occt_gp::Dir2d::new(1.0, 0.0).ok()?);
+        let _ = bb.update_edge_pcurve_face(&e_top, Some(Arc::new(Curve2d::Line(l2d_top))), &nf, tol);
+        let _ = bb.range_face(&e_top, &nf, 0.0, tau);
+        (e_top.oriented(Orientation::Reversed), Some(e_top), vt_use)
+    };
+
+    // Build seam edge connecting v_bot -> v_top_final with exact same-parameter u=0 and u=2π pcurves.
     let u_iso = surf_arc.u_iso(0.0).ok()?;
-    let e_seam = bb.make_edge_loc(Some(Arc::new(u_iso)), loc, tol);
+    let e_seam = bb.make_edge_loc(Some(Arc::new(u_iso)), &id_loc, tol);
     let _ = bb.range(&e_seam, v_min, v_max, true);
     let _ = bb.add(e_seam.as_shape(), v_bot.oriented(Orientation::Forward).as_shape());
-    let _ = bb.add(e_seam.as_shape(), v_top.oriented(Orientation::Reversed).as_shape());
-    let l2d_s0 = Line2d::from_pnt_dir(Pnt2d::new(0.0, v_min), occt_gp::Dir2d::new(0.0, 1.0).ok()?);
-    let l2d_s1 = Line2d::from_pnt_dir(
-        Pnt2d::new(std::f64::consts::TAU, v_min),
-        occt_gp::Dir2d::new(0.0, 1.0).ok()?,
-    );
+    let _ = bb.add(e_seam.as_shape(), v_top_final.oriented(Orientation::Reversed).as_shape());
+    let l2d_s0 = Line2d::from_pnt_dir(Pnt2d::new(0.0, 0.0), occt_gp::Dir2d::new(0.0, 1.0).ok()?);
+    let l2d_s1 = Line2d::from_pnt_dir(Pnt2d::new(tau, 0.0), occt_gp::Dir2d::new(0.0, 1.0).ok()?);
     // Forward seam edge closes u=2π; Reversed seam edge opens u=0.
-    let _ = bb.update_edge_pcurves(
+    let _ = bb.update_edge_pcurves_face(
         &e_seam,
         Some(Arc::new(Curve2d::Line(l2d_s1))),
         Some(Arc::new(Curve2d::Line(l2d_s0))),
-        Some(&surf_arc),
-        loc,
+        &nf,
         tol,
     );
-    let _ = bb.range_on_surface(&e_seam, Some(&surf_arc), loc, 0.0, v_max - v_min);
+    let _ = bb.range_face(&e_seam, &nf, v_min, v_max);
 
     let wire = bb.make_wire();
-    let _ = bb.add(wire.as_shape(), e_bot.oriented(Orientation::Forward).as_shape());
+    let _ = bb.add(wire.as_shape(), e_bot_for_wire.as_shape());
     let _ = bb.add(wire.as_shape(), e_seam.oriented(Orientation::Forward).as_shape());
-    let _ = bb.add(wire.as_shape(), e_top.oriented(Orientation::Reversed).as_shape());
+    let _ = bb.add(wire.as_shape(), e_top_for_wire.as_shape());
     let _ = bb.add(wire.as_shape(), e_seam.oriented(Orientation::Reversed).as_shape());
     wire.as_shape().set_closed(true);
 
-    let nf = bb.make_face_loc(Some(surf_arc), loc, tol);
     let _ = bb.add(nf.as_shape(), wire.as_shape());
-    let mut face = nf.oriented(ref_face_ori);
-    if let Ok(gp) = occt_gprop::brep_gprop::surface_properties(face.as_shape(), false) {
-        if gp.mass() < 0.0 {
-            face = face.reversed();
-        }
-    }
-    Some((face, bot_edges, e_bot, top_edges, e_top))
+    let face = nf.oriented(face_ori);
+    Some((face, bot_edges, bot_replacement, top_edges, top_replacement))
 }

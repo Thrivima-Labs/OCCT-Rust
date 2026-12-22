@@ -503,6 +503,9 @@ fn make_internal_shells(mf: &IndexedSet<ShapeKey>) -> Vec<Shape> {
 }
 
 fn is_hole_shell(shell: &Shape) -> bool {
+    if let Some(is_hole) = fast_is_hole_shell_extremal_plane(shell) {
+        return is_hole;
+    }
     let Ok(mut clsf) = SolidClassifier::new(shell) else {
         return false;
     };
@@ -510,6 +513,114 @@ fn is_hole_shell(shell: &Shape) -> bool {
         return false;
     }
     clsf.state() == State::In
+}
+
+/// Fast exact orientation check for closed shells bounded by planes and axial cylinders
+/// (e.g. prisms, boxes, drilled plates, cylinders): finds the extremal supporting plane
+/// along its normal axis. On a strictly supporting plane of a compact closed shell, an
+/// outward-pointing normal implies a growth shell (`false`) and an inward-pointing normal
+/// implies a hole shell (`true`). Falls back to `None` (`SolidClassifier`) for any curved
+/// or ambiguous geometry.
+fn fast_is_hole_shell_extremal_plane(shell: &Shape) -> Option<bool> {
+    use occt_geom::Surface;
+    use occt_gp::{Dir, Vec3};
+
+    let faces = shell.children(true, true);
+    if faces.len() < 3 {
+        return None;
+    }
+
+    // Collect planar face infos and verify all non-planar faces are cylinders whose axes
+    // are parallel to the candidate supporting plane normal (so lateral surfaces never
+    // bulge past their vertices along that normal).
+    let mut planes: Vec<(Dir, f64, f64)> = Vec::new(); // (unit_axis, signed_offset, normal_dot_axis)
+    let mut cyl_axes: Vec<Dir> = Vec::new();
+
+    for fs in &faces {
+        let f = fs.as_face()?;
+        let surf = brep_tool::surface_transformed(&f).ok().flatten()?;
+        match surf.as_ref() {
+            Surface::Plane(pl) => {
+                let mut n = *pl.axis().direction();
+                if f.as_shape().orientation() == Orientation::Reversed {
+                    n.reverse();
+                }
+                let p = pl.location();
+                let d = p.x() * n.x() + p.y() * n.y() + p.z() * n.z();
+                planes.push((n, d, 1.0));
+            }
+            Surface::Cylinder(cyl) => {
+                cyl_axes.push(*cyl.axis().direction());
+            }
+            _ => return None,
+        }
+    }
+    if planes.is_empty() {
+        return None;
+    }
+
+    // Pick a candidate axis from the first cylinder (if any) or the first planar face.
+    let axis = if let Some(&ca) = cyl_axes.first() {
+        if !cyl_axes.iter().all(|a| a.is_parallel(&ca, 1.0e-7)) {
+            return None;
+        }
+        ca
+    } else {
+        planes[0].0
+    };
+
+    // Find the maximum projection `t = p · axis` across all faces perpendicular to `axis`,
+    // and check that every other face's vertices lie at or below `t_max`.
+    let mut t_max = f64::NEG_INFINITY;
+    let mut top_sign: Option<bool> = None; // true if oriented normal aligns with +axis
+    let mut ambiguous = false;
+
+    for &(n, d, _) in &planes {
+        let dot = n.dot(&axis);
+        if dot.abs() > 1.0 - 1.0e-7 {
+            // Plane perpendicular to `axis`: `p · axis = d * sign(dot)`.
+            let t = if dot > 0.0 { d } else { -d };
+            let aligns_plus = dot > 0.0;
+            if t > t_max + 1.0e-6 {
+                t_max = t;
+                top_sign = Some(aligns_plus);
+                ambiguous = false;
+            } else if (t - t_max).abs() <= 1.0e-6 {
+                if top_sign != Some(aligns_plus) {
+                    ambiguous = true;
+                }
+            }
+        }
+    }
+    let aligns_plus = top_sign?;
+    if ambiguous {
+        return None;
+    }
+
+    // Verify no vertex of the shell exceeds `t_max` along `axis` (and shell has non-zero extent).
+    let av = Vec3::from_dir(&axis);
+    let mut t_min = f64::INFINITY;
+    let mut exp_v = Explorer::find(shell, ShapeEnum::Vertex);
+    while exp_v.more() {
+        if let Some(v) = exp_v.current().as_vertex() {
+            let p = brep_tool::pnt(&v);
+            let t = p.x() * av.x() + p.y() * av.y() + p.z() * av.z();
+            if t > t_max + 1.0e-5 {
+                return None;
+            }
+            if t < t_min {
+                t_min = t;
+            }
+        }
+        exp_v.next();
+    }
+    if !(t_max > t_min + 1.0e-5) {
+        return None;
+    }
+
+    // On the supporting plane at `t_max`, outward normal points in `+axis` -> growth (`false`).
+    // Inward normal points in `-axis` -> hole (`true`).
+    Some(!aligns_plus)
 }
 
 fn is_inside_solid(s1: &Shape, s2: &Shape, ctx: &mut Context) -> bool {

@@ -11,15 +11,18 @@ use std::sync::Arc;
 
 use occt_brepbuilder2::gcpnts::abscissa::AbscissaPoint;
 use occt_brepbuilder2::modifier::api::Transform;
+use occt_convert::geom_convert::CompCurveToBSplineCurve;
+use occt_convert::ParameterisationType;
 use occt_geom::{
     Curve, GeomAdaptorCurve, GeomCurve, HCurve, HSurface, TrimmedCurve,
 };
 use occt_geom::geom2d::{Curve2d, HCurve2d, TrimmedCurve2d};
 use occt_geomfill::location::draft::LocationDraft;
-use occt_geomfill::location::{CurveAndTrihedron, LocationLaw as GeomLocationLaw};
+use occt_geomfill::location::{CurveAndTrihedron, LocationGuide, LocationLaw as GeomLocationLaw};
 use occt_geomfill::trihedron::{
     ConstantBiNormal, CorrectedFrenet, DiscreteTrihedron, Fixed, Frenet, PipeError, TrihedronLaw,
 };
+use occt_gp::precision::{confusion, p_confusion};
 use occt_gp::{Ax1, Ax2, Dir, Mat, Pnt, Pnt2d, Vec2d, Vec3, XY, XYZ};
 use occt_topo::brep::tool;
 use occt_topo::top_abs::{Orientation, ShapeEnum};
@@ -39,6 +42,16 @@ pub enum LocationLawKind {
     ConstantBiNormal(Dir),
     Darboux { pcurve: HCurve2d, surface: HSurface },
     Draft { direction: Dir, angle: f64 },
+    GuideAC {
+        guide: GeomAdaptorCurve,
+        orig1: f64,
+        orig2: f64,
+        scale_contact: bool,
+    },
+    GuidePlan {
+        guide: GeomAdaptorCurve,
+        scale_contact: bool,
+    },
 }
 
 impl LocationLawKind {
@@ -74,6 +87,24 @@ impl LocationLawKind {
             LocationLawKind::Draft { direction, angle } => {
                 Ok(Box::new(LocationDraft::new(direction, *angle)?))
             }
+            LocationLawKind::GuideAC {
+                guide,
+                orig1,
+                orig2,
+                scale_contact,
+            } => {
+                let mut lg = LocationGuide::from_guide_ac(guide, *orig1, *orig2)?;
+                lg.set_scale_contact(*scale_contact);
+                Ok(Box::new(lg))
+            }
+            LocationLawKind::GuidePlan {
+                guide,
+                scale_contact,
+            } => {
+                let mut lg = LocationGuide::from_guide_plan(guide);
+                lg.set_scale_contact(*scale_contact);
+                Ok(Box::new(lg))
+            }
         }
     }
 }
@@ -100,6 +131,62 @@ fn zero_mat() -> Mat {
 fn to_g0(m1: &Mat, m2: &Mat) -> Result<Mat> {
     let t = m2.inverted();
     Ok(t.multiplied(m1))
+}
+
+fn edge_to_oriented_curve(e: &Edge) -> Result<(HCurve, f64, f64)> {
+    let (c_opt, loc, mut first, mut last) = tool::curve(e);
+    let mut c: HCurve = c_opt.ok_or(Error::NullObject("BRepFill_LocationLaw: null 3D curve"))?;
+    if !loc.is_identity() {
+        c = Arc::new(c.transformed(loc.transformation())?);
+    }
+    if e.orientation() == Orientation::Reversed {
+        let mut cbis = TrimmedCurve::new(c, first, last, true, false)?;
+        cbis.reverse();
+        first = cbis.first_parameter();
+        last = cbis.last_parameter();
+        c = Arc::new(Curve::Trimmed(cbis));
+    }
+    Ok((c, first, last))
+}
+
+fn edge_to_adaptor_curve(e: &Edge) -> Result<GeomAdaptorCurve> {
+    let (c, first, last) = edge_to_oriented_curve(e)?;
+    Ok(GeomAdaptorCurve::with_bounds(&c, first, last)?)
+}
+
+fn wire_to_adaptor_curve(w: &Wire) -> Result<GeomAdaptorCurve> {
+    let edges: Vec<Edge> = wire_edges(w)?
+        .into_iter()
+        .filter(|e| !tool::degenerated(e))
+        .collect();
+    if edges.is_empty() {
+        return Err(Error::NullObject("BRepFill_LocationLaw: empty auxiliary spine"));
+    }
+    if edges.len() == 1 {
+        return edge_to_adaptor_curve(&edges[0]);
+    }
+    let mut concat = CompCurveToBSplineCurve::new(ParameterisationType::RationalC1);
+    for (idx, e) in edges.iter().enumerate() {
+        let (c, first, last) = edge_to_oriented_curve(e)?;
+        let tc = Curve::Trimmed(TrimmedCurve::new(c, first, last, true, false)?);
+        let eps = if idx == 0 {
+            confusion()
+        } else {
+            match top_exp::common_vertex(&edges[idx - 1], e) {
+                Some(v) => tool::tolerance_vertex(&v),
+                None => 10.0 * p_confusion(),
+            }
+        };
+        if !concat.add(&tc, eps, true, false, 20)? {
+            let _ = concat.add(&tc, 200.0 * eps.max(1.0e-6), true, false, 20)?;
+        }
+    }
+    let bs_raw = concat
+        .bspline_curve()
+        .ok_or(Error::Failure("BRepFill_LocationLaw: failed to build guide curve"))?
+        .clone();
+    let bs: HCurve = Arc::new(Curve::BSpline(bs_raw));
+    Ok(GeomAdaptorCurve::new(&bs)?)
 }
 
 /// Port of `BRepFill_LocationLaw` (also serves `Edge3DLaw`, `EdgeOnSurfLaw`, `DraftLaw`).
@@ -231,10 +318,57 @@ impl LocationLaw {
         )
     }
 
+    /// Port of `BRepFill_ACRLaw` / guide-curve location law (`GeomFill_LocationGuide`).
+    pub fn guide_law(
+        path: &Wire,
+        auxiliary_spine: &Wire,
+        curvilinear_equivalence: bool,
+        scale_contact: bool,
+    ) -> Result<Self> {
+        let guide_ac = wire_to_adaptor_curve(auxiliary_spine)?;
+        let mut slf = Self::init_empty(path)?;
+        let mut spine_curves: Vec<GeomAdaptorCurve> = Vec::new();
+        for e in wire_edges(path)? {
+            if tool::degenerated(&e) {
+                continue;
+            }
+            slf.my_edges.push(e.clone());
+            spine_curves.push(edge_to_adaptor_curve(&e)?);
+        }
+        if curvilinear_equivalence {
+            let mut lengths = Vec::with_capacity(spine_curves.len());
+            let mut total = 0.0_f64;
+            for ac in &spine_curves {
+                let len = AbscissaPoint::length_all(ac, Some(slf.my_tol))?.max(0.0);
+                lengths.push(len);
+                total += len;
+            }
+            let inv_total = if total > 1.0e-12 { 1.0 / total } else { 0.0 };
+            let mut acc = 0.0_f64;
+            for (ac, len) in spine_curves.iter().zip(lengths.iter()) {
+                let s1 = acc * inv_total;
+                acc += *len;
+                let s2 = if inv_total > 0.0 { acc * inv_total } else { 1.0 };
+                let mut lg = LocationGuide::from_guide_ac(&guide_ac, s1, s2)?;
+                lg.set_scale_contact(scale_contact);
+                lg.set_curve(ac)?;
+                slf.my_laws.push(Box::new(lg));
+            }
+        } else {
+            for ac in &spine_curves {
+                let mut lg = LocationGuide::from_guide_plan(&guide_ac);
+                lg.set_scale_contact(scale_contact);
+                lg.set_curve(ac)?;
+                slf.my_laws.push(Box::new(lg));
+            }
+        }
+        Ok(slf)
+    }
+
     /// Port of `BRepFill_ACRLaw` — deferred pending `GeomFill_LocationGuide`.
     pub fn acr_law(_path: &Wire) -> Result<Self> {
         Err(Error::NotImplemented(
-            "BRepFill_ACRLaw (deferred: GeomFill_LocationGuide not yet ported)",
+            "BRepFill_ACRLaw (use LocationLaw::guide_law with an auxiliary spine)",
         ))
     }
 
