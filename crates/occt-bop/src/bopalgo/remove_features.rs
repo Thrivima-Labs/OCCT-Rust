@@ -73,7 +73,7 @@ impl RemoveFeatures {
         Self {
             input_shape: Shape::default(),
             faces_to_remove: Vec::new(),
-            run_parallel: false,
+            run_parallel: occt_bopds::bopalgo::Options::get_parallel_mode(),
             fuzzy_value: 0.0,
             use_obb: false,
             report: BopReport::new(),

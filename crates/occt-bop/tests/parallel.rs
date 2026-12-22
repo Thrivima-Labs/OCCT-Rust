@@ -1,6 +1,7 @@
 //! A Boolean run on several threads gives the shape that it gives on one, to the last bit.
 
-use occt_bop::{Bop, Operation};
+use occt_bop::{Bop, Defeaturing, Operation, RemoveFeatures};
+use occt_bopds::bopalgo::Options;
 use occt_gp::{Ax2, Dir, Pnt};
 use occt_gprop::volume_properties;
 use occt_prim::api::{MakeBox, MakeOneAxis};
@@ -69,5 +70,15 @@ fn threads_do_not_change_the_result() {
         // New shapes for every run: a Boolean may raise the tolerances of its arguments.
         assert_eq!(run(op, &plate(), &holes(), false), run(op, &plate(), &holes(), true), "plate");
         assert_eq!(run(op, &bar(), &slanted(), false), run(op, &bar(), &slanted(), true), "bar");
+    }
+}
+
+#[test]
+fn new_algorithms_follow_the_global_mode() {
+    assert!(Options::get_parallel_mode());
+    for mode in [false, true] {
+        Options::set_parallel_mode(mode);
+        assert_eq!(Defeaturing::new().run_parallel(), mode);
+        assert_eq!(RemoveFeatures::new().run_parallel(), mode);
     }
 }
