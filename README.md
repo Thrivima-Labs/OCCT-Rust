@@ -57,6 +57,24 @@ Evaluated side-by-side in shadow mode across real-world multi-feature parametric
 | **Volume parity (comparable studios)** | baseline | **88.9%** within `1e-6`, **91.7%** within `0.01%` (**98.6%** within `2.2%`) | 51-feature 31-body model matches to `2.25e-6`; 4-revolve+clip cone-hyperbola model matches to `6e-6 mm³` |
 | **Stability** | 0 panics | **0 panics / 0 crashes** | Verified with per-request watchdog |
 
+### 3. Official 675-Case `brep-bench` Suite (`bmander/brep-bench`)
+
+Evaluated across **all 675 cases (100% coverage across all 23 categories)** using the official `brep-bench` harness (`harness/run.py --timeout 30`, independent Rust STEP exact-volume/area/centroid/inertia grader `harness/mass` to `< 1e-6`, and OS warm-start `SIGSTOP` timer `harness/measure`):
+
+| Metric | **`occt-rs` (Rust)** | `cad-kernel` (Rust, brepbench.org) | C++ `occt` 8.0.1 (brepbench.org) |
+|---|---|---|---|
+| **Pass / Wrong / Refused / TO / Crash** | **`561` / `9` / `99` / `5` / `0`** | ~670 / 0 *(119 workarounds)* | ~569 / 7 *(104 workarounds)* |
+| **GeoMean Kernel Own Time** | **`7.71 ms`** | `20 ms` | `16 ms` |
+| **Total Own Time (all runs)** | **`5.53 min`** (`332.0 s`) | `12.4 min` | `4.8 min` |
+| **Summed Peak Memory** | **`8.92 GB`** (`531 MB` max) | `17.35 GB` | `247.75 GB` |
+| **Binary Size** | **`26.2 MB`** (1 static file, `1.9 ms` startup) | `27 MB` | `457 MB` |
+| **Parameterized Probes** | **`539 / 561` (`96.1%`, `5` wrong)** | `375 / 416` (`90.1%`, `5` wrong) | `358 / 416` (`86.1%`, `71` wrong) |
+| **Closed B-Rep STEP** | **`560 / 570` (`98.2%`)** | `669 / 670` (`99.9%`) | `569 / 577` (`98.6%`) |
+
+- **9 categories at 100.0% PASS:** `edit` (`57/57`), `thicken` (`25/25`), `draft` (`17/17`), `sweep` (`16/16`), `singular` (`12/12`), `primitives` (`8/8`), `spline` (`7/7`), `feature` (`4/4`), `fill` (`2/2`)
+- **6 more categories at 90–98% PASS:** `tangent` (`50/51`), `boolean` (`46/47`), `chamfer` (`47/49`, `0` wrong), `geometry` (`20/21`, `0` wrong), `shell` (`53/57`, `0` wrong), `parts` (`11/12`)
+- **Industrial STEP integration parts (`6/8` PASS):** `utah-teapot`, `nist-ctc-01`, `nist-ctc-03`, `ctc-03-metric-enclosure`, `nist-ctc-04`, and `nist-ctc-05` all build from constructive B-Rep geometry and pass exact STEP grading.
+
 ---
 
 ## Workspace Overview (39 Crates)

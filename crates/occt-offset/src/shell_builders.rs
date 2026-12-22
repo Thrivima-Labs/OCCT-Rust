@@ -9,7 +9,7 @@
 //!    `occt-bop` general fuse & `BuilderSolid` cell extraction.
 
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 
 use occt_bnd::{brep_bnd_lib, BndBox};
@@ -19,10 +19,10 @@ use occt_check::analyzer::Analyzer as BRepCheckAnalyzer;
 use occt_classify::brep_class3d::SolidClassifier;
 use occt_geom::geom2d::GeomCurve2d;
 use occt_geom::{
-    ConicalSurface, CylindricalSurface, GeomCurve, GeomSurface, Plane, SphericalSurface, Surface,
-    ToroidalSurface,
+    Circle, ConicalSurface, Curve, CylindricalSurface, GeomCurve, GeomSurface, Plane,
+    SphericalSurface, Surface, ToroidalSurface,
 };
-use occt_gp::{precision, Ax1, Ax3, Dir, Pnt, Vec3};
+use occt_gp::{precision, Ax1, Ax2, Ax3, Dir, Pnt, Vec3};
 use occt_gprop::brep_gprop;
 use occt_prim::revol::MakeRevol;
 use occt_sewing::Sewing;
@@ -37,8 +37,8 @@ use crate::enums::{JoinType, OffsetStatus};
 use crate::error::OffsetError;
 use crate::offset2d::{
     build_edge_to_faces_map, build_planar_face_from_loops, edge_to_prim, extract_ordered_edges,
-    loop_signed_area, loops_intersect_or_touch, offset_ccw_loop, point_in_loop, OffsetInput,
-    PlaneFrame, Prim, Pt,
+    intersect_prims_infinite, loop_signed_area, loops_intersect_or_touch, offset_ccw_loop,
+    point_in_loop, wrap_ccw_pos, OffsetInput, PlaneFrame, Prim, Pt,
 };
 use crate::shape_maps::reversed_clone;
 
@@ -86,15 +86,145 @@ fn face_uv_bounds(f: &Face) -> (f64, f64, f64, f64) {
 
 pub(crate) fn face_outward_plane(f: &Face) -> Option<(Vec3, Pnt)> {
     let surf = bt::surface_transformed(f).ok().flatten()?;
-    let Surface::Plane(pl) = unwrap_surface(surf.as_ref()) else {
+    match unwrap_surface(surf.as_ref()) {
+        Surface::Plane(pl) => {
+            let mut n = Vec3::from_dir(pl.position().direction());
+            if f.orientation() == Orientation::Reversed {
+                n.reverse();
+            }
+            let _ = n.normalize();
+            Some((n, *pl.position().location()))
+        }
+        Surface::BSpline(bs) => {
+            let poles = bs.poles();
+            planar_from_poles(poles, surf.as_ref(), f.orientation())
+        }
+        Surface::Bezier(bz) => {
+            let mut poles = Vec::new();
+            for u in 1..=bz.nb_u_poles() {
+                for v in 1..=bz.nb_v_poles() {
+                    if let Ok(p) = bz.pole(u, v) {
+                        poles.push(p);
+                    }
+                }
+            }
+            planar_from_poles(&poles, surf.as_ref(), f.orientation())
+        }
+        _ => None,
+    }
+}
+
+fn planar_from_poles(
+    poles: &[Pnt],
+    surf: &Surface,
+    ori: Orientation,
+) -> Option<(Vec3, Pnt)> {
+    if poles.len() < 3 {
         return None;
-    };
-    let mut n = Vec3::from_dir(pl.position().direction());
-    if f.orientation() == Orientation::Reversed {
+    }
+    let p0 = poles[0];
+    // Find pair (p_a, p_b) maximizing |(p_a - p0) x (p_b - p0)| for a numerically stable plane normal.
+    let mut best_n = Vec3::default();
+    let mut best_mag = 0.0;
+    for i in 1..poles.len() {
+        let va = Vec3::from_points(&p0, &poles[i]);
+        if va.magnitude() < 1e-9 {
+            continue;
+        }
+        for j in (i + 1)..poles.len() {
+            let vb = Vec3::from_points(&p0, &poles[j]);
+            let cr = va.crossed(&vb);
+            let m = cr.magnitude();
+            if m > best_mag {
+                best_mag = m;
+                best_n = cr;
+            }
+        }
+    }
+    if best_mag <= 1e-10 {
+        return None;
+    }
+    best_n.normalize().ok()?;
+    for p in poles {
+        let dist = Vec3::from_points(&p0, p).dot(&best_n).abs();
+        if dist > 1e-5 {
+            return None;
+        }
+    }
+    // Orient normal using exact surface derivative d1u x d1v at parameter midpoint.
+    let (u1, u2, v1, v2) = surf.bounds();
+    let um = 0.5 * (u1 + u2);
+    let vm = 0.5 * (v1 + v2);
+    let mut n = best_n;
+    if let Ok(d1) = surf.d1(um, vm) {
+        let dn = d1.d1u.crossed(&d1.d1v);
+        if dn.magnitude() > 1e-12 && dn.dot(&n) < 0.0 {
+            n.reverse();
+        }
+    }
+    if ori == Orientation::Reversed {
         n.reverse();
     }
-    let _ = n.normalize();
-    Some((n, *pl.position().location()))
+    Some((n, p0))
+}
+
+/// Checks that every shell in `shape` is a closed orientable manifold (no free/unmatched
+/// non-degenerated edges) and no loose faces exist outside shells.
+pub(crate) fn is_shell_closed_manifold(shape: &Shape) -> bool {
+    if shape.is_null() {
+        return false;
+    }
+    let mut total_faces = 0usize;
+    let mut exp_all_f = Explorer::find(shape, ShapeEnum::Face);
+    while exp_all_f.more() {
+        total_faces += 1;
+        exp_all_f.next();
+    }
+    if total_faces == 0 {
+        return false;
+    }
+
+    let mut shell_faces = 0usize;
+    let mut shell_count = 0usize;
+    let mut exp_sh = Explorer::find(shape, ShapeEnum::Shell);
+    while exp_sh.more() {
+        shell_count += 1;
+        let sh = exp_sh.current();
+        let mut edge_counts: HashMap<ShapeKey, (usize, usize)> = HashMap::new();
+        let mut exp_f = Explorer::find(sh, ShapeEnum::Face);
+        while exp_f.more() {
+            shell_faces += 1;
+            if let Ok(f) = Face::try_from(exp_f.current().clone()) {
+                let mut exp_e = Explorer::find(f.as_shape(), ShapeEnum::Edge);
+                while exp_e.more() {
+                    if let Ok(e) = Edge::try_from(exp_e.current().clone()) {
+                        if !bt::degenerated(&e) {
+                            let entry = edge_counts
+                                .entry(ShapeKey(e.as_shape().clone()))
+                                .or_insert((0, 0));
+                            if e.orientation() == Orientation::Reversed {
+                                entry.1 += 1;
+                            } else {
+                                entry.0 += 1;
+                            }
+                        }
+                    }
+                    exp_e.next();
+                }
+            }
+            exp_f.next();
+        }
+        if edge_counts.is_empty() {
+            return false;
+        }
+        for &(fwd, rev) in edge_counts.values() {
+            if fwd == 0 || rev == 0 || fwd != rev {
+                return false;
+            }
+        }
+        exp_sh.next();
+    }
+    shell_count > 0 && shell_faces == total_faces
 }
 
 pub(crate) fn is_valid_positive_solid(shape: &Shape, tol: f64) -> bool {
@@ -677,6 +807,326 @@ fn build_prism_offset_loops(
     (outer_loops, hole_loops)
 }
 
+/// Decompose a simple CCW 2D polygon into convex CCW sub-polygons via ear-clipping
+/// followed by Hertel-Mehlhorn greedy convex merging.
+fn decompose_polygon_convex(poly: &[Pt], tol: f64) -> Vec<Vec<Pt>> {
+    // Clean consecutive duplicate / collinear vertices first.
+    let mut pts: Vec<Pt> = Vec::with_capacity(poly.len());
+    for &p in poly {
+        if pts.last().is_none_or(|q| q.dist(p) > tol) {
+            pts.push(p);
+        }
+    }
+    if pts.len() >= 2 && pts.first().unwrap().dist(*pts.last().unwrap()) <= tol {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return Vec::new();
+    }
+
+    let is_convex = |p: &[Pt]| -> bool {
+        let n = p.len();
+        if n < 3 {
+            return false;
+        }
+        for i in 0..n {
+            let a = p[i];
+            let b = p[(i + 1) % n];
+            let c = p[(i + 2) % n];
+            if b.sub(a).cross(c.sub(b)) < -1e-9 {
+                return false;
+            }
+        }
+        true
+    };
+
+    if is_convex(&pts) {
+        return vec![pts];
+    }
+
+    // Ear-clipping triangulation.
+    let pt_in_tri = |p: Pt, a: Pt, b: Pt, c: Pt| -> bool {
+        let c1 = b.sub(a).cross(p.sub(a));
+        let c2 = c.sub(b).cross(p.sub(b));
+        let c3 = a.sub(c).cross(p.sub(c));
+        c1 >= -1e-9 && c2 >= -1e-9 && c3 >= -1e-9
+    };
+
+    let mut rem = pts.clone();
+    let mut polys: Vec<Vec<Pt>> = Vec::new();
+    let mut guard = rem.len() * rem.len() + 10;
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1;
+        let n = rem.len();
+        let mut clipped = false;
+        for i in 0..n {
+            let a = rem[(i + n - 1) % n];
+            let b = rem[i];
+            let c = rem[(i + 1) % n];
+            if b.sub(a).cross(c.sub(b)) <= 1e-9 {
+                continue; // reflex or collinear
+            }
+            let mut any_inside = false;
+            for j in 0..n {
+                if j == i || j == (i + n - 1) % n || j == (i + 1) % n {
+                    continue;
+                }
+                if pt_in_tri(rem[j], a, b, c) {
+                    any_inside = true;
+                    break;
+                }
+            }
+            if !any_inside {
+                polys.push(vec![a, b, c]);
+                rem.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            return Vec::new();
+        }
+    }
+    if rem.len() == 3 {
+        polys.push(rem);
+    }
+
+    // Hertel-Mehlhorn greedy merging of adjacent convex polygons sharing a reversed edge.
+    let mut merged_any = true;
+    while merged_any {
+        merged_any = false;
+        'outer: for i in 0..polys.len() {
+            for j in (i + 1)..polys.len() {
+                let ni = polys[i].len();
+                let nj = polys[j].len();
+                for ei in 0..ni {
+                    let a = polys[i][ei];
+                    let b = polys[i][(ei + 1) % ni];
+                    for ej in 0..nj {
+                        let c = polys[j][ej];
+                        let d = polys[j][(ej + 1) % nj];
+                        if a.dist(d) <= tol && b.dist(c) <= tol {
+                            // Merge polys[i] and polys[j] across shared diagonal (a->b / d->c).
+                            let mut cand: Vec<Pt> = Vec::with_capacity(ni + nj - 2);
+                            for k in 0..ni {
+                                let idx = (ei + 1 + k) % ni;
+                                cand.push(polys[i][idx]);
+                            }
+                            for k in 1..(nj - 1) {
+                                let idx = (ej + 1 + k) % nj;
+                                cand.push(polys[j][idx]);
+                            }
+                            // Remove any collinear vertices produced by merging.
+                            let mut clean: Vec<Pt> = Vec::with_capacity(cand.len());
+                            let m = cand.len();
+                            for k in 0..m {
+                                let prev = cand[(k + m - 1) % m];
+                                let cur = cand[k];
+                                let next = cand[(k + 1) % m];
+                                if cur.sub(prev).cross(next.sub(cur)).abs() > 1e-9 {
+                                    clean.push(cur);
+                                }
+                            }
+                            if clean.len() >= 3 && is_convex(&clean) {
+                                polys[i] = clean;
+                                polys.remove(j);
+                                merged_any = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    polys
+}
+
+/// Exact Minkowski sum `(C x [z0, z1]) ⊕ B_r` for a convex CCW 2D polygon `poly`
+/// in `frame` with positive radius `r > 0`.
+fn build_convex_prism_arc(
+    poly: &[Pt],
+    frame: &PlaneFrame,
+    z0: f64,
+    z1: f64,
+    r: f64,
+    tol: f64,
+) -> std::result::Result<Shape, OffsetError> {
+    let m = poly.len();
+    let dz = z1 - z0;
+    if m < 3 || dz <= tol || r <= tol {
+        return Err(OffsetError::UnknownError);
+    }
+    let edge_tol = precision::confusion();
+    let zdir = frame.normal_dir().ok_or(OffsetError::UnknownError)?;
+    let nzdir = zdir.reversed();
+    let xdir = frame.x_dir().ok_or(OffsetError::UnknownError)?;
+    let mut sewing = Sewing::new(tol.max(1e-6), true, true, false, false);
+
+    // Precompute edge lengths, unit directions, and outward normals.
+    let mut segs: Vec<Prim> = Vec::with_capacity(m);
+    let mut d2s: Vec<Pt> = Vec::with_capacity(m);
+    let mut n2s: Vec<Pt> = Vec::with_capacity(m);
+    let mut d3s: Vec<Dir> = Vec::with_capacity(m);
+    let mut n3s: Vec<Dir> = Vec::with_capacity(m);
+    let mut lens: Vec<f64> = Vec::with_capacity(m);
+
+    for i in 0..m {
+        let a = poly[i];
+        let b = poly[(i + 1) % m];
+        let len = a.dist(b);
+        if len <= edge_tol {
+            return Err(OffsetError::UnknownError);
+        }
+        let d2 = b.sub(a).norm();
+        let n2 = Pt::new(d2.y, -d2.x);
+        let d3v = frame
+            .xdir
+            .multiplied(d2.x)
+            .added(&frame.ydir.multiplied(d2.y));
+        let n3v = frame
+            .xdir
+            .multiplied(n2.x)
+            .added(&frame.ydir.multiplied(n2.y));
+        segs.push(Prim::Seg {
+            p0: a,
+            p1: b,
+            dir: d2,
+        });
+        d2s.push(d2);
+        n2s.push(n2);
+        d3s.push(Dir::from_vec(d3v).map_err(|_| OffsetError::UnknownError)?);
+        n3s.push(Dir::from_vec(n3v).map_err(|_| OffsetError::UnknownError)?);
+        lens.push(len);
+    }
+
+    // 1. Top flat polygon cap at z = z1 + r.
+    let top_face = build_planar_face_from_loops(&segs, &[], frame, z1 + r, edge_tol)
+        .ok_or(OffsetError::UnknownError)?;
+    let _ = sewing.add(top_face.as_shape());
+
+    // 2. Bottom flat polygon cap at z = z0 - r (outward normal -zdir).
+    let bot_origin = frame.unproject(Pt::new(0.0, 0.0), z0 - r);
+    let bot_ax3 = Ax3::new(bot_origin, nzdir, xdir).map_err(|_| OffsetError::UnknownError)?;
+    let bot_surf: Arc<Surface> = Arc::new(Surface::Plane(Plane::new(bot_ax3)));
+    let segs_cw = crate::offset2d::reverse_loop(&segs);
+    let bot_wire = crate::offset2d::build_wire_from_prims(&segs_cw, frame, z0 - r, edge_tol)
+        .ok_or(OffsetError::UnknownError)?;
+    let mf_bot =
+        MakeFace::surface_wire(&bot_surf, &bot_wire, true).map_err(|_| OffsetError::UnknownError)?;
+    let bot_face = mf_bot
+        .face_result()
+        .map_err(|_| OffsetError::UnknownError)?
+        .clone();
+    let _ = sewing.add(bot_face.as_shape());
+
+    // 3. Per-edge flat vertical walls + top & bottom horizontal quarter-cylinder fillets.
+    for i in 0..m {
+        let a = poly[i];
+        let b = poly[(i + 1) % m];
+        let len = lens[i];
+        let n2 = n2s[i];
+        let d3 = d3s[i];
+        let n3 = n3s[i];
+
+        // Vertical wall shifted outward by r * n2.
+        let orig_wall = frame.unproject(a.add(n2.scale(r)), z0);
+        let ax_wall = Ax3::new(orig_wall, n3, d3).map_err(|_| OffsetError::UnknownError)?;
+        let surf_wall: Arc<Surface> = Arc::new(Surface::Plane(Plane::new(ax_wall)));
+        let v_sign = Vec3::from_dir(ax_wall.y_direction()).dot(&frame.zdir);
+        let (v0, v1) = if v_sign >= 0.0 {
+            (0.0, dz)
+        } else {
+            (-dz, 0.0)
+        };
+        if let Ok(mf) = MakeFace::surface_bounds(&surf_wall, 0.0, len, v0, v1, edge_tol) {
+            if let Ok(f) = mf.face_result() {
+                let _ = sewing.add(f.as_shape());
+            }
+        }
+
+        // Top horizontal quarter-cylinder at z = z1: origin = (b, z1), axis = -d3, x = n3, y = +zdir.
+        let ax_top = Ax3::new(frame.unproject(b, z1), d3.reversed(), n3)
+            .map_err(|_| OffsetError::UnknownError)?;
+        let cyl_top = CylindricalSurface::new(ax_top, r).map_err(|_| OffsetError::UnknownError)?;
+        let surf_top: Arc<Surface> = Arc::new(Surface::Cylinder(cyl_top));
+        if let Ok(mf) = MakeFace::surface_bounds(&surf_top, 0.0, FRAC_PI_2, 0.0, len, edge_tol) {
+            if let Ok(f) = mf.face_result() {
+                let _ = sewing.add(f.as_shape());
+            }
+        }
+
+        // Bottom horizontal quarter-cylinder at z = z0: origin = (a, z0), axis = d3, x = n3, y = -zdir.
+        let ax_bot =
+            Ax3::new(frame.unproject(a, z0), d3, n3).map_err(|_| OffsetError::UnknownError)?;
+        let cyl_bot = CylindricalSurface::new(ax_bot, r).map_err(|_| OffsetError::UnknownError)?;
+        let surf_bot: Arc<Surface> = Arc::new(Surface::Cylinder(cyl_bot));
+        if let Ok(mf) = MakeFace::surface_bounds(&surf_bot, 0.0, FRAC_PI_2, 0.0, len, edge_tol) {
+            if let Ok(f) = mf.face_result() {
+                let _ = sewing.add(f.as_shape());
+            }
+        }
+    }
+
+    // 4. Per-vertex vertical cylinder fillets + top & bottom spherical corner patches.
+    let bb = Builder;
+    for i in 0..m {
+        let prev = (i + m - 1) % m;
+        let delta = wrap_ccw_pos(n2s[i].angle() - n2s[prev].angle());
+        if delta <= 1e-7 {
+            continue;
+        }
+        let x_start = n3s[prev];
+        let p = poly[i];
+
+        // Vertical cylinder corner fillet.
+        let ax_v =
+            Ax3::new(frame.unproject(p, z0), zdir, x_start).map_err(|_| OffsetError::UnknownError)?;
+        let cyl_v = CylindricalSurface::new(ax_v, r).map_err(|_| OffsetError::UnknownError)?;
+        let surf_v: Arc<Surface> = Arc::new(Surface::Cylinder(cyl_v));
+        if let Ok(mf) = MakeFace::surface_bounds(&surf_v, 0.0, delta, 0.0, dz, edge_tol) {
+            if let Ok(f) = mf.face_result() {
+                let _ = sewing.add(f.as_shape());
+            }
+        }
+
+        // Top & bottom spherical corner patches (drop degenerated pole edge).
+        for (z_pos, v0, v1) in [(z1, 0.0, FRAC_PI_2), (z0, -FRAC_PI_2, 0.0)] {
+            let ax_s = Ax3::new(frame.unproject(p, z_pos), zdir, x_start)
+                .map_err(|_| OffsetError::UnknownError)?;
+            let sph = SphericalSurface::new(ax_s, r).map_err(|_| OffsetError::UnknownError)?;
+            let surf_s: Arc<Surface> = Arc::new(Surface::Sphere(sph));
+            if let Ok(mf) = MakeFace::surface_bounds(&surf_s, 0.0, delta, v0, v1, edge_tol) {
+                if let Ok(f) = mf.face_result() {
+                    let clean_f = bb.make_face(Some(Arc::clone(&surf_s)), edge_tol);
+                    let mut exp_w = Explorer::find(f.as_shape(), ShapeEnum::Wire);
+                    while exp_w.more() {
+                        let new_w = bb.make_wire();
+                        let mut exp_e = Explorer::find(exp_w.current(), ShapeEnum::Edge);
+                        while exp_e.more() {
+                            if let Ok(e) = Edge::try_from(exp_e.current().clone()) {
+                                if !bt::degenerated(&e) {
+                                    let _ = bb.add(new_w.as_shape(), e.as_shape());
+                                }
+                            }
+                            exp_e.next();
+                        }
+                        let ws = new_w.as_shape().clone();
+                        ws.set_closed(true);
+                        let _ = bb.add(clean_f.as_shape(), new_w.as_shape());
+                        exp_w.next();
+                    }
+                    let _ = sewing.add(clean_f.as_shape());
+                }
+            }
+        }
+    }
+
+    sewing.perform().map_err(|_| OffsetError::UnknownError)?;
+    wrap_shell_as_solid(sewing.sewed_shape())
+}
+
 /// Offset a prismatic solid (no closing faces).
 pub(crate) fn offset_prism(
     info: &PrismInfo,
@@ -685,9 +1135,56 @@ pub(crate) fn offset_prism(
     join: JoinType,
     tol: f64,
 ) -> std::result::Result<Shape, OffsetError> {
-    // Only use exact prismatic extrusion when vertical edges stay sharp (inward offset
-    // or Intersection/Tangent join). Outward Arc join requires 3D edge/corner blends.
     if offset > 0.0 && matches!(join, JoinType::Arc) {
+        // Exact 3D Minkowski sum for uniform-offset planar polygonal prisms via convex
+        // decomposition + analytic convex Minkowski sum + BOP Fuse.
+        let is_uniform = face_offset.is_empty()
+            || face_offset
+                .values()
+                .all(|&v| (v - offset).abs() <= precision::confusion());
+        let all_segs = info
+            .outer
+            .items
+            .iter()
+            .all(|(p, _)| matches!(p, Prim::Seg { .. }));
+        if info.holes.is_empty() && is_uniform && all_segs {
+            let poly: Vec<Pt> = info.outer.items.iter().map(|(p, _)| p.start()).collect();
+            let pieces = decompose_polygon_convex(&poly, tol.max(1e-6));
+            if !pieces.is_empty() {
+                let mut parts: Vec<Shape> = Vec::with_capacity(pieces.len());
+                let mut ok_all = true;
+                for piece in &pieces {
+                    match build_convex_prism_arc(piece, &info.frame, 0.0, info.height, offset, tol)
+                    {
+                        Ok(s) => parts.push(s),
+                        Err(_) => {
+                            ok_all = false;
+                            break;
+                        }
+                    }
+                }
+                if ok_all && !parts.is_empty() {
+                    let mut combined = parts.remove(0);
+                    let mut fuse_ok = true;
+                    for p in parts {
+                        let mut fuse = Fuse::new(combined.clone(), p);
+                        fuse.build();
+                        if fuse.is_done() && !fuse.has_errors() && !fuse.shape().is_null() {
+                            combined = fuse.shape().clone();
+                        } else {
+                            fuse_ok = false;
+                            break;
+                        }
+                    }
+                    let pos_vol = brep_gprop::volume_properties(&combined, false, false)
+                        .map(|gp| gp.mass() > tol * tol * tol)
+                        .unwrap_or(false);
+                    if fuse_ok && pos_vol {
+                        return Ok(combined);
+                    }
+                }
+            }
+        }
         return Err(OffsetError::UnknownError);
     }
 
@@ -740,6 +1237,29 @@ pub(crate) fn thick_solid_prism(
     let close_bot = closing.contains(&ShapeKey(info.bottom_face.as_shape().clone()));
     let close_top = closing.contains(&ShapeKey(info.top_face.as_shape().clone()));
 
+    // Detect whether any closing side edge meets a kept side edge at a concave (reflex)
+    // corner of the outer loop: extending such a closing edge outward by `+ext` would
+    // encroach into the kept wall across the reflex corner.
+    let has_concave_closing_corner = {
+        let items = &info.outer.items;
+        let n = items.len();
+        let mut found = false;
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let ci = closing.contains(&ShapeKey(items[i].1.as_shape().clone()));
+            let cj = closing.contains(&ShapeKey(items[j].1.as_shape().clone()));
+            if ci != cj {
+                let turn = items[i].0.end_tangent().cross(items[j].0.start_tangent());
+                if turn < -1e-6 {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        found
+    };
+    let side_closing_shift = if has_concave_closing_corner { 0.0 } else { ext };
+
     if offset < 0.0 {
         let t = -offset;
         let bot_d = face_offset
@@ -770,8 +1290,15 @@ pub(crate) fn thick_solid_prism(
         }
         let _ = t;
 
-        let (outer_loops, hole_loops) =
-            build_prism_offset_loops(info, offset, closing, face_offset, ext, join, tol);
+        let (outer_loops, hole_loops) = build_prism_offset_loops(
+            info,
+            offset,
+            closing,
+            face_offset,
+            side_closing_shift,
+            join,
+            tol,
+        );
         if outer_loops.is_empty() {
             return Err(OffsetError::UnknownError);
         }
@@ -855,7 +1382,7 @@ pub(crate) fn thick_solid_prism(
             0.0,
             closing,
             &HashMap::new(),
-            ext,
+            side_closing_shift,
             JoinType::Intersection,
             tol,
         );
@@ -917,8 +1444,11 @@ pub(crate) fn detect_revolved(shape: &Shape, tol: f64) -> Option<RevolvedInfo> {
         return None;
     }
 
-    // Find a candidate revolution axis from any Cylinder, Cone, or Torus face.
+    // Find a candidate revolution axis from any Cylinder, Cone, or Torus face;
+    // fall back to a Sphere center + Plane normal (e.g. truncated spherical barrel/dome).
     let mut axis_opt: Option<(Pnt, Vec3)> = None;
+    let mut sphere_center: Option<Pnt> = None;
+    let mut plane_dir: Option<Vec3> = None;
     for f in &faces {
         let surf = bt::surface_transformed(f).ok().flatten()?;
         match unwrap_surface(surf.as_ref()) {
@@ -934,7 +1464,18 @@ pub(crate) fn detect_revolved(shape: &Shape, tol: f64) -> Option<RevolvedInfo> {
                 axis_opt = Some((*t.location(), Vec3::from_dir(t.position().direction())));
                 break;
             }
+            Surface::Sphere(s) => {
+                sphere_center = Some(*s.location());
+            }
+            Surface::Plane(p) if plane_dir.is_none() => {
+                plane_dir = Some(Vec3::from_dir(p.position().direction()));
+            }
             _ => {}
+        }
+    }
+    if axis_opt.is_none() {
+        if let (Some(c), Some(d)) = (sphere_center, plane_dir) {
+            axis_opt = Some((c, d));
         }
     }
     let (ax_loc, mut ax_dir) = axis_opt?;
@@ -1294,21 +1835,23 @@ pub(crate) fn detect_revolved(shape: &Shape, tol: f64) -> Option<RevolvedInfo> {
     })
 }
 
-/// Clip a 2D CCW loop to the half-plane `r = x >= 0.0` (so revolved profile never crosses axis).
+/// Clip a 2D CCW loop (segments and/or circular arcs) to the half-plane `r = x >= 0.0`
+/// so a revolved meridian profile never crosses the symmetry axis.
 fn clip_loop_to_r_nonneg(prims: &[Prim], tol: f64) -> Option<Vec<Prim>> {
-    // Fast path: all points already have x >= -tol.
+    let snap_tol = tol.max(1e-6);
+    // Fast path: all points already have x >= -snap_tol.
     let all_nonneg = prims
         .iter()
-        .all(|p| p.start().x >= -tol && p.end().x >= -tol && p.midpoint().x >= -tol);
+        .all(|p| p.start().x >= -snap_tol && p.end().x >= -snap_tol && p.midpoint().x >= -snap_tol);
     if all_nonneg {
         let mut fixed = Vec::with_capacity(prims.len());
         for &p in prims {
             match p {
                 Prim::Seg { mut p0, mut p1, dir } => {
-                    if p0.x.abs() <= tol {
+                    if p0.x.abs() <= snap_tol {
                         p0.x = 0.0;
                     }
-                    if p1.x.abs() <= tol {
+                    if p1.x.abs() <= snap_tol {
                         p1.x = 0.0;
                     }
                     fixed.push(Prim::Seg { p0, p1, dir });
@@ -1319,51 +1862,100 @@ fn clip_loop_to_r_nonneg(prims: &[Prim], tol: f64) -> Option<Vec<Prim>> {
         return Some(fixed);
     }
 
-    // Sutherland-Hodgman clip against x >= 0 for polygonal profiles.
-    if prims.iter().all(|p| matches!(p, Prim::Seg { .. })) {
-        let mut poly: Vec<Pt> = prims.iter().map(|p| p.start()).collect();
-        let mut out: Vec<Pt> = Vec::new();
-        let n = poly.len();
-        for i in 0..n {
-            let a = poly[i];
-            let b = poly[(i + 1) % n];
-            let a_in = a.x >= -tol;
-            let b_in = b.x >= -tol;
-            if a_in && b_in {
-                out.push(Pt::new(b.x.max(0.0), b.y));
-            } else if a_in && !b_in {
-                let t = a.x / (a.x - b.x);
-                out.push(Pt::new(0.0, a.y + t * (b.y - a.y)));
-            } else if !a_in && b_in {
-                let t = a.x / (a.x - b.x);
-                out.push(Pt::new(0.0, a.y + t * (b.y - a.y)));
-                out.push(Pt::new(b.x.max(0.0), b.y));
+    // General Seg + Arc clipping against x >= 0.
+    let axis_line = Prim::Seg {
+        p0: Pt::new(0.0, 0.0),
+        p1: Pt::new(0.0, 1.0),
+        dir: Pt::new(0.0, 1.0),
+    };
+    let mut kept: Vec<Prim> = Vec::new();
+    for &p in prims {
+        let mut ts: Vec<f64> = vec![0.0, 1.0];
+        for ip in intersect_prims_infinite(p, axis_line) {
+            if let Some(t) = p.param_of_point(ip, snap_tol) {
+                if t > 1e-6 && t < 1.0 - 1e-6 {
+                    ts.push(t);
+                }
             }
         }
-        poly = out;
-        if poly.len() < 3 {
-            return None;
-        }
-        let mut res = Vec::new();
-        for i in 0..poly.len() {
-            let a = poly[i];
-            let b = poly[(i + 1) % poly.len()];
-            let d = b.sub(a);
-            if d.len() > tol {
-                res.push(Prim::Seg {
-                    p0: a,
-                    p1: b,
-                    dir: d.norm(),
-                });
+        ts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+
+        for w in ts.windows(2) {
+            let Some(mut sub) = p.sub_prim(w[0], w[1]) else {
+                continue;
+            };
+            let mid = sub.midpoint();
+            if mid.x < -snap_tol {
+                continue;
+            }
+            // Drop zero-x axis segments here; closing segments along x = 0 are added cleanly below.
+            if mid.x.abs() <= snap_tol
+                && sub.start().x.abs() <= snap_tol
+                && sub.end().x.abs() <= snap_tol
+            {
+                continue;
+            }
+            match &mut sub {
+                Prim::Seg { p0, p1, .. } => {
+                    if p0.x.abs() <= snap_tol * 5.0 {
+                        p0.x = 0.0;
+                    }
+                    if p1.x.abs() <= snap_tol * 5.0 {
+                        p1.x = 0.0;
+                    }
+                }
+                Prim::Arc { .. } => {
+                    let s = sub.start();
+                    let e = sub.end();
+                    if s.x.abs() <= snap_tol * 5.0 {
+                        sub.set_start(Pt::new(0.0, s.y));
+                    }
+                    if e.x.abs() <= snap_tol * 5.0 {
+                        sub.set_end(Pt::new(0.0, e.y));
+                    }
+                }
+            }
+            if sub.length() > snap_tol {
+                kept.push(sub);
             }
         }
-        if res.len() >= 3 && loop_signed_area(&res) > tol * tol {
-            return Some(res);
-        }
+    }
+
+    if kept.is_empty() {
         return None;
     }
 
-    None
+    // Stitch consecutive kept sub-primitives along the symmetry axis x = 0.
+    let mut res: Vec<Prim> = Vec::with_capacity(kept.len() + 2);
+    let m = kept.len();
+    for i in 0..m {
+        res.push(kept[i]);
+        let a = kept[i].end();
+        let b = kept[(i + 1) % m].start();
+        if a.dist(b) > snap_tol {
+            if a.x.abs() <= snap_tol * 10.0 && b.x.abs() <= snap_tol * 10.0 {
+                let p0 = Pt::new(0.0, a.y);
+                let p1 = Pt::new(0.0, b.y);
+                let d = p1.sub(p0);
+                if d.len() > snap_tol {
+                    res.push(Prim::Seg {
+                        p0,
+                        p1,
+                        dir: d.norm(),
+                    });
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+
+    if res.len() >= 2 && loop_signed_area(&res) > tol * tol {
+        Some(res)
+    } else {
+        None
+    }
 }
 
 fn revolve_meridian_loops(
@@ -1393,6 +1985,27 @@ fn revolve_meridian_loops(
     Ok(solids)
 }
 
+fn mirror_prim_across_r0_reversed(p: Prim) -> Prim {
+    match p {
+        Prim::Seg { p0, p1, dir } => Prim::Seg {
+            p0: Pt::new(-p1.x, p1.y),
+            p1: Pt::new(-p0.x, p0.y),
+            dir: Pt::new(dir.x, -dir.y),
+        },
+        Prim::Arc {
+            center,
+            radius,
+            a0,
+            sweep,
+        } => Prim::Arc {
+            center: Pt::new(-center.x, center.y),
+            radius,
+            a0: PI - (a0 + sweep),
+            sweep,
+        },
+    }
+}
+
 fn build_revolved_offset_loops(
     info: &RevolvedInfo,
     default_offset: f64,
@@ -1402,6 +2015,104 @@ fn build_revolved_offset_loops(
     join: JoinType,
     tol: f64,
 ) -> Vec<Vec<Prim>> {
+    // When JoinType::Arc is used on a meridian that touches the symmetry axis r = 0,
+    // mirror the non-axis chain across r = 0 into a full symmetric 2D section before
+    // offsetting so conical/sharp apexes on r = 0 receive exact spherical-cap arcs.
+    let axis_indices: Vec<usize> = info
+        .profile
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, f_opt))| f_opt.is_none().then_some(i))
+        .collect();
+    if matches!(join, JoinType::Arc) && axis_indices.len() == 1 {
+        let ax_i = axis_indices[0];
+        let n = info.profile.len();
+        let mut chain: Vec<OffsetInput> = Vec::with_capacity(n - 1);
+        for k in 1..n {
+            let (p, f_opt) = &info.profile[(ax_i + k) % n];
+            if let Some(f) = f_opt {
+                let fk = ShapeKey(f.as_shape().clone());
+                if closing.contains(&fk) {
+                    chain.push(OffsetInput {
+                        prim: *p,
+                        offset: closing_shift,
+                        is_closing: true,
+                    });
+                } else {
+                    let d = face_offset.get(&fk).copied().unwrap_or(default_offset);
+                    chain.push(OffsetInput {
+                        prim: *p,
+                        offset: d,
+                        is_closing: false,
+                    });
+                }
+            }
+        }
+        if !chain.is_empty() {
+            let mut full: Vec<OffsetInput> = Vec::with_capacity(chain.len() * 2);
+            full.extend(chain.iter().copied());
+            for item in chain.iter().rev() {
+                full.push(OffsetInput {
+                    prim: mirror_prim_across_r0_reversed(item.prim),
+                    offset: item.offset,
+                    is_closing: item.is_closing,
+                });
+            }
+            // Merge collinear adjacent horizontal segments across r = 0 (e.g. flat disk caps)
+            // so no spurious 0-degree corner is created on the axis.
+            let mut merged: Vec<OffsetInput> = Vec::with_capacity(full.len());
+            for item in full {
+                let can_merge = if let (
+                    Some(last),
+                    Prim::Seg { p1: np1, dir: ndir, .. },
+                ) = (merged.last_mut(), item.prim)
+                {
+                    if let Prim::Seg { p1: lp1, dir: ldir, .. } = &mut last.prim {
+                        if (last.offset - item.offset).abs() <= 1e-9
+                            && last.is_closing == item.is_closing
+                            && ldir.dot(ndir) > 1.0 - 1e-9
+                        {
+                            *lp1 = np1;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !can_merge {
+                    merged.push(item);
+                }
+            }
+            if merged.len() >= 2 {
+                let last_idx = merged.len() - 1;
+                if let (
+                    Prim::Seg { p0: lp0, dir: ldir, .. },
+                    Prim::Seg { p0: fp0, dir: fdir, .. },
+                ) = (merged[last_idx].prim, merged[0].prim)
+                {
+                    if (merged[last_idx].offset - merged[0].offset).abs() <= 1e-9
+                        && merged[last_idx].is_closing == merged[0].is_closing
+                        && ldir.dot(fdir) > 1.0 - 1e-9
+                    {
+                        let _ = fp0;
+                        if let Prim::Seg { p0, .. } = &mut merged[0].prim {
+                            *p0 = lp0;
+                        }
+                        merged.pop();
+                    }
+                }
+            }
+            let sym_loops = offset_ccw_loop(&merged, join, tol);
+            if !sym_loops.is_empty() {
+                return sym_loops;
+            }
+        }
+    }
+
     let inputs: Vec<OffsetInput> = info
         .profile
         .iter()
@@ -1612,7 +2323,7 @@ pub(crate) fn offset_convex_polyhedron(
         (Vec3::new(1.0, 0.0, 0.0), bx1, vec![p100, p110, p111, p101]),
     ];
 
-    let clip_tol = tol.max(1e-7);
+    let clip_tol = tol.max(1e-8);
 
     // Clip polyhedron sequentially by each half-space n · p <= d.
     for &(cn, cd) in &halfspaces {
@@ -1765,6 +2476,582 @@ pub(crate) fn offset_convex_polyhedron(
     let solid = wrap_shell_as_solid(sewing.sewed_shape())?;
     if is_valid_positive_solid(&solid, tol) {
         Ok(solid)
+    } else {
+        Err(OffsetError::UnknownError)
+    }
+}
+
+/// Exact 3D Minkowski sum `P ⊕ B_r` (`r > 0`) for any convex planar polyhedron `P`
+/// (tetrahedra, disphenoids, drafted/tapered blocks, prisms, general convex polytopes).
+pub(crate) fn offset_convex_polyhedron_arc(
+    shape: &Shape,
+    offset: f64,
+    tol: f64,
+) -> std::result::Result<Shape, OffsetError> {
+    if offset <= tol {
+        return Err(OffsetError::UnknownError);
+    }
+    let r = offset;
+
+    // Collect deduplicated outward half-spaces of the original convex polyhedron.
+    let mut halfspaces: Vec<(Vec3, f64)> = Vec::new();
+    let mut exp_f = Explorer::find(shape, ShapeEnum::Face);
+    while exp_f.more() {
+        let f = Face::try_from(exp_f.current().clone()).map_err(|_| OffsetError::UnknownError)?;
+        let (n, p) = face_outward_plane(&f).ok_or(OffsetError::UnknownError)?;
+        let d = n.x() * p.x() + n.y() * p.y() + n.z() * p.z();
+        if !halfspaces
+            .iter()
+            .any(|&(en, ed)| en.dot(&n) > 1.0 - 1e-7 && (ed - d).abs() <= tol.max(1e-5))
+        {
+            halfspaces.push((n, d));
+        }
+        exp_f.next();
+    }
+    if halfspaces.len() < 4 {
+        return Err(OffsetError::UnknownError);
+    }
+
+    // Reconstruct canonical CCW convex face polygons via exact half-space clipping.
+    let mut bbox = BndBox::new();
+    let _ = brep_bnd_lib::add(shape, &mut bbox, false);
+    let (xmin, ymin, zmin, xmax, ymax, zmax) = bbox.get().map_err(|_| OffsetError::UnknownError)?;
+    let pad = (xmax - xmin).max(ymax - ymin).max(zmax - zmin) * 2.0 + 10.0;
+    let (bx0, by0, bz0) = (xmin - pad, ymin - pad, zmin - pad);
+    let (bx1, by1, bz1) = (xmax + pad, ymax + pad, zmax + pad);
+    let p000 = Pnt::new(bx0, by0, bz0);
+    let p100 = Pnt::new(bx1, by0, bz0);
+    let p110 = Pnt::new(bx1, by1, bz0);
+    let p010 = Pnt::new(bx0, by1, bz0);
+    let p001 = Pnt::new(bx0, by0, bz1);
+    let p101 = Pnt::new(bx1, by0, bz1);
+    let p111 = Pnt::new(bx1, by1, bz1);
+    let p011 = Pnt::new(bx0, by1, bz1);
+
+    let mut polys: Vec<(Vec3, f64, Vec<Pnt>)> = vec![
+        (Vec3::new(0.0, 0.0, -1.0), -bz0, vec![p000, p010, p110, p100]),
+        (Vec3::new(0.0, 0.0, 1.0), bz1, vec![p001, p101, p111, p011]),
+        (Vec3::new(0.0, -1.0, 0.0), -by0, vec![p000, p100, p101, p001]),
+        (Vec3::new(0.0, 1.0, 0.0), by1, vec![p010, p011, p111, p110]),
+        (Vec3::new(-1.0, 0.0, 0.0), -bx0, vec![p000, p001, p011, p010]),
+        (Vec3::new(1.0, 0.0, 0.0), bx1, vec![p100, p110, p111, p101]),
+    ];
+
+    let clip_tol = tol.max(1e-8);
+    for &(cn, cd) in &halfspaces {
+        let mut next_polys: Vec<(Vec3, f64, Vec<Pnt>)> = Vec::with_capacity(polys.len() + 1);
+        let mut cap_pts: Vec<Pnt> = Vec::new();
+        for (pn, pd, verts) in polys {
+            let mut out: Vec<Pnt> = Vec::with_capacity(verts.len() + 1);
+            let m = verts.len();
+            for i in 0..m {
+                let a = verts[i];
+                let b = verts[(i + 1) % m];
+                let da = cn.x() * a.x() + cn.y() * a.y() + cn.z() * a.z() - cd;
+                let db = cn.x() * b.x() + cn.y() * b.y() + cn.z() * b.z() - cd;
+                let a_in = da <= clip_tol;
+                let b_in = db <= clip_tol;
+                if a_in {
+                    if out.last().is_none_or(|p| p.distance(&a) > clip_tol) {
+                        out.push(a);
+                    }
+                    if da.abs() <= clip_tol {
+                        cap_pts.push(a);
+                    }
+                }
+                if (a_in && !b_in) || (!a_in && b_in) {
+                    let denom = da - db;
+                    if denom.abs() > 1e-14 {
+                        let t = (da / denom).clamp(0.0, 1.0);
+                        let ip = Pnt::new(
+                            a.x() + t * (b.x() - a.x()),
+                            a.y() + t * (b.y() - a.y()),
+                            a.z() + t * (b.z() - a.z()),
+                        );
+                        if out.last().is_none_or(|p| p.distance(&ip) > clip_tol) {
+                            out.push(ip);
+                        }
+                        cap_pts.push(ip);
+                    }
+                }
+            }
+            if out.len() >= 2 && out.first().unwrap().distance(out.last().unwrap()) <= clip_tol {
+                out.pop();
+            }
+            if out.len() >= 3 {
+                next_polys.push((pn, pd, out));
+            }
+        }
+        let mut uniq_cap: Vec<Pnt> = Vec::new();
+        for p in cap_pts {
+            if !uniq_cap.iter().any(|q| q.distance(&p) <= clip_tol * 5.0) {
+                uniq_cap.push(p);
+            }
+        }
+        if uniq_cap.len() >= 3 {
+            let n_dir = Dir::from_vec(cn).map_err(|_| OffsetError::UnknownError)?;
+            let inv = 1.0 / (uniq_cap.len() as f64);
+            let centroid = Pnt::new(
+                uniq_cap.iter().map(|p| p.x()).sum::<f64>() * inv,
+                uniq_cap.iter().map(|p| p.y()).sum::<f64>() * inv,
+                uniq_cap.iter().map(|p| p.z()).sum::<f64>() * inv,
+            );
+            let frame =
+                PlaneFrame::from_origin_dir(centroid, n_dir).ok_or(OffsetError::UnknownError)?;
+            uniq_cap.sort_by(|a, b| {
+                frame
+                    .project(*a)
+                    .angle()
+                    .partial_cmp(&frame.project(*b).angle())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            next_polys.push((cn, cd, uniq_cap));
+        }
+        polys = next_polys;
+        if polys.len() < 4 {
+            return Err(OffsetError::UnknownError);
+        }
+    }
+
+    // Deduplicate vertices and build clean face-vertex incidence.
+    let v_tol = tol.max(1e-7);
+    let mut uniq_verts: Vec<Pnt> = Vec::new();
+    let mut get_vid = |p: Pnt| -> usize {
+        for (i, q) in uniq_verts.iter().enumerate() {
+            if q.distance(&p) <= v_tol {
+                return i;
+            }
+        }
+        let id = uniq_verts.len();
+        uniq_verts.push(p);
+        id
+    };
+    let mut face_vids: Vec<Vec<usize>> = Vec::with_capacity(polys.len());
+    for (_, _, verts) in &polys {
+        let mut ids: Vec<usize> = Vec::with_capacity(verts.len());
+        for &p in verts {
+            let id = get_vid(p);
+            if ids.last().copied() != Some(id) {
+                ids.push(id);
+            }
+        }
+        if ids.len() >= 2 && ids.first() == ids.last() {
+            ids.pop();
+        }
+        if ids.len() < 3 {
+            return Err(OffsetError::UnknownError);
+        }
+        face_vids.push(ids);
+    }
+
+    let bb = Builder;
+    let edge_tol = precision::confusion();
+    let mut sfe = ShapeFixEdge::new();
+    let shell: Shell = bb.make_shell();
+
+    let add_face_to_shell = |sh: &Shell, sfe: &mut ShapeFixEdge, f: &Face| {
+        let mut exp_e = Explorer::find(f.as_shape(), ShapeEnum::Edge);
+        while exp_e.more() {
+            if let Ok(e) = Edge::try_from(exp_e.current().clone()) {
+                let _ = sfe.fix_add_pcurve_face(&e, f, false, edge_tol);
+                let _ = sfe.fix_same_parameter_face(&e, f, edge_tol);
+            }
+            exp_e.next();
+        }
+        let _ = bb.add(sh.as_shape(), f.as_shape());
+    };
+
+    // Build canonical shared vertices V(vi, fi) = uniq_verts[vi] + r * n_fi.
+    let mut vert_map: HashMap<(usize, usize), Vertex> = HashMap::new();
+    for (fi, ids) in face_vids.iter().enumerate() {
+        let shift = polys[fi].0.multiplied(r);
+        for &vi in ids {
+            vert_map
+                .entry((vi, fi))
+                .or_insert_with(|| bb.make_vertex(&uniq_verts[vi].translated(&shift), edge_tol));
+        }
+    }
+
+    // Build canonical shared straight edges E_line(vi, vj, fi): V(vi, fi) -> V(vj, fi).
+    let mut edge_to_face: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut line_edges: HashMap<(usize, usize, usize), Edge> = HashMap::new();
+    for (fi, ids) in face_vids.iter().enumerate() {
+        let m = ids.len();
+        for i in 0..m {
+            let vi = ids[i];
+            let vj = ids[(i + 1) % m];
+            edge_to_face.insert((vi, vj), fi);
+            let va = vert_map
+                .get(&(vi, fi))
+                .ok_or(OffsetError::UnknownError)?;
+            let vb = vert_map
+                .get(&(vj, fi))
+                .ok_or(OffsetError::UnknownError)?;
+            let me = MakeEdge::from_vertices(va, vb).map_err(|_| OffsetError::UnknownError)?;
+            let e = me.edge().map_err(|_| OffsetError::UnknownError)?.clone();
+            line_edges.insert((vi, vj, fi), e);
+        }
+    }
+
+    // Build canonical shared circular arc edges E_arc(vi, fi, fj) for fi < fj: V(vi, fi) -> V(vi, fj).
+    let mut arc_edges: HashMap<(usize, usize, usize), Edge> = HashMap::new();
+    let mut make_arc = |vi: usize, fa: usize, fb: usize| -> std::result::Result<Edge, OffsetError> {
+        let (f_lo, f_hi, flip) = if fa < fb {
+            (fa, fb, false)
+        } else {
+            (fb, fa, true)
+        };
+        let base_e = if let Some(existing) = arc_edges.get(&(vi, f_lo, f_hi)) {
+            existing.clone()
+        } else {
+            let n1 = polys[f_lo].0;
+            let n2 = polys[f_hi].0;
+            let alpha = n1.dot(&n2).clamp(-1.0, 1.0).acos();
+            let mut cn = n1.crossed(&n2);
+            cn.normalize().map_err(|_| OffsetError::UnknownError)?;
+            let cn_dir = Dir::from_vec(cn).map_err(|_| OffsetError::UnknownError)?;
+            let x_dir = Dir::from_vec(n1).map_err(|_| OffsetError::UnknownError)?;
+            let c_ax2 =
+                Ax2::new(uniq_verts[vi], cn_dir, x_dir).map_err(|_| OffsetError::UnknownError)?;
+            let circ = Circle::new(c_ax2, r).map_err(|_| OffsetError::UnknownError)?;
+            let ch = Arc::new(Curve::Circle(circ));
+            let va = vert_map
+                .get(&(vi, f_lo))
+                .ok_or(OffsetError::UnknownError)?;
+            let vb = vert_map
+                .get(&(vi, f_hi))
+                .ok_or(OffsetError::UnknownError)?;
+            let me = MakeEdge::curve_vertices_params(&ch, va, vb, 0.0, alpha)
+                .map_err(|_| OffsetError::UnknownError)?;
+            let e = me.edge().map_err(|_| OffsetError::UnknownError)?.clone();
+            arc_edges.insert((vi, f_lo, f_hi), e.clone());
+            e
+        };
+        if flip {
+            Edge::try_from(reversed_clone(base_e.as_shape())).map_err(|_| OffsetError::UnknownError)
+        } else {
+            Ok(base_e)
+        }
+    };
+
+    // 1. Offset planar faces: shift each face polygon by +r * n, using shared line edges Forward.
+    for (fi, (n, d, _)) in polys.iter().enumerate() {
+        let ids = &face_vids[fi];
+        let n_dir = Dir::from_vec(*n).map_err(|_| OffsetError::UnknownError)?;
+        let p_on = Pnt::new(n.x() * (d + r), n.y() * (d + r), n.z() * (d + r));
+        let surf: Arc<Surface> = Arc::new(Surface::Plane(Plane::from_pnt_dir(p_on, n_dir)));
+        let wire = bb.make_wire();
+        let m = ids.len();
+        for i in 0..m {
+            let e = line_edges
+                .get(&(ids[i], ids[(i + 1) % m], fi))
+                .ok_or(OffsetError::UnknownError)?;
+            let _ = bb.add(wire.as_shape(), e.as_shape());
+        }
+        wire.as_shape().set_closed(true);
+        let f = bb.make_face(Some(Arc::clone(&surf)), edge_tol);
+        let _ = bb.add(f.as_shape(), wire.as_shape());
+        add_face_to_shell(&shell, &mut sfe, &f);
+    }
+
+    // 2. Cylindrical edge fillets for every shared undirected edge (vi, vj) between fi < fj.
+    for (&(vi, vj), &fi) in &edge_to_face {
+        let Some(&fj) = edge_to_face.get(&(vj, vi)) else {
+            return Err(OffsetError::UnknownError);
+        };
+        if fi >= fj {
+            continue;
+        }
+        let n1 = polys[fi].0;
+        let n2 = polys[fj].0;
+        let alpha = n1.dot(&n2).clamp(-1.0, 1.0).acos();
+        if alpha <= 1e-7 {
+            continue;
+        }
+        let pi = uniq_verts[vi];
+        let pj = uniq_verts[vj];
+        let mut d_vec = Vec3::from_points(&pi, &pj);
+        let len = d_vec.magnitude();
+        if len <= edge_tol {
+            continue;
+        }
+        d_vec.normalize().map_err(|_| OffsetError::UnknownError)?;
+        // In CCW face `fi`, `vi -> vj` has `(n1 x n2) · (pj - pi) > 0`.
+        let ax_dir = Dir::from_vec(d_vec).map_err(|_| OffsetError::UnknownError)?;
+        let x_dir = Dir::from_vec(n1).map_err(|_| OffsetError::UnknownError)?;
+        let ax3 = Ax3::new(pi, ax_dir, x_dir).map_err(|_| OffsetError::UnknownError)?;
+        let cyl = CylindricalSurface::new(ax3, r).map_err(|_| OffsetError::UnknownError)?;
+        let surf: Arc<Surface> = Arc::new(Surface::Cylinder(cyl));
+
+        // 4 wire edges in CCW (u, v) order around outward cylinder normal:
+        // v=0: V(vi,fi) -> V(vi,fj)   [arc(vi, fi, fj)]
+        // u=a: V(vi,fj) -> V(vj,fj)   [reversed line(vj, vi, fj)]
+        // v=L: V(vj,fj) -> V(vj,fi)   [arc(vj, fj, fi)]
+        // u=0: V(vj,fi) -> V(vi,fi)   [reversed line(vi, vj, fi)]
+        let e_bot = make_arc(vi, fi, fj)?;
+        let e_right = reversed_clone(
+            line_edges
+                .get(&(vj, vi, fj))
+                .ok_or(OffsetError::UnknownError)?
+                .as_shape(),
+        );
+        let e_top = make_arc(vj, fj, fi)?;
+        let e_left = reversed_clone(
+            line_edges
+                .get(&(vi, vj, fi))
+                .ok_or(OffsetError::UnknownError)?
+                .as_shape(),
+        );
+
+        let wire = bb.make_wire();
+        let _ = bb.add(wire.as_shape(), e_bot.as_shape());
+        let _ = bb.add(wire.as_shape(), &e_right);
+        let _ = bb.add(wire.as_shape(), e_top.as_shape());
+        let _ = bb.add(wire.as_shape(), &e_left);
+        wire.as_shape().set_closed(true);
+        let f = bb.make_face(Some(Arc::clone(&surf)), edge_tol);
+        let _ = bb.add(f.as_shape(), wire.as_shape());
+        add_face_to_shell(&shell, &mut sfe, &f);
+    }
+
+    // 3. Spherical polygon corner patches at every vertex.
+    let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); uniq_verts.len()];
+    for (fi, ids) in face_vids.iter().enumerate() {
+        for &vi in ids {
+            if !vert_faces[vi].contains(&fi) {
+                vert_faces[vi].push(fi);
+            }
+        }
+    }
+
+    for (vi, f_list) in vert_faces.iter().enumerate() {
+        if f_list.len() < 3 {
+            continue;
+        }
+        let vp = uniq_verts[vi];
+        let mut mean_n = Vec3::default();
+        for &fi in f_list {
+            mean_n = mean_n.added(&polys[fi].0);
+        }
+        mean_n.normalize().map_err(|_| OffsetError::UnknownError)?;
+        let mean_dir = Dir::from_vec(mean_n).map_err(|_| OffsetError::UnknownError)?;
+        let order_frame =
+            PlaneFrame::from_origin_dir(vp, mean_dir).ok_or(OffsetError::UnknownError)?;
+        let mut ordered = f_list.clone();
+        ordered.sort_by(|&a, &b| {
+            let pa = order_frame.project(vp.translated(&polys[a].0));
+            let pb = order_frame.project(vp.translated(&polys[b].0));
+            pa.angle()
+                .partial_cmp(&pb.angle())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        // Orient sphere so `mean_n` sits at (u = PI, v = 0), and choose `pole_dir` perpendicular
+        // to `mean_n` minimizing max |n_i · pole_dir| so every spherical polygon vertex and edge
+        // stays strictly away from both poles and the u = 0 / 2*PI seam.
+        let neg_mean_dir = mean_dir.reversed();
+        let fx = order_frame.xdir;
+        let fy = order_frame.ydir;
+        let mut best_pole = fx;
+        let mut best_max_dot = f64::INFINITY;
+        for step in 0..36 {
+            let ang = (step as f64) * PI / 36.0;
+            let cand = fx.multiplied(ang.cos()).added(&fy.multiplied(ang.sin()));
+            let md = ordered
+                .iter()
+                .map(|&fi| polys[fi].0.dot(&cand).abs())
+                .fold(0.0f64, f64::max);
+            if md < best_max_dot {
+                best_max_dot = md;
+                best_pole = cand;
+            }
+        }
+        let pole_dir = Dir::from_vec(best_pole).map_err(|_| OffsetError::UnknownError)?;
+        let sph_ax3 =
+            Ax3::new(vp, pole_dir, neg_mean_dir).map_err(|_| OffsetError::UnknownError)?;
+        let sph = SphericalSurface::new(sph_ax3, r).map_err(|_| OffsetError::UnknownError)?;
+        let sph_surf: Arc<Surface> = Arc::new(Surface::Sphere(sph));
+
+        let wire = bb.make_wire();
+        let k = ordered.len();
+        for i in 0..k {
+            let fa = ordered[i];
+            let fb = ordered[(i + 1) % k];
+            let e = make_arc(vi, fa, fb)?;
+            let _ = bb.add(wire.as_shape(), e.as_shape());
+        }
+        wire.as_shape().set_closed(true);
+        let f = bb.make_face(Some(Arc::clone(&sph_surf)), edge_tol);
+        let _ = bb.add(f.as_shape(), wire.as_shape());
+        add_face_to_shell(&shell, &mut sfe, &f);
+    }
+
+    shell.as_shape().set_closed(true);
+    let solid = wrap_shell_as_solid(shell.as_shape())?;
+    let pos_vol = brep_gprop::volume_properties(&solid, false, false)
+        .map(|gp| gp.mass() > tol * tol * tol)
+        .unwrap_or(false);
+    if pos_vol && is_shell_closed_manifold(&solid) {
+        Ok(solid)
+    } else {
+        Err(OffsetError::UnknownError)
+    }
+}
+
+/// Exact 3D Minkowski sum `S ⊕ B_r` (`r > 0`) for any axis-aligned orthogonal planar solid
+/// (boxes with rectangular holes, square pockets, stepped blocks, frames) by decomposing
+/// into maximal axis-aligned boxes and fusing their exact 26-face Minkowski sums.
+pub(crate) fn offset_orthogonal_polyhedron_arc(
+    shape: &Shape,
+    offset: f64,
+    tol: f64,
+) -> std::result::Result<Shape, OffsetError> {
+    if offset <= tol {
+        return Err(OffsetError::UnknownError);
+    }
+
+    let mut xs: Vec<f64> = Vec::new();
+    let mut ys: Vec<f64> = Vec::new();
+    let mut zs: Vec<f64> = Vec::new();
+    let mut face_count = 0usize;
+
+    let mut exp_f = Explorer::find(shape, ShapeEnum::Face);
+    while exp_f.more() {
+        face_count += 1;
+        let f = Face::try_from(exp_f.current().clone()).map_err(|_| OffsetError::UnknownError)?;
+        let (n, p) = face_outward_plane(&f).ok_or(OffsetError::UnknownError)?;
+        if n.x().abs() > 1.0 - 1e-6 {
+            xs.push(p.x());
+        } else if n.y().abs() > 1.0 - 1e-6 {
+            ys.push(p.y());
+        } else if n.z().abs() > 1.0 - 1e-6 {
+            zs.push(p.z());
+        } else {
+            return Err(OffsetError::UnknownError);
+        }
+        exp_f.next();
+    }
+    if face_count < 6 {
+        return Err(OffsetError::UnknownError);
+    }
+
+    let dedup = |vals: &mut Vec<f64>| {
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut out: Vec<f64> = Vec::with_capacity(vals.len());
+        for &v in vals.iter() {
+            if out.last().is_none_or(|&prev| (v - prev).abs() > 1e-5) {
+                out.push(v);
+            }
+        }
+        *vals = out;
+    };
+    dedup(&mut xs);
+    dedup(&mut ys);
+    dedup(&mut zs);
+
+    let nx = xs.len().saturating_sub(1);
+    let ny = ys.len().saturating_sub(1);
+    let nz = zs.len().saturating_sub(1);
+    if nx == 0 || ny == 0 || nz == 0 || nx * ny * nz > 4096 {
+        return Err(OffsetError::UnknownError);
+    }
+
+    // Classify every cell center via SolidClassifier.
+    let mut clf = SolidClassifier::new(shape).map_err(|_| OffsetError::UnknownError)?;
+    let mut occ = vec![false; nx * ny * nz];
+    let idx = |i: usize, j: usize, k: usize| (i * ny + j) * nz + k;
+    for i in 0..nx {
+        let cx = 0.5 * (xs[i] + xs[i + 1]);
+        for j in 0..ny {
+            let cy = 0.5 * (ys[j] + ys[j + 1]);
+            for k in 0..nz {
+                let cz = 0.5 * (zs[k] + zs[k + 1]);
+                if clf.perform(&Pnt::new(cx, cy, cz), tol).is_ok() && clf.state() == State::In {
+                    occ[idx(i, j, k)] = true;
+                }
+            }
+        }
+    }
+
+    // Greedily merge maximal occupied boxes.
+    let mut used = vec![false; nx * ny * nz];
+    let mut boxes: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let id = idx(i, j, k);
+                if !occ[id] || used[id] {
+                    continue;
+                }
+                let mut i2 = i + 1;
+                while i2 < nx && occ[idx(i2, j, k)] && !used[idx(i2, j, k)] {
+                    i2 += 1;
+                }
+                let mut j2 = j + 1;
+                'y_loop: while j2 < ny {
+                    for ii in i..i2 {
+                        if !occ[idx(ii, j2, k)] || used[idx(ii, j2, k)] {
+                            break 'y_loop;
+                        }
+                    }
+                    j2 += 1;
+                }
+                let mut k2 = k + 1;
+                'z_loop: while k2 < nz {
+                    for jj in j..j2 {
+                        for ii in i..i2 {
+                            if !occ[idx(ii, jj, k2)] || used[idx(ii, jj, k2)] {
+                                break 'z_loop;
+                            }
+                        }
+                    }
+                    k2 += 1;
+                }
+                for kk in k..k2 {
+                    for jj in j..j2 {
+                        for ii in i..i2 {
+                            used[idx(ii, jj, kk)] = true;
+                        }
+                    }
+                }
+                boxes.push(([xs[i], ys[j], zs[k]], [xs[i2], ys[j2], zs[k2]]));
+            }
+        }
+    }
+
+    if boxes.is_empty() || boxes.len() > 64 {
+        return Err(OffsetError::UnknownError);
+    }
+
+    let z_frame = PlaneFrame::from_origin_dir(Pnt::default(), Dir::DZ)
+        .ok_or(OffsetError::UnknownError)?;
+    let mut parts: Vec<Shape> = Vec::with_capacity(boxes.len());
+    for (bmin, bmax) in boxes {
+        let poly = [
+            Pt::new(bmin[0], bmin[1]),
+            Pt::new(bmax[0], bmin[1]),
+            Pt::new(bmax[0], bmax[1]),
+            Pt::new(bmin[0], bmax[1]),
+        ];
+        let s = build_convex_prism_arc(&poly, &z_frame, bmin[2], bmax[2], offset, tol)?;
+        parts.push(s);
+    }
+
+    let mut combined = parts.remove(0);
+    for p in parts {
+        let mut fuse = Fuse::new(combined.clone(), p);
+        fuse.build();
+        if fuse.is_done() && !fuse.has_errors() && !fuse.shape().is_null() {
+            combined = fuse.shape().clone();
+        } else {
+            return Err(OffsetError::UnknownError);
+        }
+    }
+    let pos_vol = brep_gprop::volume_properties(&combined, false, false)
+        .map(|gp| gp.mass() > tol * tol * tol)
+        .unwrap_or(false);
+    if pos_vol && is_shell_closed_manifold(&combined) {
+        Ok(combined)
     } else {
         Err(OffsetError::UnknownError)
     }

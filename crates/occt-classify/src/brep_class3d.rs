@@ -26,9 +26,11 @@ use occt_topo::topods::{Edge, Face, Shape, Vertex};
 use crate::brep_class::{BRepClassEdge, FClass2d as PassiveClassifier, FaceClassifier};
 use crate::ext_cc::ext_cc_line;
 use crate::fclass2d::FClass2d;
-use crate::int_curve_surface::{LineSurfInter, TransitionOnCurve};
+use crate::int_curve_surface::{LineSurfInter, SurfacePolyhedron, TransitionOnCurve};
 use crate::ubtree::{BullardGenerator, Selector, UBTree, UBTreeFiller};
-use crate::util::{brep_adaptor_curve2d, dir2d_nc, dir_nc, BRepAdaptorSurface, REAL_LAST};
+use crate::util::{
+    brep_adaptor_curve2d, dir2d_nc, dir_nc, nearest_point_on_surface_fallback, BRepAdaptorSurface, REAL_LAST,
+};
 use crate::{Error, Result};
 
 // ------------------------------------------------------------------------------------------ edge curve tool
@@ -150,12 +152,13 @@ impl TopolTool {
 // ------------------------------------------------------------------------------------------ IntCurvesFace_Intersector
 
 /// IntCurvesFace_Intersector for straight lines, with UseBToler false (as BRepClass3d_SolidExplorer builds it).
-/// Faces on non-analytic surfaces need the polyhedron: their Perform returns `Error::NotImplemented`.
+/// Analytic surfaces use IntAna; non-analytic surfaces (and near-flat cones) use a cached UV `SurfacePolyhedron`
+/// with Möller–Trumbore seeding and Newton-Raphson refinement.
 pub struct CurvesFaceIntersector {
     face: Face,
     surf: BRepAdaptorSurface,
     topol: TopolTool,
-    needs_polyhedron: bool,
+    polyhedron: Option<SurfacePolyhedron>,
     done: bool,
     pts: Vec<(Pnt, f64, f64, f64, TransitionOnCurve)>,
     states: Vec<i32>,
@@ -169,12 +172,22 @@ impl CurvesFaceIntersector {
         let topol = TopolTool::new(face);
         let t = surf.get_type();
         use occt_geom::SurfaceType as ST;
-        let needs_polyhedron = !matches!(t, ST::Plane | ST::Cylinder | ST::Cone | ST::Sphere | ST::Torus);
+        let needs_polyhedron = match t {
+            ST::Plane | ST::Cylinder | ST::Sphere | ST::Torus => false,
+            ST::Cone => {
+                let correction = 1.0e5 * precision::angular();
+                surf.cone()
+                    .map(|cn| cn.semi_angle().abs() >= std::f64::consts::PI / 2.0 - correction)
+                    .unwrap_or(true)
+            }
+            _ => true,
+        };
+        let polyhedron = if needs_polyhedron { Some(SurfacePolyhedron::build(&surf)?) } else { None };
         Ok(CurvesFaceIntersector {
             face: face.clone(),
             surf,
             topol,
-            needs_polyhedron,
+            polyhedron,
             done: false,
             pts: Vec::new(),
             states: Vec::new(),
@@ -184,13 +197,14 @@ impl CurvesFaceIntersector {
 
     /// Perform(L, ParMin, ParMax)
     pub fn perform(&mut self, l: &Lin, par_min: f64, par_max: f64) -> Result<()> {
-        if self.needs_polyhedron {
-            return Err(Error::NotImplemented("IntCurvesFace_Intersector: polyhedron (non-analytic face)"));
-        }
         self.done = true;
         self.pts.clear();
         self.states.clear();
-        let hics = LineSurfInter::perform(l, &self.surf)?;
+        let hics = if let Some(poly) = &self.polyhedron {
+            poly.intersect_line(l, &self.surf, par_min, par_max)?
+        } else {
+            LineSurfInter::perform(l, &self.surf)?
+        };
         self.internal_call(&hics, par_min, par_max)
     }
 
@@ -256,7 +270,7 @@ impl CurvesFaceIntersector {
     }
     /// Bounding(): the polyhedron's box, void for the analytic surfaces.
     pub fn bounding(&self) -> BndBox {
-        BndBox::default()
+        self.polyhedron.as_ref().map_or_else(BndBox::default, |p| p.bounding())
     }
     /// ClassifyUVPoint(Puv)
     pub fn classify_uv_point(&mut self, p: &Pnt2d) -> Result<State> {
@@ -928,26 +942,39 @@ impl SolidExplorer {
                 let mut v = (v1 + v2) * 0.5;
                 let gs = bt::surface_transformed(&face)?.ok_or(Error::NoSuchObject("OtherSegment: no surface"))?;
                 let ga = GeomAdaptorSurface::new(&gs)?;
-                let ext = ExtPS::new(p, &ga, tol_u, tol_v)?;
-                if ext.is_done() && ext.nb_ext()? > 0 {
-                    let mut i_near = 1;
-                    let mut d2min = ext.square_distance(1)?;
-                    let iend = ext.nb_ext()?;
-                    for i in 2..=iend {
-                        let (ux, vx) = ext.point(i)?.parameter();
-                        if ux >= u1 && ux <= u2 && vx >= v1 && vx <= v2 {
-                            let d2 = ext.square_distance(i)?;
-                            if d2 < d2min {
-                                d2min = d2;
-                                i_near = i;
+                let nearest: Option<(f64, f64, Pnt, f64)> = match ExtPS::new(p, &ga, tol_u, tol_v) {
+                    Ok(ext) => {
+                        if ext.is_done() && ext.nb_ext()? > 0 {
+                            let mut i_near = 1;
+                            let mut d2min = ext.square_distance(1)?;
+                            let iend = ext.nb_ext()?;
+                            for i in 2..=iend {
+                                let (ux, vx) = ext.point(i)?.parameter();
+                                if ux >= u1 && ux <= u2 && vx >= v1 && vx <= v2 {
+                                    let d2 = ext.square_distance(i)?;
+                                    if d2 < d2min {
+                                        d2min = d2;
+                                        i_near = i;
+                                    }
+                                }
                             }
+                            let px = ext.point(i_near)?;
+                            let (au, av) = px.parameter();
+                            Some((au, av, px.value(), d2min))
+                        } else {
+                            None
                         }
                     }
+                    Err(occt_extrema::Error::NotImplemented(_)) => {
+                        nearest_point_on_surface_fallback(p, &ga, u1, u2, v1, v2, tol_u, tol_v)?
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if let Some((au, av, ap, d2min)) = nearest {
                     if d2min < 1.0e-24 {
                         if inf_flag {
                             return Ok((1, l, par_out));
                         }
-                        let (au, av) = ext.point(i_near)?.parameter();
                         let mut c2 = FaceClassifier::new();
                         c2.perform(&face, &Pnt2d::new(au, av), precision::p_confusion(), false, 0.1)?;
                         let st = c2.state();
@@ -957,15 +984,14 @@ impl SolidExplorer {
                         return Ok((3, l, par_out));
                     }
                     if inf_flag {
-                        let ap = ext.point(i_near)?.value();
                         let vv = Vec3::from_points(p, &ap);
                         par_out = vv.magnitude();
                         l = Lin::from_pnt_dir(*p, dir_nc(vv.x(), vv.y(), vv.z()));
                         return Ok((0, l, par_out));
                     }
-                    let px = ext.point(i_near)?;
-                    (u, v) = px.parameter();
-                    apoint = px.value();
+                    u = au;
+                    v = av;
+                    apoint = ap;
                 }
                 loop {
                     index_point += 1;
@@ -1398,18 +1424,52 @@ impl SolidClassifier {
                         if it.nb_pnt() == 0 && it.is_parallel() {
                             let bas = BRepAdaptorSurface::new(f, false)?;
                             let ta = bas.transformed_adaptor()?;
-                            let proj = ExtPS::new(p, &ta, precision::p_confusion(), precision::p_confusion())?;
-                            if proj.is_done() && proj.nb_ext()? > 0 {
-                                let mut indmin = 0;
-                                let mut d = REAL_LAST;
-                                for i in 1..=proj.nb_ext()? {
-                                    if proj.square_distance(i)? < d {
-                                        d = proj.square_distance(i)?;
-                                        indmin = i;
+                            let proj_hit: Option<(f64, f64, f64)> =
+                                match ExtPS::new(p, &ta, precision::p_confusion(), precision::p_confusion()) {
+                                    Ok(proj) => {
+                                        if proj.is_done() && proj.nb_ext()? > 0 {
+                                            let mut indmin = 0;
+                                            let mut d = REAL_LAST;
+                                            for i in 1..=proj.nb_ext()? {
+                                                if proj.square_distance(i)? < d {
+                                                    d = proj.square_distance(i)?;
+                                                    indmin = i;
+                                                }
+                                            }
+                                            if indmin > 0 {
+                                                let (au, av) = proj.point(indmin)?.parameter();
+                                                Some((au, av, d))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
                                     }
-                                }
-                                if indmin > 0 && d <= tol * tol {
-                                    let (au, av) = proj.point(indmin)?.parameter();
+                                    Err(occt_extrema::Error::NotImplemented(_)) => {
+                                        let (fu1, fu2, fv1, fv2) = occt_bnd::brep_bnd_lib::uv_bounds(f)
+                                            .unwrap_or((
+                                                ta.first_u_parameter(),
+                                                ta.last_u_parameter(),
+                                                ta.first_v_parameter(),
+                                                ta.last_v_parameter(),
+                                            ));
+                                        nearest_point_on_surface_fallback(
+                                            p,
+                                            &ta,
+                                            fu1,
+                                            fu2,
+                                            fv1,
+                                            fv2,
+                                            precision::p_confusion(),
+                                            precision::p_confusion(),
+                                        )?
+                                        .map(|(au, av, _, d)| (au, av, d))
+                                    }
+                                    Err(e) => return Err(e.into()),
+                                };
+                            if let Some((au, av, d)) = proj_hit {
+                                if d <= tol * tol {
                                     let st = se.inters[ii - 1].classify_uv_point(&Pnt2d::new(au, av))?;
                                     if st == State::In || st == State::On {
                                         self.state = 2;

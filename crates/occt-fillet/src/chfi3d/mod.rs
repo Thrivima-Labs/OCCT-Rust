@@ -13,6 +13,7 @@
 //! - `ChFi3d_ChBuilder.{hxx,cxx}` & `ChFi3d_ChBuilder_{C2,C3}.cxx`
 //! - `ChFi3d_SearchSing.{hxx,cxx}`
 
+pub(crate) mod axisym_chamfer;
 pub mod builder;
 pub mod ch_builder;
 pub mod fil_builder;

@@ -434,7 +434,24 @@ fn add_face_surface(f: &Face, s: &Arc<Surface>, loc_t: &Trsf, tol: f64, b: &mut 
             bz.transform(loc_t).map_err(geom_err)?;
             gs::bezier_surface_box(&bz, u1, u2, v1, v2, tol)?
         }
-        _ => return Err(Error::Failure("BRepBndLib: faces on free-form, swept or offset surfaces are not ported")),
+        SurfaceType::BSplineSurface => {
+            let mut bs = ga.bspline().map_err(geom_err)?.clone();
+            bs.transform(loc_t).map_err(geom_err)?;
+            gs::bspline_surface_box(&bs, u1, u2, v1, v2, tol)?
+        }
+        SurfaceType::SurfaceOfExtrusion
+        | SurfaceType::SurfaceOfRevolution
+        | SurfaceType::OffsetSurface
+        | SurfaceType::OtherSurface => {
+            if loc_t.form() == occt_gp::TrsfForm::Identity {
+                gs::surface_box(&ga, u1, u2, v1, v2, tol)?
+            } else {
+                let s_tr = Arc::new(s.transformed(loc_t).map_err(geom_err)?);
+                let ga_tr =
+                    GeomAdaptorSurface::with_bounds(&s_tr, u1, u2, v1, v2, 0., 0.).map_err(geom_err)?;
+                gs::surface_box(&ga_tr, u1, u2, v1, v2, tol)?
+            }
+        }
     };
     b.add(&r);
     Ok(())

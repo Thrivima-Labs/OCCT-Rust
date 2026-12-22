@@ -255,6 +255,83 @@ fn fleche(a: &Pnt2d, m: &Pnt2d, b: &Pnt2d) -> (f64, f64) {
     ((pp.x() - m.x()).abs(), (pp.y() - m.y()).abs())
 }
 
+/// Adaptive chordal-deflection discretization of a 2D pcurve (replacement for GCPnts_QuasiUniformDeflection).
+fn discretize_curve2d_deflection(c2: &BRepAdaptorCurve2d, pf: f64, pl: f64, defl: f64) -> Result<Vec<(f64, Pnt2d)>> {
+    use occt_geom::CurveType;
+
+    let p_start = c2.value(pf)?;
+    let p_end = c2.value(pl)?;
+    if c2.get_type() == CurveType::Line || (pl - pf).abs() <= 1e-12 {
+        return Ok(vec![(pf, p_start), (pl, p_end)]);
+    }
+
+    let n_init = (CurveTool(c2).nb_samples_all()? as usize).clamp(4, 32);
+    let mut out: Vec<(f64, Pnt2d)> = Vec::with_capacity(n_init * 2 + 1);
+    out.push((pf, p_start));
+
+    const MAX_DEPTH: usize = 9;
+    const MAX_PTS: usize = 2048;
+
+    #[allow(clippy::too_many_arguments)]
+    fn subdivide(
+        c2: &BRepAdaptorCurve2d,
+        ta: f64,
+        pa: Pnt2d,
+        tb: f64,
+        pb: Pnt2d,
+        defl: f64,
+        depth: usize,
+        out: &mut Vec<(f64, Pnt2d)>,
+    ) -> Result<()> {
+        if depth >= MAX_DEPTH || out.len() >= MAX_PTS || (tb - ta).abs() <= 1e-13 {
+            out.push((tb, pb));
+            return Ok(());
+        }
+        let tm = 0.5 * (ta + tb);
+        let pm = c2.value(tm)?;
+        let abx = pb.x() - pa.x();
+        let aby = pb.y() - pa.y();
+        let ab_len2 = abx * abx + aby * aby;
+        let needs_split = if ab_len2 <= 1e-24 {
+            pm.square_distance(&pa) > defl * defl
+        } else {
+            let amx = pm.x() - pa.x();
+            let amy = pm.y() - pa.y();
+            let cross = amx * aby - amy * abx;
+            let perp2 = (cross * cross) / ab_len2;
+            if perp2 > defl * defl {
+                true
+            } else {
+                // Also split if midpoint folds outside the chord projection.
+                let dot = amx * abx + amy * aby;
+                dot < 0.0 || dot > ab_len2
+            }
+        };
+        if needs_split {
+            subdivide(c2, ta, pa, tm, pm, defl, depth + 1, out)?;
+            subdivide(c2, tm, pm, tb, pb, defl, depth + 1, out)?;
+        } else {
+            out.push((tb, pb));
+        }
+        Ok(())
+    }
+
+    let mut prev_t = pf;
+    let mut prev_p = p_start;
+    for k in 1..=n_init {
+        let cur_t = if k == n_init {
+            pl
+        } else {
+            pf + (pl - pf) * (k as f64 / n_init as f64)
+        };
+        let cur_p = if k == n_init { p_end } else { c2.value(cur_t)? };
+        subdivide(c2, prev_t, prev_p, cur_t, cur_p, defl, 0, &mut out)?;
+        prev_t = cur_t;
+        prev_p = cur_p;
+    }
+    Ok(out)
+}
+
 /// The polygon area (OCCT's index walk: pairs (1, n-1), (2, 1), (3, 2), ...) and perimeter; fills `pclass`.
 fn area_per(seq: &[Pnt2d], pclass: &mut Vec<Pnt2d>) -> (f64, f64) {
     let n = seq.len();
@@ -441,14 +518,107 @@ impl FClass2d {
             } else if not_empty {
                 if nbpnts > 3 {
                     let mut pclass = Vec::new();
-                    let (square, per) = area_per(&seq, &mut pclass);
+                    let (mut square, mut per) = area_per(&seq, &mut pclass);
                     let exp_thick = (2.0 * square.abs() / per).max(1e-7);
                     let defl = fu.max(fv);
                     let discr_defl = (defl * 0.1).min(exp_thick * 10.0);
                     if defl > exp_thick && discr_defl > 1e-7 {
-                        // Thin wires are re-discretised with GCPnts_QuasiUniformDeflection, not ported.
-                        return Err(Error::NotImplemented("BRepTopAdaptor_FClass2d: GCPnts_QuasiUniformDeflection refinement"));
+                        // Re-discretise thin wires adaptively by chordal deflection.
+                        let mut ref_seq: Vec<Pnt2d> = Vec::new();
+                        let mut ref_fu = 0.0f64;
+                        let mut ref_fv = 0.0f64;
+                        let mut ref_first = true;
+                        let mut ref_ancien = occt_gp::Pnt::new(0.0, 0.0, 0.0);
+                        let mut ref_ancien_init = false;
+                        let mut rwex = WireExplorer::with_face(&wire, &f)?;
+                        while rwex.more() {
+                            let edge: Edge = rwex.current().clone();
+                            let or = edge.orientation();
+                            if or == Orientation::Forward || or == Orientation::Reversed {
+                                let (pc, pf, pl, _) = bt::curve_on_surface(&edge, &f);
+                                if pc.is_some() && (pl - pf).abs() >= 1.0e-9 {
+                                    let mut degenerated =
+                                        bt::degenerated(&edge) || bt::is_closed_on_face(&edge, &f);
+                                    let (va, vb) = top_exp::vertices(&edge, false);
+                                    if va.is_null() || vb.is_null() {
+                                        degenerated = true;
+                                    }
+                                    let c2 = BRepAdaptorCurve2d::new(&edge, &f)?;
+                                    let c3 = BRepAdaptorCurve::on_face(&edge, &f)?;
+                                    if !degenerated {
+                                        degenerated = is_degenerated(&c3, pf, pl)?;
+                                    }
+                                    let mut samples = discretize_curve2d_deflection(&c2, pf, pl, discr_defl)?;
+                                    if or == Orientation::Reversed {
+                                        samples.reverse();
+                                    }
+                                    let start_idx = if ref_first { 0 } else { 1 };
+                                    let avant = ref_seq.len();
+                                    for idx in start_idx..samples.len() {
+                                        let (u, p2d) = samples[idx];
+                                        if p2d.x() < me.umin {
+                                            me.umin = p2d.x();
+                                        }
+                                        if p2d.x() > me.umax {
+                                            me.umax = p2d.x();
+                                        }
+                                        if p2d.y() < me.vmin {
+                                            me.vmin = p2d.y();
+                                        }
+                                        if p2d.y() > me.vmax {
+                                            me.vmax = p2d.y();
+                                        }
+                                        let mut dist = 1e20;
+                                        let mut p3d = occt_gp::Pnt::default();
+                                        if !degenerated {
+                                            p3d = c3.d0(u)?;
+                                            if ref_seq.len() > 1 && ref_ancien_init {
+                                                dist = p3d.distance(&ref_ancien);
+                                            }
+                                        }
+                                        let mut real = true;
+                                        if dist < precision::confusion() && idx > 0 {
+                                            let mid_u = 0.5 * (u + samples[idx - 1].0);
+                                            let mid = c3.d0(mid_u)?;
+                                            if p3d.distance(&mid) < precision::confusion() {
+                                                real = false;
+                                            }
+                                        }
+                                        if real {
+                                            if !degenerated {
+                                                ref_ancien = p3d;
+                                                ref_ancien_init = true;
+                                            }
+                                            ref_seq.push(p2d);
+                                        }
+                                        let ii = ref_seq.len();
+                                        if ii > avant + 4
+                                            && ref_seq[ii - 3].square_distance(&ref_seq[ii - 1]) != 0.0
+                                        {
+                                            let (du_, dv_) =
+                                                fleche(&ref_seq[ii - 3], &ref_seq[ii - 2], &ref_seq[ii - 1]);
+                                            if du_ > ref_fu {
+                                                ref_fu = du_;
+                                            }
+                                            if dv_ > ref_fv {
+                                                ref_fv = dv_;
+                                            }
+                                        }
+                                    }
+                                    ref_first = false;
+                                }
+                            }
+                            rwex.next()?;
+                        }
+                        if ref_seq.len() > 3 {
+                            let (rsq, rper) = area_per(&ref_seq, &mut pclass);
+                            square = rsq;
+                            per = rper;
+                            fu = ref_fu;
+                            fv = ref_fv;
+                        }
                     }
+                    let _ = per;
                     if nb_e == 1 && fu < EPS && fv < EPS && square.abs() < EPS {
                         me.tab_orien.push(1);
                     } else {

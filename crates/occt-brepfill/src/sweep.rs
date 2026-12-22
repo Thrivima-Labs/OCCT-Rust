@@ -1540,6 +1540,20 @@ impl<'a> Sweep<'a> {
         }
 
         if nb_trous > 0 && transition != TransitionStyle::Modified {
+            if let Some(res) = crate::corner::try_build_corner_sweep(
+                self.loc,
+                self.sec,
+                transition,
+                self.my_tol3d,
+            )? {
+                self.my_shape = res.shape;
+                self.my_faces = res.faces;
+                self.my_u_edges = res.u_edges;
+                self.my_v_edges = res.v_edges;
+                self.my_tapes = res.tapes;
+                self.is_done = true;
+                return Ok(());
+            }
             return Err(Error::NotImplemented(
                 "BRepFill_Sweep::PerformCorner (Right/Round requires BRepFill_TrimShellCorner / BOP)",
             ));

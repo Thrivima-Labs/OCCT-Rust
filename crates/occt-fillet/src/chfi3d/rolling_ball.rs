@@ -360,7 +360,11 @@ fn sample_rolling_ball_sections(
     }
 
     // Target station count: even number for clean 2-half split on closed loops.
-    let target_total: usize = if is_closed { 48 } else { 32 };
+    let target_total: usize = if is_closed {
+        if chain.len() >= 2 { 64 } else { 48 }
+    } else {
+        32
+    };
     let mut seg_counts: Vec<usize> = seg_lengths
         .iter()
         .map(|&l| ((l / total_len) * (target_total as f64)).round().max(8.0) as usize)
@@ -1554,9 +1558,10 @@ fn attach_accurate_pcurve_on_face(
         }
     }
 
-    // 2. General surface: sample 49 points, unwrap continuously, shift to u_ref_mid, fit cubic Hermite BSplineCurve2d.
+    // 2. General surface: sample 16 points (15 cubic Hermite spans -> 60 Gauss pts <= 61),
+    // unwrap continuously, shift to u_ref_mid, fit cubic Hermite BSplineCurve2d.
     let u_period = surface_u_period(surf);
-    let n = 49usize;
+    let n = 16usize;
     let mut knots = Vec::with_capacity(n);
     let mut pts: Vec<Pnt2d> = Vec::with_capacity(n);
 
@@ -2255,6 +2260,203 @@ pub(crate) fn apply_var_rad_planar_direct(
     Ok(Some((solid, vec![fb_sh], mods)))
 }
 
+/// Solve for `(u, v)` on `surf` lying in the normal plane `(S(u,v) - e_pt) · nplan = 0` at exact
+/// straight-line chord distance `dist` from `e_pt` along direction `w_init`.
+fn solve_surface_chord_point(
+    surf: &Surface,
+    u_e: f64,
+    v_e: f64,
+    e_pt: &Pnt,
+    nplan: &Vec3,
+    w_init: &Vec3,
+    dist: f64,
+) -> Result<(Pnt, Vec3)> {
+    // Fast exact path for Plane
+    if let Surface::Plane(pl) = surf {
+        let p = e_pt.translated(&w_init.scaled(dist));
+        let n = Vec3::from_dir(pl.position().direction());
+        return Ok((p, n));
+    }
+
+    let (u_lo, u_hi, v_lo, v_hi) = solver_surface_bounds(surf);
+    let (du0, dv0) = surface_tangent_step(surf, u_e, v_e, &w_init.scaled(dist));
+    let mut u = (u_e + du0).clamp(u_lo, u_hi);
+    let mut v = (v_e + dv0).clamp(v_lo, v_hi);
+
+    for _ in 0..25 {
+        let d1 = surf.d1(u, v)?;
+        let diff = Vec3::from_points(e_pt, &d1.p);
+        let f1 = diff.dot(nplan);
+        let f2 = diff.square_magnitude() - dist * dist;
+        if f1.abs() < 1e-11 && f2.abs() < 1e-10 * dist.max(1.0) {
+            let n = d1.d1u.crossed(&d1.d1v).normalized()?;
+            return Ok((d1.p, n));
+        }
+        let j11 = d1.d1u.dot(nplan);
+        let j12 = d1.d1v.dot(nplan);
+        let j21 = 2.0 * diff.dot(&d1.d1u);
+        let j22 = 2.0 * diff.dot(&d1.d1v);
+        let det = j11 * j22 - j12 * j21;
+        if det.abs() < 1e-18 {
+            break;
+        }
+        let du = -(j22 * f1 - j12 * f2) / det;
+        let dv = -(-j21 * f1 + j11 * f2) / det;
+        u = (u + du).clamp(u_lo, u_hi);
+        v = (v + dv).clamp(v_lo, v_hi);
+    }
+
+    let d1 = surf.d1(u, v)?;
+    let diff = Vec3::from_points(e_pt, &d1.p);
+    if diff.dot(nplan).abs() < 1e-5 && (diff.magnitude() - dist).abs() < 1e-4 * dist.max(1.0) {
+        let n = d1.d1u.crossed(&d1.d1v).normalized()?;
+        Ok((d1.p, n))
+    } else {
+        Err(Error::NotDone("failed to solve chamfer chord point on curved face"))
+    }
+}
+
+/// Sample straight-line ruled chamfer cross-sections along a closed free-form edge chain.
+fn sample_chamfer_sections(
+    chain: &[RollingBallSegment],
+    is_convex: bool,
+    d1: f64,
+    d2: f64,
+    k_pts: usize,
+) -> Result<Vec<CrossSection>> {
+    if chain.is_empty() || !d1.is_finite() || !d2.is_finite() || d1 <= 1e-9 || d2 <= 1e-9 {
+        return Err(Error::Domain("chamfer distances must be positive"));
+    }
+
+    let mut seg_lens = Vec::with_capacity(chain.len());
+    for seg in chain {
+        let bac = BRepAdaptorCurve::new(&seg.edge)?;
+        let (u0, u1) = (bac.first_parameter(), bac.last_parameter());
+        let mut l = 0.0;
+        let mut prev = bac.d0(u0)?;
+        for i in 1..=32 {
+            let p = bac.d0(u0 + (u1 - u0) * (i as f64 / 32.0))?;
+            l += prev.distance(&p);
+            prev = p;
+        }
+        seg_lens.push(l.max(1e-6));
+    }
+    let total_len: f64 = seg_lens.iter().sum();
+    let target_total = 48usize;
+    let mut seg_counts = Vec::with_capacity(chain.len());
+    for &sl in &seg_lens {
+        let n = ((target_total as f64 * (sl / total_len)).round() as usize).max(16);
+        seg_counts.push(n);
+    }
+    let sum: usize = seg_counts.iter().sum();
+    if !sum.is_multiple_of(2) {
+        seg_counts[0] += 1;
+    }
+
+    let mut sections = Vec::new();
+    for (seg_idx, seg) in chain.iter().enumerate() {
+        let (Some(s1_arc), _) = brep_tool::surface(&seg.f1) else {
+            return Err(Error::Construction("missing surface on chamfer face 1"));
+        };
+        let (Some(s2_arc), _) = brep_tool::surface(&seg.f2) else {
+            return Err(Error::Construction("missing surface on chamfer face 2"));
+        };
+        let (Some(c_arc), _, c_u0, c_u1) = brep_tool::curve(&seg.edge) else {
+            return Err(Error::Construction("missing 3D curve on chamfer edge"));
+        };
+
+        let n_seg = seg_counts[seg_idx];
+        for i in 0..n_seg {
+            let frac_seg = i as f64 / n_seg as f64;
+            let t = if seg.reversed {
+                c_u1 - frac_seg * (c_u1 - c_u0)
+            } else {
+                c_u0 + frac_seg * (c_u1 - c_u0)
+            };
+            let d1_e = c_arc.d1(t)?;
+            let e_pt = d1_e.p;
+            let mut nplan = d1_e.d1.normalized()?;
+            if seg.reversed {
+                nplan = nplan.reversed();
+            }
+
+            let (u1e, v1e) = project_pnt_on_surface(
+                s1_arc.as_ref(),
+                Some(&seg.f1),
+                Some(&seg.edge),
+                Some(t),
+                &e_pt,
+            )
+            .ok_or(Error::NotDone("failed to project chamfer spine point onto face 1"))?;
+            let (u2e, v2e) = project_pnt_on_surface(
+                s2_arc.as_ref(),
+                Some(&seg.f2),
+                Some(&seg.edge),
+                Some(t),
+                &e_pt,
+            )
+            .ok_or(Error::NotDone("failed to project chamfer spine point onto face 2"))?;
+
+            let s1_d1 = s1_arc.d1(u1e, v1e)?;
+            let s2_d1 = s2_arc.d1(u2e, v2e)?;
+            let n1_e = s1_d1.d1u.crossed(&s1_d1.d1v).normalized()?.scaled(seg.s1_out);
+            let n2_e = s2_d1.d1u.crossed(&s2_d1.d1v).normalized()?.scaled(seg.s2_out);
+
+            let n1p = n1_e.subtracted(&nplan.scaled(n1_e.dot(&nplan))).normalized()?;
+            let n2p = n2_e.subtracted(&nplan.scaled(n2_e.dot(&nplan))).normalized()?;
+            let ndot = n1p.dot(&n2p).clamp(-1.0 + 1e-6, 1.0 - 1e-6);
+
+            let (w1, w2) = if is_convex {
+                (
+                    n2p.reversed().added(&n1p.scaled(ndot)).normalized()?,
+                    n1p.reversed().added(&n2p.scaled(ndot)).normalized()?,
+                )
+            } else {
+                (
+                    n2p.subtracted(&n1p.scaled(ndot)).normalized()?,
+                    n1p.subtracted(&n2p.scaled(ndot)).normalized()?,
+                )
+            };
+
+            let (p1, n1_raw) =
+                solve_surface_chord_point(s1_arc.as_ref(), u1e, v1e, &e_pt, &nplan, &w1, d1)?;
+            let (p2, n2_raw) =
+                solve_surface_chord_point(s2_arc.as_ref(), u2e, v2e, &e_pt, &nplan, &w2, d2)?;
+
+            let n1_3d = n1_raw.scaled(seg.s1_out);
+            let n2_3d = n2_raw.scaled(seg.s2_out);
+            let n1_perp = n1_3d
+                .subtracted(&nplan.scaled(n1_3d.dot(&nplan)))
+                .normalized()?;
+            let n2_perp = n2_3d
+                .subtracted(&nplan.scaled(n2_3d.dot(&nplan)))
+                .normalized()?;
+
+            let mut line_pts = Vec::with_capacity(k_pts);
+            for j in 0..k_pts {
+                let s = j as f64 / (k_pts - 1) as f64;
+                line_pts.push(Pnt::new(
+                    p2.x() + s * (p1.x() - p2.x()),
+                    p2.y() + s * (p1.y() - p2.y()),
+                    p2.z() + s * (p1.z() - p2.z()),
+                ));
+            }
+            sections.push(CrossSection {
+                e_pt,
+                nplan,
+                p1,
+                p2,
+                n1_perp,
+                n2_perp,
+                arc_pts: line_pts,
+                radius: 0.5 * (d1 + d2),
+            });
+        }
+    }
+
+    Ok(sections)
+}
+
 /// Direct topological B-Rep reconstruction for a closed rolling-ball loop (`Cylinder`–`Cylinder`
 /// 3D saddle intersection, `Plane`–`BSpline` / `Plane`–`Extrusion` closed curved wall, or
 /// variable-radius full `Plane`–`Cylinder` circular rim).
@@ -2269,6 +2471,23 @@ pub(crate) fn apply_closed_rolling_ball_direct(
     }
     let k_arc = 9usize;
     let sections = sample_rolling_ball_sections(chain, true, is_convex, r1, r1, k_arc)?;
+    apply_closed_sections_direct(current, chain, &sections)
+}
+
+/// Direct topological B-Rep reconstruction for a closed free-form chamfer loop
+/// (e.g. `Plane`–`Extrusion` / `Plane`–`BSpline` elliptic cylinder, elliptic hole, spline boss).
+pub(crate) fn apply_closed_chamfer_direct(
+    current: &Shape,
+    chain: &[RollingBallSegment],
+    is_convex: bool,
+    d1: f64,
+    d2: f64,
+) -> Result<(Shape, Vec<Shape>, Vec<(Shape, Shape)>)> {
+    if chain.is_empty() {
+        return Err(Error::NotDone("empty closed chamfer chain"));
+    }
+    let k_pts = 4usize;
+    let sections = sample_chamfer_sections(chain, is_convex, d1, d2, k_pts)?;
     apply_closed_sections_direct(current, chain, &sections)
 }
 

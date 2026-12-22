@@ -616,10 +616,33 @@ pub(crate) fn intersect_prims_infinite(a: Prim, b: Prim) -> Vec<Pt> {
 
 fn closest_intersection(a: Prim, b: Prim, ref_pt: Pt) -> Option<Pt> {
     let pts = intersect_prims_infinite(a, b);
-    pts.into_iter().min_by(|p, q| {
-        p.dist(ref_pt)
-            .partial_cmp(&q.dist(ref_pt))
-            .unwrap_or(std::cmp::Ordering::Equal)
+    pts.into_iter().min_by(|&p, &q| {
+        let dp = p.dist(ref_pt);
+        let dq = q.dist(ref_pt);
+        if (dp - dq).abs() > 1e-5 {
+            return dp
+                .partial_cmp(&dq)
+                .unwrap_or(std::cmp::Ordering::Equal);
+        }
+        // Tie-breaker for equidistant intersections (e.g. a segment tangent to a shifted arc):
+        // prefer the intersection that actually lies on the bounded circular arc(s) rather
+        // than on the opposite, non-existent half of the full circle.
+        let arc_hits = |pt: Pt| -> u8 {
+            let mut hits = 0u8;
+            if matches!(a, Prim::Arc { .. }) && a.param_of_point(pt, 1e-5).is_some() {
+                hits += 1;
+            }
+            if matches!(b, Prim::Arc { .. }) && b.param_of_point(pt, 1e-5).is_some() {
+                hits += 1;
+            }
+            hits
+        };
+        let hp = arc_hits(p);
+        let hq = arc_hits(q);
+        if hp != hq {
+            return hq.cmp(&hp);
+        }
+        dp.partial_cmp(&dq).unwrap_or(std::cmp::Ordering::Equal)
     })
 }
 

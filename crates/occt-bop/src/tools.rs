@@ -458,7 +458,7 @@ pub fn orient_faces_on_shell(shell: &mut Shape) {
 /// first probes a scanline grid inside UV bounds via `IntTools_FClass2d` (matching
 /// OCCT's hatcher strategy), then falls back to `point_near_edge`.
 pub fn point_in_face(face: &Face, ctx: &mut Context) -> Option<(Pnt, Pnt2d)> {
-    let (surf_opt, _) = brep_tool::surface(face);
+    let (surf_opt, loc) = brep_tool::surface(face);
     let surf = surf_opt?;
     let (u_min, u_max, v_min, v_max) = ctx.uv_bounds(face).ok()?;
     if !u_min.is_finite() || !u_max.is_finite() || !v_min.is_finite() || !v_max.is_finite() {
@@ -484,7 +484,10 @@ pub fn point_in_face(face: &Face, ctx: &mut Context) -> Option<(Pnt, Pnt2d)> {
     for &(fu, fv) in candidates {
         let p2d = Pnt2d::new(u_min + fu * du, v_min + fv * dv);
         if matches!(fclass.perform(&p2d), Ok(State::In)) {
-            if let Ok(p3d) = surf.value(p2d.x(), p2d.y()) {
+            if let Ok(mut p3d) = surf.value(p2d.x(), p2d.y()) {
+                if !loc.is_identity() {
+                    p3d.transform(loc.transformation());
+                }
                 return Some((p3d, p2d));
             }
         }
@@ -497,7 +500,10 @@ pub fn point_in_face(face: &Face, ctx: &mut Context) -> Option<(Pnt, Pnt2d)> {
             let u = u_min + (ix as f64) * 0.1 * du;
             let p2d = Pnt2d::new(u, v);
             if matches!(fclass.perform(&p2d), Ok(State::In)) {
-                if let Ok(p3d) = surf.value(u, v) {
+                if let Ok(mut p3d) = surf.value(u, v) {
+                    if !loc.is_identity() {
+                        p3d.transform(loc.transformation());
+                    }
                     return Some((p3d, p2d));
                 }
             }
@@ -688,7 +694,7 @@ pub fn compute_state_vertex(v: &Vertex, ref_solid: &Solid, tol: f64, ctx: &mut C
 
 /// `BOPTools_AlgoTools::ComputeState(Edge, Solid, tol, ctx)`.
 pub fn compute_state_edge(e: &Edge, ref_solid: &Solid, tol: f64, ctx: &mut Context) -> State {
-    let (c3d_opt, _, t1, t2) = brep_tool::curve(e);
+    let (c3d_opt, loc, t1, t2) = brep_tool::curve(e);
     let p3d = match c3d_opt {
         None => {
             let Some(v) = first_vertex(e) else {
@@ -708,9 +714,12 @@ pub fn compute_state_edge(e: &Edge, ref_solid: &Solid, tol: f64, ctx: &mut Conte
             } else {
                 IntTools::intermediate_point(t1, t2)
             };
-            let Ok(p) = c3d.value(t) else {
+            let Ok(mut p) = c3d.value(t) else {
                 return State::Unknown;
             };
+            if !loc.is_identity() {
+                p.transform(loc.transformation());
+            }
             p
         }
     };
@@ -1187,14 +1196,17 @@ pub fn correct_tolerances(
             continue;
         }
         if let Some(e) = es.as_edge() {
-            let (c3d_opt, _, _, _) = brep_tool::curve(&e);
+            let (c3d_opt, loc_e, _, _) = brep_tool::curve(&e);
             if let Some(c3d) = c3d_opt {
-                let mut it_v = occt_topo::topods::Iterator::new(&es, false, false);
+                let mut it_v = occt_topo::topods::Iterator::new(&es, false, true);
                 while it_v.more() {
                     if let Some(v) = it_v.value().as_vertex() {
                         if !map_to_avoid.contains(&ShapeKey(v.as_shape().clone())) {
                             if let Ok(t) = brep_tool::parameter(&v, &e) {
-                                if let Ok(pc) = c3d.value(t) {
+                                if let Ok(mut pc) = c3d.value(t) {
+                                    if !loc_e.is_identity() {
+                                        pc.transform(loc_e.transformation());
+                                    }
                                     let pv = brep_tool::pnt(&v);
                                     let d = pv.distance(&pc);
                                     let tol_v = brep_tool::tolerance_vertex(&v);
@@ -1218,7 +1230,7 @@ pub fn correct_tolerances(
         let Some(f) = fs.as_face() else {
             continue;
         };
-        let (Some(surf), _) = brep_tool::surface(&f) else {
+        let (Some(surf), loc_f) = brep_tool::surface(&f) else {
             continue;
         };
         let is_plane = matches!(surf.as_ref(), Surface::Plane(_));
@@ -1233,7 +1245,7 @@ pub fn correct_tolerances(
                 if brep_tool::degenerated(&e) {
                     continue;
                 }
-                let (c3d_opt, _, t1, t2) = brep_tool::curve(&e);
+                let (c3d_opt, loc_e, t1, t2) = brep_tool::curve(&e);
                 let (c2d_opt, p1, p2, _) = brep_tool::curve_on_surface(&e, &f);
                 if let (Some(c3d), Some(c2d)) = (c3d_opt, c2d_opt) {
                     let tol_e = brep_tool::tolerance_edge(&e);
@@ -1250,8 +1262,14 @@ pub fn correct_tolerances(
                         let frac = (k as f64) / (n as f64);
                         let t3 = t1 + (t2 - t1) * frac;
                         let t2d = p1 + (p2 - p1) * frac;
-                        if let (Ok(p3), Ok(uv)) = (c3d.value(t3), c2d.value(t2d)) {
-                            if let Ok(ps) = surf.value(uv.x(), uv.y()) {
+                        if let (Ok(mut p3), Ok(uv)) = (c3d.value(t3), c2d.value(t2d)) {
+                            if let Ok(mut ps) = surf.value(uv.x(), uv.y()) {
+                                if !loc_e.is_identity() {
+                                    p3.transform(loc_e.transformation());
+                                }
+                                if !loc_f.is_identity() {
+                                    ps.transform(loc_f.transformation());
+                                }
                                 let d = p3.distance(&ps);
                                 if d > max_d {
                                     max_d = d;
@@ -1285,7 +1303,7 @@ pub fn correct_shape_tolerances(
         }
         if let Some(e) = es.as_edge() {
             let tol_e = brep_tool::tolerance_edge(&e);
-            let mut it_v = occt_topo::topods::Iterator::new(&es, false, false);
+            let mut it_v = occt_topo::topods::Iterator::new(&es, false, true);
             while it_v.more() {
                 let vs = it_v.value();
                 if !map_to_avoid.contains(&ShapeKey(vs.clone())) {

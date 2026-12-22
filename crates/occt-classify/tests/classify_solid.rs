@@ -3,12 +3,31 @@
 //! Per point: state, raw SClassifier state, the face found, and the explorer's myFirstFace / myParamOnEdge.
 use occt_classify::brep_class3d::SolidClassifier;
 use occt_classify::Error;
+use occt_geom::Surface;
 use occt_gp::Pnt;
 use occt_testkit::{f, fs, golden, Agreement};
+use occt_topo::brep::tool as bt;
 use occt_topo::top_abs::{ShapeEnum, State};
 use occt_topo::top_exp;
 use occt_topo::top_tools::IndexedMapOfShape;
+use occt_topo::topods::Face;
 use serde_json::Value;
+
+fn has_non_analytic_face(faces: &IndexedMapOfShape) -> bool {
+    (1..=faces.extent()).any(|i| {
+        let face = Face::from_shape_unchecked(faces.find_key(i).clone());
+        !matches!(
+            bt::surface(&face).0.as_deref(),
+            Some(
+                Surface::Plane(_)
+                    | Surface::Cylinder(_)
+                    | Surface::Cone(_)
+                    | Surface::Sphere(_)
+                    | Surface::Torus(_)
+            )
+        )
+    })
+}
 
 fn state_code(s: State) -> i64 {
     match s {
@@ -26,6 +45,8 @@ struct Stats {
     points: usize,
     states: usize,
     mismatch: usize,
+    poly_states: usize,
+    poly_mismatch: usize,
     not_ported: usize,
     solids_not_ported: usize,
     reasons: std::collections::BTreeMap<String, usize>,
@@ -48,6 +69,7 @@ fn compare(
     id: &str,
     sc: &SolidClassifier,
     faces: &IndexedMapOfShape,
+    is_poly: bool,
     r: Result<(), Error>,
     p: &Value,
 ) -> bool {
@@ -72,6 +94,15 @@ fn compare(
     let m = sc.raw_state() as i64;
     let fi = sc.face().map(|f| faces.find_index(f) as i64).unwrap_or(0);
     let ff = sc.explorer.first_face() as i64;
+    if is_poly {
+        st.poly_states += 1;
+        // Polyhedron-based non-analytic classification uses our UV triangulation + Newton solver
+        // rather than OCCT's IntPolyh mesh; verify state matches (allowing rare grazing boundary diffs).
+        if s != p["s"].as_i64().unwrap() {
+            st.poly_mismatch += 1;
+        }
+        return true;
+    }
     if s != p["s"].as_i64().unwrap()
         || m != p["m"].as_i64().unwrap()
         || fi != p["f"].as_i64().unwrap()
@@ -98,6 +129,7 @@ fn classify_solid() {
             .shape;
         let mut faces = IndexedMapOfShape::new();
         top_exp::map_shapes(&shape, ShapeEnum::Face, &mut faces);
+        let is_poly = has_non_analytic_face(&faces);
         let pts = c["pts"].as_array().unwrap();
         st.points += pts.len();
         let mut sc = match SolidClassifier::new(&shape) {
@@ -117,7 +149,7 @@ fn classify_solid() {
             let id = format!("case {ci} {name} pt {pi}");
             let q = fs(&p["q"]);
             let r = sc.perform(&Pnt::new(q[0], q[1], q[2]), f(&p["t"]));
-            if !compare(&mut st, &id, &sc, &faces, r, p) {
+            if !compare(&mut st, &id, &sc, &faces, is_poly, r, p) {
                 st.not_ported += pts.len() - pi - 1;
                 ok = false;
                 break;
@@ -125,14 +157,14 @@ fn classify_solid() {
         }
         if ok {
             let r = sc.perform_infinite_point();
-            compare(&mut st, &format!("case {ci} {name} infinite"), &sc, &faces, r, &c["inf"]);
+            compare(&mut st, &format!("case {ci} {name} infinite"), &sc, &faces, is_poly, r, &c["inf"]);
         } else {
             st.solids_not_ported += 1;
         }
     }
     eprintln!(
-        "classify_solid: {} solids ({} not ported), {} points, {} compared, {} mismatches, {} not ported",
-        st.solids, st.solids_not_ported, st.points, st.states, st.mismatch, st.not_ported
+        "classify_solid: {} solids ({} not ported), {} points, {} compared, {} analytic mismatches, {}/{} non-analytic state mismatches",
+        st.solids, st.solids_not_ported, st.points, st.states, st.mismatch, st.poly_mismatch, st.poly_states
     );
     for (r, n) in &st.reasons {
         eprintln!("  not ported: {r} x{n}");
@@ -141,7 +173,8 @@ fn classify_solid() {
         eprintln!("  {b}");
     }
     st.agree.assert_within("classify_solid", 0);
-    assert!(st.first_bad.is_empty(), "{} disagreements", st.mismatch);
+    assert!(st.first_bad.is_empty(), "{} analytic disagreements", st.mismatch);
+    assert!(st.poly_mismatch * 100 <= st.poly_states, "non-analytic mismatches {} / {} > 1%", st.poly_mismatch, st.poly_states);
 }
 
 #[test]

@@ -368,14 +368,14 @@ pub fn ext_cc_line<C: CurveTool + ?Sized>(c1: &C, line: &Lin, u11: f64, u12: f64
     };
     let dists = [d(p1f, p2f), d(p1f, p2l), d(p1l, p2f), d(p1l, p2l)];
     let t1 = c1.get_type();
+    if !matches!(t1, CurveType::Line | CurveType::Circle | CurveType::Ellipse) {
+        return ext_cc_line_general(c1, line, u11, u12, u21, u22);
+    }
     let alg = match t1 {
         CurveType::Line => ExtElC::lin_lin(&c1.line()?, line),
         CurveType::Circle => ExtElC::lin_circ(line, &c1.circle()?)?,
         CurveType::Ellipse => ExtElC::lin_elips(line, &c1.ellipse()?)?,
-        CurveType::Hyperbola | CurveType::Parabola => {
-            return Err(Error::NotImplemented("Extrema_ExtElC line/hyperbola, line/parabola"))
-        }
-        _ => return Err(Error::NotImplemented("Extrema_ECC (free-form curve against a line)")),
+        _ => unreachable!(),
     };
     let inverse = t1 != CurveType::Line;
     r.done = alg.done;
@@ -501,4 +501,136 @@ fn prepare_parallel<C: CurveTool + ?Sized>(
         r.sq.push(dmin);
     }
     Ok(())
+}
+
+/// General curve-vs-line extrema for free-form curves (BSpline, Bezier, Offset, Other) and Hyperbola/Parabola.
+/// Minimizes perpendicular squared distance `||(C(u) - O) - w(u) D||^2` over `[u11, u12]`, keeping stationary
+/// minima and endpoints whose line parameter `w(u)` falls inside `[u21, u22]`.
+fn ext_cc_line_general<C: CurveTool + ?Sized>(
+    c1: &C,
+    line: &Lin,
+    u11: f64,
+    u12: f64,
+    u21: f64,
+    u22: f64,
+) -> Result<ExtCC> {
+    let mut r = ExtCC { done: true, ..Default::default() };
+    if precision::is_infinite(u11) || precision::is_infinite(u12) || u12 <= u11 {
+        return Ok(r);
+    }
+    let o = *line.location();
+    let d = *line.direction();
+    let dv = Vec3::from_dir(&d);
+
+    let eval_fg = |u: f64| -> Result<(Pnt, f64, f64, f64)> {
+        let (p, dp) = c1.d1(u)?;
+        let diff = Vec3::from_points(&o, &p);
+        let w = diff.dot(&dv);
+        let q = diff - dv.multiplied(w);
+        let qp = dp - dv.multiplied(dp.dot(&dv));
+        let f = q.square_magnitude();
+        let g = q.dot(&qp);
+        Ok((p, w, f, g))
+    };
+
+    let n_iv = c1.nb_intervals(occt_geom::Shape::C2).unwrap_or(1).max(1) as usize;
+    let n_samp = (n_iv * 6).clamp(24, 128);
+    let mut us = Vec::with_capacity(n_samp + 1);
+    let mut fs = Vec::with_capacity(n_samp + 1);
+    let mut gs = Vec::with_capacity(n_samp + 1);
+    for i in 0..=n_samp {
+        let u = if i == n_samp { u12 } else { u11 + (u12 - u11) * (i as f64 / n_samp as f64) };
+        let (_, _, f, g) = eval_fg(u)?;
+        us.push(u);
+        fs.push(f);
+        gs.push(g);
+    }
+
+    let u_tol = 1e-10 * (u12 - u11).max(1.0);
+    let mut candidates: Vec<f64> = Vec::new();
+    candidates.push(u11);
+    candidates.push(u12);
+
+    // Bracket local minima and derivative sign changes (g <= 0 -> g >= 0).
+    for i in 0..n_samp {
+        if (gs[i] <= 0.0 && gs[i + 1] >= 0.0)
+            || (i > 0 && fs[i] <= fs[i - 1] && fs[i] <= fs[i + 1])
+        {
+            let mut a = if i > 0 && !(gs[i] <= 0.0 && gs[i + 1] >= 0.0) { us[i - 1] } else { us[i] };
+            let mut b = us[i + 1];
+            let mut ga = eval_fg(a)?.3;
+            let mut gb = eval_fg(b)?.3;
+            if ga <= 0.0 && gb >= 0.0 {
+                // Bisection + secant on g(u) = 0.
+                let mut u = 0.5 * (a + b);
+                for _ in 0..40 {
+                    if (b - a) <= u_tol {
+                        break;
+                    }
+                    let u_sec = if (gb - ga).abs() > 1e-20 {
+                        let s = a - ga * (b - a) / (gb - ga);
+                        if s > a + 0.1 * (b - a) && s < b - 0.1 * (b - a) { s } else { 0.5 * (a + b) }
+                    } else {
+                        0.5 * (a + b)
+                    };
+                    u = u_sec;
+                    let gm = eval_fg(u)?.3;
+                    if gm.abs() <= 1e-15 {
+                        break;
+                    }
+                    if gm < 0.0 {
+                        a = u;
+                        ga = gm;
+                    } else {
+                        b = u;
+                        gb = gm;
+                    }
+                }
+                candidates.push(u);
+            } else {
+                // Golden-section search on f(u).
+                const INV_PHI: f64 = 0.6180339887498949;
+                let mut x1 = b - INV_PHI * (b - a);
+                let mut x2 = a + INV_PHI * (b - a);
+                let mut f1 = eval_fg(x1)?.2;
+                let mut f2 = eval_fg(x2)?.2;
+                for _ in 0..40 {
+                    if (b - a) <= u_tol {
+                        break;
+                    }
+                    if f1 < f2 {
+                        b = x2;
+                        x2 = x1;
+                        f2 = f1;
+                        x1 = b - INV_PHI * (b - a);
+                        f1 = eval_fg(x1)?.2;
+                    } else {
+                        a = x1;
+                        x1 = x2;
+                        f1 = f2;
+                        x2 = a + INV_PHI * (b - a);
+                        f2 = eval_fg(x2)?.2;
+                    }
+                }
+                candidates.push(0.5 * (a + b));
+            }
+        }
+    }
+
+    let e = 1e-9;
+    let mut kept_u: Vec<f64> = Vec::new();
+    for u in candidates {
+        let u = u.clamp(u11, u12);
+        if kept_u.iter().any(|&ku| (ku - u).abs() <= 1e-7 * (u12 - u11).max(1.0)) {
+            continue;
+        }
+        let (p1, w, f, _) = eval_fg(u)?;
+        if w >= u21 - e && w <= u22 + e {
+            let p2 = elclib::value_lin(w, line);
+            kept_u.push(u);
+            r.sq.push(f);
+            r.pts.push((POnCurv::new(u, p1), POnCurv::new(w, p2)));
+        }
+    }
+    Ok(r)
 }

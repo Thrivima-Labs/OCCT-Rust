@@ -240,8 +240,12 @@ impl MeshBRep {
     }
 
     fn vertex(&mut self, p: Pnt) -> usize {
-        for (i, (vp, _)) in self.verts.iter().enumerate() {
-            if vp.distance(&p) < 1e-6 {
+        for (i, (vp, v)) in self.verts.iter().enumerate() {
+            let d = vp.distance(&p);
+            if d < 1e-6 {
+                if d > TOL {
+                    let _ = self.bb.update_vertex_tol(v, (d * 1.5).max(TOL));
+                }
                 return i;
             }
         }
@@ -848,8 +852,8 @@ fn box_edge_key(axis: usize, sides: [usize; 3]) -> (usize, usize, usize) {
 }
 
 /// Build a variable-radius fillet on a single box edge using OCCT's exact
-/// `Law_S` cubic Bézier radius profile (`[r1, r1 + (r2-r1)/7, r2 - (r2-r1)/7, r2]`)
-/// × rational quadratic circular arc (`deg_u=2, weights=[1, sqrt(2)/2, 1]`).
+/// linear radius law `r(v) = r1 + (r2 - r1) * (v / len)` × rational quadratic circular arc
+/// (`deg_u=2, deg_v=1, weights=[1, sqrt(2)/2, 1]`), including vanishing-radius ends (`r = 0`).
 fn build_box_var_rad_1edge(
     input: &Shape,
     bx: &BoxGeom,
@@ -869,7 +873,14 @@ fn build_box_var_rad_1edge(
         (spec.r2, spec.r1)
     };
     let rmax = r_min_end.max(r_max_end);
-    if r_min_end <= 0.0 || r_max_end <= 0.0 || rmax >= bx.len(oa) || rmax >= bx.len(ob) {
+    if !r_min_end.is_finite()
+        || !r_max_end.is_finite()
+        || r_min_end < 0.0
+        || r_max_end < 0.0
+        || rmax <= 1e-9
+        || rmax >= bx.len(oa)
+        || rmax >= bx.len(ob)
+    {
         return Err(Error::RadiusTooBig("variable fillet radius exceeds face size"));
     }
 
@@ -879,68 +890,120 @@ fn build_box_var_rad_1edge(
     let base_b = bx.coord(ob, sb);
     let base_c = bx.min[axis];
 
-    // Exact Law_S cubic Bézier radius poles along v ∈ [0, len].
-    let dr = r_max_end - r_min_end;
-    let rv = [
-        r_min_end,
-        r_min_end + dr / 7.0,
-        r_max_end - dr / 7.0,
-        r_max_end,
-    ];
-    let v_vals = [0.0, len / 3.0, 2.0 * len / 3.0, len];
+    let zero_min = r_min_end <= 1e-9;
+    let zero_max = r_max_end <= 1e-9;
 
-    // Rational quadratic arc in u ∈ [0, 1], cubic Bézier in v ∈ [0, len].
-    let mut poles = vec![vec![Pnt::new(0.0, 0.0, 0.0); 4]; 3];
-    let mut weights = vec![vec![1.0_f64; 4]; 3];
-    for j in 0..4 {
-        let r = rv[j];
-        let v = base_c + v_vals[j];
-        let mut p_a = [0.0; 3];
-        p_a[oa] = base_a + in_a * r;
-        p_a[ob] = base_b;
-        p_a[axis] = v;
+    // Exact OCCT `Law_S` cubic Bézier radius profile (`[r1, r1 + dr/7, r2 - dr/7, r2]`) when
+    // both end radii are strictly positive (matching OCCT 8.0.2 `Add(R1, R2, E)` bit-for-bit),
+    // and exact linear vanishing-apex law when one end radius is zero.
+    let bsurf = if zero_min || zero_max {
+        let rv = [r_min_end, r_max_end];
+        let v_vals = [0.0, len];
+        let mut poles = vec![vec![Pnt::new(0.0, 0.0, 0.0); 2]; 3];
+        let mut weights = vec![vec![1.0_f64; 2]; 3];
+        for j in 0..2 {
+            let r = rv[j];
+            let v = base_c + v_vals[j];
+            let mut p_a = [0.0; 3];
+            p_a[oa] = base_a + in_a * r;
+            p_a[ob] = base_b;
+            p_a[axis] = v;
 
-        let mut p_m = [0.0; 3];
-        p_m[oa] = base_a;
-        p_m[ob] = base_b;
-        p_m[axis] = v;
+            let mut p_m = [0.0; 3];
+            p_m[oa] = base_a;
+            p_m[ob] = base_b;
+            p_m[axis] = v;
 
-        let mut p_b = [0.0; 3];
-        p_b[oa] = base_a;
-        p_b[ob] = base_b + in_b * r;
-        p_b[axis] = v;
+            let mut p_b = [0.0; 3];
+            p_b[oa] = base_a;
+            p_b[ob] = base_b + in_b * r;
+            p_b[axis] = v;
 
-        poles[0][j] = Pnt::new(p_a[0], p_a[1], p_a[2]);
-        poles[1][j] = Pnt::new(p_m[0], p_m[1], p_m[2]);
-        poles[2][j] = Pnt::new(p_b[0], p_b[1], p_b[2]);
-        weights[1][j] = FRAC_1_SQRT_2;
-    }
-
-    let mut flat_poles = Vec::with_capacity(12);
-    let mut flat_weights = Vec::with_capacity(12);
-    for i in 0..3 {
-        for j in 0..4 {
-            flat_poles.push(poles[i][j]);
-            flat_weights.push(weights[i][j]);
+            poles[0][j] = Pnt::new(p_a[0], p_a[1], p_a[2]);
+            poles[1][j] = Pnt::new(p_m[0], p_m[1], p_m[2]);
+            poles[2][j] = Pnt::new(p_b[0], p_b[1], p_b[2]);
+            weights[1][j] = FRAC_1_SQRT_2;
         }
-    }
-    let bsurf = BSplineSurface::new_rational(
-        &flat_poles,
-        &flat_weights,
-        4,
-        &[0.0, 1.0],
-        &[0.0, len],
-        &[3, 3],
-        &[4, 4],
-        2,
-        3,
-        false,
-        false,
-    )?;
+        let mut flat_poles = Vec::with_capacity(6);
+        let mut flat_weights = Vec::with_capacity(6);
+        for i in 0..3 {
+            for j in 0..2 {
+                flat_poles.push(poles[i][j]);
+                flat_weights.push(weights[i][j]);
+            }
+        }
+        BSplineSurface::new_rational(
+            &flat_poles,
+            &flat_weights,
+            2,
+            &[0.0, 1.0],
+            &[0.0, len],
+            &[3, 3],
+            &[2, 2],
+            2,
+            1,
+            false,
+            false,
+        )?
+    } else {
+        let dr = r_max_end - r_min_end;
+        let rv = [
+            r_min_end,
+            r_min_end + dr / 7.0,
+            r_max_end - dr / 7.0,
+            r_max_end,
+        ];
+        let v_vals = [0.0, len / 3.0, 2.0 * len / 3.0, len];
+        let mut poles = vec![vec![Pnt::new(0.0, 0.0, 0.0); 4]; 3];
+        let mut weights = vec![vec![1.0_f64; 4]; 3];
+        for j in 0..4 {
+            let r = rv[j];
+            let v = base_c + v_vals[j];
+            let mut p_a = [0.0; 3];
+            p_a[oa] = base_a + in_a * r;
+            p_a[ob] = base_b;
+            p_a[axis] = v;
+
+            let mut p_m = [0.0; 3];
+            p_m[oa] = base_a;
+            p_m[ob] = base_b;
+            p_m[axis] = v;
+
+            let mut p_b = [0.0; 3];
+            p_b[oa] = base_a;
+            p_b[ob] = base_b + in_b * r;
+            p_b[axis] = v;
+
+            poles[0][j] = Pnt::new(p_a[0], p_a[1], p_a[2]);
+            poles[1][j] = Pnt::new(p_m[0], p_m[1], p_m[2]);
+            poles[2][j] = Pnt::new(p_b[0], p_b[1], p_b[2]);
+            weights[1][j] = FRAC_1_SQRT_2;
+        }
+        let mut flat_poles = Vec::with_capacity(12);
+        let mut flat_weights = Vec::with_capacity(12);
+        for i in 0..3 {
+            for j in 0..4 {
+                flat_poles.push(poles[i][j]);
+                flat_weights.push(weights[i][j]);
+            }
+        }
+        BSplineSurface::new_rational(
+            &flat_poles,
+            &flat_weights,
+            4,
+            &[0.0, 1.0],
+            &[0.0, len],
+            &[3, 3],
+            &[4, 4],
+            2,
+            3,
+            false,
+            false,
+        )?
+    };
     let hs_blend = Arc::new(Surface::BSpline(bsurf.clone()));
 
     let mut mb = MeshBRep::new();
-    // 10 vertices: 4 opposite corners + 2 inset on face_a + 2 inset on face_b + 2 untouched on end faces
     let mk_pt = |va: f64, vb: f64, vc: f64| -> Pnt {
         let mut arr = [0.0; 3];
         arr[oa] = va;
@@ -965,14 +1028,30 @@ fn build_box_var_rad_1edge(
     let vff0 = mb.vertex(mk_pt(far_a, far_b, c0));
     let vff1 = mb.vertex(mk_pt(far_a, far_b, c1));
 
-    // Boundary curves of the BSpline blend surface
-    let u0_iso = bsurf.v_iso(0.0)?;
-    let u1_iso = bsurf.v_iso(len)?;
+    let make_degen = |mb_ref: &MeshBRep, vi: usize| -> Result<Edge> {
+        let v = mb_ref.verts[vi].1.clone();
+        let e = mb_ref.bb.make_edge(None, TOL);
+        mb_ref.bb.add(e.as_shape(), v.oriented(Orientation::Forward).as_shape())?;
+        mb_ref.bb.add(e.as_shape(), v.oriented(Orientation::Reversed).as_shape())?;
+        mb_ref.bb.degenerated(&e, true)?;
+        mb_ref.bb.range(&e, 0.0, 1.0, false)?;
+        Ok(e)
+    };
+
     let v0_iso = bsurf.u_iso(0.0)?;
     let v1_iso = bsurf.u_iso(1.0)?;
-
-    let e_arc0 = mb.curve_edge(va0, vb0, Arc::new(u0_iso), 0.0, 1.0)?;
-    let e_arc1 = mb.curve_edge(va1, vb1, Arc::new(u1_iso), 0.0, 1.0)?;
+    let e_arc0 = if zero_min {
+        make_degen(&mb, va0)?
+    } else {
+        let u0_iso = bsurf.v_iso(0.0)?;
+        mb.curve_edge(va0, vb0, Arc::new(u0_iso), 0.0, 1.0)?
+    };
+    let e_arc1 = if zero_max {
+        make_degen(&mb, va1)?
+    } else {
+        let u1_iso = bsurf.v_iso(len)?;
+        mb.curve_edge(va1, vb1, Arc::new(u1_iso), 0.0, 1.0)?
+    };
     let e_seam_a = mb.curve_edge(va0, va1, Arc::new(v0_iso), 0.0, len)?;
     let e_seam_b = mb.curve_edge(vb0, vb1, Arc::new(v1_iso), 0.0, len)?;
 
@@ -991,10 +1070,10 @@ fn build_box_var_rad_1edge(
     attach_line_pcurve(&mb.bb, &e_arc1, &f_blend, Pnt2d::new(0.0, len), Pnt2d::new(1.0, len))?;
     attach_line_pcurve(&mb.bb, &e_seam_a, &f_blend, Pnt2d::new(0.0, 0.0), Pnt2d::new(0.0, len))?;
 
-    // Check outward normal of blend face at (0.5, len/2)
     let mut f_blend = f_blend;
     let mid_p = bsurf.value(0.5, len * 0.5)?;
-    let center_mid = mk_pt(base_a + in_a * (0.5 * (r_min_end + r_max_end)), base_b + in_b * (0.5 * (r_min_end + r_max_end)), c0 + len * 0.5);
+    let r_mid = 0.5 * (r_min_end + r_max_end);
+    let center_mid = mk_pt(base_a + in_a * r_mid, base_b + in_b * r_mid, c0 + len * 0.5);
     let out_want = Vec3::from_points(&center_mid, &mid_p);
     let d1 = bsurf.d1(0.5, len * 0.5)?;
     let snorm = d1.d1u.crossed(&d1.d1v);
@@ -1039,15 +1118,25 @@ fn build_box_var_rad_1edge(
         mk_pt(far_a, base_b, c0),
         axis_dir(oa, BoxGeom::out_sign(1 - sa)),
     )?;
+    let end0_edges: Vec<Edge> = if zero_min {
+        vec![e_b_0.clone(), rev_edge(&e_f0_b), rev_edge(&e_f0_a), rev_edge(&e_a_0)]
+    } else {
+        vec![e_arc0.clone(), e_b_0.clone(), rev_edge(&e_f0_b), rev_edge(&e_f0_a), rev_edge(&e_a_0)]
+    };
+    let end1_edges: Vec<Edge> = if zero_max {
+        vec![rev_edge(&e_b_1), rev_edge(&e_f1_b), rev_edge(&e_f1_a), e_a_1.clone()]
+    } else {
+        vec![e_arc1.clone(), rev_edge(&e_b_1), rev_edge(&e_f1_b), rev_edge(&e_f1_a), e_a_1.clone()]
+    };
     let f_end0 = make_planar_face_from_edges(
         &mb,
-        &[e_arc0.clone(), e_b_0.clone(), rev_edge(&e_f0_b), rev_edge(&e_f0_a), rev_edge(&e_a_0)],
+        &end0_edges,
         mk_pt(base_a, base_b, c0),
         axis_dir(axis, -1.0),
     )?;
     let f_end1 = make_planar_face_from_edges(
         &mb,
-        &[e_arc1.clone(), rev_edge(&e_b_1), rev_edge(&e_f1_b), rev_edge(&e_f1_a), e_a_1.clone()],
+        &end1_edges,
         mk_pt(base_a, base_b, c1),
         axis_dir(axis, 1.0),
     )?;
@@ -1114,20 +1203,22 @@ fn build_box_general(
         face_inset[oa][sa] = face_inset[oa][sa].max(da);
         face_inset[ob][sb] = face_inset[ob][sb].max(db);
     }
-    // Check opposite edges on any face don't overlap.
+    // Check opposite edges on any face don't strictly overlap (allow exact tangent vanishing faces
+    // when is_fillet, e.g. slab-half-round and plate-full-round!).
+    let overlap_eps = if is_fillet { 1e-6 } else { -1e-9 };
     for axis in 0..3 {
         let (oa, ob) = other_axes(axis);
         for sb in 0..2 {
             let d0 = selected.get(&(axis, 0, sb)).map(|v| v.0).unwrap_or(0.0);
             let d1 = selected.get(&(axis, 1, sb)).map(|v| v.0).unwrap_or(0.0);
-            if d0 + d1 >= bx.len(oa) {
+            if d0 + d1 > bx.len(oa) + overlap_eps {
                 return Err(Error::RadiusTooBig("opposite fillets/chamfers overlap"));
             }
         }
         for sa in 0..2 {
             let d0 = selected.get(&(axis, sa, 0)).map(|v| v.1).unwrap_or(0.0);
             let d1 = selected.get(&(axis, sa, 1)).map(|v| v.1).unwrap_or(0.0);
-            if d0 + d1 >= bx.len(ob) {
+            if d0 + d1 > bx.len(ob) + overlap_eps {
                 return Err(Error::RadiusTooBig("opposite fillets/chamfers overlap"));
             }
         }
@@ -1278,6 +1369,21 @@ fn build_box_general(
                 }
             }
 
+            // If opposite fillets meet tangentially (or within vertex merge tol), this planar
+            // box face vanishes completely (e.g., slab-half-round, plate-full-round, rib sliver).
+            let u_rem = bx.len(u)
+                - edge_inset_on_face(fa, fs, u, 0)
+                - edge_inset_on_face(fa, fs, u, 1);
+            let v_rem = bx.len(v)
+                - edge_inset_on_face(fa, fs, v, 0)
+                - edge_inset_on_face(fa, fs, v, 1);
+            if wire_edges.len() < 3 || u_rem <= 1e-6 || v_rem <= 1e-6 {
+                if let Some(of) = orig_face_map.get(&(fa, fs)) {
+                    hist.record_deleted(of.as_shape());
+                }
+                continue;
+            }
+
             let mut p0 = [bx.min[0], bx.min[1], bx.min[2]];
             p0[fa] = bx.coord(fa, fs);
             let f_new = make_planar_face_from_edges(
@@ -1344,6 +1450,13 @@ fn build_box_general(
         let ia1 = mb.vertex(bx.pnt_arr(pa1));
         let ib0 = mb.vertex(bx.pnt_arr(pb0));
         let ib1 = mb.vertex(bx.pnt_arr(pb1));
+
+        // Skip zero-length edge blend when opposite corner fillets consume the entire edge
+        // (e.g., upright edges on plate-full-round where r == thickness / 2).
+        if ia0 == ia1 && ib0 == ib1 {
+            hist.record_deleted(orig_edge.as_shape());
+            continue;
+        }
 
         let e_a = mb.line_edge(ia0, ia1)?;
         let e_b = mb.line_edge(ib0, ib1)?;
@@ -1731,11 +1844,11 @@ fn build_cylinder_rim(
     let height = cyl.z_max - cyl.z_min;
     let top_h = top.map(|t| t.2).unwrap_or(0.0);
     let bot_h = bot.map(|b| b.2).unwrap_or(0.0);
-    if top_h + bot_h >= height {
+    if top_h + bot_h >= height - 1e-9 {
         return Err(Error::RadiusTooBig("rim fillet/chamfer exceeds cylinder height"));
     }
     for spec in [top, bot].into_iter().flatten() {
-        if spec.1 <= 0.0 || spec.2 <= 0.0 || spec.1 >= cyl.radius {
+        if spec.1 <= 0.0 || spec.2 <= 0.0 || spec.1 > cyl.radius + 1e-9 {
             return Err(Error::RadiusTooBig("rim fillet/chamfer exceeds cylinder radius"));
         }
     }
@@ -1810,7 +1923,33 @@ fn build_cylinder_rim(
         Ok(f)
     };
 
-    // Helper for torus/cone rim transition
+    // Helper to create a degenerated pole/apex edge at vertex `iv_pole`.
+    let make_degen_edge = |mb: &MeshBRep, iv_pole: usize| -> Result<Edge> {
+        let e = mb.bb.make_edge(None, TOL);
+        let v = &mb.verts[iv_pole].1;
+        let mut vf = v.clone();
+        vf.set_orientation(Orientation::Forward);
+        let mut vr = v.clone();
+        vr.set_orientation(Orientation::Reversed);
+        mb.bb.add(e.as_shape(), vf.as_shape())?;
+        mb.bb.add(e.as_shape(), vr.as_shape())?;
+        mb.bb.degenerated(&e, true)?;
+        Ok(e)
+    };
+    let attach_degen_pcurve = |mb: &MeshBRep, e: &Edge, face: &Face, v_pole: f64| -> Result<()> {
+        let pc = Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+            vec![Pnt2d::new(0.0, v_pole), Pnt2d::new(2.0 * PI, v_pole)],
+            vec![0.0, 2.0 * PI],
+            vec![2, 2],
+            1,
+            false,
+        )?));
+        mb.bb.update_edge_pcurve_face(e, Some(pc), face, TOL)?;
+        mb.bb.range_face(e, face, 0.0, 2.0 * PI)?;
+        Ok(())
+    };
+
+    // Helper for torus/cone (or limit-radius dome/pointed-cone) rim transition.
     let make_rim_band = |mb: &mut MeshBRep,
                          is_top: bool,
                          is_fillet: bool,
@@ -1818,10 +1957,108 @@ fn build_cylinder_rim(
                          d_h: f64,
                          e_outer: &Edge,
                          iv_outer: usize|
-     -> Result<(Face, Face)> {
+     -> Result<(Option<Face>, Face)> {
         let z_disk = if is_top { cyl.z_max } else { cyl.z_min };
         let z_edge = if is_top { z_cyl_top } else { z_cyl_bot };
-        let r_inner = cyl.radius - d_rad;
+        let r_inner = (cyl.radius - d_rad).max(0.0);
+
+        if r_inner <= 1e-9 {
+            // Limit radius: consumes the entire planar disk into a hemisphere dome (fillet)
+            // or a pointed cone apex (chamfer).
+            let iv_apex = mb.vertex(p_at(0.0, z_disk));
+            let e_degen = make_degen_edge(mb, iv_apex)?;
+
+            let f_band = if is_fillet && (d_rad - d_h).abs() < 1e-9 {
+                let r = cyl.radius;
+                let c_sph = orig.translated(&Vec3::from_dir(&zdir).scaled(z_edge));
+                let sph_ax3 = Ax3::new(c_sph, zdir, xdir)?;
+                let sph = SphericalSurface::new(sph_ax3, r)?;
+                let hs_sph = Arc::new(Surface::Sphere(sph));
+                let arc_ax2 = Ax2::new(c_sph, ydir.reversed(), xdir)?;
+                let arc_circ = Circ::new(arc_ax2, r)?;
+                let (t_a, t_b, ia, ib) = if is_top {
+                    (0.0, FRAC_PI_2, iv_outer, iv_apex)
+                } else {
+                    (-FRAC_PI_2, 0.0, iv_apex, iv_outer)
+                };
+                let e_seam = mb.curve_edge(
+                    ia,
+                    ib,
+                    Arc::new(Curve::Circle(Circle::from_circ(&arc_circ))),
+                    t_a,
+                    t_b,
+                )?;
+                let mut mw = MakeWire::new();
+                if is_top {
+                    mw.add_edge(e_outer)?;
+                    mw.add_edge(&e_seam)?;
+                    mw.add_edge(&rev_edge(&e_degen))?;
+                    mw.add_edge(&rev_edge(&e_seam))?;
+                } else {
+                    mw.add_edge(&e_degen)?;
+                    mw.add_edge(&e_seam)?;
+                    mw.add_edge(&rev_edge(e_outer))?;
+                    mw.add_edge(&rev_edge(&e_seam))?;
+                }
+                let f = MakeFace::surface_wire(&hs_sph, mw.wire()?, false)?
+                    .face_result()?
+                    .clone();
+                let v_in = if is_top { FRAC_PI_2 } else { -FRAC_PI_2 };
+                attach_line_pcurve(&mb.bb, e_outer, &f, Pnt2d::new(0.0, 0.0), Pnt2d::new(2.0 * PI, 0.0))?;
+                attach_degen_pcurve(mb, &e_degen, &f, v_in)?;
+                attach_seam_pcurves(
+                    &mb.bb,
+                    &e_seam,
+                    &f,
+                    (Pnt2d::new(2.0 * PI, t_a), Pnt2d::new(2.0 * PI, t_b)),
+                    (Pnt2d::new(0.0, t_a), Pnt2d::new(0.0, t_b)),
+                )?;
+                f
+            } else {
+                // Exact pointed cone chamfer from `r = cyl.radius` at `z_edge` to apex at `z_disk`.
+                let semi_ang = (cyl.radius / d_h).atan();
+                let c_cone = orig.translated(&Vec3::from_dir(&zdir).scaled(z_edge));
+                let cone_ax3 = if is_top {
+                    Ax3::new(c_cone, zdir, xdir)?
+                } else {
+                    Ax3::new(c_cone, zdir.reversed(), xdir)?
+                };
+                let v_out = 0.0;
+                let v_in = d_h / semi_ang.cos();
+                let cone = ConicalSurface::new(cone_ax3, -semi_ang, cyl.radius)?;
+                let hs_cone = Arc::new(Surface::Cone(cone));
+                let (ia, ib) = if is_top { (iv_outer, iv_apex) } else { (iv_apex, iv_outer) };
+                let e_seam = mb.line_edge(ia, ib)?;
+                let mut mw = MakeWire::new();
+                if is_top {
+                    mw.add_edge(e_outer)?;
+                    mw.add_edge(&e_seam)?;
+                    mw.add_edge(&rev_edge(&e_degen))?;
+                    mw.add_edge(&rev_edge(&e_seam))?;
+                } else {
+                    mw.add_edge(&e_degen)?;
+                    mw.add_edge(&e_seam)?;
+                    mw.add_edge(&rev_edge(e_outer))?;
+                    mw.add_edge(&rev_edge(&e_seam))?;
+                }
+                let f = MakeFace::surface_wire(&hs_cone, mw.wire()?, false)?
+                    .face_result()?
+                    .clone();
+                attach_line_pcurve(&mb.bb, e_outer, &f, Pnt2d::new(0.0, v_out), Pnt2d::new(2.0 * PI, v_out))?;
+                attach_degen_pcurve(mb, &e_degen, &f, v_in)?;
+                let (va, vb) = if is_top { (v_out, v_in) } else { (v_in, v_out) };
+                attach_seam_pcurves(
+                    &mb.bb,
+                    &e_seam,
+                    &f,
+                    (Pnt2d::new(2.0 * PI, va), Pnt2d::new(2.0 * PI, vb)),
+                    (Pnt2d::new(0.0, va), Pnt2d::new(0.0, vb)),
+                )?;
+                f
+            };
+            return Ok((None, f_band));
+        }
+
         let iv_inner = mb.vertex(p_at(r_inner, z_disk));
         let e_inner = mb.closed_circle_edge(iv_inner, circ_at(r_inner, z_disk)?)?;
 
@@ -1923,13 +2160,15 @@ fn build_cylinder_rim(
             )?;
             f
         };
-        Ok((f_disk, f_band))
+        Ok((Some(f_disk), f_band))
     };
 
     if let Some((is_fil, dr, dh)) = top {
-        let (f_top, f_band) = make_rim_band(&mut mb, true, is_fil, dr, dh, &e_circ_top, iv_cyl_top)?;
+        let (f_top_opt, f_band) = make_rim_band(&mut mb, true, is_fil, dr, dh, &e_circ_top, iv_cyl_top)?;
         faces.push(f_band.clone());
-        faces.push(f_top);
+        if let Some(f_top) = f_top_opt {
+            faces.push(f_top);
+        }
         if let Some(te) = top_edge {
             hist.record_generated(te.as_shape(), f_band.as_shape().clone());
         }
@@ -1938,9 +2177,11 @@ fn build_cylinder_rim(
     }
 
     if let Some((is_fil, dr, dh)) = bot {
-        let (f_bot, f_band) = make_rim_band(&mut mb, false, is_fil, dr, dh, &e_circ_bot, iv_cyl_bot)?;
+        let (f_bot_opt, f_band) = make_rim_band(&mut mb, false, is_fil, dr, dh, &e_circ_bot, iv_cyl_bot)?;
         faces.push(f_band.clone());
-        faces.push(f_bot);
+        if let Some(f_bot) = f_bot_opt {
+            faces.push(f_bot);
+        }
         if let Some(be) = bot_edge {
             hist.record_generated(be.as_shape(), f_band.as_shape().clone());
         }
@@ -2234,6 +2475,330 @@ fn try_build_concave_plane_cyl_fillet(
     Ok(Some((solid.as_shape().clone(), hist)))
 }
 
+/// Build an exact concave toroidal fillet on a full circular edge where a coaxial cylindrical
+/// post protrudes from a spherical body (e.g., sphere + cylinder fused root).
+fn try_build_concave_sphere_cyl_fillet(
+    input: &Shape,
+    spec: &FilletEdgeSpec,
+) -> Result<Option<(Shape, FilletHistory)>> {
+    let r = spec.r1;
+    let (c_opt, _edge_loc, u0, u1) = brep_tool::curve(&spec.edge);
+    let Some(Curve::Circle(circ)) = c_opt.as_deref() else {
+        return Ok(None);
+    };
+    if ((u1 - u0).abs() - 2.0 * PI).abs() > 1e-4 {
+        return Ok(None);
+    }
+    let loc = spec.edge.as_shape().location().transformation();
+    let mut gp_circ = circ.circ();
+    gp_circ.transform(loc);
+    let r_cyl = gp_circ.radius();
+    let center = *gp_circ.location();
+    let zdir = *gp_circ.axis().direction();
+    let xdir = *gp_circ.x_axis().direction();
+
+    // Find adjacent faces (expect 1 sphere + 1 cylinder).
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(input, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+    let eidx = ef.find_index(spec.edge.as_shape());
+    if eidx == 0 {
+        return Ok(None);
+    }
+    let adj = ef.find_from_index(eidx);
+    if adj.len() != 2 {
+        return Ok(None);
+    }
+    let mut sph_face = None;
+    let mut cyl_face = None;
+    for s in adj {
+        let Ok(f) = to_face(s) else { continue };
+        let Some(hs) = brep_tool::surface(&f).0 else {
+            continue;
+        };
+        match hs.as_ref() {
+            Surface::Sphere(_) => sph_face = Some(f),
+            Surface::Cylinder(_) => cyl_face = Some(f),
+            _ => {}
+        }
+    }
+    let (Some(sf), Some(cf)) = (sph_face, cyl_face) else {
+        return Ok(None);
+    };
+
+    // Extract world-space sphere and cylinder geometry and verify coaxiality.
+    let (Some(sf_hs), sf_loc) = brep_tool::surface(&sf) else {
+        return Ok(None);
+    };
+    let Surface::Sphere(sph_s) = sf_hs.as_ref() else {
+        return Ok(None);
+    };
+    let mut sph_ax3 = *sph_s.position();
+    sph_ax3.transform(sf_loc.transformation());
+    let sph_center = *sph_ax3.location();
+    let r_sph = sph_s.radius();
+
+    let (Some(cf_hs), cf_loc) = brep_tool::surface(&cf) else {
+        return Ok(None);
+    };
+    let Surface::Cylinder(cyl_s) = cf_hs.as_ref() else {
+        return Ok(None);
+    };
+    let mut cyl_ax3 = *cyl_s.position();
+    cyl_ax3.transform(cf_loc.transformation());
+    if (cyl_s.radius() - r_cyl).abs() > 1e-4 {
+        return Ok(None);
+    }
+    if cyl_ax3.direction().dot(&zdir).abs() < 1.0 - 1e-4 {
+        return Ok(None);
+    }
+    let v_sc = Vec3::from_points(&sph_center, &center);
+    let z_vec = Vec3::from_dir(&zdir);
+    let z_signed = v_sc.dot(&z_vec);
+    let perp = v_sc.subtracted(&z_vec.scaled(z_signed));
+    if perp.magnitude() > 1e-4 || z_signed.abs() < 1e-6 {
+        return Ok(None);
+    }
+    let bdir = if z_signed >= 0.0 { zdir } else { zdir.reversed() };
+    let bvec = Vec3::from_dir(&bdir);
+    let ydir_b = Dir::from_vec(bvec.crossed(&Vec3::from_dir(&xdir)))?;
+    let z_int = z_signed.abs();
+
+    // Determine post height along `bdir` from `sph_center` using `cf` vertices.
+    let mut z_post_max = z_int;
+    for v in shape_vertices(cf.as_shape()) {
+        let dz = Vec3::from_points(&sph_center, &brep_tool::pnt(&v)).dot(&bvec);
+        if dz > z_post_max {
+            z_post_max = dz;
+        }
+    }
+    if z_post_max <= z_int + 1e-4 {
+        return Ok(None);
+    }
+
+    // Verify this is a concave boss protruding outward from the sphere.
+    if let Ok(mut clf) = occt_classify::brep_class3d::SolidClassifier::new(input) {
+        let eps = (r_cyl * 0.05).min(z_post_max - z_int).clamp(1e-4, 0.05);
+        let p_in = center
+            .translated(&Vec3::from_dir(&xdir).scaled(r_cyl - eps))
+            .translated(&bvec.scaled(eps));
+        let p_out = center
+            .translated(&Vec3::from_dir(&xdir).scaled(r_cyl + eps))
+            .translated(&bvec.scaled(eps));
+        let in_ok = clf.perform(&p_in, TOL).is_ok()
+            && !clf.rejected()
+            && clf.state() == occt_topo::top_abs::State::In;
+        let out_ok = clf.perform(&p_out, TOL).is_ok()
+            && !clf.rejected()
+            && clf.state() == occt_topo::top_abs::State::Out;
+        if !in_ok || !out_ok {
+            return Ok(None);
+        }
+    }
+
+    // Ensure `sf` is a simple spherical cap from the south pole up to `spec.edge` (no extra holes).
+    let mut sf_wires = IndexedMapOfShape::new();
+    top_exp::map_shapes(sf.as_shape(), ShapeEnum::Wire, &mut sf_wires);
+    if sf_wires.extent() != 1 {
+        return Ok(None);
+    }
+    let p_south_expected = sph_center.translated(&bvec.scaled(-r_sph));
+    for v in shape_vertices(sf.as_shape()) {
+        let p = brep_tool::pnt(&v);
+        let dz = Vec3::from_points(&sph_center, &p).dot(&bvec);
+        let on_root = (dz - z_int).abs() < 1e-4;
+        let on_south = p.distance(&p_south_expected) < 1e-4;
+        if !on_root && !on_south {
+            return Ok(None);
+        }
+    }
+
+    // Analytical rolling-ball torus parameters in (R, Z) around (sph_center, bdir):
+    //   R_t = r_cyl + r,  D = r_sph + r,  Z_t = sqrt(D^2 - R_t^2).
+    let r_t = r_cyl + r;
+    let d_sph = r_sph + r;
+    if r <= 0.0 || r_t >= d_sph - 1e-6 {
+        return Err(Error::RadiusTooBig("sphere-cylinder fillet radius too large"));
+    }
+    let z_t = (d_sph * d_sph - r_t * r_t).sqrt();
+    if z_t >= z_post_max - 1e-6 {
+        return Err(Error::RadiusTooBig("sphere-cylinder fillet exceeds post height"));
+    }
+
+    // Tangency circles:
+    //   T_sph = (r_1, z_1) = (r_sph / D) * (r_t, z_t), latitude v_1 = atan2(z_1, r_1)
+    //   T_cyl = (r_cyl, z_t)
+    let r_1 = r_sph * r_t / d_sph;
+    let z_1 = r_sph * z_t / d_sph;
+    let v_1 = z_1.atan2(r_1);
+    let v_tor_sph = PI + z_t.atan2(r_t);
+
+    let p_at = |rad: f64, z: f64| -> Pnt {
+        sph_center
+            .translated(&Vec3::from_dir(&xdir).scaled(rad))
+            .translated(&bvec.scaled(z))
+    };
+    let circ_at = |rad: f64, z: f64| -> Result<Circ> {
+        let c = sph_center.translated(&bvec.scaled(z));
+        Ok(Circ::new(Ax2::new(c, bdir, xdir)?, rad)?)
+    };
+
+    let mut mb = MeshBRep::new();
+    let v_south = mb.vertex(p_at(0.0, -r_sph));
+    let v1 = mb.vertex(p_at(r_1, z_1));
+    let v2 = mb.vertex(p_at(r_cyl, z_t));
+    let v_top = mb.vertex(p_at(r_cyl, z_post_max));
+
+    let e_c1 = mb.closed_circle_edge(v1, circ_at(r_1, z_1)?)?;
+    let e_c2 = mb.closed_circle_edge(v2, circ_at(r_cyl, z_t)?)?;
+    let e_top = mb.closed_circle_edge(v_top, circ_at(r_cyl, z_post_max)?)?;
+
+    // 1. Rebuild sphere face `sf_new` spanning v in [-PI/2, v_1].
+    let sph_ax3_new = Ax3::new(sph_center, bdir, xdir)?;
+    let hs_sph = Arc::new(Surface::Sphere(SphericalSurface::new(sph_ax3_new, r_sph)?));
+    let e_degen_south = mb.bb.make_edge(None, TOL);
+    {
+        let vs = &mb.verts[v_south].1;
+        let mut vf = vs.clone();
+        vf.set_orientation(Orientation::Forward);
+        let mut vr = vs.clone();
+        vr.set_orientation(Orientation::Reversed);
+        mb.bb.add(e_degen_south.as_shape(), vf.as_shape())?;
+        mb.bb.add(e_degen_south.as_shape(), vr.as_shape())?;
+        mb.bb.degenerated(&e_degen_south, true)?;
+    }
+    let sph_seam_ax2 = Ax2::new(sph_center, ydir_b.reversed(), xdir)?;
+    let sph_seam_circ = Circ::new(sph_seam_ax2, r_sph)?;
+    let e_seam_sph = mb.curve_edge(
+        v_south,
+        v1,
+        Arc::new(Curve::Circle(Circle::from_circ(&sph_seam_circ))),
+        -FRAC_PI_2,
+        v_1,
+    )?;
+    let mut mw_sph = MakeWire::new();
+    mw_sph.add_edge(&e_degen_south)?;
+    mw_sph.add_edge(&e_seam_sph)?;
+    mw_sph.add_edge(&rev_edge(&e_c1))?;
+    mw_sph.add_edge(&rev_edge(&e_seam_sph))?;
+    let sf_new = MakeFace::surface_wire(&hs_sph, mw_sph.wire()?, false)?
+        .face_result()?
+        .clone();
+    {
+        let pc_s = Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+            vec![Pnt2d::new(0.0, -FRAC_PI_2), Pnt2d::new(2.0 * PI, -FRAC_PI_2)],
+            vec![0.0, 2.0 * PI],
+            vec![2, 2],
+            1,
+            false,
+        )?));
+        mb.bb.update_edge_pcurve_face(&e_degen_south, Some(pc_s), &sf_new, TOL)?;
+        mb.bb.range_face(&e_degen_south, &sf_new, 0.0, 2.0 * PI)?;
+    }
+    attach_line_pcurve(&mb.bb, &e_c1, &sf_new, Pnt2d::new(0.0, v_1), Pnt2d::new(2.0 * PI, v_1))?;
+    attach_seam_pcurves(
+        &mb.bb,
+        &e_seam_sph,
+        &sf_new,
+        (Pnt2d::new(2.0 * PI, -FRAC_PI_2), Pnt2d::new(2.0 * PI, v_1)),
+        (Pnt2d::new(0.0, -FRAC_PI_2), Pnt2d::new(0.0, v_1)),
+    )?;
+
+    // 2. Concave toroidal fillet face `f_tor` spanning v in [PI, v_tor_sph] (reversed normal).
+    let tor_c = sph_center.translated(&bvec.scaled(z_t));
+    let c_arc = tor_c.translated(&Vec3::from_dir(&xdir).scaled(r_t));
+    let arc_ax2 = Ax2::new(c_arc, ydir_b.reversed(), xdir)?;
+    let arc_circ = Circ::new(arc_ax2, r)?;
+    let e_arc = mb.curve_edge(
+        v2,
+        v1,
+        Arc::new(Curve::Circle(Circle::from_circ(&arc_circ))),
+        PI,
+        v_tor_sph,
+    )?;
+    let tor_ax3 = Ax3::new(tor_c, bdir, xdir)?;
+    let hs_tor = Arc::new(Surface::Torus(ToroidalSurface::new(tor_ax3, r_t, r)?));
+    let mut mw_tor = MakeWire::new();
+    mw_tor.add_edge(&e_c2)?;
+    mw_tor.add_edge(&e_arc)?;
+    mw_tor.add_edge(&rev_edge(&e_c1))?;
+    mw_tor.add_edge(&rev_edge(&e_arc))?;
+    let f_tor = rev_face(MakeFace::surface_wire(&hs_tor, mw_tor.wire()?, false)?.face_result()?);
+    attach_line_pcurve(&mb.bb, &e_c2, &f_tor, Pnt2d::new(0.0, PI), Pnt2d::new(2.0 * PI, PI))?;
+    attach_line_pcurve(&mb.bb, &e_c1, &f_tor, Pnt2d::new(0.0, v_tor_sph), Pnt2d::new(2.0 * PI, v_tor_sph))?;
+    attach_seam_pcurves(
+        &mb.bb,
+        &e_arc,
+        &f_tor,
+        (Pnt2d::new(2.0 * PI, PI), Pnt2d::new(2.0 * PI, v_tor_sph)),
+        (Pnt2d::new(0.0, PI), Pnt2d::new(0.0, v_tor_sph)),
+    )?;
+
+    // 3. Rebuild cylinder wall `cf_new` spanning z in [z_t, z_post_max].
+    let e_seam_cf = mb.line_edge(v2, v_top)?;
+    let cyl_ax3_new = Ax3::new(sph_center, bdir, xdir)?;
+    let hs_cyl = Arc::new(Surface::Cylinder(CylindricalSurface::new(cyl_ax3_new, r_cyl)?));
+    let mut mw_cyl = MakeWire::new();
+    mw_cyl.add_edge(&e_c2)?;
+    mw_cyl.add_edge(&e_seam_cf)?;
+    mw_cyl.add_edge(&rev_edge(&e_top))?;
+    mw_cyl.add_edge(&rev_edge(&e_seam_cf))?;
+    let f_cyl_new = MakeFace::surface_wire(&hs_cyl, mw_cyl.wire()?, false)?
+        .face_result()?
+        .clone();
+    attach_line_pcurve(&mb.bb, &e_c2, &f_cyl_new, Pnt2d::new(0.0, z_t), Pnt2d::new(2.0 * PI, z_t))?;
+    attach_line_pcurve(&mb.bb, &e_top, &f_cyl_new, Pnt2d::new(0.0, z_post_max), Pnt2d::new(2.0 * PI, z_post_max))?;
+    attach_seam_pcurves(
+        &mb.bb,
+        &e_seam_cf,
+        &f_cyl_new,
+        (Pnt2d::new(2.0 * PI, z_t), Pnt2d::new(2.0 * PI, z_post_max)),
+        (Pnt2d::new(0.0, z_t), Pnt2d::new(0.0, z_post_max)),
+    )?;
+
+    // 4. Assemble updated solid faces (updating the post's top planar cap to share `e_top`).
+    let mut new_faces = Vec::new();
+    for f in shape_faces(input) {
+        if f.as_shape().is_same(sf.as_shape()) {
+            new_faces.push(sf_new.clone());
+        } else if f.as_shape().is_same(cf.as_shape()) {
+            new_faces.push(f_cyl_new.clone());
+        } else if let Some(hs) = brep_tool::surface(&f).0 {
+            if let Surface::Plane(_) = hs.as_ref() {
+                let verts = shape_vertices(f.as_shape());
+                let is_top_cap = !verts.is_empty()
+                    && verts.iter().all(|v| {
+                        let dz = Vec3::from_points(&sph_center, &brep_tool::pnt(v)).dot(&bvec);
+                        (dz - z_post_max).abs() < 1e-4
+                    });
+                if is_top_cap {
+                    let c_top = sph_center.translated(&bvec.scaled(z_post_max));
+                    let pln_top = pln_from(c_top, bdir);
+                    let hs_top = Arc::new(Surface::Plane(Plane::from_pln(&pln_top)));
+                    let mut mw_top = MakeWire::new();
+                    mw_top.add_edge(&e_top)?;
+                    let f_top = MakeFace::surface_wire(&hs_top, mw_top.wire()?, false)?
+                        .face_result()?
+                        .clone();
+                    let _ = attach_exact_pcurve(&mb.bb, &e_top, &f_top, |p| pln_uv(&pln_top, p), 64);
+                    new_faces.push(f_top);
+                    continue;
+                }
+            }
+            new_faces.push(f);
+        } else {
+            new_faces.push(f);
+        }
+    }
+    new_faces.push(f_tor.clone());
+
+    let solid = faces_to_solid(&new_faces)?;
+    let mut hist = FilletHistory::default();
+    hist.record_generated(spec.edge.as_shape(), f_tor.as_shape().clone());
+    hist.record_modified(sf.as_shape(), sf_new.as_shape().clone());
+    hist.record_modified(cf.as_shape(), f_cyl_new.as_shape().clone());
+    Ok(Some((solid.as_shape().clone(), hist)))
+}
+
 /// Top-level fillet solid builder.
 pub fn build_fillet(input: &Shape, specs: &[FilletEdgeSpec]) -> Result<(Shape, FilletHistory)> {
     if specs.is_empty() {
@@ -2288,9 +2853,12 @@ pub fn build_fillet(input: &Shape, specs: &[FilletEdgeSpec]) -> Result<(Shape, F
         }
     }
 
-    // 3. Plane-cylinder concave circular edge fast path (e.g., box + cylinder fused corner).
+    // 3. Plane-cylinder & sphere-cylinder concave circular edge fast paths.
     if specs.len() == 1 && !specs[0].variable {
         if let Some(res) = try_build_concave_plane_cyl_fillet(input, &specs[0])? {
+            return Ok(res);
+        }
+        if let Some(res) = try_build_concave_sphere_cyl_fillet(input, &specs[0])? {
             return Ok(res);
         }
     }
@@ -2409,7 +2977,12 @@ pub fn build_chamfer(input: &Shape, specs: &[ChamferEdgeSpec]) -> Result<(Shape,
         }
     }
 
-    // 3. General analytical solid chamfer builder fallback (arbitrary solids, planar-planar &
+    // 3. Axisymmetric solid-of-revolution circular-rim chamfer (Plane/Cylinder/Cone/Sphere).
+    if let Some(res) = crate::chfi3d::axisym_chamfer::try_build_axisymmetric_chamfer(input, specs)? {
+        return Ok(res);
+    }
+
+    // 4. General analytical solid chamfer builder fallback (arbitrary solids, planar-planar &
     //    plane-cylinder convex/concave edges, multi-edge & connected corners).
     crate::chfi3d::general_builder::build_general_chamfer(input, specs)
 }

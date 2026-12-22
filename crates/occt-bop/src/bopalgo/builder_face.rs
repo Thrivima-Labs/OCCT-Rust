@@ -254,7 +254,7 @@ impl BuilderFace {
             while qi < queue.len() && flag {
                 let e = queue[qi].clone();
                 qi += 1;
-                for v in e.children(true, false) {
+                for v in e.children(true, true) {
                     if !flag {
                         break;
                     }

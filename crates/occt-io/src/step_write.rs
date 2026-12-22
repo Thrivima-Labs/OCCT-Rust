@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use occt_geom::geom2d::GeomCurve2d;
 use occt_geom::{Curve, GeomCurve, GeomSurface, Surface};
 use occt_gp::{precision, Ax1, Ax2, Ax3, Dir, Pnt, Vec3};
 use occt_shapeanalysis::shape_analysis::outer_wire;
@@ -145,6 +146,143 @@ fn location_trsf_key(loc: &Location) -> [i64; 12] {
     key
 }
 
+struct BoundEdge {
+    /// `None` for degenerated edges (included during UV ordering so pole transitions stay
+    /// UV-continuous, then omitted when emitting `ORIENTED_EDGE`).
+    ec_id: Option<u64>,
+    sv: u64,
+    ev: u64,
+    sense: bool,
+    uv_start: Option<(f64, f64)>,
+    uv_end: Option<(f64, f64)>,
+}
+
+fn uv_dist(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> f64 {
+    match (a, b) {
+        (Some((u1, v1)), Some((u2, v2))) => (u1 - u2).hypot(v1 - v2),
+        _ => f64::INFINITY,
+    }
+}
+
+/// Choose the best unused edge in `items` starting at `cur_vid`, preferring UV pcurve
+/// continuity (within `1e-3`) and avoiding immediate seam reversals when possible.
+fn pick_next_bound_edge(
+    items: &[BoundEdge],
+    used: &[bool],
+    cur_vid: u64,
+    cur_uv: Option<(f64, f64)>,
+    prev_ec: Option<u64>,
+) -> Option<usize> {
+    const UV_TOL: f64 = 1e-3;
+    let mut best: Option<(usize, bool, bool, f64)> = None; // (idx, uv_match, not_seam_rev, dist)
+    for (i, item) in items.iter().enumerate() {
+        if used[i] || item.sv != cur_vid {
+            continue;
+        }
+        let d = uv_dist(cur_uv, item.uv_start);
+        let uv_match = d < UV_TOL;
+        let not_seam_rev = !(prev_ec.is_some() && item.ec_id == prev_ec);
+        let better = match best {
+            None => true,
+            Some((_, best_match, best_nsr, best_d)) => {
+                if uv_match != best_match {
+                    uv_match
+                } else if uv_match {
+                    // Both match in UV: prefer closer UV, then avoid seam backtrack.
+                    if (d - best_d).abs() > 1e-9 {
+                        d < best_d
+                    } else {
+                        not_seam_rev && !best_nsr
+                    }
+                } else if not_seam_rev != best_nsr {
+                    not_seam_rev
+                } else {
+                    d < best_d
+                }
+            }
+        };
+        if better {
+            best = Some((i, uv_match, not_seam_rev, d));
+        }
+    }
+    best.map(|(i, _, _, _)| i)
+}
+
+/// Order wire edges into a valid head-to-tail Eulerian cycle (`curr.ev == next.sv`) using
+/// UV-guided Hierholzer splicing so seam edges and degree >= 2 vertices never strand sub-cycles.
+fn order_bound_edges(items: &[BoundEdge]) -> Vec<usize> {
+    const UV_TOL: f64 = 1e-3;
+    let n = items.len();
+    if n <= 1 {
+        return (0..n).collect();
+    }
+    let mut used = vec![false; n];
+
+    let walk_from = |start_idx: usize, used: &mut [bool]| -> Vec<usize> {
+        let mut path = Vec::new();
+        used[start_idx] = true;
+        path.push(start_idx);
+        let start_vid = items[start_idx].sv;
+        let start_uv = items[start_idx].uv_start;
+        loop {
+            let last = *path.last().unwrap();
+            let cur_vid = items[last].ev;
+            let cur_uv = items[last].uv_end;
+            let prev_ec = items[last].ec_id;
+            let Some(next_idx) = pick_next_bound_edge(items, used, cur_vid, cur_uv, prev_ec) else {
+                break;
+            };
+            // If we have closed a UV-continuous cycle back to `(start_vid, start_uv)` and the
+            // only remaining outgoing edges at `start_vid` live on a different UV seam copy,
+            // stop here so Hierholzer splicing inserts that copy at its own UV junction.
+            if cur_vid == start_vid
+                && uv_dist(cur_uv, start_uv) < UV_TOL
+                && uv_dist(cur_uv, items[next_idx].uv_start) >= UV_TOL
+            {
+                break;
+            }
+            used[next_idx] = true;
+            path.push(next_idx);
+        }
+        path
+    };
+
+    let first_start = (0..n).find(|&i| items[i].ec_id.is_some()).unwrap_or(0);
+    let mut cycle = walk_from(first_start, &mut used);
+
+    while used.iter().any(|&u| !u) {
+        let mut best_splice: Option<(usize, usize, bool, f64)> = None;
+        for (pos, &edge_idx) in cycle.iter().enumerate() {
+            let v = items[edge_idx].ev;
+            let uv_e = items[edge_idx].uv_end;
+            let prev_ec = items[edge_idx].ec_id;
+            if let Some(cand) = pick_next_bound_edge(items, &used, v, uv_e, prev_ec) {
+                let d = uv_dist(uv_e, items[cand].uv_start);
+                let is_match = d < UV_TOL;
+                let better = match best_splice {
+                    None => true,
+                    Some((_, _, best_match, best_d)) => {
+                        (is_match && !best_match) || (is_match == best_match && d < best_d)
+                    }
+                };
+                if better {
+                    best_splice = Some((pos, cand, is_match, d));
+                }
+            }
+        }
+        if let Some((pos, cand, _, _)) = best_splice {
+            let sub = walk_from(cand, &mut used);
+            cycle.splice(pos + 1..pos + 1, sub);
+        } else {
+            let next_start = (0..n).find(|&i| !used[i]).unwrap();
+            let sub = walk_from(next_start, &mut used);
+            cycle.extend(sub);
+        }
+    }
+
+    cycle
+}
+
 struct StepWriter {
     next_id: u64,
     data: String,
@@ -152,8 +290,8 @@ struct StepWriter {
     vertex_map: HashMap<(usize, (i64, i64, i64)), u64>,
     /// Spatial index of emitted `VERTEX_POINT` entities for coincidence deduplication (OCCT #1776).
     vertex_spatial: HashMap<(i64, i64, i64), Vec<(Pnt, u64)>>,
-    /// Edge cache keyed by `(TShape address, canonical Trsf matrix)`.
-    edge_map: HashMap<(usize, [i64; 12]), u64>,
+    /// Edge cache keyed by `(TShape address, canonical Trsf matrix)` -> `(edge_curve_id, v1_id, v2_id)`.
+    edge_map: HashMap<(usize, [i64; 12]), (u64, u64, u64)>,
 }
 
 impl StepWriter {
@@ -312,15 +450,29 @@ impl StepWriter {
                 )))
             }
             Curve::BSpline(bs) => {
-                let closed = bs.is_closed();
-                Ok(self.write_bspline_curve(
-                    bs.degree(),
-                    bs.poles(),
-                    bs.weights_opt(),
-                    bs.knots(),
-                    bs.multiplicities(),
-                    closed,
-                ))
+                if bs.is_periodic() {
+                    let mut unp = bs.clone();
+                    unp.set_not_periodic();
+                    let closed = unp.is_closed();
+                    Ok(self.write_bspline_curve(
+                        unp.degree(),
+                        unp.poles(),
+                        unp.weights_opt(),
+                        unp.knots(),
+                        unp.multiplicities(),
+                        closed,
+                    ))
+                } else {
+                    let closed = bs.is_closed();
+                    Ok(self.write_bspline_curve(
+                        bs.degree(),
+                        bs.poles(),
+                        bs.weights_opt(),
+                        bs.knots(),
+                        bs.multiplicities(),
+                        closed,
+                    ))
+                }
             }
             Curve::Bezier(bz) => {
                 let deg = bz.degree();
@@ -485,23 +637,50 @@ impl StepWriter {
                 Ok((id, flip))
             }
             Surface::BSpline(bs) => {
-                let nb_u = bs.nb_u_poles() as usize;
-                let nb_v = bs.nb_v_poles() as usize;
-                let id = self.write_bspline_surface(
-                    bs.u_degree(),
-                    bs.v_degree(),
-                    nb_u,
-                    nb_v,
-                    bs.poles(),
-                    bs.weights_opt(),
-                    bs.u_knots(),
-                    bs.v_knots(),
-                    bs.u_multiplicities(),
-                    bs.v_multiplicities(),
-                    bs.is_u_closed(),
-                    bs.is_v_closed(),
-                );
-                Ok((id, false))
+                if bs.is_u_periodic() || bs.is_v_periodic() {
+                    let mut unp = bs.clone();
+                    if unp.is_u_periodic() {
+                        unp.set_u_not_periodic();
+                    }
+                    if unp.is_v_periodic() {
+                        unp.set_v_not_periodic();
+                    }
+                    let nb_u = unp.nb_u_poles() as usize;
+                    let nb_v = unp.nb_v_poles() as usize;
+                    let id = self.write_bspline_surface(
+                        unp.u_degree(),
+                        unp.v_degree(),
+                        nb_u,
+                        nb_v,
+                        unp.poles(),
+                        unp.weights_opt(),
+                        unp.u_knots(),
+                        unp.v_knots(),
+                        unp.u_multiplicities(),
+                        unp.v_multiplicities(),
+                        unp.is_u_closed(),
+                        unp.is_v_closed(),
+                    );
+                    Ok((id, false))
+                } else {
+                    let nb_u = bs.nb_u_poles() as usize;
+                    let nb_v = bs.nb_v_poles() as usize;
+                    let id = self.write_bspline_surface(
+                        bs.u_degree(),
+                        bs.v_degree(),
+                        nb_u,
+                        nb_v,
+                        bs.poles(),
+                        bs.weights_opt(),
+                        bs.u_knots(),
+                        bs.v_knots(),
+                        bs.u_multiplicities(),
+                        bs.v_multiplicities(),
+                        bs.is_u_closed(),
+                        bs.is_v_closed(),
+                    );
+                    Ok((id, false))
+                }
             }
             Surface::Bezier(bz) => {
                 let nb_u = bz.nb_u_poles() as usize;
@@ -550,14 +729,14 @@ impl StepWriter {
         }
     }
 
-    fn write_edge_curve(&mut self, edge: &Edge) -> Result<Option<u64>> {
+    fn write_edge_curve(&mut self, edge: &Edge) -> Result<Option<(u64, u64, u64)>> {
         if bt::degenerated(edge) {
             return Ok(None);
         }
         let edge_fwd = edge.oriented(Orientation::Forward);
         let key = (edge_fwd.tshape_addr(), location_trsf_key(edge_fwd.location()));
-        if let Some(&id) = self.edge_map.get(&key) {
-            return Ok(Some(id));
+        if let Some(&entry) = self.edge_map.get(&key) {
+            return Ok(Some(entry));
         }
 
         let (curve_opt, first, last) = bt::curve_transformed(&edge_fwd)?;
@@ -589,36 +768,82 @@ impl StepWriter {
         let ec_id = self.emit(&format!(
             "EDGE_CURVE('',#{v1_id},#{v2_id},#{curve_id},.T.)"
         ));
-        self.edge_map.insert(key, ec_id);
-        Ok(Some(ec_id))
+        let entry = (ec_id, v1_id, v2_id);
+        self.edge_map.insert(key, entry);
+        Ok(Some(entry))
     }
 
-    fn write_face_bound(&mut self, wire: &Wire, is_outer: bool) -> Result<Option<u64>> {
-        let mut oriented_edges = Vec::new();
+    fn write_face_bound(&mut self, face: &Face, wire: &Wire, is_outer: bool) -> Result<Option<u64>> {
+        // Collect all wire edges (including degenerated pole edges with pcurves for UV ordering).
+        let mut raw_edges: Vec<BoundEdge> = Vec::new();
         let mut degen_vertex: Option<Vertex> = None;
 
         let mut it = TIter::of(wire.as_shape());
         while it.more() {
             let e = Edge::from_shape_unchecked(it.value().clone());
             it.next();
+            let sense = e.orientation() != Orientation::Reversed;
+            let (pc_opt, pf, pl, _) = bt::curve_on_surface(&e, face);
+            let (uv_start, uv_end) = if let Some(pc) = pc_opt {
+                let p_first = pc.value(pf).ok().map(|p| (p.x(), p.y()));
+                let p_last = pc.value(pl).ok().map(|p| (p.x(), p.y()));
+                if sense {
+                    (p_first, p_last)
+                } else {
+                    (p_last, p_first)
+                }
+            } else {
+                (None, None)
+            };
+
             if bt::degenerated(&e) {
-                if degen_vertex.is_none() {
-                    let (vf, _) = top_exp::vertices(&e, false);
-                    if !vf.is_null() {
-                        degen_vertex = Some(vf);
+                let (vf, _) = top_exp::vertices(&e, false);
+                if !vf.is_null() {
+                    if degen_vertex.is_none() {
+                        degen_vertex = Some(vf.clone());
+                    }
+                    if uv_start.is_some() && uv_end.is_some() {
+                        let vid = self.write_vertex(&vf);
+                        raw_edges.push(BoundEdge {
+                            ec_id: None,
+                            sv: vid,
+                            ev: vid,
+                            sense,
+                            uv_start,
+                            uv_end,
+                        });
                     }
                 }
                 continue;
             }
-            let Some(ec_id) = self.write_edge_curve(&e)? else {
+            let Some((ec_id, v1_id, v2_id)) = self.write_edge_curve(&e)? else {
                 continue;
             };
-            let sense = e.orientation() != Orientation::Reversed;
-            let oe_id = self.emit(&format!(
-                "ORIENTED_EDGE('',*,*,#{ec_id},{})",
-                fmt_bool(sense)
-            ));
-            oriented_edges.push(oe_id);
+            let (sv, ev) = if sense { (v1_id, v2_id) } else { (v2_id, v1_id) };
+            raw_edges.push(BoundEdge {
+                ec_id: Some(ec_id),
+                sv,
+                ev,
+                sense,
+                uv_start,
+                uv_end,
+            });
+        }
+
+        // Order `raw_edges` strictly head-to-tail (`curr.ev == next.sv`) using UV pcurve
+        // continuity + Hierholzer's Eulerian splicing (ISO 10303-21 `EDGE_LOOP`).
+        let order = order_bound_edges(&raw_edges);
+
+        let mut oriented_edges = Vec::with_capacity(order.len());
+        for idx in order {
+            let item = &raw_edges[idx];
+            if let Some(ec_id) = item.ec_id {
+                let oe_id = self.emit(&format!(
+                    "ORIENTED_EDGE('',*,*,#{ec_id},{})",
+                    fmt_bool(item.sense)
+                ));
+                oriented_edges.push(oe_id);
+            }
         }
 
         let loop_id = if !oriented_edges.is_empty() {
@@ -670,7 +895,7 @@ impl StepWriter {
         let mut emitted_outer = false;
         for w in &raw_wires {
             let is_outer = !emitted_outer && Some(w.tshape_addr()) == outer_addr;
-            if let Some(bid) = self.write_face_bound(w, is_outer)? {
+            if let Some(bid) = self.write_face_bound(face, w, is_outer)? {
                 if is_outer {
                     emitted_outer = true;
                 }

@@ -21,6 +21,7 @@
 pub mod api;
 pub mod brep_fill;
 pub mod compatible_wires;
+pub(crate) mod corner;
 pub mod deferred;
 pub mod enums;
 pub mod error;

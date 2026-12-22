@@ -129,9 +129,9 @@ impl ChFi3dFilBuilder {
         if ic == 0 || ic > self.specs.len() {
             return Err(Error::OutOfRange("ChFi3dFilBuilder::set_radius_variable"));
         }
-        if !r1.is_finite() || !r2.is_finite() || r1 <= 0.0 || r2 <= 0.0 {
+        if !r1.is_finite() || !r2.is_finite() || r1 < 0.0 || r2 < 0.0 || (r1 <= 0.0 && r2 <= 0.0) {
             return Err(Error::Domain(
-                "ChFi3dFilBuilder::set_radius_variable: radii must be positive",
+                "ChFi3dFilBuilder::set_radius_variable: radii must be non-negative and not both zero",
             ));
         }
         self.specs[ic - 1].r1 = r1;

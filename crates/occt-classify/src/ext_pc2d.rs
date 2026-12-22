@@ -868,7 +868,8 @@ impl<'a, C: Curve2dTool + ?Sized> ExtPC2d<'a, C> {
     }
 }
 
-/// Extrema_CurveTool::DeflCurvIntervals, up to its GCPnts_TangentialDeflection branch (not ported).
+/// Extrema_CurveTool::DeflCurvIntervals: adaptively subdivides `c` into parameter intervals
+/// whose chordal sag is within `defl` (replacement for GCPnts_TangentialDeflection).
 pub fn defl_curv_intervals<C: Curve2dTool + ?Sized>(c: &C) -> Result<Vec<f64>> {
     const EPSD: f64 = 1.0e-3;
     const MAXDEFL: f64 = 1.0e3;
@@ -878,10 +879,12 @@ pub fn defl_curv_intervals<C: Curve2dTool + ?Sized>(c: &C) -> Result<Vec<f64>> {
     let tf = c.first_parameter();
     let tl = c.last_parameter();
     let ap = c.value(tf)?;
+    let mut prev = ap;
     for i in 2..=nbpnts {
         let t = (tf * (nbpnts - i) as f64 + (i - 1) as f64 * tl) / (nbpnts - 1) as f64;
         let ap1 = c.value(t)?;
-        l += ap.distance(&ap1);
+        l += prev.distance(&ap1);
+        prev = ap1;
     }
     let dldt = l / (tl - tf);
     if l <= precision::confusion() || dldt < EPSD || (tl - tf) > 10000.0 {
@@ -891,5 +894,58 @@ pub fn defl_curv_intervals<C: Curve2dTool + ?Sized>(c: &C) -> Result<Vec<f64>> {
     if defl > MAXDEFL {
         return Ok(vec![tf, tl]);
     }
-    Err(Error::NotImplemented("Extrema_Curve2dTool::DeflCurvIntervals: GCPnts_TangentialDeflection"))
+
+    const MAX_DEPTH: usize = 8;
+    const MAX_PTS: usize = 256;
+    let mut params = vec![tf];
+
+    #[allow(clippy::too_many_arguments)]
+    fn subdiv<C: Curve2dTool + ?Sized>(
+        c: &C,
+        ta: f64,
+        pa: Pnt2d,
+        tb: f64,
+        pb: Pnt2d,
+        defl2: f64,
+        depth: usize,
+        out: &mut Vec<f64>,
+    ) -> Result<()> {
+        if depth >= MAX_DEPTH || out.len() >= MAX_PTS || (tb - ta).abs() <= 1e-12 {
+            out.push(tb);
+            return Ok(());
+        }
+        let tm = 0.5 * (ta + tb);
+        let pm = c.value(tm)?;
+        let abx = pb.x() - pa.x();
+        let aby = pb.y() - pa.y();
+        let ab2 = abx * abx + aby * aby;
+        let split = if ab2 <= 1e-24 {
+            pm.square_distance(&pa) > defl2
+        } else {
+            let amx = pm.x() - pa.x();
+            let amy = pm.y() - pa.y();
+            let cross = amx * aby - amy * abx;
+            (cross * cross) / ab2 > defl2
+        };
+        if split {
+            subdiv(c, ta, pa, tm, pm, defl2, depth + 1, out)?;
+            subdiv(c, tm, pm, tb, pb, defl2, depth + 1, out)?;
+        } else {
+            out.push(tb);
+        }
+        Ok(())
+    }
+
+    let n_init = 8usize;
+    let mut t0 = tf;
+    let mut p0 = ap;
+    let defl2 = defl * defl;
+    for k in 1..=n_init {
+        let t1 = if k == n_init { tl } else { tf + (tl - tf) * (k as f64 / n_init as f64) };
+        let p1 = c.value(t1)?;
+        subdiv(c, t0, p0, t1, p1, defl2, 0, &mut params)?;
+        t0 = t1;
+        p0 = p1;
+    }
+    Ok(params)
 }

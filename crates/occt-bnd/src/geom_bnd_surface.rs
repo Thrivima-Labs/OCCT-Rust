@@ -7,11 +7,11 @@
 
 use crate::bndlib;
 use crate::error::{Error, Result};
-use crate::geom_bnd_lib::circle_arc_box;
+use crate::geom_bnd_lib::{circle_arc_box, curve_box};
 use crate::BndBox;
-use occt_geom::{BezierSurface, GeomAdaptorSurface, SurfaceType};
+use occt_geom::{BSplineSurface, BezierSurface, GeomAdaptorSurface, GeomSurface, SurfaceType};
 use occt_gp::precision::{angular, confusion, is_infinite, is_negative_infinite as neg_inf, is_positive_infinite as pos_inf, p_confusion, REAL_EPSILON};
-use occt_gp::{elclib, elslib, Circ, Cone, Cylinder, Dir, Pln, Pnt, Sphere, Vec3};
+use occt_gp::{elclib, elslib, Ax2, Circ, Cone, Cylinder, Dir, Pln, Pnt, Sphere, Vec3};
 use std::f64::consts::PI;
 
 fn geom_err(_: occt_geom::Error) -> Error {
@@ -376,6 +376,225 @@ pub fn bezier_surface_box(bz: &BezierSurface, umin: f64, umax: f64, vmin: f64, v
     Ok(b)
 }
 
+// ------------------------------------------------------------------------------------------- bspline, swept, offset surfaces
+
+/// GeomBndLib_BSplineSurface::Box(U1, U2, V1, V2, Tol): strictly conservative bounding box
+/// from the control net convex hull of the segmented sub-patch on `[umin, umax] x [vmin, vmax]`.
+pub fn bspline_surface_box(
+    bs: &BSplineSurface,
+    umin: f64,
+    umax: f64,
+    vmin: f64,
+    vmax: f64,
+    tol: f64,
+) -> Result<BndBox> {
+    let (u_first, u_last, v_first, v_last) = bs.bounds();
+    let (mut a_u1, mut a_u2) = if umin <= umax { (umin, umax) } else { (umax, umin) };
+    let (mut a_v1, mut a_v2) = if vmin <= vmax { (vmin, vmax) } else { (vmax, vmin) };
+
+    if bs.is_u_periodic() {
+        (a_u1, a_u2) = elclib::adjust_periodic(u_first, u_last, p_confusion(), a_u1, a_u2);
+    } else {
+        a_u1 = a_u1.clamp(u_first, u_last);
+        a_u2 = a_u2.clamp(u_first, u_last);
+    }
+    if bs.is_v_periodic() {
+        (a_v1, a_v2) = elclib::adjust_periodic(v_first, v_last, p_confusion(), a_v1, a_v2);
+    } else {
+        a_v1 = a_v1.clamp(v_first, v_last);
+        a_v2 = a_v2.clamp(v_first, v_last);
+    }
+
+    let need_u = (a_u1 - u_first).abs() > p_confusion() || (u_last - a_u2).abs() > p_confusion();
+    let need_v = (a_v1 - v_first).abs() > p_confusion() || (v_last - a_v2).abs() > p_confusion();
+
+    let mut seg_opt = None;
+    if (need_u || need_v) && a_u2 > a_u1 + p_confusion() && a_v2 > a_v1 + p_confusion() {
+        let mut s = bs.clone();
+        let utol = (2.0 * p_confusion()).min((a_u2 - a_u1) * 0.01);
+        let vtol = (2.0 * p_confusion()).min((a_v2 - a_v1) * 0.01);
+        if s.segment(a_u1, a_u2, a_v1, a_v2, utol, vtol).is_ok() {
+            seg_opt = Some(s);
+        }
+    }
+    let surf = seg_opt.as_ref().unwrap_or(bs);
+    let mut b = BndBox::new();
+    for p in surf.poles() {
+        b.add_pnt(p);
+    }
+    b.enlarge(tol);
+    Ok(b)
+}
+
+fn add_translated_box(dst: &mut BndBox, src: &BndBox, shift: Vec3) {
+    if src.is_void() {
+        return;
+    }
+    if src.is_whole() {
+        dst.set_whole();
+        return;
+    }
+    if let Ok((x0, y0, z0, x1, y1, z1)) = src.get() {
+        dst.add_pnt(&Pnt::new(x0 + shift.x(), y0 + shift.y(), z0 + shift.z()));
+        dst.add_pnt(&Pnt::new(x1 + shift.x(), y1 + shift.y(), z1 + shift.z()));
+    }
+    if src.is_open_x_min() { dst.open_x_min(); }
+    if src.is_open_x_max() { dst.open_x_max(); }
+    if src.is_open_y_min() { dst.open_y_min(); }
+    if src.is_open_y_max() { dst.open_y_max(); }
+    if src.is_open_z_min() { dst.open_z_min(); }
+    if src.is_open_z_max() { dst.open_z_max(); }
+}
+
+/// GeomBndLib bounding box for `SurfaceOfLinearExtrusion`: `S(u, v) = C(u) + v * D`.
+pub fn extrusion_surface_box(
+    s: &GeomAdaptorSurface,
+    umin: f64,
+    umax: f64,
+    vmin: f64,
+    vmax: f64,
+    tol: f64,
+) -> Result<BndBox> {
+    let bc_curve = s.basis_curve().map_err(geom_err)?;
+    let d = s.direction().map_err(geom_err)?;
+    let (u0, u1) = if umin <= umax { (umin, umax) } else { (umax, umin) };
+    let cb = curve_box(&bc_curve, u0, u1, 0.0)?;
+    if cb.is_void() {
+        return Ok(cb);
+    }
+    let dv = Vec3::from_dir(&d);
+    axial_box(
+        &d,
+        vmin,
+        vmax,
+        tol,
+        "GeomBndLib_SurfaceOfExtrusion::Box - bad parameter",
+        |b| b.add(&cb),
+        |v1, v2, b| {
+            add_translated_box(b, &cb, dv.multiplied(v1));
+            add_translated_box(b, &cb, dv.multiplied(v2));
+        },
+    )
+}
+
+/// GeomBndLib bounding box for `SurfaceOfRevolution`: `S(u, v) = Rot(axis, u)(C(v))`.
+pub fn revolution_surface_box(
+    s: &GeomAdaptorSurface,
+    umin: f64,
+    umax: f64,
+    vmin: f64,
+    vmax: f64,
+    tol: f64,
+) -> Result<BndBox> {
+    let bc_curve = s.basis_curve().map_err(geom_err)?;
+    let ax1 = s.axe_of_revolution().map_err(geom_err)?;
+    let (u0, u1) = if umin <= umax { (umin, umax) } else { (umax, umin) };
+    let (v0, v1) = if vmin <= vmax { (vmin, vmax) } else { (vmax, vmin) };
+    let cb = curve_box(&bc_curve, v0, v1, 0.0)?;
+    if cb.is_void() {
+        return Ok(cb);
+    }
+    if cb.is_whole() || cb.is_open() {
+        let mut b = BndBox::new();
+        b.set_whole();
+        return Ok(b);
+    }
+    let (x0, y0, z0, x1, y1, z1) = cb.get()?;
+    let ax_loc = *ax1.location();
+    let ax_dir = *ax1.direction();
+    let ax_v = Vec3::from_dir(&ax_dir);
+    let mut b = BndBox::new();
+    for &x in &[x0, x1] {
+        for &y in &[y0, y1] {
+            for &z in &[z0, z1] {
+                let p = Pnt::new(x, y, z);
+                let vp = Vec3::from_points(&ax_loc, &p);
+                let h = vp.dot(&ax_v);
+                let center = ax_loc.translated(&ax_v.multiplied(h));
+                let rad_v = vp.subtracted(&ax_v.multiplied(h));
+                let r = rad_v.magnitude();
+                if r <= confusion() {
+                    b.add_pnt(&center);
+                } else if let Ok(r_dir) = Dir::from_vec(rad_v) {
+                    if let Ok(ax2) = Ax2::new(center, ax_dir, r_dir) {
+                        if let Ok(circ) = Circ::new(ax2, r) {
+                            b.add(&circle_arc_box(&circ, u0, u1, 0.0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    b.enlarge(tol);
+    Ok(b)
+}
+
+/// GeomBndLib bounding box for `OffsetSurface`.
+pub fn offset_surface_box(
+    s: &GeomAdaptorSurface,
+    umin: f64,
+    umax: f64,
+    vmin: f64,
+    vmax: f64,
+    tol: f64,
+) -> Result<BndBox> {
+    let basis = s.basis_surface().map_err(geom_err)?;
+    let off = s.offset_value().map_err(geom_err)?.abs();
+    let mut b = surface_box(&basis, umin, umax, vmin, vmax, 0.0)?;
+    b.enlarge(off + tol);
+    Ok(b)
+}
+
+/// Fallback sampled surface bounding box for `OtherSurface`.
+fn sampled_surface_box(
+    s: &GeomAdaptorSurface,
+    umin: f64,
+    umax: f64,
+    vmin: f64,
+    vmax: f64,
+    tol: f64,
+) -> Result<BndBox> {
+    if is_infinite(umin) || is_infinite(umax) || is_infinite(vmin) || is_infinite(vmax) {
+        let mut b = BndBox::new();
+        b.set_whole();
+        return Ok(b);
+    }
+    const NU: usize = 16;
+    const NV: usize = 16;
+    let mut grid = Vec::with_capacity((NU + 1) * (NV + 1));
+    let mut b = BndBox::new();
+    for i in 0..=NU {
+        let u = umin + (umax - umin) * (i as f64) / (NU as f64);
+        for j in 0..=NV {
+            let v = vmin + (vmax - vmin) * (j as f64) / (NV as f64);
+            let p = s.d0(u, v).map_err(geom_err)?;
+            b.add_pnt(&p);
+            grid.push(p);
+        }
+    }
+    let mut max_defl = 0.0f64;
+    for i in 0..NU {
+        let um = umin + (umax - umin) * ((i as f64) + 0.5) / (NU as f64);
+        for j in 0..NV {
+            let vm = vmin + (vmax - vmin) * ((j as f64) + 0.5) / (NV as f64);
+            if let Ok(pm) = s.d0(um, vm) {
+                let p00 = grid[i * (NV + 1) + j];
+                let p10 = grid[(i + 1) * (NV + 1) + j];
+                let p01 = grid[i * (NV + 1) + j + 1];
+                let p11 = grid[(i + 1) * (NV + 1) + j + 1];
+                let avg = Pnt::new(
+                    0.25 * (p00.x() + p10.x() + p01.x() + p11.x()),
+                    0.25 * (p00.y() + p10.y() + p01.y() + p11.y()),
+                    0.25 * (p00.z() + p10.z() + p01.z() + p11.z()),
+                );
+                max_defl = max_defl.max(pm.distance(&avg));
+            }
+        }
+    }
+    b.enlarge(1.5 * max_defl + tol);
+    Ok(b)
+}
+
 // ------------------------------------------------------------------------------------------- dispatch
 
 /// GeomBndLib_Surface(adaptor).Box(U1, U2, V1, V2, Tol).
@@ -391,7 +610,11 @@ pub fn surface_box(s: &GeomAdaptorSurface, umin: f64, umax: f64, vmin: f64, vmax
             Ok(b)
         }
         SurfaceType::BezierSurface => bezier_surface_box(s.bezier().map_err(geom_err)?, umin, umax, vmin, vmax, tol),
-        _ => Err(Error::Failure("GeomBndLib: free-form, swept, offset and other surfaces are not ported")),
+        SurfaceType::BSplineSurface => bspline_surface_box(s.bspline().map_err(geom_err)?, umin, umax, vmin, vmax, tol),
+        SurfaceType::SurfaceOfExtrusion => extrusion_surface_box(s, umin, umax, vmin, vmax, tol),
+        SurfaceType::SurfaceOfRevolution => revolution_surface_box(s, umin, umax, vmin, vmax, tol),
+        SurfaceType::OffsetSurface => offset_surface_box(s, umin, umax, vmin, vmax, tol),
+        SurfaceType::OtherSurface => sampled_surface_box(s, umin, umax, vmin, vmax, tol),
     }
 }
 

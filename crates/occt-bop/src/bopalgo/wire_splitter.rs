@@ -177,7 +177,7 @@ impl WireSplitter {
                 ms.remove(&ek);
             }
 
-            let mut it_v = occt_topo::topods::Iterator::new(es, true, false);
+            let mut it_v = occt_topo::topods::Iterator::new(es, true, true);
             let mut v1_opt: Option<Shape> = None;
             let mut i = 0;
             while it_v.more() {
@@ -545,7 +545,7 @@ fn coord_2d(v: &occt_topo::Vertex, e: &Edge, f: &Face) -> Pnt2d {
 }
 
 fn coord_2d_vf(e: &Edge, f: &Face) -> Pnt2d {
-    let mut it = occt_topo::topods::Iterator::new(e.as_shape(), true, false);
+    let mut it = occt_topo::topods::Iterator::new(e.as_shape(), true, true);
     while it.more() {
         let vx = it.value();
         if vx.orientation() == Orientation::Forward {
@@ -572,7 +572,7 @@ fn angle_in(e_in: &Edge, lei: &[EdgeInfo]) -> f64 {
 }
 
 fn get_next_vertex(v: &occt_topo::Vertex, e: &Edge) -> occt_topo::Vertex {
-    let mut it = occt_topo::topods::Iterator::new(e.as_shape(), true, false);
+    let mut it = occt_topo::topods::Iterator::new(e.as_shape(), true, true);
     while it.more() {
         let vx = it.value();
         if !vx.is_equal(v.as_shape()) {

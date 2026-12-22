@@ -391,7 +391,7 @@ pub(crate) fn map_shapes_and_unique_ancestors(
 pub(crate) fn edge_vertices(edge: &Edge, cum_ori: bool) -> (Option<Vertex>, Option<Vertex>) {
     let mut v1 = None;
     let mut v2 = None;
-    let mut it = occt_topo::topods::Iterator::new(edge.as_shape(), cum_ori, false);
+    let mut it = occt_topo::topods::Iterator::new(edge.as_shape(), cum_ori, true);
     while it.more() {
         let s = it.value();
         if let Some(v) = s.as_vertex() {

@@ -948,3 +948,41 @@ fn variable_radius_fillet_on_non_box_solids() {
         assert!(!mk.generated(e0.as_shape()).is_empty());
     }
 }
+
+#[test]
+fn rounded_l_plate_top_rim_chamfer() {
+    let pts = [(0.0, 0.0), (60.0, 0.0), (60.0, 20.0), (20.0, 20.0), (20.0, 40.0), (0.0, 40.0)];
+    let sharp = extrude_xy_polygon(&pts, 12.0);
+    let upright: Vec<Edge> = all_edges(&sharp)
+        .into_iter()
+        .filter(|e| {
+            let bac = BRepAdaptorCurve::new(e).unwrap();
+            let p = bac.d0(0.5 * (bac.first_parameter() + bac.last_parameter())).unwrap();
+            (p.z() - 6.0).abs() < 1e-6
+        })
+        .collect();
+    let mut mf = MakeFillet::new(sharp);
+    for e in &upright {
+        mf.add_radius(5.0, e);
+    }
+    mf.build();
+    assert!(mf.is_done(), "stage 1 fillet failed: {:?}", mf.last_error());
+    let plate = mf.shape().unwrap().clone();
+    let top: Vec<Edge> = all_edges(&plate)
+        .into_iter()
+        .filter(|e| {
+            let bac = BRepAdaptorCurve::new(e).unwrap();
+            let p = bac.d0(0.5 * (bac.first_parameter() + bac.last_parameter())).unwrap();
+            (p.z() - 12.0).abs() < 1e-6
+        })
+        .collect();
+    let mut mc = MakeChamfer::new(plate);
+    for e in &top {
+        mc.add_sym(2.0, e);
+    }
+    mc.build();
+    assert!(mc.is_done(), "stage 2 chamfer failed: {:?}", mc.last_error());
+    let res = mc.shape().unwrap();
+    assert_valid("rounded_l_plate_top_rim", res);
+    assert_vol("rounded_l_plate_top_rim", res, 18576.607596878817, 1e-4);
+}

@@ -14,8 +14,7 @@
 //! that unwinds through math_FunctionRoots in OCCT; here the function records it, answers `false`, and Perform
 //! returns it as `Err` once the solver returns.
 //!
-//! Not ported: Extrema_CurveTool::DeflCurvIntervals's GCPnts_TangentialDeflection branch (offset and "other"
-//! curves with a single C2 interval and a length that needs the tangential sampling): `Err(NotImplemented)`.
+//! Extrema_CurveTool::DeflCurvIntervals's GCPnts_TangentialDeflection branch runs through `gcpnts_td`.
 
 use occt_geom::{CurveType, Shape};
 use occt_gp::{elclib, precision, Pnt, Vec3};
@@ -874,7 +873,7 @@ impl<'a, C: CurveTool + ?Sized> ExtPC<'a, C> {
     }
 }
 
-/// Extrema_CurveTool::DeflCurvIntervals, up to its GCPnts_TangentialDeflection branch (not ported).
+/// Extrema_CurveTool::DeflCurvIntervals (through GCPnts_TangentialDeflection).
 pub fn defl_curv_intervals<C: CurveTool + ?Sized>(c: &C) -> Result<Vec<f64>> {
     const EPSD: f64 = 1.0e-3;
     const MAXDEFL: f64 = 1.0e3;
@@ -897,5 +896,86 @@ pub fn defl_curv_intervals<C: CurveTool + ?Sized>(c: &C) -> Result<Vec<f64>> {
     if defl > MAXDEFL {
         return Ok(vec![tf, tl]);
     }
-    Err(Error::NotImplemented("Extrema_CurveTool::DeflCurvIntervals: GCPnts_TangentialDeflection"))
+    let min_len = (0.00001 * l).max(precision::confusion());
+    let tol = (0.00001 * (tl - tf)).max(precision::p_confusion());
+    let g = crate::gcpnts_td::TangentialDeflection::new_all(
+        c,
+        std::f64::consts::PI / 6.0,
+        defl,
+        2,
+        tol,
+        min_len,
+    )?;
+    Ok(g.parameters().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use occt_geom::{BSplineCurve, BezierCurve, Circle, Curve, GeomAdaptorCurve, HCurve};
+    use occt_gp::{Ax2, Dir, Pnt};
+    use std::sync::Arc;
+
+    /// Minimal `OtherCurve` wrapper (like `GeomFill_SnglrFunc`) with a single C2 interval
+    /// that exercises the `GCPnts_TangentialDeflection` path in `defl_curv_intervals`.
+    struct OtherBezier(GeomAdaptorCurve);
+
+    impl CurveTool for OtherBezier {
+        fn first_parameter(&self) -> f64 { self.0.first_parameter() }
+        fn last_parameter(&self) -> f64 { self.0.last_parameter() }
+        fn get_type(&self) -> CurveType { CurveType::OtherCurve }
+        fn nb_intervals(&self, s: Shape) -> Result<i32> { Ok(self.0.nb_intervals(s)?) }
+        fn intervals(&self, s: Shape) -> Result<Vec<f64>> { Ok(self.0.intervals(s)?) }
+        fn is_periodic(&self) -> Result<bool> { Ok(self.0.is_periodic()?) }
+        fn period(&self) -> Result<f64> { Ok(self.0.period()?) }
+        fn resolution(&self, r3d: f64) -> f64 { self.0.resolution(r3d) }
+        fn value(&self, u: f64) -> Result<Pnt> { Ok(self.0.value(u)?) }
+        fn d1(&self, u: f64) -> Result<(Pnt, Vec3)> { let r = self.0.d1(u)?; Ok((r.p, r.d1)) }
+        fn d2(&self, u: f64) -> Result<(Pnt, Vec3, Vec3)> { let r = self.0.d2(u)?; Ok((r.p, r.d1, r.d2)) }
+        fn dn(&self, u: f64, n: i32) -> Result<Vec3> { Ok(self.0.dn(u, n)?) }
+        fn line(&self) -> Result<occt_gp::Lin> { Err(Error::Domain("OtherBezier")) }
+        fn circle(&self) -> Result<occt_gp::Circ> { Err(Error::Domain("OtherBezier")) }
+        fn ellipse(&self) -> Result<occt_gp::Elips> { Err(Error::Domain("OtherBezier")) }
+        fn hyperbola(&self) -> Result<occt_gp::Hypr> { Err(Error::Domain("OtherBezier")) }
+        fn parabola(&self) -> Result<occt_gp::Parab> { Err(Error::Domain("OtherBezier")) }
+        fn bezier(&self) -> Result<&BezierCurve> { Err(Error::Domain("OtherBezier")) }
+        fn bspline(&self) -> Result<&BSplineCurve> { Err(Error::Domain("OtherBezier")) }
+    }
+
+    #[test]
+    fn defl_curv_intervals_subdivides_curved_other_curve() {
+        let bez = BezierCurve::new(vec![
+            Pnt::new(0.0, 0.0, 0.0),
+            Pnt::new(10.0, 0.0, 0.0),
+            Pnt::new(20.0, 20.0, 0.0),
+            Pnt::new(30.0, 20.0, 0.0),
+        ]).unwrap();
+        let h: HCurve = Arc::new(Curve::Bezier(bez));
+        let ad = GeomAdaptorCurve::new(&h).unwrap();
+        let other = OtherBezier(ad);
+
+        let params = defl_curv_intervals(&other).unwrap();
+        assert!(params.len() > 2, "expected adaptive subdivision, got {params:?}");
+        assert!((params[0] - 0.0).abs() < 1e-12);
+        assert!((*params.last().unwrap() - 1.0).abs() < 1e-12);
+        for w in params.windows(2) {
+            assert!(w[1] > w[0], "parameters not strictly increasing: {params:?}");
+        }
+
+        // Also verify ExtPC succeeds end-to-end on the OtherCurve.
+        let p = Pnt::new(15.0, 10.0, 0.0);
+        let ext = ExtPC::new(&p, &other, 1e-10).unwrap();
+        assert!(ext.is_done());
+        assert!(ext.nb_ext().unwrap() >= 1);
+    }
+
+    #[test]
+    fn defl_curv_intervals_handles_circle() {
+        let circ: HCurve = Arc::new(Curve::Circle(Circle::new(Ax2::from_pnt_dir(Pnt::new(0.0, 0.0, 0.0), Dir::DZ), 5.0).unwrap()));
+        let ad = GeomAdaptorCurve::new(&circ).unwrap();
+        let params = defl_curv_intervals(&ad).unwrap();
+        assert!(params.len() >= 12);
+        assert!((params[0] - 0.0).abs() < 1e-12);
+        assert!((*params.last().unwrap() - std::f64::consts::TAU).abs() < 1e-12);
+    }
 }

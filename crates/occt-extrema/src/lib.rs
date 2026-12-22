@@ -4,11 +4,12 @@
 //! Bit-identical with OCCT 8.0.2 where measured (docs/occt-extrema.md): the closed forms keep OCCT's operation order,
 //! and the iterative extrema run OCCT's sampling and math_FunctionRoots iterations (occt-math), so solution counts,
 //! order and values agree. OCCT exceptions are `Err(Error)` under OCCT's conditions; branches of OCCT that need code
-//! not ported yet (approximation, GCPnts) return `Err(Error::NotImplemented)`.
+//! not ported yet (approximation, ...) return `Err(Error::NotImplemented)`.
 
 pub mod error;
 pub mod pon;
 pub mod curve_tool;
+mod gcpnts_td;
 pub mod ext_pelc;
 pub mod ext_pc;
 pub mod ext_pels;
