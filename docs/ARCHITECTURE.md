@@ -34,8 +34,10 @@ has the full table). New crates follow OCCT's toolkit/package boundaries so the 
 - Small geometry (`XYZ`, `Pnt`, `Vec3`, `Dir`, `Ax*`, `Trsf`, `Mat`) is plain `Copy` data. No heap in hot paths.
 - Arithmetic is done in **OCCT's operation order**, operand order included (`a * b` vs `b * a`, `x * (1/y)` vs
   `x / y`). With the oracle built `-ffp-contract=off` and no FMA on either side, this gives bit-identical results.
-- libm: where OCCT's binary calls glibc `sincos`, the port calls it too (`occt_gp::sin_cos`, the only `unsafe` in the
-  project, documented). Where Rust's libm differs from glibc's (e.g. `asinh`), the port uses an exact fdlibm port.
+- libm: `occt-libm` computes sin, cos, sincos, sinh, cosh and tanh in Rust with the bits of the glibc variants the
+  goldens were made with, so they do not depend on the machine. Where OCCT's binary calls `sincos`, the port calls
+  `occt_libm::sin_cos`. exp, pow, ln, tan and the inverse functions still come from the system. The only `unsafe` in
+  the project calls the FMA build of sin and cos after checking that the processor has it. Where Rust's libm differs from glibc's (e.g. `asinh`), the port uses an exact fdlibm port.
   `long double` comparisons are emulated exactly (two-sum). See the porting guide.
 
 ### Errors
