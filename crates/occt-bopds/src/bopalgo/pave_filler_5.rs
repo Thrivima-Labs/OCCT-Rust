@@ -7,13 +7,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use occt_bnd::BndBox;
 use occt_brepadaptor::BRepAdaptorCurve;
-use occt_geom::{CurveType, SurfaceType};
-use occt_gp::{precision, Pnt2d};
+use occt_geom::{Curve, CurveType, SurfaceType};
+use occt_gp::{precision, Pnt2d, Vec3};
 use occt_inttools::tools::Tools as IntTools;
-use occt_inttools::{EdgeFace, Range};
+use occt_inttools::{CommonPrt, Context, EdgeFace, Range};
 use occt_topo::brep::tool as bt;
 use occt_topo::Builder;
-use occt_topo::{Edge, Face, ShapeEnum, Vertex};
+use occt_topo::{Edge, Face, ShapeEnum, State, Vertex};
 
 use crate::bopalgo::options::AlertKind;
 use crate::bopalgo::pave_filler::{EdgeRangeDistance, GlueEnum, PaveFiller};
@@ -23,6 +23,58 @@ use crate::bopds::{CoupleOfPaveBlocks, InterfEF, InterfVF, Pair, PaveBlockHandle
 use crate::boptools::algo_tools_2d::AlgoTools2D;
 use crate::boptools::box_tree::{BoxTree, BvhBox3};
 use crate::boptools::AlgoTools;
+
+/// Fast exact analytic Line-Plane transverse intersection (avoids constructing full EdgeFace/IntCurveSurface adaptors
+/// on thousands of simple transverse line-plane pairs).
+///
+/// Only when FClass2d cleanly classifies the point strictly IN (well away from boundary edges); otherwise `None`, to
+/// fall back to EdgeFace.
+fn cross_line_plane(ctx: &mut Context, e: &Edge, f: &Face, range: &Range, fuzz: f64) -> Option<CommonPrt> {
+    let plane = ctx
+        .surface_adaptor(f)
+        .ok()
+        .filter(|bas| bas.get_type() == SurfaceType::Plane)
+        .and_then(|bas| bas.plane().ok())?;
+    let line = match bt::curve_transformed(e).ok()?.0?.as_ref() {
+        Curve::Line(l) => *l,
+        Curve::Trimmed(tc) => match tc.basis_curve().as_ref() {
+            Curve::Line(l) => *l,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let d_dir = Vec3::from_dir(line.position().direction());
+    let n_dir = Vec3::from_dir(plane.axis().direction());
+    let denom = d_dir.dot(&n_dir);
+    if denom.abs() <= 1.0e-2 {
+        return None;
+    }
+    let v0 = Vec3::from_points(line.position().location(), plane.location());
+    let t_int = v0.dot(&n_dir) / denom;
+    let tol_sum = bt::tolerance_edge(e) + bt::tolerance_face(f) + fuzz + precision::confusion();
+    let dt = tol_sum / denom.abs();
+    let (rf, rl) = range.range();
+    let margin = (dt * 4.0).max(1.0e-4);
+    if !(t_int > rf + margin && t_int < rl - margin) {
+        return None;
+    }
+    let p_int = line.position().location().translated(&d_dir.multiplied(t_int));
+    let ax = plane.position();
+    let vp = Vec3::from_points(ax.location(), &p_int);
+    let p2d = Pnt2d::new(
+        vp.dot(&Vec3::from_dir(ax.x_direction())),
+        vp.dot(&Vec3::from_dir(ax.y_direction())),
+    );
+    if !matches!(ctx.fclass2d(f).ok()?.perform(&p2d), Ok(State::In)) {
+        return None;
+    }
+    let mut cp = CommonPrt::new();
+    cp.set_edge1(e.clone());
+    cp.set_type(ShapeEnum::Vertex);
+    cp.set_range1(Range::new(t_int - dt, t_int + dt));
+    cp.set_vertex_parameter1(t_int);
+    Some(cp)
+}
 
 impl PaveFiller {
     /// `BOPAlgo_PaveFiller::PerformEF`.
@@ -129,96 +181,38 @@ impl PaveFiller {
         let mut m_iefc: BTreeSet<i32> = BTreeSet::new();
         let mut mvcpb: Vec<(Vertex, CoupleOfPaveBlocks)> = Vec::new();
         let mut mpbli: OrderedPbMap<Vec<i32>> = OrderedPbMap::new();
-        let mut ef_perf_ns = 0u128;
         let mut ef_inface_ns = 0u128;
 
-        for task in tasks {
-            let te0 = std::time::Instant::now();
-            let tol_e = bt::tolerance_edge(&task.e);
-            let tol_f = bt::tolerance_face(&task.f);
-
-            // Fast exact analytic Line-Plane transverse intersection (avoids constructing full
-            // EdgeFace/IntCurveSurface adaptors on thousands of simple transverse line-plane pairs).
-            let mut fast_result: Option<(Vec<occt_inttools::CommonPrt>, f64)> = None;
-            if !task.quick {
-                let plane_opt = self
-                    .context
-                    .surface_adaptor(&task.f)
-                    .ok()
-                    .filter(|bas| bas.get_type() == SurfaceType::Plane)
-                    .and_then(|bas| bas.plane().ok());
-                if let Some(plane) = plane_opt {
-                    let line_opt = bt::curve_transformed(&task.e).ok().and_then(|(c_opt, _, _)| {
-                        c_opt.and_then(|c3d| match c3d.as_ref() {
-                            occt_geom::Curve::Line(l) => Some(*l),
-                            occt_geom::Curve::Trimmed(tc) => match tc.basis_curve().as_ref() {
-                                occt_geom::Curve::Line(l) => Some(*l),
-                                _ => None,
-                            },
-                            _ => None,
-                        })
-                    });
-                    if let Some(line) = line_opt {
-                        let d_dir = occt_gp::Vec3::from_dir(line.position().direction());
-                        let n_dir = occt_gp::Vec3::from_dir(plane.axis().direction());
-                        let denom = d_dir.dot(&n_dir);
-                        if denom.abs() > 1.0e-2 {
-                            let v0 = occt_gp::Vec3::from_points(line.position().location(), plane.location());
-                            let t_int = v0.dot(&n_dir) / denom;
-                            let tol_sum = tol_e + tol_f + fuzz + precision::confusion();
-                            let dt = tol_sum / denom.abs();
-                            let (rf, rl) = task.pb_range.range();
-                            let margin = (dt * 4.0).max(1.0e-4);
-                            if t_int > rf + margin && t_int < rl - margin {
-                                let p_int = line
-                                    .position()
-                                    .location()
-                                    .translated(&d_dir.multiplied(t_int));
-                                let p2d = {
-                                    let ax = plane.position();
-                                    let vp = occt_gp::Vec3::from_points(ax.location(), &p_int);
-                                    Pnt2d::new(
-                                        vp.dot(&occt_gp::Vec3::from_dir(ax.x_direction())),
-                                        vp.dot(&occt_gp::Vec3::from_dir(ax.y_direction())),
-                                    )
-                                };
-                                // Only take the fast path when FClass2d cleanly classifies strictly
-                                // IN (well away from boundary edges); otherwise fall back to EdgeFace.
-                                if let Ok(fc2d) = self.context.fclass2d(&task.f) {
-                                    if matches!(fc2d.perform(&p2d), Ok(occt_topo::State::In)) {
-                                        let mut cp = occt_inttools::CommonPrt::new();
-                                        cp.set_edge1(task.e.clone());
-                                        cp.set_type(ShapeEnum::Vertex);
-                                        cp.set_range1(Range::new(t_int - dt, t_int + dt));
-                                        cp.set_vertex_parameter1(t_int);
-                                        fast_result = Some((vec![cp], 0.0));
-                                    }
-                                }
-                            }
-                        }
-                    }
+        // As in OCCT, intersect every pair first (they do not depend on each other), then treat the results in order.
+        // Each thread has its own context, as in BOPTools_Parallel; this one keeps what it already holds.
+        let te0 = std::time::Instant::now();
+        let mut inputs: Vec<(Edge, Face, Range, bool)> =
+            tasks.iter().map(|t| (t.e.clone(), t.f.clone(), t.pb_range, t.quick)).collect();
+        let run_parallel = self.options.run_parallel();
+        let own = &mut self.context;
+        let results = occt_parallel::map_mut(run_parallel, &mut inputs, own, Context::new, |ctx, _, (e, f, range, quick)| {
+            if !*quick {
+                if let Some(cp) = cross_line_plane(ctx, e, f, range, fuzz) {
+                    return Some((vec![cp], 0.0));
                 }
             }
+            let mut ef = EdgeFace::new();
+            ef.set_edge(e.clone());
+            ef.set_face(f.clone());
+            ef.set_range(*range);
+            ef.set_fuzzy_value(fuzz);
+            ef.use_quick_coincidence_check(*quick);
+            (ef.perform(ctx).is_ok() && ef.is_done()).then(|| (ef.common_parts().to_vec(), ef.minimal_distance()))
+        });
+        let ef_perf_ns = te0.elapsed().as_nanos();
 
-            let (cprts, min_d) = if let Some(res) = fast_result {
-                ef_perf_ns += te0.elapsed().as_nanos();
-                res
-            } else {
-                let mut ef = EdgeFace::new();
-                ef.set_edge(task.e.clone());
-                ef.set_face(task.f.clone());
-                ef.set_range(task.pb_range);
-                ef.set_fuzzy_value(fuzz);
-                ef.use_quick_coincidence_check(task.quick);
-
-                if ef.perform(&mut self.context).is_err() || !ef.is_done() {
-                    ef_perf_ns += te0.elapsed().as_nanos();
-                    self.add_intersection_failed_warning();
-                    continue;
-                }
-                ef_perf_ns += te0.elapsed().as_nanos();
-                (ef.common_parts().to_vec(), ef.minimal_distance())
+        for (task, result) in tasks.into_iter().zip(results) {
+            let Some((cprts, min_d)) = result else {
+                self.add_intersection_failed_warning();
+                continue;
             };
+            let tol_e = bt::tolerance_edge(&task.e);
+            let tol_f = bt::tolerance_face(&task.f);
 
             if cprts.is_empty() {
                 if min_d < precision::infinite() && min_d > tol_e + tol_f {

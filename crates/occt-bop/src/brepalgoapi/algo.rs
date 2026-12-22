@@ -28,7 +28,7 @@ impl AlgoState {
             is_done: false,
             shape: Shape::default(),
             report: BopReport::new(),
-            run_parallel: false,
+            run_parallel: occt_bopds::bopalgo::Options::get_parallel_mode(),
             fuzzy_value: 0.0,
             use_obb: false,
         }

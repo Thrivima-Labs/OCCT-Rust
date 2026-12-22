@@ -47,6 +47,8 @@ pub struct Parameters {
     pub angle_interior: f64,
     pub deflection_interior: f64,
     pub min_size: f64,
+    /// Mesh the faces at the same time. On by default, unlike in OCCT, as the result is the same either way;
+    /// `occt_parallel::set_threads` sets how many threads are used.
     pub in_parallel: bool,
     pub relative: bool,
     pub internal_vertices_mode: bool,
@@ -67,7 +69,7 @@ impl Default for Parameters {
             angle_interior: -1.0,
             deflection_interior: -1.0,
             min_size: -1.0,
-            in_parallel: false,
+            in_parallel: true,
             relative: false,
             internal_vertices_mode: true,
             control_surface_deflection: true,

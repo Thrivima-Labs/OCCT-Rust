@@ -6,6 +6,7 @@
 //! prepends to a singly linked list). The cells live in a hash map that is only looked up, so its order never shows.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use occt_gp::XYZ;
 
@@ -26,21 +27,47 @@ pub trait Inspector {
     fn is_equal(a: &Self::Target, b: &Self::Target) -> bool;
 }
 
+/// The most dimensions a filter can have. OCCT uses 2 and 3.
+const MAX_DIMENSION: usize = 4;
+
+/// The index of a cell; the dimensions that the filter does not have stay 0.
+type Cell = [i32; MAX_DIMENSION];
+
+/// Mixes the few integers of a [`Cell`]. The keys come from the geometry, so the protection of std's default hasher
+/// against chosen keys is not needed, and nothing depends on the order of the table.
+#[derive(Default)]
+struct CellHasher(u64);
+
+impl Hasher for CellHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..part.len()].copy_from_slice(part);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_ne_bytes(word)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    fn finish(&self) -> u64 {
+        // The table picks a slot by the low bits, the product mixes the high ones best.
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
 /// NCollection_CellFilter<Inspector>
 pub struct CellFilter<I: Inspector> {
     cell_size: Vec<f64>,
     /// Each cell's targets in insertion order (OCCT's list is the reverse).
-    cells: HashMap<Vec<i32>, Vec<I::Target>>,
+    cells: HashMap<Cell, Vec<I::Target>, BuildHasherDefault<CellHasher>>,
 }
 
 impl<I: Inspector> CellFilter<I> {
     /// NCollection_CellFilter(theCellSize): the same size in every dimension.
     pub fn new(cell_size: f64) -> Self {
-        CellFilter { cell_size: vec![cell_size; I::DIMENSION], cells: HashMap::new() }
+        CellFilter { cell_size: vec![cell_size; I::DIMENSION], cells: HashMap::default() }
     }
     /// NCollection_CellFilter(theDim, theCellSize)
     pub fn with_dim(dim: usize, cell_size: f64) -> Self {
-        CellFilter { cell_size: vec![cell_size; dim], cells: HashMap::new() }
+        assert!((1..=MAX_DIMENSION).contains(&dim), "a cell filter has 1 to {MAX_DIMENSION} dimensions");
+        CellFilter { cell_size: vec![cell_size; dim], cells: HashMap::default() }
     }
     /// Reset(theCellSize)
     pub fn reset(&mut self, cell_size: f64) {
@@ -51,15 +78,17 @@ impl<I: Inspector> CellFilter<I> {
     }
     /// Reset(theCellSize array)
     pub fn reset_sizes(&mut self, sizes: &[f64]) {
+        assert!((1..=MAX_DIMENSION).contains(&sizes.len()), "a cell filter has 1 to {MAX_DIMENSION} dimensions");
         self.cell_size = sizes.to_vec();
         self.cells.clear();
     }
 
     /// Cell(thePnt, theCellSize): the coordinate over the cell size, truncated to int (wrapped by fmod beyond the
     /// int range).
-    fn cell(&self, p: &I::Point) -> Vec<i32> {
-        (0..self.cell_size.len())
-            .map(|i| {
+    fn cell(&self, p: &I::Point) -> Cell {
+        let mut cell = [0; MAX_DIMENSION];
+        for (i, c) in cell.iter_mut().enumerate().take(self.cell_size.len()) {
+            *c = {
                 let v = I::coord(i, p) / self.cell_size[i];
                 let w = if v > (i32::MAX - 1) as f64 {
                     v % (i32::MAX as f64)
@@ -69,8 +98,9 @@ impl<I: Inspector> CellFilter<I> {
                     v
                 };
                 w as i32
-            })
-            .collect()
+            };
+        }
+        cell
     }
 
     /// Add(theTarget, thePnt)
@@ -82,9 +112,8 @@ impl<I: Inspector> CellFilter<I> {
     pub fn add_box(&mut self, target: I::Target, pmin: &I::Point, pmax: &I::Point) {
         let cmin = self.cell(pmin);
         let cmax = self.cell(pmax);
-        let mut idx = cmin.clone();
-        self.iterate(cmin.len() - 1, &mut idx, &cmin, &cmax, &mut |s: &mut Self, ix: &[i32]| {
-            s.cells.entry(ix.to_vec()).or_default().push(target.clone());
+        self.iterate(self.cell_size.len() - 1, cmin, &cmin, &cmax, &mut |s: &mut Self, ix: &Cell| {
+            s.cells.entry(*ix).or_default().push(target.clone());
         });
     }
     /// Remove(theTarget, thePnt)
@@ -96,10 +125,9 @@ impl<I: Inspector> CellFilter<I> {
     pub fn remove_box(&mut self, target: &I::Target, pmin: &I::Point, pmax: &I::Point) {
         let cmin = self.cell(pmin);
         let cmax = self.cell(pmax);
-        let mut idx = cmin.clone();
-        self.iterate(cmin.len() - 1, &mut idx, &cmin, &cmax, &mut |s: &mut Self, ix: &[i32]| s.remove_in(ix, target));
+        self.iterate(self.cell_size.len() - 1, cmin, &cmin, &cmax, &mut |s: &mut Self, ix: &Cell| s.remove_in(ix, target));
     }
-    fn remove_in(&mut self, c: &[i32], target: &I::Target) {
+    fn remove_in(&mut self, c: &Cell, target: &I::Target) {
         if let Some(v) = self.cells.get_mut(c) {
             v.retain(|t| !I::is_equal(t, target));
             if v.is_empty() {
@@ -117,10 +145,9 @@ impl<I: Inspector> CellFilter<I> {
     pub fn inspect_box(&mut self, pmin: &I::Point, pmax: &I::Point, ins: &mut I) {
         let cmin = self.cell(pmin);
         let cmax = self.cell(pmax);
-        let mut idx = cmin.clone();
-        self.iterate(cmin.len() - 1, &mut idx, &cmin, &cmax, &mut |s: &mut Self, ix: &[i32]| s.inspect_cell(ix, ins));
+        self.iterate(self.cell_size.len() - 1, cmin, &cmin, &cmax, &mut |s: &mut Self, ix: &Cell| s.inspect_cell(ix, ins));
     }
-    fn inspect_cell(&mut self, c: &[i32], ins: &mut I) {
+    fn inspect_cell(&mut self, c: &Cell, ins: &mut I) {
         let Some(v) = self.cells.get_mut(c) else { return };
         // Latest added first; a purged target leaves the list.
         let mut i = v.len();
@@ -136,7 +163,7 @@ impl<I: Inspector> CellFilter<I> {
     }
 
     /// iterateAdd / iterateRemove / iterateInspect: dimension `idim` outermost, recursing down to dimension 0.
-    fn iterate(&mut self, idim: usize, idx: &mut Vec<i32>, cmin: &[i32], cmax: &[i32], f: &mut dyn FnMut(&mut Self, &[i32])) {
+    fn iterate(&mut self, idim: usize, mut idx: Cell, cmin: &Cell, cmax: &Cell, f: &mut impl FnMut(&mut Self, &Cell)) {
         let (start, end) = (cmin[idim], cmax[idim]);
         let mut i = start;
         while i <= end {
@@ -144,7 +171,7 @@ impl<I: Inspector> CellFilter<I> {
             if idim > 0 {
                 self.iterate(idim - 1, idx, cmin, cmax, f);
             } else {
-                f(self, idx);
+                f(self, &idx);
             }
             if i == i32::MAX {
                 break;

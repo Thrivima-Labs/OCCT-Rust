@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 occt-gp = { path = "../occt-gp" }
+occt-parallel = { path = "../occt-parallel" }
 occt-math = { path = "../occt-math" }
 occt-bspl = { path = "../occt-bspl" }
 occt-geom = { path = "../occt-geom" }

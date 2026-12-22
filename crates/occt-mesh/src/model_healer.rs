@@ -36,6 +36,14 @@ struct Segment {
     bbox: BndBox2d,
 }
 
+/// Where a segment lies along X, and which one it is: the number of its wire and its place in it.
+struct Swept {
+    xmin: f64,
+    xmax: f64,
+    wire: usize,
+    at: usize,
+}
+
 /// `BRepMesh_FaceChecker`.
 pub struct FaceChecker {
     intersecting_edges: BTreeSet<usize>,
@@ -71,55 +79,59 @@ impl FaceChecker {
         let max_loop_size = PI * (2.0 * face.deflection) * (2.0 * face.deflection);
         let res = gp::resolution();
 
-        for (wi, segs1) in wires_segs.iter().enumerate() {
-            for (wj, segs2) in wires_segs.iter().enumerate().skip(wi) {
-                for (si, s1) in segs1.iter().enumerate() {
-                    for (sj, s2) in segs2.iter().enumerate() {
-                        if wi == wj && sj <= si {
+        // OCCT finds the segments whose boxes meet with a BVH per wire. Here one sweep along X does it for all wires.
+        let mut sweep: Vec<Swept> = Vec::with_capacity(wires_segs.iter().map(Vec::len).sum());
+        for (wire, segs) in wires_segs.iter().enumerate() {
+            for (at, s) in segs.iter().enumerate() {
+                let (a, b) = (s.p1.x(), s.p2.x());
+                sweep.push(Swept { xmin: a.min(b), xmax: a.max(b), wire, at });
+            }
+        }
+        sweep.sort_by(|a, b| a.xmin.total_cmp(&b.xmin));
+
+        for (i, a) in sweep.iter().enumerate() {
+            for b in &sweep[i + 1..] {
+                // Every later segment starts even further to the right.
+                if b.xmin - a.xmax > 2.0 * conf {
+                    break;
+                }
+                let (first, second) = if (a.wire, a.at) < (b.wire, b.at) { (a, b) } else { (b, a) };
+                let segs2 = &wires_segs[second.wire];
+                let (s1, s2) = (&wires_segs[first.wire][first.at], &segs2[second.at]);
+                if s1.bbox.is_out(&s2.bbox) {
+                    continue;
+                }
+                let (flag, int_pnt) =
+                    int_seg_seg(&s1.p1.xy(), &s1.p2.xy(), &s2.p1.xy(), &s2.p2.xy(), false, false);
+                if flag != IntFlag::Cross {
+                    continue;
+                }
+                let v1 = Vec2d::from_points(&s1.p1, &s1.p2);
+                let v2 = Vec2d::from_points(&s2.p1, &s2.p2);
+                let angle = v1.angle(&v2).unwrap_or(0.0);
+                if angle.abs() < MAX_TANGENT_ANGLE {
+                    continue;
+                }
+                if first.wire == second.wire {
+                    let mut prev_vec = XY::new(0.0, 0.0);
+                    let mut sum_s = 0.0;
+                    let ref_p = int_pnt.xy();
+                    for seg in &segs2[first.at..second.at] {
+                        let cur_vec = seg.p2.xy().subtracted(ref_p);
+                        if cur_vec.square_modulus() < res {
                             continue;
                         }
-                        if s1.bbox.is_out(&s2.bbox) {
-                            continue;
+                        if prev_vec.square_modulus() > res {
+                            sum_s += prev_vec.crossed(cur_vec);
                         }
-                        let (flag, int_pnt) = int_seg_seg(
-                            &s1.p1.xy(),
-                            &s1.p2.xy(),
-                            &s2.p1.xy(),
-                            &s2.p2.xy(),
-                            false,
-                            false,
-                        );
-                        if flag != IntFlag::Cross {
-                            continue;
-                        }
-                        let v1 = Vec2d::from_points(&s1.p1, &s1.p2);
-                        let v2 = Vec2d::from_points(&s2.p1, &s2.p2);
-                        let angle = v1.angle(&v2).unwrap_or(0.0);
-                        if angle.abs() < MAX_TANGENT_ANGLE {
-                            continue;
-                        }
-                        if wi == wj {
-                            let mut prev_vec = XY::new(0.0, 0.0);
-                            let mut sum_s = 0.0;
-                            let ref_p = int_pnt.xy();
-                            for seg in &segs2[si..sj] {
-                                let cur_vec = seg.p2.xy().subtracted(ref_p);
-                                if cur_vec.square_modulus() < res {
-                                    continue;
-                                }
-                                if prev_vec.square_modulus() > res {
-                                    sum_s += prev_vec.crossed(cur_vec);
-                                }
-                                prev_vec = cur_vec;
-                            }
-                            if (sum_s / 2.0).abs() < max_loop_size {
-                                continue;
-                            }
-                        }
-                        fc.intersecting_edges.insert(s1.edge_idx);
-                        fc.intersecting_edges.insert(s2.edge_idx);
+                        prev_vec = cur_vec;
+                    }
+                    if (sum_s / 2.0).abs() < max_loop_size {
+                        continue;
                     }
                 }
+                fc.intersecting_edges.insert(s1.edge_idx);
+                fc.intersecting_edges.insert(s2.edge_idx);
             }
         }
 

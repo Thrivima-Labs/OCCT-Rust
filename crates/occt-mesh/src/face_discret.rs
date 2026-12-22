@@ -22,7 +22,7 @@ use occt_topo::topods::Vertex;
 use crate::classifier::Classifier;
 use crate::cslib::norm_estim;
 use crate::data::{
-    ModelData, Parameters, Triangulation, STATUS_FAILURE, STATUS_OPEN_WIRE, STATUS_REUSED,
+    EdgeData, FaceData, ModelData, Parameters, Triangulation, STATUS_FAILURE, STATUS_OPEN_WIRE, STATUS_REUSED,
     STATUS_SELF_INTERSECTING_WIRE,
 };
 use crate::delaun::Delaun;
@@ -94,6 +94,16 @@ struct FaceMesher {
     used_nodes: BTreeMap<usize, usize>,
     splitter: Option<RangeSplitter>,
     classifier: Option<Classifier>,
+    /// Node indices found for the points of the face's pcurves. The edges are shared with the neighbouring faces, so
+    /// `discretize_faces` stores these once every face is done.
+    pcurve_nodes: Vec<PCurveNodes>,
+}
+
+/// The node indices of one pcurve, from its first point on.
+struct PCurveNodes {
+    edge_idx: usize,
+    pcurve_idx: usize,
+    nodes: Vec<usize>,
 }
 
 impl FaceMesher {
@@ -105,6 +115,7 @@ impl FaceMesher {
             used_nodes: BTreeMap::new(),
             splitter,
             classifier: if has_cls { Some(Classifier::new()) } else { None },
+            pcurve_nodes: Vec::new(),
         }
     }
 
@@ -153,12 +164,12 @@ impl FaceMesher {
     }
 
     fn fix_seam_edge_orientation(
-        model: &ModelData,
+        edges: &[EdgeData],
         edge_idx: usize,
         face_idx: usize,
         pc_idx: usize,
     ) -> Orientation {
-        let de = &model.edges[edge_idx];
+        let de = &edges[edge_idx];
         let ref_pc = &de.pcurves[pc_idx];
         if !ref_pc.is_empty() {
             let p1_1 = ref_pc.points[0];
@@ -179,13 +190,19 @@ impl FaceMesher {
         ref_pc.orientation
     }
 
-    fn init_data_structure(&mut self, model: &mut ModelData, face_idx: usize, params: &Parameters) -> bool {
+    fn init_data_structure(
+        &mut self,
+        face: &mut FaceData,
+        edges: &[EdgeData],
+        face_idx: usize,
+        params: &Parameters,
+    ) -> bool {
         // NodeInsertionMeshAlgo::initDataStructure
         if let Some(mut splitter) = self.splitter.take() {
-            let nb_wires = model.faces[face_idx].wires.len();
+            let nb_wires = face.wires.len();
             let mut wires_pts: Vec<Option<Vec<Pnt2d>>> = vec![None; nb_wires];
             for (wi, wire_slot) in wires_pts.iter_mut().enumerate().take(nb_wires) {
-                let w = &model.faces[face_idx].wires[wi];
+                let w = &face.wires[wi];
                 if w.is_set(STATUS_SELF_INTERSECTING_WIRE)
                     || (w.is_set(STATUS_OPEN_WIRE) && wi != 0)
                 {
@@ -193,7 +210,7 @@ impl FaceMesher {
                 }
                 let mut pts = Vec::new();
                 for &(ei, ori) in &w.edges {
-                    let de = &model.edges[ei];
+                    let de = &edges[ei];
                     let Some(pi) = de.find_pcurve_index(face_idx, ori) else {
                         continue;
                     };
@@ -221,7 +238,7 @@ impl FaceMesher {
 
             splitter.adjust_range();
             if !splitter.is_valid {
-                model.faces[face_idx].set_status(STATUS_FAILURE);
+                face.set_status(STATUS_FAILURE);
                 return false;
             }
             let delta = splitter.delta;
@@ -242,13 +259,13 @@ impl FaceMesher {
             self.splitter = Some(splitter);
 
             if params.internal_vertices_mode {
-                let face = model.faces[face_idx].face.clone();
-                for ex in Explorer::new(face.as_shape(), ShapeEnum::Vertex, ShapeEnum::Edge) {
+                let topo_face = face.face.clone();
+                for ex in Explorer::new(topo_face.as_shape(), ShapeEnum::Vertex, ShapeEnum::Edge) {
                     let v = Vertex::from_shape_unchecked(ex.clone());
                     if v.orientation() != Orientation::Internal {
                         continue;
                     }
-                    if let Ok(uv) = bt::parameters(&v, &face) {
+                    if let Ok(uv) = bt::parameters(&v, &topo_face) {
                         let inside = self
                             .classifier
                             .as_ref()
@@ -262,24 +279,25 @@ impl FaceMesher {
         }
 
         // BaseMeshAlgo::initDataStructure
-        let nb_wires = model.faces[face_idx].wires.len();
+        let nb_wires = face.wires.len();
         for wi in 0..nb_wires {
-            if model.faces[face_idx].wires[wi].is_set(STATUS_SELF_INTERSECTING_WIRE) {
+            if face.wires[wi].is_set(STATUS_SELF_INTERSECTING_WIRE) {
                 continue;
             }
-            let wire_edges = model.faces[face_idx].wires[wi].edges.clone();
+            let wire_edges = face.wires[wi].edges.clone();
             for (ei, ori) in wire_edges {
-                let Some(pc_idx) = model.edges[ei].find_pcurve_index(face_idx, ori) else {
+                let Some(pc_idx) = edges[ei].find_pcurve_index(face_idx, ori) else {
                     continue;
                 };
-                let link_ori = Self::fix_seam_edge_orientation(model, ei, face_idx, pc_idx);
-                let curve_pts = model.edges[ei].curve.points.clone();
-                let pc_pts = model.edges[ei].pcurves[pc_idx].points.clone();
+                let link_ori = Self::fix_seam_edge_orientation(edges, ei, face_idx, pc_idx);
+                let curve_pts = edges[ei].curve.points.clone();
+                let pc_pts = edges[ei].pcurves[pc_idx].points.clone();
                 let mut prev_node = None;
-                for (pt_idx, (&p3d, &p2d)) in curve_pts.iter().zip(pc_pts.iter()).enumerate() {
+                let mut nodes = Vec::with_capacity(pc_pts.len());
+                for (&p3d, &p2d) in curve_pts.iter().zip(pc_pts.iter()) {
                     let node_idx =
                         self.register_node(p3d, p2d, DegreeOfFreedom::Frontier, false);
-                    model.edges[ei].pcurves[pc_idx].indices[pt_idx] = node_idx;
+                    nodes.push(node_idx);
                     if let Some(prev) = prev_node {
                         if prev != node_idx {
                             let links_nb = self.ds.nb_links();
@@ -293,9 +311,10 @@ impl FaceMesher {
                     }
                     prev_node = Some(node_idx);
                 }
+                self.pcurve_nodes.push(PCurveNodes { edge_idx: ei, pcurve_idx: pc_idx, nodes });
 
                 // Register other pcurves of this edge on the same face (seam edge)
-                let other_pcs = model.edges[ei]
+                let other_pcs = edges[ei]
                     .pcurves_map
                     .get(&face_idx)
                     .cloned()
@@ -304,12 +323,12 @@ impl FaceMesher {
                     if opi == pc_idx {
                         continue;
                     }
-                    let op_pts = model.edges[ei].pcurves[opi].points.clone();
-                    for (pt_idx, (&p3d, &p2d)) in curve_pts.iter().zip(op_pts.iter()).enumerate() {
-                        let node_idx =
-                            self.register_node(p3d, p2d, DegreeOfFreedom::Frontier, false);
-                        model.edges[ei].pcurves[opi].indices[pt_idx] = node_idx;
+                    let op_pts = edges[ei].pcurves[opi].points.clone();
+                    let mut nodes = Vec::with_capacity(op_pts.len());
+                    for (&p3d, &p2d) in curve_pts.iter().zip(op_pts.iter()) {
+                        nodes.push(self.register_node(p3d, p2d, DegreeOfFreedom::Frontier, false));
                     }
+                    self.pcurve_nodes.push(PCurveNodes { edge_idx: ei, pcurve_idx: opi, nodes });
                 }
             }
         }
@@ -348,11 +367,11 @@ impl FaceMesher {
         true
     }
 
-    fn optimize_mesh(&mut self, model: &mut ModelData, face_idx: usize, mesher: &mut Delaun, params: &Parameters) {
+    fn optimize_mesh(&mut self, face: &mut FaceData, mesher: &mut Delaun, params: &Parameters) {
         let sq_min_size = params.min_size * params.min_size;
-        let face_defl = model.faces[face_idx].deflection;
+        let face_defl = face.deflection;
         let sq_face_defl = face_defl * face_defl;
-        let Some(surf_adapt) = model.faces[face_idx].surface.clone() else {
+        let Some(surf_adapt) = face.surface.clone() else {
             return;
         };
         let geom_surf = surf_adapt.geom_surface().cloned();
@@ -535,26 +554,27 @@ impl FaceMesher {
         }
 
         if max_sq_defl >= 0.0 {
-            model.faces[face_idx].deflection = max_sq_defl.sqrt();
+            face.deflection = max_sq_defl.sqrt();
         }
     }
 
     fn perform(
         &mut self,
-        model: &mut ModelData,
+        face: &mut FaceData,
+        edges: &[EdgeData],
         face_idx: usize,
         params: &Parameters,
         deflection_control: bool,
     ) {
-        if !self.init_data_structure(model, face_idx, params) {
+        if !self.init_data_structure(face, edges, face_idx, params) {
             return;
         }
         let mut vertex_order: Vec<usize> = (1..=self.nodes_map.len()).collect();
-        let (cu, cv) = match (&self.splitter, &model.faces[face_idx].surface) {
+        let (cu, cv) = match (&self.splitter, &face.surface) {
             (Some(sp), Some(surf)) => cells_count(
                 surf,
                 vertex_order.len(),
-                model.faces[face_idx].deflection,
+                face.deflection,
                 sp.range_u,
                 sp.range_v,
                 sp.delta,
@@ -568,7 +588,7 @@ impl FaceMesher {
         // NodeInsertionMeshAlgo::postProcessMesh -> DelaunayNodeInsertionMeshAlgo::postProcessMesh
         if let Some(mut splitter) = self.splitter.take() {
             let surf_nodes =
-                splitter.generate_surface_nodes(&model.faces[face_idx], face_idx, &model.edges, params);
+                splitter.generate_surface_nodes(face, face_idx, edges, params);
             self.splitter = Some(splitter);
             self.insert_nodes(&surf_nodes, &mut mesher);
         }
@@ -577,18 +597,18 @@ impl FaceMesher {
             && params.control_surface_deflection
             && !mesher.mesh_data.elements_of_domain().is_empty()
         {
-            self.optimize_mesh(model, face_idx, &mut mesher, params);
+            self.optimize_mesh(face, &mut mesher, params);
         }
 
         // Put DS back and commit triangulation
         self.ds = mesher.mesh_data;
-        self.commit_surface_triangulation(model, face_idx);
+        self.commit_surface_triangulation(face);
     }
 
-    fn commit_surface_triangulation(&mut self, model: &mut ModelData, face_idx: usize) {
+    fn commit_surface_triangulation(&mut self, face: &mut FaceData) {
         let tris_keys: Vec<usize> = self.ds.elements_of_domain().iter().copied().collect();
         if tris_keys.is_empty() {
-            model.faces[face_idx].set_status(STATUS_FAILURE);
+            face.set_status(STATUS_FAILURE);
             return;
         }
 
@@ -615,32 +635,47 @@ impl FaceMesher {
             }
         }
 
-        model.faces[face_idx].triangulation = Some(Triangulation {
+        face.triangulation = Some(Triangulation {
             nodes,
             uv_nodes,
             triangles,
-            deflection: model.faces[face_idx].deflection,
+            deflection: face.deflection,
         });
     }
 }
 
-/// `BRepMesh_FaceDiscret::performInternal`.
+/// `BRepMesh_FaceDiscret::performInternal`. A face reads the shared edges but writes only to itself, so the faces can be
+/// meshed at the same time (`Parameters::in_parallel`) with the same result.
 pub fn discretize_faces(model: &mut ModelData, params: &Parameters) -> bool {
-    let nb_faces = model.faces.len();
-    for fi in 0..nb_faces {
-        if model.faces[fi].is_set(STATUS_FAILURE) || model.faces[fi].is_set(STATUS_REUSED) {
-            continue;
-        }
-        let Some(stype) = model.faces[fi].surface.as_ref().map(|s| s.get_type()) else {
-            model.faces[fi].set_status(STATUS_FAILURE);
-            continue;
-        };
-        let spec = algo_spec(stype, params);
-        let splitter = spec
-            .splitter
-            .and_then(|k| RangeSplitter::new(k, &model.faces[fi], params));
-        let mut fm = FaceMesher::new(splitter);
-        fm.perform(model, fi, params, spec.deflection_control);
+    let ModelData { faces, edges, .. } = model;
+    let shared: &[EdgeData] = edges;
+    let found = occt_parallel::map_mut(params.in_parallel, faces, &mut (), || (), |_, fi, face| {
+        discretize_face(face, shared, fi, params)
+    });
+    for pc in found.into_iter().flatten() {
+        let indices = &mut edges[pc.edge_idx].pcurves[pc.pcurve_idx].indices;
+        indices[..pc.nodes.len()].copy_from_slice(&pc.nodes);
     }
     true
+}
+
+/// `BRepMesh_FaceDiscret::process` for one face.
+fn discretize_face(
+    face: &mut FaceData,
+    edges: &[EdgeData],
+    face_idx: usize,
+    params: &Parameters,
+) -> Vec<PCurveNodes> {
+    if face.is_set(STATUS_FAILURE) || face.is_set(STATUS_REUSED) {
+        return Vec::new();
+    }
+    let Some(stype) = face.surface.as_ref().map(|s| s.get_type()) else {
+        face.set_status(STATUS_FAILURE);
+        return Vec::new();
+    };
+    let spec = algo_spec(stype, params);
+    let splitter = spec.splitter.and_then(|k| RangeSplitter::new(k, face, params));
+    let mut fm = FaceMesher::new(splitter);
+    fm.perform(face, edges, face_idx, params, spec.deflection_control);
+    fm.pcurve_nodes
 }

@@ -157,9 +157,9 @@ on the same inputs (`goldens/sewing_bench.brep` for shape workloads, pure `split
 | `quilt_box` | 5,381.5 | 5,713.4 | 0.94× | `1085.4399999999714` |
 | `cell_filter` | 459.9 | 575.7 | 0.80× | `117200` |
 
-Notes: all 7 checksums match to 17 significant digits. `CellFilter` is 20% slower due to heap-allocating `Vec<i32>`
-cell keys and SipHash vs OCCT's stack `int[3]` key; switching to a fixed `[i32; D]` or `SmallVec` key with FxHash
-would recover that cleanly. `Quilt` is 6% slower due to `RwLock`/`Arc` overhead on child walks in `occt-topo`.
+Notes: all 7 checksums match to 17 significant digits. The `cell_filter` row was measured with heap-allocated `Vec<i32>`
+cell keys and SipHash; the keys are now `[i32; 4]` (at most 4 dimensions) with a multiplicative hash, not yet measured
+against OCCT. `Quilt` is 6% slower due to `RwLock`/`Arc` overhead on child walks in `occt-topo`.
 Timing taken on a shared machine with concurrent builds.
 
 ## Not ported

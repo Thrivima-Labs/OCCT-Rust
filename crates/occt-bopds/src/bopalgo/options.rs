@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use occt_gp::precision;
 
-static GLOBAL_RUN_PARALLEL: AtomicBool = AtomicBool::new(false);
+/// On by default, unlike in OCCT: the result is the same either way. `occt_parallel::set_threads` sets the thread count.
+static GLOBAL_RUN_PARALLEL: AtomicBool = AtomicBool::new(true);
 
 /// Error and warning alert kinds emitted by `BOPAlgo_PaveFiller` (`BOPAlgo_Alerts.hxx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

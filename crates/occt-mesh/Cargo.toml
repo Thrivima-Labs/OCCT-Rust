@@ -8,6 +8,7 @@ description = "Port of OCCT 8.0.2 TKMesh: IMeshData, IMeshTools, BRepMeshData, B
 
 [dependencies]
 occt-gp = { path = "../occt-gp" }
+occt-parallel = { path = "../occt-parallel" }
 occt-math = { path = "../occt-math" }
 occt-bspl = { path = "../occt-bspl" }
 occt-geom = { path = "../occt-geom" }

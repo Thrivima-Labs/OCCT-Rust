@@ -14,7 +14,7 @@ use occt_extrema2::brep_bnd;
 use occt_geom::{CurveType, GeomAdaptorCurve, GeomCurve, Surface, SurfaceType};
 use occt_gp::{precision, Pnt, Vec3};
 use occt_inttools::tools::Tools as IntTools;
-use occt_inttools::{Curve3d, FaceFace};
+use occt_inttools::{Context, Curve3d, FaceFace};
 use occt_topo::brep::tool as bt;
 use occt_topo::Builder;
 use occt_topo::{Face, ShapeEnum};
@@ -103,6 +103,13 @@ impl PaveFiller {
             f2: Face,
             tol_ff: f64,
         }
+        struct FfResult {
+            tangent_faces: bool,
+            interferes: bool,
+            curves: Vec<(Curve3d, BndBox, f64)>,
+            nb_curves: usize,
+            points: Vec<Pnt>,
+        }
         let mut tasks: Vec<FfTask> = Vec::new();
 
         for (nf1, nf2) in pairs {
@@ -145,21 +152,20 @@ impl PaveFiller {
             });
         }
 
-        for task in tasks {
+        // The pairs do not depend on each other. Each thread has its own context, as in BOPTools_Parallel; this one
+        // keeps what it already holds.
+        let run_parallel = self.options.run_parallel();
+        let results = occt_parallel::map_mut(run_parallel, &mut tasks, &mut self.context, Context::new, |ctx, _, task| {
             let mut ff_algo = FaceFace::new();
             ff_algo.set_parameters(b_approx, b_c2d1, b_c2d2, approx_tol);
             ff_algo.set_fuzzy_value(fuzz);
 
             if ff_algo
-                .perform(&task.f1, &task.f2, &mut self.context)
+                .perform(&task.f1, &task.f2, ctx)
                 .is_err()
                 || !ff_algo.is_done()
             {
-                let mut ff = InterfFF::default();
-                ff.set_indices(task.nf1, task.nf2);
-                self.ds_mut().change_interf_ff().push(ff);
-                self.add_intersection_failed_warning();
-                continue;
+                return None;
             }
 
             let tangent_faces = ff_algo.tangent_faces();
@@ -167,14 +173,7 @@ impl PaveFiller {
             let curves_in = ff_algo.lines().map(|s| s.to_vec()).unwrap_or_default();
             let points_in = ff_algo.points().to_vec();
 
-            if !curves_in.is_empty() || !points_in.is_empty() {
-                self.ds_mut().add_interf(task.nf1, task.nf2);
-            }
-
-            let mut ff = InterfFF::default();
-            ff.set_indices(task.nf1, task.nf2);
-            ff.set_tangent_faces(tangent_faces);
-            ff.init(curves_in.len(), points_in.len());
+            let interferes = !curves_in.is_empty() || !points_in.is_empty();
 
             let mut box_expand = task.tol_ff;
             if !curves_in.is_empty() {
@@ -183,25 +182,46 @@ impl PaveFiller {
                 box_expand += max_v_tol;
             }
 
+            let nb_curves = curves_in.len();
+            let mut curves = Vec::with_capacity(nb_curves);
             for ic in curves_in {
                 let mut bx = BndBox::new();
                 if IntTools::check_curve(&ic, &mut bx).unwrap_or(false) {
-                    let mut nc = Curve::new();
                     let tol_ic = ic.tolerance().max(task.tol_ff);
-                    nc.set_curve(ic);
                     bx.enlarge(box_expand);
-                    nc.set_box(bx);
-                    nc.set_tolerance(tol_ic);
-                    ff.change_curves().push(nc);
+                    curves.push((ic, bx, tol_ic));
                 }
             }
 
-            for pi in points_in {
+            let points = points_in.iter().map(|pi| *pi.p1().pnt()).collect();
+            Some(FfResult { tangent_faces, interferes, curves, nb_curves, points })
+        });
+
+        for (task, res) in tasks.iter().zip(results) {
+            let mut ff = InterfFF::default();
+            ff.set_indices(task.nf1, task.nf2);
+            let Some(res) = res else {
+                self.ds_mut().change_interf_ff().push(ff);
+                self.add_intersection_failed_warning();
+                continue;
+            };
+            if res.interferes {
+                self.ds_mut().add_interf(task.nf1, task.nf2);
+            }
+            ff.set_tangent_faces(res.tangent_faces);
+            ff.init(res.nb_curves, res.points.len());
+            for (curve, bx, tol) in res.curves {
+                let mut nc = Curve::new();
+                nc.set_curve(curve);
+                nc.set_box(bx);
+                nc.set_tolerance(tol);
+                ff.change_curves().push(nc);
+            }
+            for pnt in res.points {
                 let mut np = Point::new();
-                np.set_pnt(*pi.p1().pnt());
+                np.set_pnt(pnt);
                 ff.change_points().push(np);
             }
-
             self.ds_mut().change_interf_ff().push(ff);
         }
     }

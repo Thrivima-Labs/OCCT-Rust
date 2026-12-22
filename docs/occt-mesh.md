@@ -1,6 +1,6 @@
 # occt-mesh
 
-Rust port of Open CASCADE Technology (OCCT) 8.0.2 `ModelingAlgorithms/TKMesh` (`IMeshData`, `IMeshTools`, `BRepMeshData`, and `BRepMesh`), implementing the sequential incremental B-Rep tessellation pipeline (`inParallel = false`, default Watson constrained Delaunay algorithm).
+Rust port of Open CASCADE Technology (OCCT) 8.0.2 `ModelingAlgorithms/TKMesh` (`IMeshData`, `IMeshTools`, `BRepMeshData`, and `BRepMesh`), implementing the incremental B-Rep tessellation pipeline (default Watson constrained Delaunay algorithm).
 
 Across two golden suites (`mesh_tools.json`, 486 KB; `mesh_shapes.json`, 240 KB), `occt-mesh` matches **100.00% (0 ULPs)** on all 5,052 tool floating-point values (`int_lin_lin`, `int_seg_seg`, `sq_defl`, `make_circle`, `normal`), **304/304** classifier states, **454/454** exact triangles across 13 standalone 2D Delaunay cases, **21/21** shape status masks, **65/65** exact face node counts (1,929 vs 1,929), **65/65** exact face triangle counts (2,584 vs 2,584), **1,212/1,212** face normals (0 ULPs), **3,857/3,858** UV coordinates (99.97%, worst 4 ULPs from 15-digit `.brep` text rounding), and **5,783/5,787** 3D node coordinates (99.93%, worst 14 ULPs from 15-digit `.brep` text rounding). `cargo clippy -p occt-mesh --all-targets -- -D warnings` is clean (0 warnings, 0 errors).
 
@@ -94,6 +94,14 @@ Watertight quantized edge checks match OCCT exactly on every closed solid:
 - `sphere_full_0.3_0.6`: 2/336 (OCCT: 2/336 — poles/seam)
 - `sphere_full_0.1_0.4`: 2/789 (OCCT: 2/789 — poles/seam)
 
+## Threads
+
+- Faces are meshed at the same time (`Parameters::in_parallel`, on by default; OCCT's default is off). Each face writes only
+  to its own data, and the pcurve node indices are stored afterwards in face order, so the mesh is bit-identical for any
+  number of threads (`tests/parallel.rs`). `occt_parallel::set_threads` or `OCCT_THREADS` sets the count.
+- Edge discretization, healing and post-processing stay sequential.
+- `FaceChecker` finds candidate segment pairs with a sweep along X instead of testing every pair.
+
 ## Benchmarks
 
 `oracle/mesh_bench.cpp` (compiled `-O2 -ffp-contract=off -fno-fast-math`) vs `crates/occt-mesh/examples/bench.rs` (default release profile, no LTO), best of 5, single-threaded (`inParallel = false`).
@@ -113,7 +121,6 @@ Watertight quantized edge checks match OCCT exactly on every closed solid:
   - `BRepMesh_DiscretFactory`, `BRepMesh_DiscretAlgoFactory`, `BRepMesh_IncrementalMeshFactory`, `BRepMesh_DiscretRoot` (plugin/factory registration boilerplate).
   - `BRepMesh_Triangulator` (standalone 3D polygon helper not used by `IncrementalMesh`).
   - `BRepMesh_EdgeTessellationExtractor` and reuse of existing `Poly_Triangulation` / `Poly_Polygon3D` stored on `occt-topo` TShapes (since `occt-topo` does not yet store triangulations/polygons).
-  - Parallel execution (`inParallel = true`); only sequential mode is ported for determinism.
 - **Follow-ups:**
   - Add `Poly_Triangulation`, `Poly_Polygon3D`, and `Poly_PolygonOnTriangulation` storage to `occt-topo` (with `BRep_Builder::UpdateFace`/`UpdateEdge` and `BRepLib::UpdateDeflection`) so `IncrementalMesh` can attach triangulations directly to shapes and support incremental reuse.
   - Extend `occt-bnd`'s `BRepBndLib::Add` to cover `Bezier`/`BSpline`/swept surfaces so `model_builder` can drop `compute_shape_bbox_fallback`.

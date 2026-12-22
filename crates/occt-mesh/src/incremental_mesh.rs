@@ -85,7 +85,6 @@ impl IncrementalMesh {
             deflection: lin_deflection,
             angle: ang_deflection,
             relative: is_relative,
-            in_parallel: false,
             ..Parameters::default()
         };
         Self::with_parameters(shape, params)
@@ -94,7 +93,6 @@ impl IncrementalMesh {
     pub fn with_parameters(shape: &Shape, mut parameters: Parameters) -> Self {
         parameters.init();
         parameters.clean_model = false;
-        parameters.in_parallel = false;
 
         let mut ctx = MeshContext::new(shape.clone(), parameters.clone());
         let mut result = MeshResult {

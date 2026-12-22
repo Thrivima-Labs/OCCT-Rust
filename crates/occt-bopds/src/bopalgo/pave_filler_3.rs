@@ -109,19 +109,31 @@ impl PaveFiller {
         let mut mvcpb: Vec<(Vertex, CoupleOfPaveBlocks)> = Vec::new();
         let mut m_edges: BTreeSet<i32> = BTreeSet::new();
 
-        for task in tasks {
-            let mut ee_algo = EdgeEdge::from_edges_ranges(
-                task.e1.clone(),
-                task.t11,
-                task.t12,
-                task.e2.clone(),
-                task.t21,
-                task.t22,
-            );
-            ee_algo.use_quick_coincidence_check(task.quick);
-            ee_algo.set_fuzzy_value(fuzz);
+        // As in OCCT, intersect every pair first (they do not depend on each other), then treat the results in order.
+        let mut algos: Vec<EdgeEdge> = tasks
+            .iter()
+            .map(|task| {
+                let mut ee_algo = EdgeEdge::from_edges_ranges(
+                    task.e1.clone(),
+                    task.t11,
+                    task.t12,
+                    task.e2.clone(),
+                    task.t21,
+                    task.t22,
+                );
+                ee_algo.use_quick_coincidence_check(task.quick);
+                ee_algo.set_fuzzy_value(fuzz);
+                ee_algo
+            })
+            .collect();
+        let run_parallel = self.options.run_parallel();
+        let done = occt_parallel::map_mut(run_parallel, &mut algos, &mut (), || (), |_, _, ee_algo| {
+            ee_algo.perform().is_ok() && ee_algo.is_done()
+        });
+
+        for ((task, ee_algo), done) in tasks.into_iter().zip(&algos).zip(done) {
             let _ = AlgoToolsBOP::trsf_to_point(&task.bb1, &task.bb2, &Pnt::new(0.0, 0.0, 0.0), 1.0e-5);
-            if ee_algo.perform().is_err() || !ee_algo.is_done() {
+            if !done {
                 self.add_intersection_failed_warning();
                 continue;
             }

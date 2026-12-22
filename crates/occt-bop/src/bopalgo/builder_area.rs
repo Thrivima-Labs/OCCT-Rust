@@ -30,7 +30,7 @@ impl BuilderAreaState {
     pub fn new() -> Self {
         Self {
             report: BopReport::new(),
-            run_parallel: false,
+            run_parallel: occt_bopds::bopalgo::Options::get_parallel_mode(),
             context: None,
             shapes: Vec::new(),
             loops: Vec::new(),

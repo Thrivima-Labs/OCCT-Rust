@@ -73,7 +73,7 @@ impl Builder {
     pub fn new() -> Self {
         Self {
             report: BopReport::new(),
-            run_parallel: false,
+            run_parallel: occt_bopds::bopalgo::Options::get_parallel_mode(),
             fuzzy_value: 0.0,
             use_obb: false,
             shape_state: BuilderShapeState::new(),
@@ -790,18 +790,25 @@ impl Builder {
             tasks.push((idx, af, le));
         }
 
-        for (idx, af, le) in tasks {
+        // The faces do not depend on each other. Each thread has its own context, as in BOPTools_Parallel; this one keeps
+        // what it already holds.
+        let run_parallel = self.run_parallel;
+        let own = &mut self.context;
+        let split = occt_parallel::map_mut(run_parallel, &mut tasks, own, Context::new, |ctx, _, (idx, af, le)| {
             let mut bf = BuilderFace::new();
-            bf.set_face(&af);
-            bf.set_shapes(le);
-            bf.set_run_parallel(self.run_parallel);
-            bf.set_context(std::mem::take(&mut self.context));
+            bf.set_face(af);
+            bf.set_shapes(std::mem::take(le));
+            bf.set_run_parallel(run_parallel);
+            bf.set_context(std::mem::take(ctx));
             bf.perform();
-            if let Some(ctx) = bf.take_context() {
-                self.context = ctx;
+            if let Some(used) = bf.take_context() {
+                *ctx = used;
             }
-            self.report.merge(bf.report());
-            faces_im.add(idx, bf.areas().to_vec());
+            (*idx, bf.report().clone(), bf.areas().to_vec())
+        });
+        for (idx, report, areas) in split {
+            self.report.merge(&report);
+            faces_im.add(idx, areas);
         }
 
         let ds = self.pave_filler.as_ref().unwrap().ds();
