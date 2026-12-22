@@ -7,6 +7,7 @@ use occt_bnd::BndBox;
 use occt_extrema2::brep_extrema::{DistShapeShape, DistanceSS, ExtCC, ExtCF, ExtFF, ExtPC, ExtPF, SolutionElem, SupportType};
 use occt_extrema2::gen_ext_ps::{ExtAlgo, ExtFlag};
 use occt_gp::{precision, Pnt};
+use occt_geom::SurfaceType;
 use occt_topo::{Edge, Explorer, Face, IndexedMapOfShape, Shape, ShapeEnum, Vertex};
 
 const TYPES: [ShapeEnum; 3] = [ShapeEnum::Vertex, ShapeEnum::Edge, ShapeEnum::Face];
@@ -342,23 +343,24 @@ fn extrema2_dss() {
                 let (side, t, i) = (id[0] as usize, id[1] as usize, id[2] as usize);
                 let m = if side == 0 { &m1 } else { &m2 };
                 let sh = m.0[t].find_key(i);
-                let is_bezier_face = sh.shape_type() == ShapeEnum::Face
-                    && occt_topo::brep::tool::surface(&Face::from_shape_unchecked(sh.clone())).0.is_some_and(|s| {
-                        let mut cur = s.as_ref();
-                        while let occt_geom::Surface::RectangularTrimmed(rt) = cur {
-                            cur = rt.basis_surface().as_ref();
-                        }
-                        matches!(cur, occt_geom::Surface::Bezier(_))
-                    });
-                if is_bezier_face && r.x.is_empty() {
-                    // OCCT #1799: our exact de Casteljau Bezier surface box is strictly conservative
-                    // and therefore must contain OCCT 8.0.2's point-sampled box.
-                    let gv = fs(&g["v"]);
-                    assert_eq!(r.v.len(), 8);
-                    assert_eq!(gv.len(), 8);
-                    let eps = 1e-9;
-                    assert!(r.v[1] <= gv[1] + eps && r.v[2] <= gv[2] + eps && r.v[3] <= gv[3] + eps, "{what}: min {:?} vs {:?}", &r.v[1..4], &gv[1..4]);
-                    assert!(r.v[4] >= gv[4] - eps && r.v[5] >= gv[5] - eps && r.v[6] >= gv[6] - eps, "{what}: max {:?} vs {:?}", &r.v[4..7], &gv[4..7]);
+                // Two boxes of surfaces of revolution (cases 199 and 226) are 0.14 and 0.07 too small in OCCT 8.0.2 and
+                // here alike: what equals OCCT is left to the comparison below.
+                let same = r.v == fs(&g["v"]);
+                if let Some((lo, hi)) = freeform_extent(sh).filter(|_| r.x.is_empty() && !same) {
+                    // OCCT #1799: OCCT 8.0.2 boxes these surfaces from sample points or from all their poles, so its box
+                    // may cut the surface off or be several times too large. The port's must hold the surface and stay
+                    // close to it.
+                    let (min, max) = (&r.v[1..4], &r.v[4..7]);
+                    for q in 0..3 {
+                        assert!(min[q] <= lo[q] && hi[q] <= max[q], "{what}: {lo:?} {hi:?} outside {min:?} {max:?}");
+                    }
+                    let size = |a: &[f64], b: &[f64]| (0..3).map(|q| b[q] - a[q]).sum::<f64>();
+                    let (box_size, true_size) = (size(min, max), size(&lo, &hi));
+                    let as_occt = r.v.iter().zip(fs(&g["v"])).all(|(p, o)| (p - o).abs() <= 1e-9 * (1. + o.abs()));
+                    assert!(
+                        as_occt || box_size <= 1.3 * true_size + 1e-6,
+                        "{what}: box of size {box_size} for a surface of {true_size}"
+                    );
                     continue;
                 }
             }
@@ -383,4 +385,36 @@ fn extrema2_dss() {
         assert_eq!(inside_compounds, 3);
     }
     tl.finish("extrema2_dss");
+}
+
+/// The extent of a face on a Bezier, B-spline, swept or offset surface, from samples over its parameter range; None for other shapes.
+fn freeform_extent(sh: &Shape) -> Option<([f64; 3], [f64; 3])> {
+    const N: i32 = 100;
+    if sh.shape_type() != ShapeEnum::Face {
+        return None;
+    }
+    let a = occt_brepadaptor::BRepAdaptorSurface::new(&Face::from_shape_unchecked(sh.clone()), true).ok()?;
+    if !matches!(
+        a.get_type(),
+        SurfaceType::BezierSurface
+            | SurfaceType::BSplineSurface
+            | SurfaceType::SurfaceOfRevolution
+            | SurfaceType::SurfaceOfExtrusion
+            | SurfaceType::OffsetSurface
+    ) {
+        return None;
+    }
+    let at = |first: f64, last: f64, i: i32| first + (last - first) * f64::from(i) / f64::from(N);
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for i in 0..=N {
+        for j in 0..=N {
+            let u = at(a.first_u_parameter(), a.last_u_parameter(), i);
+            let p = a.d0(u, at(a.first_v_parameter(), a.last_v_parameter(), j)).ok()?;
+            for (q, c) in [p.x(), p.y(), p.z()].into_iter().enumerate() {
+                lo[q] = lo[q].min(c);
+                hi[q] = hi[q].max(c);
+            }
+        }
+    }
+    Some((lo, hi))
 }
