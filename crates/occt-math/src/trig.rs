@@ -30,7 +30,7 @@ impl TrigonometricEquationFunction {
 impl Function for TrigonometricEquationFunction {
     #[inline]
     fn value(&mut self, x: f64, f: &mut f64) -> bool {
-        let (cn, sn) = (x.cos(), x.sin());
+        let (sn, cn) = occt_libm::sin_cos(x);
         *f = cn * (self.aa * cn + (self.bb + self.bb) * sn + self.cc) + self.dd * sn + self.ee;
         true
     }
@@ -39,7 +39,7 @@ impl Function for TrigonometricEquationFunction {
 impl FunctionWithDerivative for TrigonometricEquationFunction {
     #[inline]
     fn derivative(&mut self, x: f64, d: &mut f64) -> bool {
-        let (cn, sn) = (x.cos(), x.sin());
+        let (sn, cn) = occt_libm::sin_cos(x);
         *d = -self.aa * cn * sn + self.bb * (cn * cn - sn * sn);
         *d += *d;
         *d += -self.cc * sn + self.dd * cn;
@@ -47,7 +47,7 @@ impl FunctionWithDerivative for TrigonometricEquationFunction {
     }
     #[inline]
     fn values(&mut self, x: f64, f: &mut f64, d: &mut f64) -> bool {
-        let (cn, sn) = (x.cos(), x.sin());
+        let (sn, cn) = occt_libm::sin_cos(x);
         let aacn = self.aa * cn;
         let bbsn = self.bb * sn;
         *f = aacn * cn + bbsn * (cn + cn) + self.cc * cn + self.dd * sn + self.ee;

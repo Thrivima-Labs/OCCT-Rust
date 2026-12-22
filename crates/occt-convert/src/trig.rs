@@ -9,12 +9,12 @@ pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
 /// A lone libm `cos` call (`black_box` keeps LLVM from merging it with a `sin` of the same value).
 #[inline]
 pub(crate) fn cos1(x: f64) -> f64 {
-    std::hint::black_box(x).cos()
+    occt_libm::cos(x)
 }
 
 /// A lone libm `sin` call.
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn sin1(x: f64) -> f64 {
-    std::hint::black_box(x).sin()
+    occt_libm::sin(x)
 }

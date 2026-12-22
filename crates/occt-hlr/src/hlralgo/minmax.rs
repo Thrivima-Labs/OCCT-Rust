@@ -37,20 +37,13 @@ impl MinMaxIndices {
 
 /// `HLRAlgo::UpdateMinMax`.
 pub fn update_min_max(x: f64, y: f64, z: f64, min: &mut [f64; 16], max: &mut [f64; 16]) {
-    let cosu0 = (0.0 * PI / 14.0).cos();
-    let sinu0 = (0.0 * PI / 14.0).sin();
-    let cosu1 = (1.0 * PI / 14.0).cos();
-    let sinu1 = (1.0 * PI / 14.0).sin();
-    let cosu2 = (2.0 * PI / 14.0).cos();
-    let sinu2 = (2.0 * PI / 14.0).sin();
-    let cosu3 = (3.0 * PI / 14.0).cos();
-    let sinu3 = (3.0 * PI / 14.0).sin();
-    let cosu4 = (4.0 * PI / 14.0).cos();
-    let sinu4 = (4.0 * PI / 14.0).sin();
-    let cosu5 = (5.0 * PI / 14.0).cos();
-    let sinu5 = (5.0 * PI / 14.0).sin();
-    let cosu6 = (6.0 * PI / 14.0).cos();
-    let sinu6 = (6.0 * PI / 14.0).sin();
+    let (sinu0, cosu0) = occt_libm::sin_cos(0.0 * PI / 14.0);
+    let (sinu1, cosu1) = occt_libm::sin_cos(1.0 * PI / 14.0);
+    let (sinu2, cosu2) = occt_libm::sin_cos(2.0 * PI / 14.0);
+    let (sinu3, cosu3) = occt_libm::sin_cos(3.0 * PI / 14.0);
+    let (sinu4, cosu4) = occt_libm::sin_cos(4.0 * PI / 14.0);
+    let (sinu5, cosu5) = occt_libm::sin_cos(5.0 * PI / 14.0);
+    let (sinu6, cosu6) = occt_libm::sin_cos(6.0 * PI / 14.0);
 
     let d = [
         cosu0 * x + sinu0 * y,

@@ -378,7 +378,8 @@ fn tangent_into_segment(seg: &MeridianSeg, at_end: bool) -> Result<(f64, f64)> {
             } else {
                 (phi_start, dir_sign)
             };
-            Ok((-s * phi.sin(), s * phi.cos()))
+            let (sin_phi, cos_phi) = occt_libm::sin_cos(phi);
+            Ok((-s * sin_phi, s * cos_phi))
         }
     }
 }
@@ -405,9 +406,10 @@ fn intersect_bevel_with_segment(
     let cross = t_ref_to_e.0 * t_other.1 - t_ref_to_e.1 * t_other.0;
     let rot_sign = if cross >= 0.0 { 1.0 } else { -1.0 };
     let perp = (-rot_sign * t_ref_to_e.1, rot_sign * t_ref_to_e.0);
+    let (sin_a, cos_a) = occt_libm::sin_cos(angle);
     let ray = (
-        t_ref_to_e.0 * angle.cos() + perp.0 * angle.sin(),
-        t_ref_to_e.1 * angle.cos() + perp.1 * angle.sin(),
+        t_ref_to_e.0 * cos_a + perp.0 * sin_a,
+        t_ref_to_e.1 * cos_a + perp.1 * sin_a,
     );
 
     match other_seg.kind {
@@ -815,9 +817,10 @@ pub(crate) fn try_build_axisymmetric_chamfer(
                     _ => return Ok(None),
                 };
                 let phi_mid = 0.5 * (phi_a + phi_b);
+                let (sin_mid, cos_mid) = occt_libm::sin_cos(phi_mid);
                 let p_mid = origin
-                    .translated(&x_vec.scaled(r_s * phi_mid.cos()))
-                    .translated(&z_vec.scaled(z_c + r_s * phi_mid.sin()));
+                    .translated(&x_vec.scaled(r_s * cos_mid))
+                    .translated(&z_vec.scaled(z_c + r_s * sin_mid));
                 let Some((nr, nz)) = face_outward_normal_rz(
                     &face,
                     &surf,
@@ -829,14 +832,16 @@ pub(crate) fn try_build_axisymmetric_chamfer(
                 ) else {
                     return Ok(None);
                 };
-                let outward_dot = nr * phi_mid.cos() + nz * phi_mid.sin();
+                let outward_dot = nr * cos_mid + nz * sin_mid;
                 let (ps, pe) = if outward_dot >= 0.0 {
                     (phi_a, phi_b)
                 } else {
                     (phi_b, phi_a)
                 };
-                let start = RZ::new((r_s * ps.cos()).max(0.0), z_c + r_s * ps.sin());
-                let end = RZ::new((r_s * pe.cos()).max(0.0), z_c + r_s * pe.sin());
+                let (sin_ps, cos_ps) = occt_libm::sin_cos(ps);
+                let start = RZ::new((r_s * cos_ps).max(0.0), z_c + r_s * sin_ps);
+                let (sin_pe, cos_pe) = occt_libm::sin_cos(pe);
+                let end = RZ::new((r_s * cos_pe).max(0.0), z_c + r_s * sin_pe);
                 MeridianSeg {
                     start,
                     end,

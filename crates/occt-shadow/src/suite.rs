@@ -108,8 +108,9 @@ fn build_flanged_plate_bolt_circle() -> Result<Shape, String> {
     let r_bc = 42.0;
     for i in 0..4 {
         let ang = (i as f64) * (PI * 0.5);
-        let x = r_bc * ang.cos();
-        let y = r_bc * ang.sin();
+        let (s, c) = occt_libm::sin_cos(ang);
+        let x = r_bc * c;
+        let y = r_bc * s;
         let hole = cyl_solid(pnt(x, y, -1.0), dir(0.0, 0.0, 1.0)?, 6.0, 12.0)?;
         cur = bop_cut(cur, hole)?;
     }
@@ -277,7 +278,8 @@ fn build_extruded_hex_nut() -> Result<Shape, String> {
     let pts: Vec<Pnt> = (0..6)
         .map(|i| {
             let a = (i as f64) * (PI / 3.0);
-            pnt(r * a.cos(), r * a.sin(), 0.0)
+            let (s, c) = occt_libm::sin_cos(a);
+            pnt(r * c, r * s, 0.0)
         })
         .collect();
     let mut mw = MakeWire::new();

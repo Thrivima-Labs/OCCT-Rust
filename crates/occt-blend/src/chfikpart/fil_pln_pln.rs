@@ -54,7 +54,7 @@ pub fn make_fillet_pln_pln(
     let ang = d1.angle(&d2);
     let v = Vec3::from_xyz(d1.xyz()).added(&Vec3::from_xyz(d2.xyz()));
     let s = Dir::from_vec(v)?;
-    let fac = radius / (ang / 2.0).cos();
+    let fac = radius / occt_libm::cos(ang / 2.0);
     let c = Pnt::new(
         pv.x() + fac * s.x(),
         pv.y() + fac * s.y(),

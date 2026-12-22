@@ -162,7 +162,7 @@ impl Contour {
                         }
                     }
                     TFunction::DraftStd => {
-                        let sina = sfunc.angle().sin();
+                        let sina = occt_libm::sin(sfunc.angle());
                         if (sfunc.direction().dot(pl.axis().direction()) + sina).abs()
                             > precision::angular()
                         {

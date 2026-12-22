@@ -190,7 +190,7 @@ impl ShapeAnalysisSurface {
 
         match self.surf.as_ref() {
             Surface::Cone(cone) => {
-                let v_apex = -cone.ref_radius() / cone.semi_angle().sin();
+                let v_apex = -cone.ref_radius() / occt_libm::sin(cone.semi_angle());
                 self.preci[0] = 0.0;
                 self.p3d[0] = cone.apex();
                 self.first_p2d[0] = Pnt2d::new(su1, v_apex);

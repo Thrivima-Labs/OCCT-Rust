@@ -8,6 +8,7 @@ description = "Port of OCCT 8.0.2 surface/surface intersection without approxima
 
 [dependencies]
 occt-parallel = { path = "../occt-parallel" }
+occt-libm = { path = "../occt-libm" }
 occt-gp = { path = "../occt-gp" }
 occt-math = { path = "../occt-math" }
 occt-bspl = { path = "../occt-bspl" }

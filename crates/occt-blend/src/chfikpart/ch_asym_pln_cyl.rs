@@ -308,8 +308,7 @@ pub fn make_ch_asym_pln_cyl_lin(
 
     if is_dis_on_p {
         dis1 = dis;
-        let sin_al = angle.sin();
-        let cos_al = angle.cos();
+        let (sin_al, cos_al) = occt_libm::sin_cos(angle);
         let h = dis1 * sin_al;
         let cos_ah_oc = cos_a1 * sin_al + sin_a1 * cos_al;
         let mut sin_ah_oc = sin_a1 * sin_al - cos_a1 * cos_al;

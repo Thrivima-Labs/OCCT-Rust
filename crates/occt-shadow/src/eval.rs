@@ -6743,7 +6743,7 @@ fn eval_sketch3d(
             let t1 = add3(p0, scale3(u, d));
             let t2 = add3(p0, scale3(v, d));
             let bis = norm3(add3(u, v));
-            let center = add3(p0, scale3(bis, bend / (phi * 0.5).sin()));
+            let center = add3(p0, scale3(bis, bend / occt_libm::sin(phi * 0.5)));
             let mid = sub3(center, scale3(bis, bend));
             if let Piece3::Line(_, _, _, _, ref mut end_a) = pieces[i] {
                 *end_a = t1;
@@ -6859,7 +6859,8 @@ fn eval_helix(
                 let th = turns * std::f64::consts::TAU * k as f64 / n as f64;
                 let r = radius + pitch * th / std::f64::consts::TAU;
                 let a = start + sign * th;
-                fr.to_world([r * a.cos(), r * a.sin()])
+                let (s, c) = occt_libm::sin_cos(a);
+                fr.to_world([r * c, r * s])
             })
             .collect()
     } else {
@@ -6903,7 +6904,8 @@ fn eval_helix(
         };
         let x0 = norm3(cross3(d, seed));
         let y0 = cross3(d, x0);
-        let x = add3(scale3(x0, start.cos()), scale3(y0, start.sin()));
+        let (s, c) = occt_libm::sin_cos(start);
+        let x = add3(scale3(x0, c), scale3(y0, s));
         let y = cross3(d, x);
         let sign = if left { -1.0 } else { 1.0 };
         let n = ((turns * 32.0).ceil() as usize).max(16);
@@ -6915,11 +6917,12 @@ fn eval_helix(
                 let z = pitch * turns * frac;
                 let r = (radius + z * tan_taper).max(1e-6);
                 let a = sign * th;
+                let (sin_a, cos_a) = occt_libm::sin_cos(a);
                 let p = add3(
                     o,
                     add3(
                         scale3(d, z),
-                        add3(scale3(x, r * a.cos()), scale3(y, r * a.sin())),
+                        add3(scale3(x, r * cos_a), scale3(y, r * sin_a)),
                     ),
                 );
                 Pnt::new(p[0], p[1], p[2])
@@ -7428,7 +7431,7 @@ fn sweep_wire_bishop_loft(
         let u = i as f64 / n_seg as f64;
         let sc = 1.0 + (end_scale - 1.0) * u;
         let ang = twist_rad * u;
-        let (sa, ca) = ang.sin_cos();
+        let (sa, ca) = occt_libm::sin_cos(ang);
         let n_rot = add3(scale3(ni, ca), scale3(bi, sa));
         let ax3_i = Ax3::new(
             Pnt::new(pi[0], pi[1], pi[2]),

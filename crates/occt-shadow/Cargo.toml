@@ -13,6 +13,7 @@ default = []
 # unify = ["dep:occt-shapeupgrade"]
 
 [dependencies]
+occt-libm = { path = "../occt-libm" }
 occt-approx = { path = "../occt-approx" }
 occt-bnd = { path = "../occt-bnd" }
 occt-bop = { path = "../occt-bop" }

@@ -110,7 +110,7 @@ pub(crate) fn lin_normal(l: &Lin, p: &Pnt) -> Lin {
 /// argument into `sincos`, which differs from glibc's `sin` by 1 ulp on ~0.13% of arguments).
 #[inline]
 pub(crate) fn sin_alone(x: f64) -> f64 {
-    std::hint::black_box(x).sin()
+    occt_libm::sin(x)
 }
 
 /// glibc `sincos(x)` -> (sin x, cos x), where OCCT's binary calls `sincos`.

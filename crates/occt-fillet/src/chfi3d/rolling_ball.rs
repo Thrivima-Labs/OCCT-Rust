@@ -1654,7 +1654,7 @@ pub(crate) fn sample_var_rad_plane_cyl_sections(
         let ang = u0 + frac * (u1 - u0);
         let r_cur = if is_full {
             // Smooth periodic cosine blend between r1 (at u=0) and r2 (at u=PI) if full circle.
-            0.5 * (r1 + r2) + 0.5 * (r1 - r2) * (2.0 * PI * frac).cos()
+            0.5 * (r1 + r2) + 0.5 * (r1 - r2) * occt_libm::cos(2.0 * PI * frac)
         } else {
             r1 + (r2 - r1) * frac
         };
@@ -1664,8 +1664,9 @@ pub(crate) fn sample_var_rad_plane_cyl_sections(
         if radius_cyl + wp_r * r_cur <= 1e-4 {
             return Err(Error::RadiusTooBig("variable fillet radius exceeds cylinder radius"));
         }
-        let r_hat = x_v.scaled(ang.cos()).added(&y_v.scaled(ang.sin()));
-        let t_hat = x_v.scaled(-ang.sin()).added(&y_v.scaled(ang.cos()));
+        let (s, c) = occt_libm::sin_cos(ang);
+        let r_hat = x_v.scaled(c).added(&y_v.scaled(s));
+        let t_hat = x_v.scaled(-s).added(&y_v.scaled(c));
         let e_pt = center.translated(&r_hat.scaled(radius_cyl));
         let n1_perp = z_v.scaled(n_p_sign); // Plane normal
         let n2_perp = r_hat.scaled(n_r_sign); // Cylinder normal
@@ -2008,7 +2009,7 @@ fn compute_backing_points(sec: &CrossSection, is_convex: bool, m: f64) -> (Pnt, 
 
     let ndot = sec.n1_perp.dot(&sec.n2_perp).clamp(-0.9999, 0.9999);
     let theta = PI - ndot.acos();
-    let sin_h = (0.5 * theta).sin().max(0.15);
+    let sin_h = occt_libm::sin(0.5 * theta).max(0.15);
     let b_out = sec
         .n1_perp
         .added(&sec.n2_perp)
@@ -2512,7 +2513,7 @@ pub(crate) fn build_var_rad_planar_tool(
     let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
     let theta = PI - ndot.acos();
     let half = 0.5 * theta;
-    let sin_h = half.sin();
+    let sin_h = occt_libm::sin(half);
     let tan_h = half.tan();
     if sin_h < 1e-6 || tan_h < 1e-6 {
         return Err(Error::Construction("degenerate dihedral angle for variable fillet"));
@@ -3749,7 +3750,7 @@ pub(crate) fn apply_var_rad_planar_direct(
     let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
     let theta = PI - ndot.acos();
     let half = 0.5 * theta;
-    let sin_h = half.sin();
+    let sin_h = occt_libm::sin(half);
     let tan_h = half.tan();
     if sin_h < 1e-6 || tan_h < 1e-6 {
         return Ok(None);

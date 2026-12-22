@@ -210,9 +210,10 @@ impl CorrectedFrenet {
         let ang_tol = angular();
         let normal_rot = if angle.abs() > ang_tol && angle.abs() < std::f64::consts::PI - ang_tol {
             let cross = tangent.crossed(prev_tangent).normalized()?;
+            let (s, c) = occt_libm::sin_cos(angle);
             normal
-                .added(&cross.crossed(normal).multiplied(angle.sin()))
-                .added(&cross.crossed(&cross.crossed(normal)).multiplied(1.0 - angle.cos()))
+                .added(&cross.crossed(normal).multiplied(s))
+                .added(&cross.crossed(&cross.crossed(normal)).multiplied(1.0 - c))
         } else {
             *normal
         };
@@ -347,9 +348,10 @@ impl CorrectedFrenet {
                 }
                 at += d0.tangent;
                 let cross = d0.tangent.crossed(&d0.normal);
+                let (s, c) = occt_libm::sin_cos(angle_at);
                 let n_rot = cross
-                    .multiplied(angle_at.sin())
-                    .added(&d0.tangent.crossed(&cross).multiplied(1.0 - angle_at.cos()))
+                    .multiplied(s)
+                    .added(&d0.tangent.crossed(&cross).multiplied(1.0 - c))
                     .added(&d0.normal.added(&an));
                 an = n_rot;
                 *prev_tangent = d0.tangent;
@@ -508,9 +510,10 @@ impl TrihedronLaw for CorrectedFrenet {
         }
         let angle_at = self.get_angle_at(param)?;
         let cross = d0.tangent.crossed(&d0.normal);
+        let (s, c) = occt_libm::sin_cos(angle_at);
         d0.normal = cross
-            .multiplied(angle_at.sin())
-            .added(&d0.tangent.crossed(&cross).multiplied(1.0 - angle_at.cos()))
+            .multiplied(s)
+            .added(&d0.tangent.crossed(&cross).multiplied(1.0 - c))
             .added(&d0.normal);
         d0.binormal = d0.tangent.crossed(&d0.normal);
         Ok(Some(d0))
@@ -525,8 +528,7 @@ impl TrihedronLaw for CorrectedFrenet {
         }
         let (_, d_angle_at) = self.t_law.as_mut().unwrap().d1(param)?;
         let angle_at = self.get_angle_at(param)?;
-        let sina = angle_at.sin();
-        let cosa = angle_at.cos();
+        let (sina, cosa) = occt_libm::sin_cos(angle_at);
         let cross = d1.tangent.crossed(&d1.normal);
         let mut dcross = Vec3::default();
         dcross.set_linear_form_a1_v2(1.0, &d1.dtangent.crossed(&d1.normal), &d1.tangent.crossed(&d1.dnormal));
@@ -554,8 +556,7 @@ impl TrihedronLaw for CorrectedFrenet {
         }
         let (_, d_angle_at, d2_angle_at) = self.t_law.as_mut().unwrap().d2(param)?;
         let angle_at = self.get_angle_at(param)?;
-        let sina = angle_at.sin();
-        let cosa = angle_at.cos();
+        let (sina, cosa) = occt_libm::sin_cos(angle_at);
         let cross = d2.tangent.crossed(&d2.normal);
         let mut dcross = Vec3::default();
         dcross.set_linear_form_a1_v2(1.0, &d2.dtangent.crossed(&d2.normal), &d2.tangent.crossed(&d2.dnormal));

@@ -799,7 +799,8 @@ fn refine_angle_2d(
 
     for i in 0..2 {
         let ai = if i == 0 { a1 } else { a2 + PI };
-        let Ok(diri) = Dir2d::new(ai.cos(), ai.sin()) else {
+        let (s, c) = occt_libm::sin_cos(ai);
+        let Ok(diri) = Dir2d::new(c, s) else {
             continue;
         };
         let li = tools::make_line2d(pv, diri);

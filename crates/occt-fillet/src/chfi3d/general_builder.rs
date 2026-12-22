@@ -625,7 +625,8 @@ fn make_arc_edge_on_plane(
     let z_dir = *pos.direction();
 
     let center_3d = from_2d(&origin, &x_vec, &y_vec, center_uv);
-    let rad_x_3d = Dir::from_vec(x_vec.scaled(a0.cos()).added(&y_vec.scaled(a0.sin())))?;
+    let (sin_a0, cos_a0) = occt_libm::sin_cos(a0);
+    let rad_x_3d = Dir::from_vec(x_vec.scaled(cos_a0).added(&y_vec.scaled(sin_a0)))?;
     let ax2 = Ax2::new(center_3d, z_dir, rad_x_3d)?;
     let circ = Circ::new(ax2, r)?;
     let c3d = Arc::new(Curve::Circle(Circle::from_circ(&circ)));
@@ -639,7 +640,7 @@ fn make_arc_edge_on_plane(
     bb.update_vertex_on_edge(&vr, sweep, &e, TOL)?;
     bb.range(&e, 0.0, sweep, false)?;
 
-    let ax2d = Ax2d::new(Pnt2d::new(center_uv.0, center_uv.1), Dir2d::new(a0.cos(), a0.sin())?);
+    let ax2d = Ax2d::new(Pnt2d::new(center_uv.0, center_uv.1), Dir2d::new(cos_a0, sin_a0)?);
     let c2d = Arc::new(Curve2d::Circle(Circle2d::new(&ax2d, r, true)?));
     bb.update_edge_pcurve_face(&e, Some(c2d), face, TOL)?;
     bb.range(&e, 0.0, sweep, false)?;
@@ -3138,7 +3139,7 @@ fn build_profile_face(
     let ndot = dot2(n1, n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
     let theta = PI - ndot.acos();
     let half = 0.5 * theta;
-    let sin_h = half.sin();
+    let sin_h = occt_libm::sin(half);
     let tan_h = half.tan();
     if sin_h < 1e-6 || tan_h < 1e-6 {
         return Err(Error::Construction("degenerate dihedral angle"));
@@ -3456,7 +3457,7 @@ fn resolve_chamfer_dists(
             if !angle.is_finite() || angle <= 1e-6 || theta + angle >= PI - 1e-6 {
                 return Err(Error::Domain("chamfer angle out of range for dihedral angle"));
             }
-            d1 * angle.sin() / (theta + angle).sin()
+            d1 * occt_libm::sin(angle) / occt_libm::sin(theta + angle)
         }
     };
     if let Some(rf) = ref_face_fp {
@@ -3780,7 +3781,8 @@ fn prepare_specs(
                             let s_nappe = if r_signed >= 0.0 { 1.0 } else { -1.0 };
                             // Tangent in (r_hat, z_dir): (s_nappe * sin(alpha), s_z * cos(alpha))
                             // Unit normal in (r_hat, z_dir): (cos(alpha), -s_nappe * s_z * sin(alpha))
-                            Some((alpha.cos(), -s_nappe * s_z * alpha.sin()))
+                            let (sin_alpha, cos_alpha) = occt_libm::sin_cos(alpha);
+                            Some((cos_alpha, -s_nappe * s_z * sin_alpha))
                         }
                         _ => None,
                     }
@@ -5819,7 +5821,7 @@ fn build_step_tool(
             let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
             let theta = PI - ndot.acos();
             let half = 0.5 * theta;
-            let sin_h = half.sin();
+            let sin_h = occt_libm::sin(half);
             let tan_h = half.tan();
 
             // Handle variable-radius planar-planar fillet (`r1 != r2`).
@@ -6995,7 +6997,7 @@ fn build_step_tool(
             let ndot = dot2(*n1_rz, *n2_rz).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
             let theta = PI - ndot.acos();
             let half = 0.5 * theta;
-            let sin_h = half.sin();
+            let sin_h = occt_libm::sin(half);
             let tan_h = half.tan();
 
             let (is_fillet, d1, d2) = match &spec.op {
@@ -7045,7 +7047,8 @@ fn build_step_tool(
             let z_v = Vec3::from_dir(z_dir);
 
             let r_hat_at = |ang: f64| -> Vec3 {
-                x_v.scaled(ang.cos()).added(&y_v.scaled(ang.sin()))
+                let (s, c) = occt_libm::sin_cos(ang);
+                x_v.scaled(c).added(&y_v.scaled(s))
             };
             let pnt_rz = |rh: &Vec3, rz: (f64, f64)| -> Pnt {
                 center.translated(&rh.scaled(rz.0)).translated(&z_v.scaled(rz.1))
@@ -8197,8 +8200,14 @@ fn extract_planar_chain_candidate(
 
             let a0 = u0.min(*u1);
             let a1 = u0.max(*u1);
-            let r_hat = |a: f64| x_v.scaled(a.cos()).added(&y_v.scaled(a.sin()));
-            let t_hat = |a: f64| x_v.scaled(-a.sin()).added(&y_v.scaled(a.cos()));
+            let r_hat = |a: f64| {
+                let (s, c) = occt_libm::sin_cos(a);
+                x_v.scaled(c).added(&y_v.scaled(s))
+            };
+            let t_hat = |a: f64| {
+                let (s, c) = occt_libm::sin_cos(a);
+                x_v.scaled(-s).added(&y_v.scaled(c))
+            };
             let n_w_at = |a: f64| r_hat(a).scaled(n2_rz.0).added(&z_v.scaled(n2_rz.1));
             let p_start = center.translated(&r_hat(a0).scaled(*radius));
             let p_end = center.translated(&r_hat(a1).scaled(*radius));
@@ -9019,7 +9028,7 @@ fn build_tangent_chain_tool(
 
     // Validate radial clearance & compute ONE common safe `(margin, chord_ext)` across ALL segments.
     let theta = PI - wall_dot_plane.clamp(-1.0 + 1e-9, 1.0 - 1e-9).acos();
-    let sin_h = (0.5 * theta).sin();
+    let sin_h = occt_libm::sin(0.5 * theta);
     let tan_h = (0.5 * theta).tan();
     let t_plane = if is_fillet { d_plane / tan_h } else { d_plane };
     let t_wall = if is_fillet { d_wall / tan_h } else { d_wall };
@@ -9399,9 +9408,10 @@ fn build_tangent_chain_tool(
                         ..
                     } => {
                         let am = 0.5 * (a0 + a1);
+                        let (sin_am, cos_am) = occt_libm::sin_cos(am);
                         let rh = Vec3::from_dir(x_dir)
-                            .scaled(am.cos())
-                            .added(&Vec3::from_dir(y_dir).scaled(am.sin()));
+                            .scaled(cos_am)
+                            .added(&Vec3::from_dir(y_dir).scaled(sin_am));
                         let zv = Vec3::from_dir(z_dir);
                         (
                             center.translated(&rh.scaled(*radius)),
@@ -9902,7 +9912,10 @@ fn build_tangent_chain_tool(
                 let y_v = Vec3::from_dir(y_dir);
                 let z_v = Vec3::from_dir(z_dir);
                 let n_r_sign = if n2_rz.0 >= 0.0 { 1.0 } else { -1.0 };
-                let r_hat_at = |ang: f64| x_v.scaled(ang.cos()).added(&y_v.scaled(ang.sin()));
+                let r_hat_at = |ang: f64| {
+                    let (s, c) = occt_libm::sin_cos(ang);
+                    x_v.scaled(c).added(&y_v.scaled(s))
+                };
 
                 let mut ang0 = *a0;
                 let mut ang1 = *a1;

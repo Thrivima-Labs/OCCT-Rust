@@ -74,7 +74,7 @@ impl ExtPElS {
         let my_z = Vec3::from_dir(&pos.x_direction().crossed(pos.y_direction())?);
         let mp = Vec3::from_points(&m, p);
         let l2 = mp.square_magnitude();
-        let vm = -(s.ref_radius() / a.sin());
+        let vm = -(s.ref_radius() / occt_libm::sin(a));
         if l2 < tol * tol {
             self.sq_dist[0] = l2;
             self.point[0] = POnSurf::new(0.0, vm, m);
@@ -118,11 +118,11 @@ impl ExtPElS {
         let (mut v1, mut v2);
         if !same {
             b = PI - b;
-            v1 = -l * (b - a).cos();
-            v2 = -l * (b + a).cos();
+            v1 = -l * occt_libm::cos(b - a);
+            v2 = -l * occt_libm::cos(b + a);
         } else {
-            v1 = l * (b - a).cos();
-            v2 = l * (b + a).cos();
+            v1 = l * occt_libm::cos(b - a);
+            v2 = l * occt_libm::cos(b + a);
         }
         let sense = oz.dot(&Vec3::from_dir(&Dir::from_vec(dir_z)?));
         v1 *= sense;

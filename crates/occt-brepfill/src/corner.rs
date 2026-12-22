@@ -209,8 +209,7 @@ fn extract_section_edges(sec: &mut dyn SectionLaw) -> Result<Option<Vec<SecEdgeK
                 };
                 // Normalize x_dir/y_dir to start at u0 = 0 if full circle
                 if is_full {
-                    let c0 = u0.cos();
-                    let s0 = u0.sin();
+                    let (s0, c0) = occt_libm::sin_cos(u0);
                     let nx = Vec3(x_dir.xyz().multiplied(c0) + y_dir.xyz().multiplied(s0));
                     let ny = Vec3(x_dir.xyz().multiplied(-s0) + y_dir.xyz().multiplied(c0));
                     x_dir = nx;
@@ -727,9 +726,10 @@ fn build_mitered_sweep(
                 y_dir,
                 u0,
                 ..
-            } => Pnt(center.xyz()
-                + x_dir.xyz().multiplied(radius * u0.cos())
-                + y_dir.xyz().multiplied(radius * u0.sin())),
+            } => {
+                let (s, c) = occt_libm::sin_cos(*u0);
+                Pnt(center.xyz() + x_dir.xyz().multiplied(radius * c) + y_dir.xyz().multiplied(radius * s))
+            }
         };
         q_local.push(q);
     }
@@ -742,9 +742,10 @@ fn build_mitered_sweep(
             y_dir,
             u1,
             ..
-        } => Pnt(center.xyz()
-            + x_dir.xyz().multiplied(radius * u1.cos())
-            + y_dir.xyz().multiplied(radius * u1.sin())),
+        } => {
+            let (s, c) = occt_libm::sin_cos(*u1);
+            Pnt(center.xyz() + x_dir.xyz().multiplied(radius * c) + y_dir.xyz().multiplied(radius * s))
+        }
     };
     q_local.push(q_end);
 
@@ -1072,7 +1073,7 @@ fn build_round_sweep(
         // Inside half-ellipse in miter plane: Ax2(V, n_miter, w_in), a = R/cos(theta/2), b = R
         // y_el = n_miter x w_in = +u.
         // Parameter [-pi/2, +pi/2]: -pi/2 -> V_south, 0 -> inside crotch, +pi/2 -> V_north!
-        let cos_half = (0.5 * theta).cos();
+        let cos_half = occt_libm::cos(0.5 * theta);
         let major_r = radius / cos_half;
         let minor_r = radius;
         let el: HCurve = Arc::new(Curve::Ellipse(Ellipse::new(
@@ -1506,11 +1507,12 @@ mod tests {
         let run = 40.0;
         let h = 5.0;
         let turn = 120.0_f64.to_radians();
+        let (sin_turn, cos_turn) = occt_libm::sin_cos(turn);
         let path = MakePolygon::from_points(
             &[
                 Pnt::new(0.0, 0.0, 0.0),
                 Pnt::new(run, 0.0, 0.0),
-                Pnt::new(run + run * turn.cos(), run * turn.sin(), 0.0),
+                Pnt::new(run + run * cos_turn, run * sin_turn, 0.0),
             ],
             false,
         )

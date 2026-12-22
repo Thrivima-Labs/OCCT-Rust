@@ -197,14 +197,14 @@ impl ConicToBSplineCurve {
         let ox = *h.axis().x_direction();
         let oy = *h.axis().y_direction();
         let s = if ox.x() * oy.y() - ox.y() * oy.x() > 0. { 1. } else { -1. };
-        let weights = vec![1., ((ul - uf) / 2.).cosh(), 1.];
-        let delta = (ul - uf).sinh();
-        let x = r * (ul.sinh() - uf.sinh()) / delta;
-        let y = s * rr * (ul.cosh() - uf.cosh()) / delta;
+        let weights = vec![1., occt_libm::cosh((ul - uf) / 2.), 1.];
+        let delta = occt_libm::sinh(ul - uf);
+        let x = r * (occt_libm::sinh(ul) - occt_libm::sinh(uf)) / delta;
+        let y = s * rr * (occt_libm::cosh(ul) - occt_libm::cosh(uf)) / delta;
         let mut poles = vec![
-            Pnt2d::new(r * uf.cosh(), s * rr * uf.sinh()),
+            Pnt2d::new(r * occt_libm::cosh(uf), s * rr * occt_libm::sinh(uf)),
             Pnt2d::new(x, y),
-            Pnt2d::new(r * ul.cosh(), s * rr * ul.sinh()),
+            Pnt2d::new(r * occt_libm::cosh(ul), s * rr * occt_libm::sinh(ul)),
         ];
         let mut trsf = Trsf2d::default();
         trsf.set_transformation(&h.axis().x_axis(), &gp2d::OX2D);

@@ -329,7 +329,7 @@ fn create_kpart(edge1: &Edge, edge2: &Edge, i_type: i32) -> Result<Option<HSurfa
                 ang,
                 k1.radius(),
             )?));
-            v /= ang.cos();
+            v /= occt_libm::cos(ang);
             Some(Arc::new(Surface::RectangularTrimmed(
                 RectangularTrimmedSurface::new(cone, aa, bb, v.min(0.0), v.max(0.0), true, true)?,
             )))
@@ -348,7 +348,7 @@ fn create_kpart(edge1: &Edge, edge2: &Edge, i_type: i32) -> Result<Option<HSurfa
             }
             let ang = (rad / v).atan();
             let cone: HSurface = Arc::new(Surface::Cone(ConicalSurface::new(ak2, ang, 0.0)?));
-            v /= ang.cos();
+            v /= occt_libm::cos(ang);
             Some(Arc::new(Surface::RectangularTrimmed(
                 RectangularTrimmedSurface::new(cone, aa, bb, v.min(0.0), v.max(0.0), true, true)?,
             )))

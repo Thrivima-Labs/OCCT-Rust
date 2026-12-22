@@ -294,9 +294,9 @@ impl RangeSplitter {
         };
         let ref_r = cone.ref_radius();
         let s_ang = cone.semi_angle();
-        let radius = (ref_r + self.range_v.0 * s_ang.sin())
+        let radius = (ref_r + self.range_v.0 * occt_libm::sin(s_ang))
             .abs()
-            .max((ref_r + self.range_v.1 * s_ang.sin()).abs());
+            .max((ref_r + self.range_v.1 * occt_libm::sin(s_ang)).abs());
         let mut du = TangentialDeflection::arc_angular_step(
             radius,
             self.face_deflection,

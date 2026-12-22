@@ -53,7 +53,7 @@ pub(crate) fn smin(a: f64, b: f64) -> f64 {
 
 /// cos(M_PI / 9.0), a static of IntWalk_PWalking.cxx (folded by the compiler; the same bits as glibc's cos).
 fn cos_ref_2d() -> f64 {
-    (PI / 9.0).cos()
+    occt_libm::cos(PI / 9.0)
 }
 const ANG_REF_2D: f64 = PI / 2.0;
 const D_COEFF: f64 = 7.0;

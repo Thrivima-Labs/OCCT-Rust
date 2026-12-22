@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Port of OCCT 8.0.2 TKMesh: IMeshData, IMeshTools, BRepMeshData, BRepMesh"
 
 [dependencies]
+occt-libm = { path = "../occt-libm" }
 occt-gp = { path = "../occt-gp" }
 occt-parallel = { path = "../occt-parallel" }
 occt-math = { path = "../occt-math" }

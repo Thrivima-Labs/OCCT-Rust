@@ -40,7 +40,7 @@ pub fn make_chamfer_pln_con(
 
     let (mut dis1, mut dis2) = (the_dis1, the_dis2);
     let alpha = FRAC_PI_2 - angcon;
-    let cos_half_alpha = (alpha / 2.0).cos();
+    let cos_half_alpha = occt_libm::cos(alpha / 2.0);
     if mode == ChamfMode::ConstThroatChamfer {
         dis1 = the_dis1 / cos_half_alpha;
         dis2 = dis1;
@@ -49,8 +49,7 @@ pub fn make_chamfer_pln_con(
         let a_dis2 = the_dis1.max(the_dis2);
         let dis1dis1 = a_dis1 * a_dis1;
         let dis2dis2 = a_dis2 * a_dis2;
-        let sin_alpha = alpha.sin();
-        let cos_alpha = alpha.cos();
+        let (sin_alpha, cos_alpha) = occt_libm::sin_cos(alpha);
         let cotan_alpha = cos_alpha / sin_alpha;
         dis1 = (dis2dis2 - dis1dis1).sqrt() - a_dis1 * cotan_alpha;
         let cos_beta = (1.0 - dis1dis1 / dis2dis2).sqrt() * cos_alpha + a_dis1 / a_dis2 * sin_alpha;
@@ -58,7 +57,7 @@ pub fn make_chamfer_pln_con(
         dis2 = full_dist1 - a_dis1 / sin_alpha;
     }
 
-    let sincon = angcon.sin().abs();
+    let sincon = occt_libm::sin(angcon).abs();
     let pos_pl = pln.position();
     let mut dpl = pos_pl.x_direction().crossed(pos_pl.y_direction())?;
     if or1 == Orientation::Reversed {
@@ -81,12 +80,12 @@ pub fn make_chamfer_pln_con(
     let angle = if !ouvert {
         if (dis1 - dis2 * sincon).abs() > precision::confusion() {
             let abscos = (dis2 - dis1 * sincon).abs();
-            ((dis1 * angcon.cos()) / abscos).atan()
+            ((dis1 * occt_libm::cos(angcon)) / abscos).atan()
         } else {
             angcon
         }
     } else {
-        ((dis1 * angcon.cos()) / (dis2 + dis1 * sincon)).atan()
+        ((dis1 * occt_libm::cos(angcon)) / (dis2 + dis1 * sincon)).atan()
     };
 
     make_ch_asym_pln_con(
