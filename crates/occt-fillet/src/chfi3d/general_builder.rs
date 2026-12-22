@@ -6718,7 +6718,7 @@ fn build_step_tool(
                     } else {
                         // Concave fuse: verify all backing points stay strictly State::In!
                         let b_out = normalize2(add2(np_uv, nc_e_uv)).unwrap_or(np_uv);
-                        let sin_h = (0.5 * theta_e).sin().max(0.2);
+                        let sin_h = occt_libm::sin(0.5 * theta_e).max(0.2);
                         let anc = p0.translated(&ue_v.scaled(0.5 * len));
                         let mut d = base_m.min(*r_cyl * 0.4);
                         for _ in 0..10 {
@@ -6749,7 +6749,7 @@ fn build_step_tool(
 
                     let poly_pts: Vec<(f64, f64)> = if !*is_convex {
                         let b_out = normalize2(add2(np_uv, nc_e_uv)).unwrap_or(np_uv);
-                        let sin_h = (0.5 * theta_e).sin().max(0.2);
+                        let sin_h = occt_libm::sin(0.5 * theta_e).max(0.2);
                         let bp = sub2(tp_uv, scale2(np_uv, margin));
                         let be = scale2(b_out, -margin / sin_h);
                         let btc = sub2(tc_uv, scale2(nc_tc_uv, margin));
@@ -6762,7 +6762,7 @@ fn build_step_tool(
                         vec![tp_uv, bp, be1, be2, btc, tc_uv]
                     } else {
                         let b_out = normalize2(add2(np_uv, nc_e_uv)).unwrap_or(np_uv);
-                        let sin_h = (0.5 * theta_e).sin().max(0.2);
+                        let sin_h = occt_libm::sin(0.5 * theta_e).max(0.2);
                         let bp = add2(tp_uv, scale2(np_uv, margin));
                         let be = scale2(b_out, margin / sin_h);
                         let btc = add2(tc_uv, scale2(nc_tc_uv, margin));
@@ -6846,7 +6846,7 @@ fn build_step_tool(
                     let gamma = 2.0 * (d_c / (2.0 * *r_cyl)).asin();
                     let rad_e = normalize2(sub2((0.0, 0.0), c_uv))?;
                     let tang_e = wc_uv;
-                    let dir_tc = add2(scale2(rad_e, gamma.cos()), scale2(tang_e, gamma.sin()));
+                    let dir_tc = add2(scale2(rad_e, occt_libm::cos(gamma)), scale2(tang_e, occt_libm::sin(gamma)));
                     let tc_uv = add2(c_uv, scale2(dir_tc, *r_cyl));
                     let s_rad = if *cyl_is_outer { 1.0 } else { -1.0 };
                     let nc_tc_uv = scale2(dir_tc, s_rad);
@@ -6876,7 +6876,7 @@ fn build_step_tool(
 
                     let poly_pts: Vec<(f64, f64)> = if !*is_convex {
                         let b_out = normalize2(add2(np_uv, nc_e_uv)).unwrap_or(np_uv);
-                        let sin_h = (0.5 * theta_e).sin().max(0.2);
+                        let sin_h = occt_libm::sin(0.5 * theta_e).max(0.2);
                         let anc = p0.translated(&ue_v.scaled(0.5 * len));
                         let mut d = base_m.min(*r_cyl * 0.4);
                         for _ in 0..10 {
@@ -6910,7 +6910,7 @@ fn build_step_tool(
                         vec![qp, be1, be2, qc]
                     } else {
                         let b_out = normalize2(add2(np_uv, nc_e_uv)).unwrap_or(np_uv);
-                        let sin_h = (0.5 * theta_e).sin().max(0.2);
+                        let sin_h = occt_libm::sin(0.5 * theta_e).max(0.2);
                         let qp = add2(tp_uv, scale2(chord_dir, chord_ext));
                         let qc = sub2(tc_uv, scale2(chord_dir, chord_ext));
                         let be = scale2(b_out, base_m / sin_h);
@@ -10413,7 +10413,7 @@ fn merge_swallowed_tiny_face_specs(prepared: &mut Vec<PreparedSpec>) {
                 // lies strictly on the solid side of `F_mid` at distance > r (meaning the ball passes
                 // completely clear of `F_mid` and swallows it!).
                 let theta_lr = PI - ndot_lr.acos();
-                let sin_h = (0.5 * theta_lr).sin();
+                let sin_h = occt_libm::sin(0.5 * theta_lr);
                 let Ok(b_out) = n_left.added(n_right).normalized() else { continue };
                 let center = v0.translated(&b_out.scaled(-r / sin_h));
                 let dist_to_mid = Vec3::from_points(pa0, &center).dot(n_mid);

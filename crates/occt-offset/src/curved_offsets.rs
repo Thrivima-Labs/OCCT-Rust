@@ -469,8 +469,8 @@ pub(crate) fn try_offset_slant_cut_cylinder(
     // Verify top plane stays strictly above bottom plane all around cylinder.
     for k in 0..32 {
         let phi = (k as f64) * TAU / 32.0;
-        let zb = z_bot0 + r * (bx_slope * phi.cos() + by_slope * phi.sin());
-        let zt = z_top0 + r * tan_top * phi.cos();
+        let zb = z_bot0 + r * (bx_slope * occt_libm::cos(phi) + by_slope * occt_libm::sin(phi));
+        let zt = z_top0 + r * tan_top * occt_libm::cos(phi);
         if zt <= zb + tol * 10.0 {
             return None;
         }
@@ -478,16 +478,16 @@ pub(crate) fn try_offset_slant_cut_cylinder(
 
     let pt_cyl = |rad: f64, phi: f64, z: f64| -> Pnt {
         let v = x_vec
-            .multiplied(rad * phi.cos())
-            .added(&y_vec.multiplied(rad * phi.sin()))
+            .multiplied(rad * occt_libm::cos(phi))
+            .added(&y_vec.multiplied(rad * occt_libm::sin(phi)))
             .added(&z_vec.multiplied(z));
         origin.translated(&v)
     };
 
     let n_cyl_vec = |phi: f64| -> Vec3 {
         x_vec
-            .multiplied(phi.cos())
-            .added(&y_vec.multiplied(phi.sin()))
+            .multiplied(occt_libm::cos(phi))
+            .added(&y_vec.multiplied(occt_libm::sin(phi)))
     };
 
     let mut sewing = Sewing::new(tol.max(1e-3), true, true, false, false);
@@ -508,17 +508,17 @@ pub(crate) fn try_offset_slant_cut_cylinder(
         let mut grid: Vec<Vec<[f64; 3]>> = Vec::with_capacity(nu_half);
         for iu in 0..nu_half {
             let phi = phi_start + PI * (iu as f64) / ((nu_half - 1) as f64);
-            let zt = z_top0 + r * tan_top * phi.cos();
+            let zt = z_top0 + r * tan_top * occt_libm::cos(phi);
             let e_pt = pt_cyl(r, phi, zt);
             let u1 = n_cyl_vec(phi);
             let u2 = n_top;
             let theta = u1.dot(&u2).clamp(-1.0, 1.0).acos();
-            let sin_th = theta.sin().max(1e-12);
+            let sin_th = occt_libm::sin(theta).max(1e-12);
             let mut row: Vec<[f64; 3]> = Vec::with_capacity(nv_canal);
             for iv in 0..nv_canal {
                 let v = (iv as f64) / ((nv_canal - 1) as f64);
-                let c1 = ((1.0 - v) * theta).sin() / sin_th;
-                let c2 = (v * theta).sin() / sin_th;
+                let c1 = occt_libm::sin((1.0 - v) * theta) / sin_th;
+                let c2 = occt_libm::sin(v * theta) / sin_th;
                 let dir = u1.multiplied(c1).added(&u2.multiplied(c2));
                 let p = e_pt.translated(&dir.multiplied(d));
                 row.push([p.x(), p.y(), p.z()]);
@@ -550,8 +550,8 @@ pub(crate) fn try_offset_slant_cut_cylinder(
         let mut grid: Vec<Vec<[f64; 3]>> = Vec::with_capacity(nu_half);
         for iu in 0..nu_half {
             let phi = phi_start + PI * (iu as f64) / ((nu_half - 1) as f64);
-            let zb = z_bot0 + r * (bx_slope * phi.cos() + by_slope * phi.sin());
-            let zt = z_top0 + r * tan_top * phi.cos();
+            let zb = z_bot0 + r * (bx_slope * occt_libm::cos(phi) + by_slope * occt_libm::sin(phi));
+            let zt = z_top0 + r * tan_top * occt_libm::cos(phi);
             let p_b = pt_cyl(r_out, phi, zb);
             let p_t = pt_cyl(r_out, phi, zt);
             let mut row: Vec<[f64; 3]> = Vec::with_capacity(4);
@@ -577,17 +577,17 @@ pub(crate) fn try_offset_slant_cut_cylinder(
         let mut grid: Vec<Vec<[f64; 3]>> = Vec::with_capacity(nu_half);
         for iu in 0..nu_half {
             let phi = phi_start + PI * (iu as f64) / ((nu_half - 1) as f64);
-            let zb = z_bot0 + r * (bx_slope * phi.cos() + by_slope * phi.sin());
+            let zb = z_bot0 + r * (bx_slope * occt_libm::cos(phi) + by_slope * occt_libm::sin(phi));
             let e_pt = pt_cyl(r, phi, zb);
             let u1 = n_bot;
             let u2 = n_cyl_vec(phi);
             let theta = u1.dot(&u2).clamp(-1.0, 1.0).acos();
-            let sin_th = theta.sin().max(1e-12);
+            let sin_th = occt_libm::sin(theta).max(1e-12);
             let mut row: Vec<[f64; 3]> = Vec::with_capacity(nv_canal);
             for iv in 0..nv_canal {
                 let v = (iv as f64) / ((nv_canal - 1) as f64);
-                let c1 = ((1.0 - v) * theta).sin() / sin_th;
-                let c2 = (v * theta).sin() / sin_th;
+                let c1 = occt_libm::sin((1.0 - v) * theta) / sin_th;
+                let c2 = occt_libm::sin(v * theta) / sin_th;
                 let dir = u1.multiplied(c1).added(&u2.multiplied(c2));
                 let p = e_pt.translated(&dir.multiplied(d));
                 row.push([p.x(), p.y(), p.z()]);
@@ -717,8 +717,8 @@ pub(crate) fn try_offset_elliptic_cylinder(
     let x_dir = Dir::from_vec(x_vec).ok()?;
 
     let eval_pt = |t: f64, d_off: f64, z: f64| -> Pnt {
-        let ct = t.cos();
-        let st = t.sin();
+        let ct = occt_libm::cos(t);
+        let st = occt_libm::sin(t);
         let nx_raw = b * ct;
         let ny_raw = a * st;
         let inv_l = 1.0 / (nx_raw * nx_raw + ny_raw * ny_raw).sqrt();
@@ -733,8 +733,8 @@ pub(crate) fn try_offset_elliptic_cylinder(
     };
 
     let eval_normal = |t: f64| -> Vec3 {
-        let nx_raw = b * t.cos();
-        let ny_raw = a * t.sin();
+        let nx_raw = b * occt_libm::cos(t);
+        let ny_raw = a * occt_libm::sin(t);
         let inv_l = 1.0 / (nx_raw * nx_raw + ny_raw * ny_raw).sqrt();
         x_vec
             .multiplied(nx_raw * inv_l)
@@ -845,7 +845,7 @@ pub(crate) fn try_offset_elliptic_cylinder(
             let mut row = Vec::with_capacity(nv_rim);
             for iv in 0..nv_rim {
                 let v = FRAC_PI_2 * (iv as f64) / ((nv_rim - 1) as f64);
-                let shift = n.multiplied(d * v.cos()).added(&z_vec.multiplied(d * v.sin()));
+                let shift = n.multiplied(d * occt_libm::cos(v)).added(&z_vec.multiplied(d * occt_libm::sin(v)));
                 let p = ep.translated(&shift);
                 row.push([p.x(), p.y(), p.z()]);
             }
@@ -866,7 +866,7 @@ pub(crate) fn try_offset_elliptic_cylinder(
             let mut row = Vec::with_capacity(nv_rim);
             for iv in 0..nv_rim {
                 let v = -FRAC_PI_2 + FRAC_PI_2 * (iv as f64) / ((nv_rim - 1) as f64);
-                let shift = n.multiplied(d * v.cos()).added(&z_vec.multiplied(d * v.sin()));
+                let shift = n.multiplied(d * occt_libm::cos(v)).added(&z_vec.multiplied(d * occt_libm::sin(v)));
                 let p = ep.translated(&shift);
                 row.push([p.x(), p.y(), p.z()]);
             }
@@ -990,8 +990,8 @@ pub(crate) fn try_offset_spheroid(shape: &Shape, offset: f64, tol: f64) -> Optio
     }
 
     let eval_rz = |t: f64| -> (f64, f64) {
-        let ct = t.cos();
-        let st = t.sin();
+        let ct = occt_libm::cos(t);
+        let st = occt_libm::sin(t);
         let nr = b * ct;
         let nz = a * st;
         let inv = 1.0 / (nr * nr + nz * nz).sqrt();
@@ -1343,8 +1343,8 @@ pub(crate) fn try_offset_rounded_concave_orthogonal_arc(
     let mut clf2 = SolidClassifier::new(shape).ok()?;
     for rd in &rounds {
         let mid_ang = rd.theta0 + FRAC_PI_2 * 0.5;
-        let arc_mid_x = rd.cx + rd.r * mid_ang.cos();
-        let arc_mid_y = rd.cy + rd.r * mid_ang.sin();
+        let arc_mid_x = rd.cx + rd.r * occt_libm::cos(mid_ang);
+        let arc_mid_y = rd.cy + rd.r * occt_libm::sin(mid_ang);
         // Point slightly inside the solid wedge near the sharp corner:
         let corner_x = rd.cx + rd.sx * rd.r;
         let corner_y = rd.cy + rd.sy * rd.r;
@@ -1366,13 +1366,13 @@ pub(crate) fn try_offset_rounded_concave_orthogonal_arc(
         // Wedge 2D profile: sharp corner -> arc start -> quarter-arc -> arc end -> sharp corner.
         let p_corner = Pnt::new(corner_x, corner_y, wz0);
         let p_a = Pnt::new(
-            rd.cx + rd.r * rd.theta0.cos(),
-            rd.cy + rd.r * rd.theta0.sin(),
+            rd.cx + rd.r * occt_libm::cos(rd.theta0),
+            rd.cy + rd.r * occt_libm::sin(rd.theta0),
             wz0,
         );
         let p_b = Pnt::new(
-            rd.cx + rd.r * (rd.theta0 + FRAC_PI_2).cos(),
-            rd.cy + rd.r * (rd.theta0 + FRAC_PI_2).sin(),
+            rd.cx + rd.r * occt_libm::cos(rd.theta0 + FRAC_PI_2),
+            rd.cy + rd.r * occt_libm::sin(rd.theta0 + FRAC_PI_2),
             wz0,
         );
         let circ_ax = Ax2::new(Pnt::new(rd.cx, rd.cy, wz0), Dir::DZ, Dir::DX).ok()?;
@@ -1418,8 +1418,8 @@ pub(crate) fn try_offset_rounded_concave_orthogonal_arc(
         // Exposed rim clipped-torus 90-degree sectors (meridian disk of radius g centered at
         // (r = rd.r, z = z_rim) clipped to r >= 0, revolved by 90° over [theta0, theta0 + PI/2]).
         let add_rim_sector = |z_rim: f64| -> Option<Shape> {
-            let start_dir = Dir::new(rd.theta0.cos(), rd.theta0.sin(), 0.0).ok()?;
-            let perp_dir = Dir::new(-rd.theta0.sin(), rd.theta0.cos(), 0.0).ok()?;
+            let start_dir = Dir::new(occt_libm::cos(rd.theta0), occt_libm::sin(rd.theta0), 0.0).ok()?;
+            let perp_dir = Dir::new(-occt_libm::sin(rd.theta0), occt_libm::cos(rd.theta0), 0.0).ok()?;
             let c_rim = Pnt::new(rd.cx, rd.cy, z_rim);
             let meridian_center = c_rim.translated(&Vec3::from_dir(&start_dir).multiplied(rd.r));
             // Plane of meridian: origin at c_rim, X = start_dir (radial r), Y = +Z, normal = -perp_dir.

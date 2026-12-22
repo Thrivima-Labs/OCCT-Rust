@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+occt-libm = { path = "../occt-libm" }
 occt-gp = { path = "../occt-gp" }
 occt-parallel = { path = "../occt-parallel" }
 occt-math = { path = "../occt-math" }

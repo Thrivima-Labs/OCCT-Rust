@@ -5154,7 +5154,7 @@ fn apply_closed_extruded_wall_on_surface_direct(
                 for i in 0..=n_spans {
                     let s = i as f64 / n_spans as f64;
                     let phi = phi_a + s * (phi_b - phi_a);
-                    let (sp, cp) = phi.sin_cos();
+                    let (sp, cp) = occt_libm::sin_cos(phi);
                     let q2 = (c2.0 + r_cyl * cp, c2.1 + r_cyl * sp);
                     let n2_2d = (rad_sign * cp, rad_sign * sp);
                     let tan_2d = (-dir_sign * sp, dir_sign * cp);
@@ -6045,7 +6045,7 @@ pub(crate) fn apply_concave_crease_into_rounds_direct(
         for i in 0..=n_spans {
             let lam = i as f64 / n_spans as f64;
             let phi = 0.5 * PI + lam * (alpha_hi - 0.5 * PI);
-            let (sp, cp) = phi.sin_cos();
+            let (sp, cp) = occt_libm::sin_cos(phi);
             let z_c = r_sum * sp;
             let s_h = r_sum * cp;
             let coeff = s_h * (1.0 - h12) / h_denom;
@@ -6064,11 +6064,11 @@ pub(crate) fn apply_concave_crease_into_rounds_direct(
             let wall1_first = alpha1 > alpha2;
             let n_tr = 16usize;
             let mut tr = Vec::with_capacity(n_tr + 1);
-            let (sa_hi, ca_hi) = alpha_hi.sin_cos();
+            let (sa_hi, ca_hi) = occt_libm::sin_cos(alpha_hi);
             for i in 0..=n_tr {
                 let lam = i as f64 / n_tr as f64;
                 let phi = alpha_hi + lam * (alpha_lo - alpha_hi);
-                let (sp, cp) = phi.sin_cos();
+                let (sp, cp) = occt_libm::sin_cos(phi);
                 let z_c = r_sum * sp;
                 let s_cyl = r_sum * cp;
                 let s_wall = (r_sum - z_c * sa_hi) / ca_hi;
@@ -7031,7 +7031,7 @@ pub(crate) fn apply_var_rad_plane_cyl_open_direct(
                 "variable blend setback exceeds cylinder radius",
             ));
         }
-        let r_hat = c_x.scaled(ang.cos()).added(&c_y.scaled(ang.sin()));
+        let r_hat = c_x.scaled(occt_libm::cos(ang)).added(&c_y.scaled(occt_libm::sin(ang)));
         let e_pt = c_loc.translated(&r_hat.scaled(radius_cyl));
         let p1 = e_pt.translated(&r_hat.scaled(wp_r * d_plane));
         let p2 = e_pt.translated(&z_v.scaled(wc_z * d_cyl));
@@ -9247,8 +9247,8 @@ fn apply_open_planar_wall_chain_direct(
         let u_perp = u1.subtracted(&u2.scaled(cos_phi)).normalized()?;
         let ang = v * phi;
         Ok(c.translated(
-            &u2.scaled(r * ang.cos())
-                .added(&u_perp.scaled(r * ang.sin())),
+            &u2.scaled(r * occt_libm::cos(ang))
+                .added(&u_perp.scaled(r * occt_libm::sin(ang))),
         ))
     };
 
@@ -9369,7 +9369,7 @@ fn apply_open_planar_wall_chain_direct(
         else {
             unreachable!();
         };
-        let u_rad = x_c.scaled(th.cos()).added(&y_c.scaled(th.sin()));
+        let u_rad = x_c.scaled(occt_libm::cos(th)).added(&y_c.scaled(occt_libm::sin(th)));
         let n2 = u_rad.scaled(cyl_out);
         let p_ring = o_c.translated(&u_rad.scaled(r_off));
         let z = (s_ball * r - Vec3::from_points(&o1, &p_ring).dot(&n1)) / ax_dot_n1;

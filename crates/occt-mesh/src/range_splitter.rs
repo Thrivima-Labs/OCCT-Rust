@@ -488,7 +488,7 @@ impl RangeSplitter {
         // a spindle torus (radii 323 m, patch 0.03 mm) otherwise got ~16 million U
         // steps. A face whose V range includes v = 0 keeps R + r and R as before.
         let two_pi = 2.0 * std::f64::consts::PI;
-        let (c0, c1) = (self.range_v.0.cos(), self.range_v.1.cos());
+        let (c0, c1) = (occt_libm::cos(self.range_v.0), occt_libm::cos(self.range_v.1));
         let mut cos_min = c0.min(c1);
         let mut cos_max = c0.max(c1);
         if two_pi * (self.range_v.0 / two_pi).ceil() <= self.range_v.1 {
