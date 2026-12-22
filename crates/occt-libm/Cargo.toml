@@ -3,5 +3,6 @@ name = "occt-libm"
 description = "sin, cos, sincos, sinh, cosh and tanh that give the same bits on every machine"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# A translation of glibc's code, so without the OCCT exception.
+license = "LGPL-2.1-or-later"
 publish.workspace = true
