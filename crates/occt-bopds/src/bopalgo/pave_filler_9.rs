@@ -26,15 +26,8 @@ impl PaveFiller {
 
         let types = [t1, t2];
         let mut seen: HashSet<i32> = HashSet::new();
-        struct Task {
-            pb: PaveBlockHandle,
-            e: occt_topo::Edge,
-            t1: f64,
-            t2: f64,
-            v1: occt_topo::Vertex,
-            v2: occt_topo::Vertex,
-        }
-        let mut tasks: Vec<Task> = Vec::new();
+        let mut blocks: Vec<PaveBlockHandle> = Vec::new();
+        let mut ranges: Vec<ShrunkRange> = Vec::new();
 
         for (n0, n1) in pairs {
             let ns = [n0, n1];
@@ -67,23 +60,20 @@ impl PaveFiller {
                     ) else {
                         continue;
                     };
-                    tasks.push(Task {
-                        pb,
-                        e: e.clone(),
-                        t1: pt1,
-                        t2: pt2,
-                        v1,
-                        v2,
-                    });
+                    let mut sr = ShrunkRange::new();
+                    sr.set_data(e.clone(), pt1, pt2, v1, v2);
+                    blocks.push(pb);
+                    ranges.push(sr);
                 }
             }
         }
 
-        for task in tasks {
-            let mut sr = ShrunkRange::new();
-            sr.set_data(task.e, task.t1, task.t2, task.v1, task.v2);
+        // The ranges do not depend on each other; OCCT works them out in parallel too.
+        occt_parallel::map_mut(self.options.run_parallel(), &mut ranges, &mut (), || (), |_, _, sr| {
             let _ = sr.perform();
-            self.analyze_shrunk_data(&task.pb, &sr);
+        });
+        for (pb, sr) in blocks.iter().zip(&ranges) {
+            self.analyze_shrunk_data(pb, sr);
         }
     }
 }

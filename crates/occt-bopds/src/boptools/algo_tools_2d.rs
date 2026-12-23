@@ -37,6 +37,11 @@ impl AlgoTools2D {
             return Ok(());
         }
         let (c2d, tol_pc) = Self::curve_on_surface_simple(e, f, ctx)?;
+        Self::attach_new_pcurve(e, f, c2d, tol_pc)
+    }
+
+    /// The second half of `build_pcurve_for_edge_on_face`: gives the edge the curve that `make_2d` made.
+    pub fn attach_new_pcurve(e: &Edge, f: &Face, c2d: HCurve2d, tol_pc: f64) -> Result<()> {
         let tol_edge = bt::tolerance_edge(e);
         let tol_fact = tol_edge.max(tol_pc);
         Builder.update_edge_pcurve_face(e, Some(c2d), f, tol_fact)?;
@@ -287,15 +292,23 @@ impl AlgoTools2D {
         f: &Face,
         ctx: &mut Context,
     ) -> Result<(HCurve2d, f64, f64, f64)> {
+        Self::make_2d_with_tol(e, f, bt::tolerance_edge(e), ctx)
+    }
+
+    /// `make_2d` as if the edge had the tolerance `tol`: how close the curve is made depends on it.
+    pub fn make_2d_with_tol(
+        e: &Edge,
+        f: &Face,
+        mut tol: f64,
+        ctx: &mut Context,
+    ) -> Result<(HCurve2d, f64, f64, f64)> {
         let (c2d_opt, f2, l2, _) = bt::curve_on_surface(e, f);
         if let Some(c2d) = c2d_opt {
-            let tol = bt::tolerance_edge(e);
             return Ok((c2d, f2, l2, tol));
         }
         let (Some(c3d), f3d, l3d) = bt::curve_transformed(e)? else {
             return Err(Error::Construction("BOPTools_AlgoTools2D::Make2D: null 3D curve"));
         };
-        let mut tol = bt::tolerance_edge(e);
         let c2d = Self::make_pcurve_on_face(f, &c3d, f3d, l3d, &mut tol, Some(ctx))?;
         Ok((c2d, f3d, l3d, tol))
     }

@@ -224,6 +224,11 @@ impl DS {
 
     /// Initializes the data structure for the arguments (`BOPDS_DS::Init`).
     pub fn init(&mut self, fuzz: f64) {
+        self.init_with(fuzz, false);
+    }
+
+    /// `init`; with `parallel` the boxes of the edges and faces are worked out on several threads.
+    pub fn init_with(&mut self, fuzz: f64, parallel: bool) {
         if self.arguments.is_empty() {
             return;
         }
@@ -247,8 +252,8 @@ impl DS {
 
         let additional_tol = fuzz.max(precision::confusion()) * 0.5;
         let _vc = self.prepare_vertices(additional_tol);
-        let ec = self.prepare_edges(additional_tol);
-        let fc = self.prepare_faces(additional_tol);
+        let ec = self.prepare_edges(additional_tol, parallel);
+        let fc = self.prepare_faces(additional_tol, parallel);
         let _sc = self.prepare_solids();
 
         self.build_vertex_edge_map();
@@ -1264,8 +1269,9 @@ impl DS {
         count
     }
 
-    fn prepare_edges(&mut self, additional_tol: f64) -> usize {
+    fn prepare_edges(&mut self, additional_tol: f64, parallel: bool) -> usize {
         let mut count = 0usize;
+        let mut boxes = Vec::new();
         for i in 0..self.nb_source_shapes {
             if self.lines[i].shape_type() != ShapeEnum::Edge {
                 continue;
@@ -1303,9 +1309,11 @@ impl DS {
             } else {
                 self.lines[i].set_flag(i as i32);
             }
+            boxes.push((i, e_shape, *self.lines[i].bnd_box()));
+        }
 
-            let mut bx = *self.lines[i].bnd_box();
-            let _ = brep_bnd::add(&e_shape, &mut bx);
+        add_shapes(parallel, &mut boxes);
+        for (i, _, mut bx) in boxes {
             let subs: Vec<i32> = self.lines[i].sub_shapes().to_vec();
             for v_idx in subs {
                 let vb = self.lines[v_idx as usize].bnd_box();
@@ -1318,24 +1326,31 @@ impl DS {
         count
     }
 
-    fn prepare_faces(&mut self, additional_tol: f64) -> usize {
+    fn prepare_faces(&mut self, additional_tol: f64, parallel: bool) -> usize {
         let mut count = 0usize;
+        let mut boxes = Vec::new();
         for i in 0..self.nb_source_shapes {
             if self.lines[i].shape_type() != ShapeEnum::Face {
                 continue;
             }
             count += 1;
             let f_shape = self.lines[i].shape_unwrap().clone();
-            let mut fb = *self.lines[i].bnd_box();
-            let is_bounded_plane = f_shape.as_face().is_some_and(|f| {
-                !bt::natural_restriction(&f)
-                    && bt::surface(&f)
-                        .0
-                        .is_some_and(|s| matches!(s.as_ref(), occt_geom::Surface::Plane(_)))
-            });
-            if !is_bounded_plane {
-                let _ = brep_bnd::add(&f_shape, &mut fb);
+            if !is_bounded_plane(&f_shape) {
+                boxes.push((i, f_shape, *self.lines[i].bnd_box()));
             }
+        }
+        add_shapes(parallel, &mut boxes);
+
+        let mut boxes = boxes.into_iter().peekable();
+        for i in 0..self.nb_source_shapes {
+            if self.lines[i].shape_type() != ShapeEnum::Face {
+                continue;
+            }
+            let f_shape = self.lines[i].shape_unwrap().clone();
+            // Only those that are no bounded planes have one yet.
+            let added = boxes.next_if(|b| b.0 == i);
+            let is_bounded_plane = added.is_none();
+            let mut fb = added.map_or(*self.lines[i].bnd_box(), |b| b.2);
 
             let wire_indices: Vec<i32> = self.lines[i].sub_shapes().to_vec();
             let mut new_subs: Vec<i32> = Vec::new();
@@ -1495,6 +1510,21 @@ fn compute_parameter(vertex: &Vertex, edge: &Edge) -> f64 {
     } else {
         0.0
     }
+}
+
+/// Adds each shape to its box (the first number says whose it is). None depends on another one.
+fn add_shapes(parallel: bool, boxes: &mut [(usize, Shape, BndBox)]) {
+    occt_parallel::map_mut(parallel, boxes, &mut (), || (), |_, _, (_, s, b)| {
+        let _ = brep_bnd::add(s, b);
+    });
+}
+
+/// Is it a plane with its own bounds? Its edges say how far it reaches.
+fn is_bounded_plane(f: &Shape) -> bool {
+    f.as_face().is_some_and(|f| {
+        !bt::natural_restriction(&f)
+            && bt::surface(&f).0.is_some_and(|s| matches!(s.as_ref(), occt_geom::Surface::Plane(_)))
+    })
 }
 
 #[cfg(test)]

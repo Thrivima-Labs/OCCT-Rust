@@ -4,13 +4,14 @@
 //! Licensed under LGPL-2.1-only WITH OCCT-exception-1.0, following OCCT 8.0.2.
 
 use crate::shape_ext::ShapeExt;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use occt_bnd::BndBox;
 use occt_extrema2::brep_bnd;
-use occt_geom::geom2d::GeomCurve2d;
+use occt_geom::geom2d::{GeomCurve2d, HCurve2d};
 use occt_geom::{GeomCurve, GeomSurface, Surface};
 use occt_gp::precision;
+use occt_inttools::Context;
 use occt_topo::brep::tool as bt;
 use occt_topo::Builder;
 use occt_topo::{Edge, Explorer, Face, Orientation, ShapeEnum};
@@ -368,7 +369,43 @@ impl PaveFiller {
             }
         }
 
-        for task in tasks {
+        // To work out the new curves takes nearly all of the time. They depend on each other only through the tolerance of an
+        // edge, which each of its curves may raise, so the edges are shared among the threads and each one gets its curves in
+        // turn. Below, everything is attached in the order of the tasks.
+        let mut edges: Vec<Vec<usize>> = Vec::new();
+        let mut place: HashMap<_, usize> = HashMap::new();
+        for (i, task) in tasks.iter().enumerate() {
+            let Some(shared) = task.e.as_shape().tshape() else {
+                continue;
+            };
+            if task.ez.is_none() && bt::curve_on_surface(&task.e, &task.f).0.is_none() {
+                let at = *place.entry(std::sync::Arc::as_ptr(shared)).or_insert(edges.len());
+                if at == edges.len() {
+                    edges.push(Vec::new());
+                }
+                edges[at].push(i);
+            }
+        }
+        /// A curve, if there is one, and its tolerance, for an edge that has the tolerance `edge_tol` by then.
+        struct Made {
+            edge_tol: f64,
+            curve: Option<(HCurve2d, f64)>,
+        }
+        let run_parallel = self.options.run_parallel();
+        let made = occt_parallel::map_mut(run_parallel, &mut edges, &mut self.context, Context::new, |ctx, _, edge| {
+            let mut tol = bt::tolerance_edge(&tasks[edge[0]].e);
+            let mut made = Vec::with_capacity(edge.len());
+            for &i in edge.iter() {
+                let curve = AlgoTools2D::make_2d_with_tol(&tasks[i].e, &tasks[i].f, tol, ctx).ok().map(|c| (c.0, c.3));
+                let edge_tol = tol;
+                tol = curve.as_ref().map_or(tol, |c| tol.max(c.1));
+                made.push((i, Made { edge_tol, curve }));
+            }
+            made
+        });
+        let mut made: HashMap<usize, Made> = made.into_iter().flatten().collect();
+
+        for (i, task) in tasks.into_iter().enumerate() {
             let (c2d_opt, f_r, l_r, _) = bt::curve_on_surface(&task.e, &task.f);
             let mut failed = false;
             if c2d_opt.is_none() {
@@ -385,11 +422,20 @@ impl PaveFiller {
                     }
                 }
                 if i_err != 0 {
-                    let _ = AlgoTools2D::build_pcurve_for_edge_on_face(
-                        &task.e,
-                        &task.f,
-                        &mut self.context,
-                    );
+                    match made.remove(&i) {
+                        Some(m) if m.edge_tol.to_bits() == bt::tolerance_edge(&task.e).to_bits() => {
+                            if let Some((c2d, tol)) = m.curve {
+                                let _ = AlgoTools2D::attach_new_pcurve(&task.e, &task.f, c2d, tol);
+                            }
+                        }
+                        _ => {
+                            let _ = AlgoTools2D::build_pcurve_for_edge_on_face(
+                                &task.e,
+                                &task.f,
+                                &mut self.context,
+                            );
+                        }
+                    }
                 }
                 let (c2d_new, _, _, _) = bt::curve_on_surface(&task.e, &task.f);
                 if c2d_new.is_none() {

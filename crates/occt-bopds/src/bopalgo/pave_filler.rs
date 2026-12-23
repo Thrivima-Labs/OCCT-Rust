@@ -228,7 +228,7 @@ impl PaveFiller {
         let fuzz = self.options.fuzzy_value();
         let mut ds = DS::new();
         ds.set_arguments(self.arguments.clone());
-        ds.init(fuzz);
+        ds.init_with(fuzz, self.options.run_parallel());
 
         self.context = Context::new();
 

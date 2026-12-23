@@ -1144,7 +1144,7 @@ impl Builder {
         }
 
         let in_parts_map =
-            tools::classify_faces(&l_faces, &l_solids, &mut self.context, &shape_box_map, &solids_if);
+            tools::classify_faces(&l_faces, &l_solids, self.run_parallel, &mut self.context, &shape_box_map, &solids_if);
 
         for i in 0..draft_solid_map.len() {
             let (sol_k, sd) = draft_solid_map.get_index(i).unwrap();
@@ -1290,24 +1290,30 @@ impl Builder {
             tasks.push((s.clone(), sfs));
         }
 
-        let bb = BRepBuilder;
-        for (sol_s, sfs) in tasks {
+        // The solids do not depend on each other. Each thread has its own context, as in BOPTools_Parallel.
+        let run_parallel = self.run_parallel;
+        let own = &mut self.context;
+        let split = occt_parallel::map_mut(run_parallel, &mut tasks, own, Context::new, |ctx, _, (_, sfs)| {
             let mut bs = BuilderSolid::new();
-            bs.set_shapes(sfs);
-            bs.set_run_parallel(self.run_parallel);
-            bs.set_context(std::mem::take(&mut self.context));
+            bs.set_shapes(std::mem::take(sfs));
+            bs.set_run_parallel(run_parallel);
+            bs.set_context(std::mem::take(ctx));
             bs.perform();
-            if let Some(ctx) = bs.take_context() {
-                self.context = ctx;
+            if let Some(used) = bs.take_context() {
+                *ctx = used;
             }
-            solids_im.add(ShapeKey(sol_s.clone()), bs.areas().to_vec());
+            (bs.areas().to_vec(), bs.report().clone())
+        });
+
+        let bb = BRepBuilder;
+        for ((sol_s, _), (areas, report)) in tasks.into_iter().zip(split) {
+            solids_im.add(ShapeKey(sol_s.clone()), areas);
 
             // Convert all BuilderSolid errors/warnings to warnings with compound(solid, shape).
-            for alert in bs
-                .report()
+            for alert in report
                 .warnings()
                 .iter()
-                .chain(bs.report().errors().iter())
+                .chain(report.errors().iter())
             {
                 if let Some(ref ash) = alert.shape {
                     let ws = bb.make_compound().into_shape();

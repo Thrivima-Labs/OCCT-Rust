@@ -13,7 +13,7 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKBO/{BOPAlgo, BRepAlgoAPI}` full Boolean
 
 ## Design notes
 
-- **Deterministic on any number of threads:** Splitting the faces runs in parallel by default (`Options::get_parallel_mode()`; OCCT's default is off) and the results are used in face order, so the output is bit-identical to `SetRunParallel(false)` (`tests/parallel.rs`). The oracles, golden tests, and benchmarks execute with `SetRunParallel(false)`. Insertion-ordered `IndexedSet` / `IndexedDataMap` mirror OCCT's `NCollection_IndexedMap` / `NCollection_IndexedDataMap` so shape traversal order is deterministic.
+- **Deterministic on any number of threads:** Splitting the faces, sorting faces into solids (`classify_faces`), and building the solids run in parallel by default (`Options::get_parallel_mode()`; OCCT's default is off) and the results are used in their order, so the output is bit-identical to `SetRunParallel(false)` (`tests/parallel.rs`). The oracles, golden tests, and benchmarks execute with `SetRunParallel(false)`. Insertion-ordered `IndexedSet` / `IndexedDataMap` mirror OCCT's `NCollection_IndexedMap` / `NCollection_IndexedDataMap` so shape traversal order is deterministic.
 - **Persistent history maps:** `src/history.rs` ports `BRepTools_History` (`Generated`, `Modified`, `IsRemoved`/`IsDeleted`, `Merge`, `ReplaceGenerated`, `ReplaceModified`, `Remove`), exposed on `Builder`, `Bop`, `Section`, `Splitter`, `CellsBuilder`, and all `BRepAlgoAPI_*` wrappers.
 - **Upstream reuse:** Reuses `occt-{bopds, inttools, classify, extrema2, brepbuilder, brepbuilder2, check, gprop, bnd, topo, geom, gp, math, int2d, brepadaptor, shapediff}` without duplicating geometry, intersection, or classification logic.
 - **Two clean local workarounds for upstream `occt-bopds` bugs (without editing `crates/occt-bopds/`):**
@@ -140,5 +140,5 @@ Pair: `oracle/bop_bench.cpp` (`-O2 -ffp-contract=off -fno-fast-math`) vs `crates
 
 - `ShapeUpgrade_UnifySameDomain` (not yet ported in workspace): `CellsBuilder::remove_internal_boundaries` fully removes internal boundaries between solids via `BuilderSolid`, while edge/face internal-boundary unification emits `RemovalOfIBForEdgesFailed` / `RemovalOfIBForFacesFailed` warnings and preserves un-unified shapes.
 - `BRepAlgoAPI_BuilderAlgo::SimplifyResult` (same dependency on `ShapeUpgrade_UnifySameDomain`).
-- `BOPAlgo_Options::SetRunParallel(true)` for the solid builders (`BuilderSolid`, `FillImagesSolids`), which stay sequential.
+- `BOPAlgo_Options::SetRunParallel(true)` for the steps inside one `BuilderSolid` other than sorting its internal faces, and for the same-domain faces; they stay sequential.
 - `BOPAlgo_PaveFiller::report()` access from `brepalgoapi/*.rs` (`PaveFiller::options` is `pub(crate)` in `occt-bopds`); errors are surfaced as `BopAlertKind::IntersectionFailed`.

@@ -1595,10 +1595,11 @@ fn is_internal_face_with_bounds(
     }
 }
 
-/// `BOPAlgo_Tools::ClassifyFaces` (sequential).
+/// `BOPAlgo_Tools::ClassifyFaces`.
 pub fn classify_faces(
     faces: &[Shape],
     solids: &[Shape],
+    run_parallel: bool,
     ctx: &mut Context,
     shape_box_map: &HashMap<ShapeKey, BndBox>,
     solids_if: &HashMap<ShapeKey, Vec<Shape>>,
@@ -1606,47 +1607,44 @@ pub fn classify_faces(
     let mut in_parts: IndexedDataMap<ShapeKey, Vec<Shape>> = IndexedDataMap::new();
 
     // Build face boxes and BVH tree.
-    let mut face_boxes: Vec<(Shape, BndBox)> = Vec::with_capacity(faces.len());
-    let mut tree = BoxTree::with_capacity(faces.len());
-    for (i, f) in faces.iter().enumerate() {
-        let bx = if let Some(b) = shape_box_map.get(&ShapeKey(f.clone())) {
-            *b
+    let mut face_boxes: Vec<(Shape, BndBox)> = faces.iter().map(|f| (f.clone(), BndBox::new())).collect();
+    occt_parallel::map_mut(run_parallel, &mut face_boxes, &mut (), || (), |_, _, (f, b)| {
+        if let Some(known) = shape_box_map.get(&ShapeKey(f.clone())) {
+            *b = *known;
         } else {
-            let mut b = BndBox::new();
-            let _ = brep_bnd_lib::add(f, &mut b, false);
-            b
-        };
-        tree.add_bnd(i as i32, &bx);
-        face_boxes.push((f.clone(), bx));
+            let _ = brep_bnd_lib::add(f, b, false);
+        }
+    });
+    let mut tree = BoxTree::with_capacity(faces.len());
+    for (i, (_, bx)) in face_boxes.iter().enumerate() {
+        tree.add_bnd(i as i32, bx);
     }
     tree.build();
 
-    let mut indices = Vec::new();
-    for sol_s in solids {
-        let Some(solid) = sol_s.as_solid() else {
-            continue;
-        };
+    // The solids do not depend on each other. Each thread has its own context, as in BOPTools_Parallel.
+    let mut solids: Vec<(&Shape, Solid)> = solids.iter().filter_map(|s| Some((s, s.as_solid()?))).collect();
+    let inside = occt_parallel::map_mut(run_parallel, &mut solids, ctx, Context::new, |ctx, _, (sol_s, solid)| {
+        let (sol_s, solid) = (*sol_s, &*solid);
+        let mut indices = Vec::new();
         let box_s = if let Some(b) = shape_box_map.get(&ShapeKey(sol_s.clone())) {
             *b
         } else {
             let mut b = BndBox::new();
             let _ = brep_bnd_lib::add(sol_s, &mut b, false);
-            if !b.is_whole() && BopdsAlgoTools::is_inverted_solid(&solid) {
+            if !b.is_whole() && BopdsAlgoTools::is_inverted_solid(solid) {
                 b.set_whole();
             }
             b
         };
 
         // Select candidate faces via BVH before exploring the solid's own sub-shapes.
-        indices.clear();
         if box_s.is_whole() {
             indices.extend(0..face_boxes.len() as i32);
         } else if let Some(bvh) = BvhBox3::from_bnd(&box_s) {
             tree.select_box(&bvh, &mut indices);
         }
         if indices.is_empty() {
-            in_parts.add(ShapeKey(sol_s.clone()), Vec::new());
-            continue;
+            return Vec::new();
         }
 
         let own_if = solids_if
@@ -1815,7 +1813,7 @@ pub fn classify_faces(
             }
             if is_internal_face_with_edge_map(
                 &f_cls,
-                &solid,
+                solid,
                 &mef_ds,
                 &solid_edges,
                 precision::confusion(),
@@ -1825,6 +1823,9 @@ pub fn classify_faces(
             }
         }
 
+        in_faces
+    });
+    for ((sol_s, _), in_faces) in solids.into_iter().zip(inside) {
         in_parts.add(ShapeKey(sol_s.clone()), in_faces);
     }
 

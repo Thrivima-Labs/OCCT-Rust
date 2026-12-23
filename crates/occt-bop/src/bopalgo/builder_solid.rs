@@ -418,7 +418,7 @@ impl BuilderSolid {
 
         let faces: Vec<Shape> = mfs.iter().map(|k| k.0.clone()).collect();
         let ctx = self.base.context.as_mut().unwrap();
-        let mslf = tools::classify_faces(&faces, &self.base.areas, ctx, &self.boxes, &HashMap::new());
+        let mslf = tools::classify_faces(&faces, &self.base.areas, self.base.run_parallel, ctx, &self.boxes, &HashMap::new());
 
         let mut mf_done: HashSet<ShapeKey> = HashSet::new();
         for i in 0..mslf.len() {
