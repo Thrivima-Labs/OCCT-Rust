@@ -55,6 +55,13 @@ Port of Open CASCADE Technology (OCCT) 8.0.2 `ModelingAlgorithms/TKBO/IntTools` 
 9. `IntTools_WLineTool.cxx:1050`: dead condition `X < umin && X > umax && Y < vmin && Y > vmax` is always false and omitted.
 10. `IntTools_FaceFace.cxx:2536`: `PerformPlanes` calls `aCurve.SetFirstCurve2d(H1)` instead of `SetSecondCurve2d(H1)` when `!theApprox2` (confirmed by `pln_pln_cross_no2`: `has1: false, has2: false`).
 
+## Different from OCCT
+
+- `BeanFaceIntersector` keeps the boxes of a face's parts in the context, without a tolerance, and every edge enlarges
+  them by its own. OCCT keeps them enlarged by the tolerance of the first edge that needed them, so what comes out for
+  an edge can depend on the edges before it, and in parallel mode on which thread was quicker (`tests/order.rs`: one
+  line of 24 differed in 6 of about 90 random sets, mostly by the last bit of a parameter, once by 0.006).
+
 ## AddressSanitizer Findings
 
 All 3 oracle binaries (`inttools_core`, `inttools_ctx_ef`, `inttools_ff`) were compiled with `-O1 -g -fsanitize=address -fno-omit-frame-pointer` and run with `ASAN_OPTIONS=detect_leaks=0`:

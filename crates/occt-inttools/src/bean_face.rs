@@ -1028,6 +1028,9 @@ impl BeanFaceIntersector {
         surf_data.remove_range_out_all();
         surf_data.clear_grid();
 
+        // The boxes are kept without a tolerance, and each edge enlarges them by its own. OCCT keeps them as the first edge
+        // needed them. Then the result for an edge can depend on which others came before it, and that is left to chance
+        // when several threads share the edges of a face.
         let mut f_box = BndBox::new();
         let f_box_found = if let Some(b) = surf_data.find_box(&surf_range) {
             f_box = b;
@@ -1062,7 +1065,6 @@ impl BeanFaceIntersector {
                     self.my_u_max,
                     self.my_v_min,
                     self.my_v_max,
-                    self.my_criteria,
                     &mut surf_data,
                 )?;
                 surf_data.add_box(surf_range, f_box);
@@ -1074,11 +1076,12 @@ impl BeanFaceIntersector {
                 self.my_u_max,
                 self.my_v_min,
                 self.my_v_max,
-                self.my_face_tolerance,
+                0.0,
                 &mut f_box,
             )?;
             surf_data.add_box(surf_range, f_box);
         }
+        f_box.enlarge(self.tolerance_of_whole(&sa)?);
 
         let mut e_box = BndBox::new();
         add_curve_adaptor_range(
@@ -1254,6 +1257,11 @@ impl BeanFaceIntersector {
         Ok(true)
     }
 
+    /// What the box of the whole surface is enlarged by; those of its parts are enlarged by `my_criteria`.
+    fn tolerance_of_whole(&self, sa: &SurfaceAdaptor) -> Result<f64> {
+        Ok(if sa.get_type()? == SurfaceType::BSplineSurface { self.my_criteria } else { self.my_face_tolerance })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn localize_solutions(
         &self,
@@ -1361,7 +1369,7 @@ impl BeanFaceIntersector {
                     continue;
                 }
 
-                let box_s = if let Some(b) = surf_data.find_box(&new_s) {
+                let mut box_s = if let Some(b) = surf_data.find_box(&new_s) {
                     b
                 } else {
                     let mut b = BndBox::new();
@@ -1372,7 +1380,6 @@ impl BeanFaceIntersector {
                             cur_par_u,
                             prev_par_v,
                             cur_par_v,
-                            self.my_criteria,
                             surf_data,
                         )?;
                     } else {
@@ -1382,7 +1389,7 @@ impl BeanFaceIntersector {
                             cur_par_u,
                             prev_par_v,
                             cur_par_v,
-                            self.my_criteria,
+                            0.0,
                             &mut b,
                         )?;
                     }
@@ -1392,7 +1399,9 @@ impl BeanFaceIntersector {
                             main_box_found_c = true;
                         }
                     }
-                    if b.is_out(&main_box_c) {
+                    let mut enlarged = b;
+                    enlarged.enlarge(self.my_criteria);
+                    if enlarged.is_out(&main_box_c) {
                         surf_data.add_out_range(new_s);
                         has_out_v = true;
                         cur_index_v += 1;
@@ -1402,6 +1411,7 @@ impl BeanFaceIntersector {
                     surf_data.add_box(new_s, b);
                     b
                 };
+                box_s.enlarge(self.my_criteria);
 
                 if box_s.is_out(box_curve) {
                     has_out_v = true;
@@ -1441,6 +1451,7 @@ impl BeanFaceIntersector {
                         if !main_box_found_s {
                             if let Some(mb) = surf_data.find_box(&root_s) {
                                 main_box_s = mb;
+                                main_box_s.enlarge(self.tolerance_of_whole(sa)?);
                                 main_box_found_s = true;
                             }
                         }
@@ -1585,19 +1596,16 @@ fn set_empty_result_range(par: f64, mr: &mut MarkedRangeSet) -> bool {
     add
 }
 
-#[allow(clippy::too_many_arguments)]
 fn get_surface_box(
     surf: &SurfaceAdaptor,
     u1: f64,
     u2: f64,
     v1: f64,
     v2: f64,
-    tol: f64,
     sdata: &mut SurfaceRangeLocalizeData,
 ) -> Result<BndBox> {
     let mut total = BndBox::new();
     build_box(surf, u1, u2, v1, v2, sdata, &mut total)?;
-    total.enlarge(tol);
     Ok(total)
 }
 
