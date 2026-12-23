@@ -5,7 +5,7 @@ use occt_bopds::{GlueEnum, PaveFiller};
 use occt_topo::Shape;
 
 use crate::bopalgo::{Bop, Operation};
-use crate::brepalgoapi::algo::AlgoState;
+use crate::brepalgoapi::algo::{AlgoState, Built};
 use crate::error::{BopAlertKind, BopReport};
 use crate::history::History;
 
@@ -20,6 +20,19 @@ pub struct BooleanOperation {
     pub(crate) check_inverted: bool,
     pub(crate) fill_history: bool,
     pub(crate) history: Option<History>,
+    built: Option<Built<Options>>,
+}
+
+/// The options that the result depends on.
+#[derive(PartialEq)]
+struct Options {
+    operation: Operation,
+    non_destructive: bool,
+    glue: GlueEnum,
+    check_inverted: bool,
+    fill_history: bool,
+    fuzzy_value: f64,
+    use_obb: bool,
 }
 
 impl Default for BooleanOperation {
@@ -40,6 +53,19 @@ impl BooleanOperation {
             check_inverted: true,
             fill_history: true,
             history: None,
+            built: None,
+        }
+    }
+
+    fn options(&self) -> Options {
+        Options {
+            operation: self.operation,
+            non_destructive: self.non_destructive,
+            glue: self.glue,
+            check_inverted: self.check_inverted,
+            fill_history: self.fill_history,
+            fuzzy_value: self.algo.fuzzy_value,
+            use_obb: self.algo.use_obb,
         }
     }
 
@@ -123,7 +149,26 @@ impl BooleanOperation {
         self.fill_history = flag;
     }
 
+    /// Runs the operation, unless the last `build` already ran it for these same shapes and options and nobody has
+    /// changed them or the result since. Then the result stays as it is.
+    ///
+    /// `Cut::new`, `Fuse::new` and `Common::new` build at once, as OCCT's constructors do, and callers used to OCCT
+    /// often ask for `build` after them. OCCT's `Build()` then does all the work a second time, on arguments whose
+    /// tolerances the first time may have raised, so its result can differ from the first one.
+    ///
+    /// No other thread may change the arguments while it runs.
     pub fn build(&mut self) {
+        let options = self.options();
+        if self.built.as_ref().is_some_and(|b| b.holds(&self.arguments, &self.tools, &options, &self.algo.shape)) {
+            return;
+        }
+        // Forgotten first: a panic must not leave it behind.
+        self.built = None;
+        self.run();
+        self.built = Some(Built::from(&self.arguments, &self.tools, options));
+    }
+
+    fn run(&mut self) {
         self.algo.clear();
         self.history = None;
 
@@ -155,6 +200,7 @@ impl BooleanOperation {
     }
 
     pub fn build_with_filler(&mut self, pf: PaveFiller) {
+        self.built = None;
         self.algo.is_done = false;
         self.history = None;
 

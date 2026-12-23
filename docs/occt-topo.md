@@ -74,6 +74,12 @@ non-Free shape fails only in a checked build; the port always returns `Err(Froze
 - The text reader parses like a C++ istream: an integer stops at the first non-digit, `GetReal` is `Strtod` on a
   word, and shape references count from the end of the full TShape table.
 
+## Not in OCCT
+
+- `topods::changes` counts the changes in place, all shapes together, and `Shape::changed_since` tells whether a shape or
+  anything in it was changed since then, whichever shape it was changed through. While it was not, a result made from the
+  shape is still valid; `occt-bop` uses it for that.
+
 ## Not ported
 
 - `BRep_Tool::CurveOnPlane` is ported (see "Follow-ups" below) except where OCCT approximates: the projection of

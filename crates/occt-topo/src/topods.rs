@@ -19,7 +19,9 @@ use crate::brep::{TEdge, TFace, TVertex};
 use crate::error::{Error, Result};
 use crate::top_abs::{Orientation, ShapeEnum};
 use crate::top_loc::Location;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const TYPE_MASK: u16 = 0x000F;
@@ -31,6 +33,16 @@ const BIT_CLOSED: u16 = 0x0100;
 const BIT_INFINITE: u16 = 0x0200;
 const BIT_CONVEX: u16 = 0x0400;
 const BIT_LOCKED: u16 = 0x0800;
+/// The flags that a result made from the shape may depend on; the others are notes about how it is used.
+const BITS_OF_SHAPE: u16 = BIT_ORIENTABLE | BIT_CLOSED | BIT_INFINITE | BIT_CONVEX | BIT_LOCKED;
+
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// How many times shapes have been changed in place so far, all shapes of the program together. Who remembers it with a
+/// result can tell later whether the shapes that it was made from are still the same: `Shape::changed_since`.
+pub fn changes() -> u64 {
+    CHANGES.load(Ordering::Acquire)
+}
 
 /// The geometric payload of a TShape: BRep_TVertex, BRep_TEdge, BRep_TFace (the only concrete TopoDS_TVertex /
 /// TEdge / TFace kinds in OCCT); the other kinds carry none.
@@ -44,6 +56,8 @@ pub(crate) enum TData {
 /// TopoDS_TShape and its kinds (TopoDS_TWire, TShell, TSolid, TCompSolid, TCompound; BRep_TVertex, TEdge, TFace).
 pub struct TShape {
     state: AtomicU16,
+    /// The number of its last change in place, counted like `changes`.
+    last_change: AtomicU64,
     children: RwLock<Arc<Vec<Shape>>>,
     pub(crate) data: TData,
 }
@@ -60,6 +74,7 @@ impl TShape {
         }
         Arc::new(TShape {
             state: AtomicU16::new(state),
+            last_change: AtomicU64::new(0),
             children: RwLock::new(Arc::new(Vec::new())),
             data,
         })
@@ -91,8 +106,23 @@ impl TShape {
     }
     #[inline]
     fn set_bit(&self, b: u16, on: bool) {
-        let s = self.state.load(Ordering::Relaxed);
-        self.state.store(if on { s | b } else { s & !b }, Ordering::Relaxed);
+        if self.bit(b) == on {
+            return;
+        }
+        // In one step each, so that two threads that set different flags of one shape do not undo each other's.
+        if on {
+            self.state.fetch_or(b, Ordering::Relaxed);
+        } else {
+            self.state.fetch_and(!b, Ordering::Relaxed);
+        }
+        if b & BITS_OF_SHAPE != 0 {
+            self.note_change();
+        }
+    }
+    /// To be called when the change has been made: who sees the new number then sees the change too.
+    #[inline]
+    fn note_change(&self) {
+        self.last_change.fetch_max(CHANGES.fetch_add(1, Ordering::AcqRel) + 1, Ordering::AcqRel);
     }
     /// The raw state word (type in bits 0-3, flags in bits 4-11), as TopoDS_TShape::myState.
     #[inline]
@@ -182,8 +212,8 @@ impl TShape {
     pub fn children(&self) -> Arc<Vec<Shape>> {
         self.children.read().unwrap().clone()
     }
-    pub(crate) fn children_mut(&self) -> RwLockWriteGuard<'_, Arc<Vec<Shape>>> {
-        self.children.write().unwrap()
+    pub(crate) fn children_mut(&self) -> Changing<'_, Arc<Vec<Shape>>> {
+        Changing { tshape: self, data: self.children.write().unwrap() }
     }
 
     /// TopoDS_TShape::EmptyCopy: a new TShape of the same kind without children; BRep kinds copy their geometry as
@@ -205,9 +235,9 @@ impl TShape {
             _ => None,
         }
     }
-    pub fn vertex_data_mut(&self) -> Option<RwLockWriteGuard<'_, TVertex>> {
+    pub fn vertex_data_mut(&self) -> Option<Changing<'_, TVertex>> {
         match &self.data {
-            TData::Vertex(v) => Some(v.write().unwrap()),
+            TData::Vertex(v) => Some(Changing { tshape: self, data: v.write().unwrap() }),
             _ => None,
         }
     }
@@ -218,12 +248,12 @@ impl TShape {
             _ => None,
         }
     }
-    pub fn edge_data_mut(&self) -> Option<RwLockWriteGuard<'_, TEdge>> {
+    pub fn edge_data_mut(&self) -> Option<Changing<'_, TEdge>> {
         match &self.data {
             TData::Edge(e) => {
-                let g = e.write().unwrap();
-                g.plane_cache.clear();
-                Some(g)
+                let data = e.write().unwrap();
+                data.plane_cache.clear();
+                Some(Changing { tshape: self, data })
             }
             _ => None,
         }
@@ -235,11 +265,39 @@ impl TShape {
             _ => None,
         }
     }
-    pub fn face_data_mut(&self) -> Option<RwLockWriteGuard<'_, TFace>> {
+    pub fn face_data_mut(&self) -> Option<Changing<'_, TFace>> {
         match &self.data {
-            TData::Face(f) => Some(f.write().unwrap()),
+            TData::Face(f) => Some(Changing { tshape: self, data: f.write().unwrap() }),
             _ => None,
         }
+    }
+}
+
+/// Access to the data of a TShape to change it. Counts as a change when it ends, before anyone else has access.
+pub struct Changing<'a, T> {
+    tshape: &'a TShape,
+    data: RwLockWriteGuard<'a, T>,
+}
+
+impl<T> Deref for Changing<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.data
+    }
+}
+
+impl<T> DerefMut for Changing<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.data
+    }
+}
+
+impl<T> Drop for Changing<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.tshape.note_change();
     }
 }
 
@@ -476,6 +534,23 @@ impl Shape {
         let mut s = self.clone();
         s.empty_copy();
         s
+    }
+    /// Has this shape, or anything in it, been changed in place since there were `n` changes (`changes`), through
+    /// whichever shape that shares it? Not in OCCT.
+    pub fn changed_since(&self, n: u64) -> bool {
+        let mut seen = HashSet::new();
+        let mut todo = vec![Arc::new(vec![self.clone()])];
+        while let Some(shapes) = todo.pop() {
+            for t in shapes.iter().filter_map(Shape::tshape) {
+                if t.last_change.load(Ordering::Acquire) > n {
+                    return true;
+                }
+                if seen.insert(Arc::as_ptr(t)) {
+                    todo.push(t.children());
+                }
+            }
+        }
+        false
     }
     /// The TShape address (0 for a null shape): the identity OCCT hashes.
     #[inline]

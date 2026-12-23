@@ -5,7 +5,7 @@ use occt_bopds::{PaveFiller, SectionAttribute};
 use occt_topo::Shape;
 
 use crate::bopalgo::Section as AlgoSection;
-use crate::brepalgoapi::algo::AlgoState;
+use crate::brepalgoapi::algo::{AlgoState, Built};
 use crate::error::{BopAlertKind, BopReport};
 use crate::history::History;
 
@@ -17,6 +17,8 @@ pub struct SectionApi {
     attr: SectionAttribute,
     fill_history: bool,
     history: Option<History>,
+    /// With the options that the result depends on.
+    built: Option<Built<(SectionAttribute, bool, f64)>>,
 }
 
 impl SectionApi {
@@ -28,6 +30,7 @@ impl SectionApi {
             attr: SectionAttribute::default(),
             fill_history: true,
             history: None,
+            built: None,
         };
         if perform_now {
             me.build();
@@ -59,7 +62,19 @@ impl SectionApi {
         self.fill_history = flag;
     }
 
+    /// Runs the operation, unless the last `build` already ran it for these same shapes and options, as
+    /// `BooleanOperation::build` does.
     pub fn build(&mut self) {
+        let options = (self.attr, self.fill_history, self.algo.fuzzy_value);
+        if self.built.as_ref().is_some_and(|b| b.holds(&self.arguments, &self.tools, &options, &self.algo.shape)) {
+            return;
+        }
+        self.built = None;
+        self.run();
+        self.built = Some(Built::from(&self.arguments, &self.tools, options));
+    }
+
+    fn run(&mut self) {
         self.algo.clear();
         self.history = None;
         let mut args = self.arguments.clone();
