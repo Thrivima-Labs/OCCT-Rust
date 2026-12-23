@@ -48,7 +48,7 @@ from a clean build (`cargo test --release -p <crate>`), not only reported by the
 | occt-shadow | Out-of-process LGPL shadow-mode corpus rebuild & 17-part CAD regression harness vs OCCT 8.0.2 (primitives, extrudes, revolves, sweeps, lofts, booleans, shells, offsets, fillets, chamfers, unify) | 17 CAD regression parts + 3 Thrivima doc files / 8 studios / 33 features (0 panics) | **17/17 geometric match (100%)** (Hausdorff ≤ 1.07e-13, vol ≤ 2.25e-16 [fillet 1.32e-10]; `boolean_manifold_block` fixed via `PostTreatFF`!) | n/a | 5 pass | **1.02–17.73x faster** on 16/17 parts (**17.73x** offset_bracket, **9.08x** chamfered_plate, **2.68x** lofted_nozzle, **1.88x** swept_elbow, **1.24x** boolean_manifold_block, **1.30x** unified_l_bracket) | — |
 
 Total: **23,997,468+ floating-point values bit-identical** with OCCT 8.0.2 across **38 crates** (**Milestones 1–8 ✅ COMPLETE**; 16,222+ shapes byte-identical as .brep text, 38/38 `occt-brepfill`, 52/52 `occt-bop`, 108/108 `occt-offset`, 839/839 `occt-hlr` 0 ulps, 90/90 `occt-shapeupgrade` 0 ulps, 31/31 `occt-fillet` blend 0 ulps + 19/19 fillets/chamfers, **17/17** `occt-shadow` suite); `cargo test --release -p <crate>` passes for all 38 crates (160 tests total); `cargo clippy --workspace --all-targets` clean.
-(occt-testkit: shared helper, 1 unit test. occt-parallel: shared thread count and parallel loops, 5 unit tests.)
+(occt-testkit: shared helper, 1 unit test. occt-parallel: shared thread count and parallel loops, 15 unit tests.)
 
 Speed ratios are OCCT time ÷ Rust time where the reports give them that way; see each report for the exact tables.
 
