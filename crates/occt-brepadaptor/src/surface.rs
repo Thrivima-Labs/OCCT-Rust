@@ -268,6 +268,14 @@ impl TransformedSurface {
         r.d1v.transform(t);
         Ok(r)
     }
+    /// The point of [`d1`](Self::d1), to the last bit.
+    pub fn d1_point(&self, u: f64, v: f64) -> Result<Pnt> {
+        let mut p = self.surf.d1_point(u, v)?;
+        if self.trsf.form() != TrsfForm::Identity {
+            p.transform(&self.trsf);
+        }
+        Ok(p)
+    }
     pub fn d2(&self, u: f64, v: f64) -> Result<SurfD2> {
         let mut r = self.surf.d2(u, v)?;
         if self.trsf.form() == TrsfForm::Identity {
@@ -1234,6 +1242,16 @@ impl SurfaceAdaptor {
             SurfaceAdaptor::Transformed(s) => s.d1(u, v),
             SurfaceAdaptor::Extrusion(s) => s.d1(u, v),
             SurfaceAdaptor::Revolution(s) => s.d1(u, v),
+        }
+    }
+    /// The point of [`d1`](Self::d1), to the last bit. Cheaper when the tangents are not needed.
+    #[inline]
+    pub fn d1_point(&self, u: f64, v: f64) -> Result<Pnt> {
+        match self {
+            SurfaceAdaptor::Geom(s) => Ok(s.d1_point(u, v)?),
+            SurfaceAdaptor::Transformed(s) => s.d1_point(u, v),
+            SurfaceAdaptor::Extrusion(s) => Ok(s.d1(u, v)?.p),
+            SurfaceAdaptor::Revolution(s) => Ok(s.d1(u, v)?.p),
         }
     }
     #[inline]

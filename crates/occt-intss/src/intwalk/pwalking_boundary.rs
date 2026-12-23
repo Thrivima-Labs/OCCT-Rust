@@ -8,6 +8,8 @@ use crate::intimp::{eval, ConstIsoparametric, Int2S};
 use crate::intsurf::{LineOn2S, PntOn2S};
 use crate::intwalk::pwalking_extrema::locate_sq_distance;
 use crate::Result;
+use std::sync::{Mutex, PoisonError};
+
 use occt_geom::SurfaceType;
 use occt_gp::{precision, Pnt, Vec3};
 use occt_math::poly::epsilon;
@@ -142,72 +144,7 @@ impl PWalking<'_> {
         init: &mut [f64; 4],
         step0: Option<&[f64; 4]>,
     ) -> Result<bool> {
-        let nb_iter_max = 60;
-        let tol = 1.0e-14;
-        let tol_nul = 1.0 / precision::infinite();
-        let min_add_val_u1 = smax(epsilon(init[0]), tol_nul);
-        let min_add_val_v1 = smax(epsilon(init[1]), tol_nul);
-        let min_add_val_u2 = smax(epsilon(init[2]), tol_nul);
-        let min_add_val_v2 = smax(epsilon(init[3]), tol_nul);
-        let free_form = |t: SurfaceType| t == SurfaceType::BezierSurface || t == SurfaceType::BSplineSurface;
-        if !free_form(s1.get_type()?) {
-            return Ok(true);
-        }
-        if !free_form(s2.get_type()?) {
-            return Ok(true);
-        }
-        let mut status = false;
-        let r1 = eval::d1(s1, init[0], init[1])?;
-        let r2 = eval::d1(s2, init[2], init[3])?;
-        let mut sq_dist_prev = r1.p.square_distance(&r2.p);
-        let p12 = Vec3::from_points(&r1.p, &r2.p);
-        let mut grad_fu = -p12.dot(&r1.d1u);
-        let mut grad_fv = -p12.dot(&r1.d1v);
-        let mut grad_fuu = p12.dot(&r2.d1u);
-        let mut grad_fvv = p12.dot(&r2.d1v);
-        let mut st = match step0 {
-            Some(s) => *s,
-            None => [1.0e-6; 4],
-        };
-        let mut nb_iter = nb_iter_max;
-        loop {
-            let mut an_add = grad_fu * st[0];
-            let par_u1 = init[0] - smax(an_add.abs(), min_add_val_u1).copysign(an_add);
-            an_add = grad_fv * st[1];
-            let par_v1 = init[1] - smax(an_add.abs(), min_add_val_v1).copysign(an_add);
-            an_add = grad_fuu * st[2];
-            let par_u2 = init[2] - smax(an_add.abs(), min_add_val_u2).copysign(an_add);
-            an_add = grad_fvv * st[3];
-            let par_v2 = init[3] - smax(an_add.abs(), min_add_val_v2).copysign(an_add);
-            let q1 = eval::d1(s1, par_u1, par_v1)?;
-            let q2 = eval::d1(s2, par_u2, par_v2)?;
-            let sq_dist = q1.p.square_distance(&q2.p);
-            if sq_dist < sq_dist_prev {
-                sq_dist_prev = sq_dist;
-                *init = [par_u1, par_v1, par_u2, par_v2];
-                status = sq_dist_prev < tol;
-                for s in st.iter_mut() {
-                    *s *= 1.2;
-                }
-            } else {
-                nb_iter -= 1;
-                if nb_iter < 0 {
-                    break;
-                }
-                let q1 = eval::d1(s1, init[0], init[1])?;
-                let q2 = eval::d1(s2, init[2], init[3])?;
-                let pt12 = Vec3::from_points(&q1.p, &q2.p);
-                grad_fu = -pt12.dot(&q1.d1u);
-                grad_fv = -pt12.dot(&q1.d1v);
-                grad_fuu = pt12.dot(&q2.d1u);
-                grad_fvv = pt12.dot(&q2.d1v);
-                st = match step0 {
-                    Some(s) => *s,
-                    None => [1.0e-6; 4],
-                };
-            }
-        }
-        Ok(status)
+        minimize_by_gradient(s1, s2, init, step0)
     }
 
     /// DistanceMinimizeByExtrema(theASurf, theP0, theU0, theV0, theStep0): Newton steps on the foot of `p0` on
@@ -221,43 +158,7 @@ impl PWalking<'_> {
         v0: &mut f64,
         step0: Option<&[f64; 2]>,
     ) -> Result<bool> {
-        let tol = 1.0e-14;
-        let mut sq_dist_prev = f64::MAX;
-        let mut u = *u0;
-        let mut v = *v0;
-        let st = match step0 {
-            Some(s) => *s,
-            None => [1.0, 1.0],
-        };
-        let mut nb_iter = 10;
-        loop {
-            let d = eval::d2(s, u, v)?;
-            let vec = Vec3::from_points(p0, &d.p);
-            let sq_dist = vec.square_magnitude();
-            if sq_dist >= sq_dist_prev {
-                break;
-            }
-            sq_dist_prev = sq_dist;
-            *u0 = u;
-            *v0 = v;
-            nb_iter -= 1;
-            if sq_dist_prev < tol {
-                break;
-            }
-            let f1 = d.d1u.dot(&vec);
-            let f2 = d.d1v.dot(&vec);
-            let df1u = d.d2u.dot(&vec) + d.d1u.dot(&d.d1u);
-            let df1v = d.d2u.dot(&d.d1v);
-            let df2u = df1v;
-            let df2v = d.d2v.dot(&vec) + d.d1v.dot(&d.d1v);
-            let det = df1u * df2v - df1v * df2u;
-            u -= st[0] * (df2v * f1 - df1v * f2) / det;
-            v += st[1] * (df2u * f1 - df1u * f2) / det;
-            if nb_iter <= 0 {
-                break;
-            }
-        }
-        Ok(sq_dist_prev < tol)
+        minimize_by_extrema(s, p0, u0, v0, step0)
     }
 
     /// HandleSingleSingularPoint(theASurf1, theASurf2, the3DTol, thePnt): for a parameter of `pnt` on a bound,
@@ -569,108 +470,237 @@ impl PWalking<'_> {
     /// neighbours until the line has `min_nb_points` points (or no more can be found). True when one was added
     /// (or the line already had more than `min_nb_points`).
     pub fn seek_additional_points(&mut self, s1: &Surface, s2: &Surface, min_nb_points: i32) -> Result<bool> {
-        let tol = 1.0e-14;
         let mut nb_points = self.line.nb_points();
         if nb_points > min_nb_points {
             return Ok(true);
         }
-        let u1b_first = s1.first_u_parameter();
-        let u1b_last = s1.last_u_parameter();
-        let u2b_first = s2.first_u_parameter();
-        let u2b_last = s2.last_u_parameter();
-        let v1b_first = s1.first_v_parameter();
-        let v1b_last = s1.last_v_parameter();
-        let v2b_first = s2.first_v_parameter();
-        let v2b_last = s2.last_v_parameter();
         let mut is_precise = false;
-        let mut pnt = [0.0f64; 4];
         let mut nb_points_prev = 0;
         while nb_points < min_nb_points && nb_points != nb_points_prev {
             nb_points_prev = nb_points;
-            let mut fp = 1;
-            let mut lp;
-            while fp < nb_points {
-                lp = fp + 1;
-                let (u1f, v1f, u2f, v2f) = self.line.value(fp).parameters();
-                let (u1l, v1l, u2l, v2l) = self.line.value(lp).parameters();
-                pnt[0] = 0.5 * (u1f + u1l);
-                if pnt[0] < u1b_first {
-                    pnt[0] = u1b_first;
+            // One point into every gap between neighbours.
+            let ends: Vec<_> = (1..=nb_points).map(|i| self.line.value(i).parameters()).collect();
+            let (mut gap, mut added) = (0, 0);
+            let (mut known, mut middles) = (0, Vec::new().into_iter());
+            while gap + 1 < ends.len() {
+                // No gap depends on another one: idle cores look into the next ones, as many as points are missing.
+                if gap >= known {
+                    let missing = if occt_parallel::may_split() { (min_nb_points - nb_points) as usize } else { 1 };
+                    let some = &ends[gap..ends.len().min(gap + missing + 1)];
+                    known = gap + some.len() - 1;
+                    middles = middles_of(s1, s2, some).into_iter();
                 }
-                if pnt[0] > u1b_last {
-                    pnt[0] = u1b_last;
-                }
-                pnt[1] = 0.5 * (v1f + v1l);
-                if pnt[1] < v1b_first {
-                    pnt[1] = v1b_first;
-                }
-                if pnt[1] > v1b_last {
-                    pnt[1] = v1b_last;
-                }
-                pnt[2] = 0.5 * (u2f + u2l);
-                if pnt[2] < u2b_first {
-                    pnt[2] = u2b_first;
-                }
-                if pnt[2] > u2b_last {
-                    pnt[2] = u2b_last;
-                }
-                pnt[3] = 0.5 * (v2f + v2l);
-                if pnt[3] < v2b_first {
-                    pnt[3] = v2b_first;
-                }
-                if pnt[3] > v2b_last {
-                    pnt[3] = v2b_last;
-                }
-                let mut status;
-                let mut nb_iter = 5;
-                loop {
-                    status = self.distance_minimize_by_gradient(s1, s2, &mut pnt, None)?;
-                    if status {
-                        break;
-                    }
-                    let p2 = eval::value(s2, pnt[2], pnt[3])?;
-                    let (mut a, mut b) = (pnt[0], pnt[1]);
-                    status = self.distance_minimize_by_extrema(s1, &p2, &mut a, &mut b, None)?;
-                    pnt[0] = a;
-                    pnt[1] = b;
-                    if status {
-                        break;
-                    }
-                    let p1 = eval::value(s1, pnt[0], pnt[1])?;
-                    let (mut a, mut b) = (pnt[2], pnt[3]);
-                    status = self.distance_minimize_by_extrema(s2, &p1, &mut a, &mut b, None)?;
-                    pnt[2] = a;
-                    pnt[3] = b;
-                    if status {
-                        break;
-                    }
-                    nb_iter -= 1;
-                    if nb_iter <= 0 {
-                        break;
-                    }
-                }
-                if status {
-                    let ap1 = eval::value(s1, pnt[0], pnt[1])?;
-                    let ap2 = eval::value(s2, pnt[2], pnt[3])?;
-                    let p_int = Pnt::from_xyz(0.5 * (ap1.xyz() + ap2.xyz()));
-                    let sq_dist1 = p_int.square_distance(&ap1);
-                    let sq_dist2 = p_int.square_distance(&ap2);
-                    if sq_dist1 < tol && sq_dist2 < tol {
-                        let mut an_ip = PntOn2S::default();
-                        an_ip.set_value(&p_int, pnt[0], pnt[1], pnt[2], pnt[3]);
-                        self.line.insert_before(lp, &an_ip);
+                let middle = middles.nth(middles.len() - (known - gap)).expect("one for every gap")?;
+                match middle {
+                    Middle::Point(p) => {
+                        self.line.insert_before((gap + added + 2) as i32, &p);
+                        added += 1;
                         is_precise = true;
                         nb_points += 1;
                         if nb_points >= min_nb_points {
                             break;
                         }
-                    } else {
-                        lp -= 1;
+                        gap += 1;
                     }
+                    Middle::Unprecise => gap += 1,
+                    // OCCT then passes over the next gap too.
+                    Middle::Nothing => gap += 2,
                 }
-                fp = lp + 1;
             }
         }
         Ok(is_precise)
     }
+}
+
+/// What SeekAdditionalPoints finds in the gap between two neighbours.
+enum Middle {
+    Point(PntOn2S),
+    Unprecise,
+    Nothing,
+}
+
+/// The middles of the gaps between the parameters `ends`.
+fn middles_of(s1: &Surface, s2: &Surface, ends: &[(f64, f64, f64, f64)]) -> Vec<Result<Middle>> {
+    /// A surface keeps the patch it was last evaluated in, so every helper has copies.
+    enum Pair<'a> {
+        Here(&'a Surface, &'a Surface),
+        Copied(Box<(Surface, Surface)>),
+    }
+    let mut gaps: Vec<_> = ends.windows(2).collect();
+    if gaps.len() == 1 {
+        return vec![middle_of(s1, s2, gaps[0])];
+    }
+    let surfaces = Mutex::new((s1.clone(), s2.clone()));
+    let copied = || Pair::Copied(Box::new(surfaces.lock().unwrap_or_else(PoisonError::into_inner).clone()));
+    occt_parallel::map_inside(false, &mut gaps, &mut Pair::Here(s1, s2), copied, |pair, _, gap| match pair {
+        Pair::Here(s1, s2) => middle_of(s1, s2, gap),
+        Pair::Copied(pair) => middle_of(&pair.0, &pair.1, gap),
+    })
+}
+
+/// The intersection point nearest to the middle of a gap, if there is one.
+fn middle_of(s1: &Surface, s2: &Surface, gap: &[(f64, f64, f64, f64)]) -> Result<Middle> {
+    let tol = 1.0e-14;
+    let ((u1f, v1f, u2f, v2f), (u1l, v1l, u2l, v2l)) = (gap[0], gap[1]);
+    let (low, upp) = borders(s1, s2);
+    let mut pnt = [0.5 * (u1f + u1l), 0.5 * (v1f + v1l), 0.5 * (u2f + u2l), 0.5 * (v2f + v2l)];
+    for i in 0..4 {
+        if pnt[i] < low[i] {
+            pnt[i] = low[i];
+        }
+        if pnt[i] > upp[i] {
+            pnt[i] = upp[i];
+        }
+    }
+    for _ in 0..5 {
+        let mut status = minimize_by_gradient(s1, s2, &mut pnt, None)?;
+        if !status {
+            let p2 = eval::value(s2, pnt[2], pnt[3])?;
+            let (mut a, mut b) = (pnt[0], pnt[1]);
+            status = minimize_by_extrema(s1, &p2, &mut a, &mut b, None)?;
+            pnt[0] = a;
+            pnt[1] = b;
+        }
+        if !status {
+            let p1 = eval::value(s1, pnt[0], pnt[1])?;
+            let (mut a, mut b) = (pnt[2], pnt[3]);
+            status = minimize_by_extrema(s2, &p1, &mut a, &mut b, None)?;
+            pnt[2] = a;
+            pnt[3] = b;
+        }
+        if !status {
+            continue;
+        }
+        let ap1 = eval::value(s1, pnt[0], pnt[1])?;
+        let ap2 = eval::value(s2, pnt[2], pnt[3])?;
+        let p_int = Pnt::from_xyz(0.5 * (ap1.xyz() + ap2.xyz()));
+        if p_int.square_distance(&ap1) < tol && p_int.square_distance(&ap2) < tol {
+            let mut an_ip = PntOn2S::default();
+            an_ip.set_value(&p_int, pnt[0], pnt[1], pnt[2], pnt[3]);
+            return Ok(Middle::Point(an_ip));
+        }
+        return Ok(Middle::Unprecise);
+    }
+    Ok(Middle::Nothing)
+}
+
+/// PWalking::distance_minimize_by_gradient.
+fn minimize_by_gradient(s1: &Surface, s2: &Surface, init: &mut [f64; 4], step0: Option<&[f64; 4]>) -> Result<bool> {
+    let nb_iter_max = 60;
+    let tol = 1.0e-14;
+    let tol_nul = 1.0 / precision::infinite();
+    let min_add_val_u1 = smax(epsilon(init[0]), tol_nul);
+    let min_add_val_v1 = smax(epsilon(init[1]), tol_nul);
+    let min_add_val_u2 = smax(epsilon(init[2]), tol_nul);
+    let min_add_val_v2 = smax(epsilon(init[3]), tol_nul);
+    let free_form = |t: SurfaceType| t == SurfaceType::BezierSurface || t == SurfaceType::BSplineSurface;
+    if !free_form(s1.get_type()?) {
+        return Ok(true);
+    }
+    if !free_form(s2.get_type()?) {
+        return Ok(true);
+    }
+    let mut status = false;
+    let r1 = eval::d1(s1, init[0], init[1])?;
+    let r2 = eval::d1(s2, init[2], init[3])?;
+    let mut sq_dist_prev = r1.p.square_distance(&r2.p);
+    let p12 = Vec3::from_points(&r1.p, &r2.p);
+    let mut grad_fu = -p12.dot(&r1.d1u);
+    let mut grad_fv = -p12.dot(&r1.d1v);
+    let mut grad_fuu = p12.dot(&r2.d1u);
+    let mut grad_fvv = p12.dot(&r2.d1v);
+    let mut st = match step0 {
+        Some(s) => *s,
+        None => [1.0e-6; 4],
+    };
+    let mut nb_iter = nb_iter_max;
+    // No step was taken since the gradient was worked out.
+    let mut fresh = true;
+    loop {
+        let mut an_add = grad_fu * st[0];
+        let par_u1 = init[0] - smax(an_add.abs(), min_add_val_u1).copysign(an_add);
+        an_add = grad_fv * st[1];
+        let par_v1 = init[1] - smax(an_add.abs(), min_add_val_v1).copysign(an_add);
+        an_add = grad_fuu * st[2];
+        let par_u2 = init[2] - smax(an_add.abs(), min_add_val_u2).copysign(an_add);
+        an_add = grad_fvv * st[3];
+        let par_v2 = init[3] - smax(an_add.abs(), min_add_val_v2).copysign(an_add);
+        // OCCT works out the tangents here too, and does not use them.
+        let p1 = eval::d1_point(s1, par_u1, par_v1)?;
+        let p2 = eval::d1_point(s2, par_u2, par_v2)?;
+        let sq_dist = p1.square_distance(&p2);
+        if sq_dist < sq_dist_prev {
+            sq_dist_prev = sq_dist;
+            *init = [par_u1, par_v1, par_u2, par_v2];
+            status = sq_dist_prev < tol;
+            for s in st.iter_mut() {
+                *s *= 1.2;
+            }
+            fresh = false;
+        } else {
+            nb_iter -= 1;
+            if nb_iter < 0 {
+                break;
+            }
+            if fresh {
+                // The same step from the same point fails in all rounds that are left.
+                eval::count_d1(4 * (nb_iter as u64 + 1));
+                break;
+            }
+            fresh = true;
+            let q1 = eval::d1(s1, init[0], init[1])?;
+            let q2 = eval::d1(s2, init[2], init[3])?;
+            let pt12 = Vec3::from_points(&q1.p, &q2.p);
+            grad_fu = -pt12.dot(&q1.d1u);
+            grad_fv = -pt12.dot(&q1.d1v);
+            grad_fuu = pt12.dot(&q2.d1u);
+            grad_fvv = pt12.dot(&q2.d1v);
+            st = match step0 {
+                Some(s) => *s,
+                None => [1.0e-6; 4],
+            };
+        }
+    }
+    Ok(status)
+}
+
+/// PWalking::distance_minimize_by_extrema.
+fn minimize_by_extrema(s: &Surface, p0: &Pnt, u0: &mut f64, v0: &mut f64, step0: Option<&[f64; 2]>) -> Result<bool> {
+    let tol = 1.0e-14;
+    let mut sq_dist_prev = f64::MAX;
+    let mut u = *u0;
+    let mut v = *v0;
+    let st = match step0 {
+        Some(s) => *s,
+        None => [1.0, 1.0],
+    };
+    let mut nb_iter = 10;
+    loop {
+        let d = eval::d2(s, u, v)?;
+        let vec = Vec3::from_points(p0, &d.p);
+        let sq_dist = vec.square_magnitude();
+        if sq_dist >= sq_dist_prev {
+            break;
+        }
+        sq_dist_prev = sq_dist;
+        *u0 = u;
+        *v0 = v;
+        nb_iter -= 1;
+        if sq_dist_prev < tol {
+            break;
+        }
+        let f1 = d.d1u.dot(&vec);
+        let f2 = d.d1v.dot(&vec);
+        let df1u = d.d2u.dot(&vec) + d.d1u.dot(&d.d1u);
+        let df1v = d.d2u.dot(&d.d1v);
+        let df2u = df1v;
+        let df2v = d.d2v.dot(&vec) + d.d1v.dot(&d.d1v);
+        let det = df1u * df2v - df1v * df2u;
+        u -= st[0] * (df2v * f1 - df1v * f2) / det;
+        v += st[1] * (df2u * f1 - df1u * f2) / det;
+        if nb_iter <= 0 {
+            break;
+        }
+    }
+    Ok(sq_dist_prev < tol)
 }

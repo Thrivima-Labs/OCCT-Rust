@@ -1140,6 +1140,18 @@ impl GeomAdaptorSurface {
         Ok(SurfD1 { p, d1u, d1v })
     }
 
+    /// The point of [`d1`](Self::d1), to the last bit, without its tangents where they are not needed for it.
+    #[inline]
+    pub fn d1_point(&self, u: f64, v: f64) -> Result<Pnt> {
+        if let SurfaceData::BSpline(cache) = &self.data {
+            let (_, _, us, vs) = self.sides(u, v);
+            if us == 0 && vs == 0 {
+                return Ok(pnt(self.with_bspline_cache(cache, u, v, |c| c.d1_point(u, v))?));
+            }
+        }
+        Ok(self.d1(u, v)?.p)
+    }
+
     /// GeomAdaptor_Surface::EvalD2.
     pub fn d2(&self, uu: f64, vv: f64) -> Result<SurfD2> {
         let (mut u, mut v, us, vs) = self.sides(uu, vv);

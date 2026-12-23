@@ -47,6 +47,18 @@ pub fn d1(s: &Surface, u: f64, v: f64) -> Result<SurfD1> {
     Ok(s.d1(u, v)?)
 }
 
+/// Counts `n` calls of D1 that OCCT makes where their result is known already.
+pub fn count_d1(n: u64) {
+    COUNT_D1.with(|c| c.set(c.get() + n));
+}
+
+/// D1 where only the point is needed: the same point to the last bit, and counted as D1.
+#[inline(always)]
+pub fn d1_point(s: &Surface, u: f64, v: f64) -> Result<Pnt> {
+    COUNT_D1.with(|c| c.set(c.get() + 1));
+    Ok(s.d1_point(u, v)?)
+}
+
 /// Adaptor3d_Surface::D2.
 #[inline(always)]
 pub fn d2(s: &Surface, u: f64, v: f64) -> Result<SurfD2> {

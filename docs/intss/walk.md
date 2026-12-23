@@ -49,6 +49,11 @@ pw.seek_point_on_boundary(..);
   loop `'walk`; the arms that fall through to `OK` set a flag.
 - `std::max`/`std::min` are `smax`/`smin` (same NaN behaviour as the C++ ternaries).
 - The file statics `CosRef2D = cos(pi/9)`, `AngRef2D = pi/2`, `d = 7` are kept.
+- DistanceMinimizeByGradient evaluates only the points of its trial steps (`eval::d1_point`, the point of D1 to the
+  last bit); OCCT works out the tangents too and does not use them. Once a step fails right after the gradient was
+  worked out, all the rounds that are left repeat it, so they are skipped and only counted.
+- SeekAdditionalPoints looks into several gaps at the same time when it runs inside a parallel loop. The points
+  enter the line in OCCT's order, so it is the same for any number of threads.
 - PWalking owns its Int2S; each `math_FunctionSetRoot` is created where OCCT creates it (default 100 iterations in
   PWalking; 15 in the Int2S constructor that takes a start point).
 

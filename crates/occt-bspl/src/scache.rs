@@ -275,6 +275,16 @@ impl SurfaceCache {
         [p, mul(tu, iu), mul(tv, iv)]
     }
 
+    /// The point of [`d1`](Self::d1), to the last bit, without its tangents. `d0` rounds in another way.
+    #[inline]
+    pub fn d1_point(&self, u: f64, v: f64) -> [f64; 3] {
+        let (lu, lv, _, _) = self.local(u, v);
+        if self.is_rational {
+            return self.d1_raw(lu, lv)[0];
+        }
+        self.d0_local(lu, lv)
+    }
+
     /// D1Local: tangents divided by the half span lengths.
     pub fn d1_local(&self, lu: f64, lv: f64) -> [[f64; 3]; 3] {
         let [p, tu, tv] = self.d1_raw(lu, lv);
