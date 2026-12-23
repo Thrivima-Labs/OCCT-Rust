@@ -308,6 +308,7 @@ dependencies = [
  "occt-gp",
  "occt-intana",
  "occt-math",
+ "occt-parallel",
  "occt-testkit",
  "occt-topo",
  "serde_json",

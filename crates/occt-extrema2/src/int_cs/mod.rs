@@ -9,6 +9,7 @@
 //! bounds are clamped to 1e50 first, far below Precision::IsInfinite).
 
 pub(crate) mod all_roots;
+mod apart;
 pub mod curves_face;
 pub mod exact;
 pub mod intf;
@@ -17,11 +18,13 @@ pub mod polyhedron;
 #[allow(dead_code)]
 pub(crate) mod quadric;
 
+use std::sync::{Mutex, PoisonError};
+
 use occt_brepadaptor::SurfaceAdaptor;
 use occt_geom::{CurveType, Shape, SurfaceType};
 use occt_gp::{elclib, elslib, precision, Lin, Pnt, Vec3};
 use occt_intana::{IntConicQuad, IntLinTorus, Quadric as AnaQuadric};
-use occt_math::FunctionSetRoot;
+use occt_math::{FunctionSetRoot, Vector};
 
 pub use occt_classify::int_curve_surface::{CSPoint as IntersectionPoint, TransitionOnCurve};
 
@@ -788,6 +791,87 @@ fn bspl_sample_pnts(
     Ok((out_u, out_v))
 }
 
+/// ProcessSortedPoints: refines the start points of one curve and one surface patch. No refinement depends on another
+/// one, so a long list is shared with the cores that are idle.
+struct Refine {
+    winf: f64,
+    wsup: f64,
+    born_inf: Vector,
+    born_sup: Vector,
+    tolerance: Vector,
+}
+
+/// The curve and the surface as the calling thread has them, or a helper's own copies.
+enum Sides<'a, C: Curve + ?Sized> {
+    Here(&'a C, &'a SurfaceAdaptor),
+    Copied(Box<dyn Curve3 + Send>, SurfaceAdaptor),
+}
+
+impl Refine {
+    /// The points found from `starts`, in their order.
+    fn all<C: Curve + ?Sized>(
+        &self,
+        c: &C,
+        s: &SurfaceAdaptor,
+        starts: &[(f64, f64, f64)],
+    ) -> Result<Vec<IntersectionPoint>> {
+        // When the first start leads nowhere, there may be nothing to find for the others either. To look for the proof
+        // costs a fraction of refining them.
+        let Some((first, starts)) = starts.split_first() else { return Ok(Vec::new()) };
+        let mut all = self.some(c, s, std::slice::from_ref(first))?;
+        let (w, u, v) = ([self.winf, self.wsup], [self.born_inf[1], self.born_sup[1]], [self.born_inf[2], self.born_sup[2]]);
+        if starts.is_empty() || all.is_empty() && apart::apart(c, w, s, u, v, 100 * starts.len())? {
+            return Ok(all);
+        }
+        // About half a millisecond of work.
+        const SHARE: usize = 16;
+        let splits = starts.len() > SHARE && occt_parallel::may_split();
+        let Some(copy) = splits.then(|| c.for_thread()).flatten() else {
+            all.append(&mut self.some(c, s, starts)?);
+            return Ok(all);
+        };
+        let copies = Mutex::new((copy, s.clone()));
+        let copied = || {
+            let copies = copies.lock().unwrap_or_else(PoisonError::into_inner);
+            Sides::Copied(copies.0.for_thread().expect("a copy can be copied"), copies.1.clone())
+        };
+        let mut shares: Vec<_> = starts.chunks(SHARE).collect();
+        let found = occt_parallel::map_inside(false, &mut shares, &mut Sides::Here(c, s), copied, |sides, _, share| {
+            match sides {
+                Sides::Here(c, s) => self.some(*c, s, share),
+                Sides::Copied(c, s) => self.some(&**c, s, share),
+            }
+        });
+        for some in found {
+            all.append(&mut some?);
+        }
+        Ok(all)
+    }
+
+    fn some<C: Curve + ?Sized>(
+        &self,
+        c: &C,
+        s: &SurfaceAdaptor,
+        starts: &[(f64, f64, f64)],
+    ) -> Result<Vec<IntersectionPoint>> {
+        let mut exact = ExactInter::new(CSFunction::new(s, c), THE_TOLTANGENCY);
+        let mut rsnld = FunctionSetRoot::new(&exact.function, 100);
+        rsnld.set_tolerance(&self.tolerance);
+        let mut found = Vec::new();
+        for &(u, v, w) in starts {
+            exact.perform_prepared(u, v, w, &mut rsnld, &self.born_inf, &self.born_sup, self.winf, self.wsup)?;
+            if exact.is_done() && !exact.is_empty()? {
+                let w = exact.parameter_on_curve();
+                let (u, v) = exact.parameter_on_surface();
+                if let Some(p) = compute_append_point(c, w, s, u, v)? {
+                    found.push(p);
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
 impl HInter {
     pub fn is_done(&self) -> bool {
         self.done
@@ -914,8 +998,6 @@ impl HInter {
         u1: f64,
         v1: f64,
     ) -> Result<()> {
-        let mut exact = ExactInter::new(CSFunction::new(s, c), THE_TOLTANGENCY);
-        let mut rsnld = FunctionSetRoot::new(&exact.function, 100);
         let winf = pg.inf_parameter();
         let wsup = pg.sup_parameter();
         // CollectInterferencePoints, SortStartPoints
@@ -930,37 +1012,33 @@ impl HInter {
             let kb = (b.2, b.0, b.1);
             ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
         });
-        let born_inf = occt_math::Vector::from_xyz([u0, v0, winf]);
-        let born_sup = occt_math::Vector::from_xyz([u1, v1, wsup]);
-        let tolerance = occt_math::Vector::from_xyz([
-            s.u_resolution(precision::confusion())?,
-            s.v_resolution(precision::confusion())?,
-            c.resolution(precision::confusion()),
-        ]);
-        rsnld.set_tolerance(&tolerance);
-        // ProcessSortedPoints
+        let refine = Refine {
+            winf,
+            wsup,
+            born_inf: Vector::from_xyz([u0, v0, winf]),
+            born_sup: Vector::from_xyz([u1, v1, wsup]),
+            tolerance: Vector::from_xyz([
+                s.u_resolution(precision::confusion())?,
+                s.v_resolution(precision::confusion())?,
+                c.resolution(precision::confusion()),
+            ]),
+        };
+        // ProcessSortedPoints: a start that hardly differs from the one before is not refined.
         let ptol = 10.0 * precision::p_confusion();
         let (mut su, mut sv, mut sw) = (0.0, 0.0, 0.0);
-        let mut result = Vec::new();
+        let mut distinct = Vec::with_capacity(starts.len());
         for (i, &(u, v, w)) in starts.iter().enumerate() {
             if i == 0 {
                 su = u - 1.0;
             }
             if (u - su).abs() > ptol || (v - sv).abs() > ptol || (w - sw).abs() > ptol {
-                exact.perform_prepared(u, v, w, &mut rsnld, &born_inf, &born_sup, winf, wsup)?;
-                if exact.is_done() && !exact.is_empty()? {
-                    let w = exact.parameter_on_curve();
-                    let (u, v) = exact.parameter_on_surface();
-                    if let Some(p) = compute_append_point(c, w, s, u, v)? {
-                        result.push(p);
-                    }
-                }
+                distinct.push((u, v, w));
             }
             su = u;
             sv = v;
             sw = w;
         }
-        for p in result {
+        for p in refine.all(c, s, &distinct)? {
             self.append(p);
         }
         Ok(())

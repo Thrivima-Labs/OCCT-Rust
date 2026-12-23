@@ -66,6 +66,13 @@ clean.
   `quadric` (private copy of `occt-intss`'s `IntSurf_Quadric`), `curves_face` (`IntCurvesFace_Intersector` with
   `UseBToler = false`), and `HInter` / `IntCS` in `mod.rs`. `BSplSamplePnts` takes the trimmed parameter bounds
   directly without mutating the surface.
+- `int_cs/apart.rs` is not in OCCT. OCCT refines every start point of a curve and a B-spline patch, also where there
+  is nothing to find, as between an edge of a screw thread and the flank beside it. When the first start leads nowhere,
+  the port tries to prove that the two stay further apart than 2e-7 and what rounding may hide, and then skips the
+  others: they would find nothing. Without a proof within a limited number of steps they are all refined as in OCCT, so
+  the points found are the same. Only the poles that matter for the range in question are read, and a curve on a surface
+  that passes for a plane is left alone (`Curve3::is_as_recognised`): its type says less than its points do.
+  Inside a parallel loop the starts are shared among idle threads and the points keep their order.
 
 ## Ported files
 

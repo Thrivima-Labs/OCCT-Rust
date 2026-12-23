@@ -3,7 +3,7 @@
 //! them on the adaptor). [`Curve3`] extends [`CurveTool`]; it is implemented for `GeomAdaptorCurve` and for
 //! [`AdCurve`], a CurveTool view of occt-brepadaptor's `CurveAdaptor` (BRepAdaptor_Curve, CompCurve, ...).
 
-use occt_brepadaptor::CurveAdaptor;
+use occt_brepadaptor::{CurveAdaptor, CurveOnSurface};
 use occt_extrema::curve_tool::CurveTool;
 use occt_geom::{BSplineCurve, BezierCurve, CurveType, Geom2dAdaptorCurve, GeomAdaptorCurve, Shape};
 
@@ -25,6 +25,16 @@ pub trait Curve3: CurveTool {
     fn offset_on_hyperbola(&self) -> ER<bool> {
         Ok(false)
     }
+    /// Do `circle`, `bspline` and the like run as the curve does, at every parameter? Not on a surface of extrusion or
+    /// revolution that is recognised as a plane or the like: they go by the parameters of the plane, and the surface has
+    /// others.
+    fn is_as_recognised(&self) -> bool {
+        true
+    }
+    /// A copy with caches of its own for another thread, if there is one: without it the work stays on one thread.
+    fn for_thread(&self) -> Option<Box<dyn Curve3 + Send>> {
+        None
+    }
 }
 
 impl Curve3 for GeomAdaptorCurve {
@@ -43,6 +53,9 @@ impl Curve3 for GeomAdaptorCurve {
     fn offset_on_hyperbola(&self) -> ER<bool> {
         Ok(crate::gen_ext_cs::offset_on_hyperbola(GeomAdaptorCurve::offset_curve(self)?))
     }
+    fn for_thread(&self) -> Option<Box<dyn Curve3 + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
 pub(crate) fn ext_err(e: occt_brepadaptor::Error) -> occt_extrema::Error {
@@ -60,6 +73,7 @@ pub(crate) fn ext_err(e: occt_brepadaptor::Error) -> occt_extrema::Error {
 
 /// A `CurveAdaptor` (BRepAdaptor_Curve and friends) seen as an Extrema curve. The B-spline / Bezier forms are
 /// built once, up front, so that `bspline()` / `bezier()` can lend them.
+#[derive(Clone)]
 pub struct AdCurve {
     c: CurveAdaptor,
     bspline: Option<BSplineCurve>,
@@ -151,6 +165,19 @@ impl Curve3 for AdCurve {
     }
     fn is_rational(&self) -> ER<bool> {
         self.c.is_rational().map_err(ext_err)
+    }
+    fn is_as_recognised(&self) -> bool {
+        let on_surface = match &self.c {
+            CurveAdaptor::OnSurface(c) => Some(&**c),
+            CurveAdaptor::Transformed(c) => c.curve_on_surface(),
+            CurveAdaptor::BRep(c) => c.curve_on_surface(),
+            CurveAdaptor::Geom(_) | CurveAdaptor::Comp(_) => None,
+        };
+        let surface = on_surface.and_then(CurveOnSurface::get_surface);
+        surface.is_none_or(|s| s.get_type().is_ok_and(|t| t == s.eval_type()))
+    }
+    fn for_thread(&self) -> Option<Box<dyn Curve3 + Send>> {
+        Some(Box::new(self.clone()))
     }
 }
 
