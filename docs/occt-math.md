@@ -84,6 +84,10 @@ NotDone, DivideByZero, NullValue, Range, InfiniteSolutions, NotImplemented). 7 t
 - The oracle is built without FMA contraction (`-ffp-contract=off`), like Rust.
 - GetStateNumber is called exactly where OCCT calls it (FunctionRoots records it per root).
 
+Most systems of the kernel have two or three unknowns. Their LU and SVD run on arrays of fixed size, and
+`math_FunctionSetRoot` solves them without building a `math_Gauss` or `math_SVD`; the operations and their order are
+the same.
+
 Where OCCT has bugs, the port reproduces what OCCT does, and the tests prove it:
 
 - `math_Vector::Invert` loops to `(Lower + Length) >> 1`: the midpoint only for Lower = 1. Other bounds swap too

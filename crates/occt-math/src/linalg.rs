@@ -125,6 +125,52 @@ impl GaussLeastSquare {
     }
 }
 
+/// [`Gauss::new`]`(a, min_pivot)` and [`Gauss::solve_in_place`]`(x)` in one go. False when a pivot is too small; `x` stays
+/// as it was then. Small systems do without a copy of `a` on its way through a [`Matrix`].
+pub(crate) fn gauss_solve(a: &Matrix, x: &mut Vector, min_pivot: f64) -> bool {
+    fn sized<const N: usize, const NN: usize>(a: &Matrix, x: &mut Vector, min_pivot: f64) -> bool {
+        let (mut lu, mut index, mut scales, mut d) = ([0.0; NN], [0; N], [0.0; N], 0.0);
+        lu.copy_from_slice(a.as_slice());
+        let done = recipes::lu_decompose_slice(&mut lu, N, &mut index, &mut d, &mut scales, min_pivot) == 0;
+        if done {
+            recipes::lu_solve_slice(&lu, N, &index, x.as_mut_slice());
+        }
+        done
+    }
+    match a.row_number() {
+        2 => sized::<2, 4>(a, x, min_pivot),
+        3 => sized::<3, 9>(a, x, min_pivot),
+        _ => Gauss::new(a, min_pivot).and_then(|g| g.solve_in_place(x)).is_ok(),
+    }
+}
+
+/// [`Svd::new`]`(a)` and [`Svd::solve`]`(b, x, eps)` in one go. False when the decomposition does not converge. One or two
+/// equations for two unknowns do without matrices.
+pub(crate) fn svd_solve(a: &Matrix, b: &Vector, x: &mut Vector, eps: f64) -> bool {
+    let rows = a.row_number() as usize;
+    if a.col_number() != 2 || rows > 2 {
+        return Svd::new(a).solve(b, x, eps).is_ok();
+    }
+    let (mut u, mut bb, mut w, mut v, mut scratch) = ([0.0; 4], [0.0; 2], [0.0; 2], [0.0; 4], [0.0; 2]);
+    for (i, n) in a.as_slice().iter().enumerate() {
+        u[i] = *n;
+    }
+    for (i, n) in b.as_slice().iter().enumerate() {
+        bb[i] = *n;
+    }
+    if recipes::svd_decompose_slice(&mut u, 2, 2, &mut w, &mut v, &mut scratch) != 0 {
+        return false;
+    }
+    let least = eps * if w[1] > w[0] { w[1] } else { w[0] };
+    for x in &mut w {
+        if *x < least {
+            *x = 0.0;
+        }
+    }
+    recipes::svd_solve_slice(&u, 2, 2, &w, &v, &bb, x.as_mut_slice());
+    true
+}
+
 /// math_SVD: singular value decomposition (math_Recipes SVD_Decompose) for solving and pseudo-inverses.
 #[derive(Clone, Debug)]
 pub struct Svd {

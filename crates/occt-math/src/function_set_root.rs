@@ -6,7 +6,7 @@
 
 use crate::error::{not_done_if, Result};
 use crate::function::{Function, FunctionSetWithDerivatives};
-use crate::linalg::{Gauss, GaussLeastSquare, Svd};
+use crate::linalg::{gauss_solve, svd_solve, GaussLeastSquare};
 use crate::matrix::Matrix;
 use crate::minimum1d::BrentMinimum;
 use crate::vector::{IntegerVector, Vector};
@@ -19,6 +19,20 @@ fn is_infinite(r: f64) -> bool {
     r.abs() >= 0.5 * PRECISION_INFINITE
 }
 
+/// v += factor * dir
+#[inline(always)]
+fn step(v: &mut Vector, factor: f64, dir: &Vector) {
+    for (v, d) in v.as_mut_slice().iter_mut().zip(dir.as_slice()) {
+        *v += factor * d;
+    }
+}
+
+/// Is an item of `v` below its lower or above its upper bound?
+#[inline(always)]
+fn is_outside(v: &Vector, inf: &Vector, sup: &Vector) -> bool {
+    v.as_slice().iter().zip(inf.as_slice()).zip(sup.as_slice()).any(|((v, inf), sup)| v < inf || v > sup)
+}
+
 /// MyDirFunction's state (P0, Dir, P, FV); the function set is passed alongside.
 struct DirData {
     p0: Vector,
@@ -28,17 +42,14 @@ struct DirData {
 }
 
 impl DirData {
-    fn initialize(&mut self, p0: &Vector, dir: &Vector) {
-        self.p0.assign(p0);
-        self.dir.assign(dir);
+    fn new<F: FunctionSetWithDerivatives + ?Sized>(f: &F, p0: &Vector, dir: &Vector) -> Self {
+        DirData { p0: p0.clone(), dir: dir.clone(), p: p0.clone(), fv: Vector::new(1, f.nb_equations()) }
     }
     /// MyDirFunction::Value(x, fval)
     fn value<F: FunctionSetWithDerivatives + ?Sized>(&mut self, f: &mut F, x: f64, fval: &mut f64) -> bool {
-        let lo = self.p.lower();
-        for i in lo..=self.p.upper() {
-            let p = self.dir[i];
-            self.p[i] = p * x + self.p0[i];
-        }
+        self.p.assign(&self.p0);
+        // p0 + x dir
+        step(&mut self.p, x, &self.dir);
         if f.value(&self.p, &mut self.fv) {
             for &v in self.fv.as_slice() {
                 if v <= -1.0e+100 || v >= 1.0e+100 {
@@ -106,7 +117,6 @@ fn minimize_direction3<F: FunctionSetWithDerivatives + ?Sized>(
     f1: f64,
     delta: &mut Vector,
     tol: &Vector,
-    d: &mut DirData,
     f: &mut F,
 ) -> bool {
     let mut tol1d = 2.1f64;
@@ -127,7 +137,7 @@ fn minimize_direction3<F: FunctionSetWithDerivatives + ?Sized>(
         return false;
     }
     invnorme = 1.0 / invnorme;
-    d.initialize(p1, delta);
+    let d = &mut DirData::new(f, p1, delta);
     let ax = -1.;
     let bx = 0.;
     let cx = p2.subtracted(p1).norm() * invnorme;
@@ -156,7 +166,6 @@ fn minimize_direction2<F: FunctionSetWithDerivatives + ?Sized>(
     gradient: &Vector,
     dgradient: &Vector,
     tol: &Vector,
-    d: &mut DirData,
     f: &mut F,
 ) -> bool {
     if is_infinite(pvalue) || is_infinite(pdir_value) {
@@ -208,7 +217,7 @@ fn minimize_direction2<F: FunctionSetWithDerivatives + ?Sized>(
     if tsol.abs() >= 1. {
         return false;
     }
-    d.initialize(p, dir);
+    let d = &mut DirData::new(f, p, dir);
     let mut fsol = 0.0;
     d.value(f, tsol, &mut fsol);
     if fsol < pvalue {
@@ -263,22 +272,11 @@ fn search_direction(
             for i in ff.lower()..=ff.upper() {
                 direction[i] = -ff[i];
             }
-            let solut = Gauss::new(df, 1.0e-9).expect("square");
-            if solut.is_done() {
-                solut.solve_in_place(direction).unwrap();
-            } else {
-                let mut svd = Svd::new(df);
-                if svd.is_done() {
-                    svd.solve(&ff.multiplied(-1.0), direction, 1.0e-6).unwrap();
-                } else {
-                    change_direction = true;
-                }
+            if !gauss_solve(df, direction, 1.0e-9) && !svd_solve(df, &ff.multiplied(-1.0), direction, 1.0e-6) {
+                change_direction = true;
             }
         } else if ninc > neq {
-            let mut svd = Svd::new(df);
-            if svd.is_done() {
-                svd.solve(&ff.multiplied(-1.0), direction, 1.0e-6).unwrap();
-            } else {
+            if !svd_solve(df, &ff.multiplied(-1.0), direction, 1.0e-6) {
                 change_direction = true;
             }
         } else {
@@ -383,45 +381,48 @@ fn bounds(
     delta: &mut Vector,
     is_new_sol: &mut bool,
 ) -> bool {
+    let n = sol.length() as usize;
+    let (inf, sup, tol) = (&inf_bound.as_slice()[..n], &sup_bound.as_slice()[..n], &tol.as_slice()[..n]);
+    let (sol, save) = (&mut sol.as_mut_slice()[..n], &sol_save.as_slice()[..n]);
+    let (constraints, delta) = (&mut constraints.as_mut_slice()[..n], &mut delta.as_mut_slice()[..n]);
     let mut out = false;
-    let ninc = sol.length();
     let mut monratio = 1.0f64;
     *is_new_sol = true;
-    for i in 1..=ninc {
+    for i in 0..n {
         constraints[i] = 0;
-        delta[i] = sol[i] - sol_save[i];
-        if inf_bound[i] == sup_bound[i] {
+        delta[i] = sol[i] - save[i];
+        if inf[i] == sup[i] {
             constraints[i] = 1;
             out = true;
-        } else if sol[i] < inf_bound[i] {
+        } else if sol[i] < inf[i] {
             constraints[i] = 1;
             out = true;
             if -delta[i] > tol[i] {
-                monratio = monratio.min((inf_bound[i] - sol_save[i]) / delta[i]);
+                monratio = monratio.min((inf[i] - save[i]) / delta[i]);
             }
-        } else if sol[i] > sup_bound[i] {
+        } else if sol[i] > sup[i] {
             constraints[i] = 1;
             out = true;
             if delta[i] > tol[i] {
-                monratio = monratio.min((sup_bound[i] - sol_save[i]) / delta[i]);
+                monratio = monratio.min((sup[i] - save[i]) / delta[i]);
             }
         }
     }
     if out {
         if monratio == 0.0 {
             *is_new_sol = false;
-            sol.assign(sol_save);
-            delta.init(0.0);
+            sol.copy_from_slice(save);
+            delta.fill(0.0);
         } else {
-            delta.multiply(monratio);
-            sol.assign(&sol_save.added(delta));
-            for i in 1..=ninc {
-                if sol[i] < inf_bound[i] {
-                    sol[i] = inf_bound[i];
-                    delta[i] = sol[i] - sol_save[i];
-                } else if sol[i] > sup_bound[i] {
-                    sol[i] = sup_bound[i];
-                    delta[i] = sol[i] - sol_save[i];
+            for i in 0..n {
+                delta[i] *= monratio;
+                sol[i] = save[i] + delta[i];
+                if sol[i] < inf[i] {
+                    sol[i] = inf[i];
+                    delta[i] = sol[i] - save[i];
+                } else if sol[i] > sup[i] {
+                    sol[i] = sup[i];
+                    delta[i] = sol[i] - save[i];
                 }
             }
         }
@@ -491,12 +492,7 @@ impl FunctionSetRoot {
     }
     /// The default IsSolutionReached: |Delta(i)| <= Tol(i) for all i.
     fn is_solution_reached(&self) -> bool {
-        for i in 1..=self.sol.length() {
-            if self.delta[i].abs() > self.tol[i] {
-                return false;
-            }
-        }
-        true
+        !self.delta.as_slice().iter().zip(self.tol.as_slice()).any(|(delta, tol)| delta.abs() > *tol)
     }
     /// Perform(F, StartingPoint, StopOnDivergent = false): unbounded.
     pub fn perform<F: FunctionSetWithDerivatives + ?Sized>(&mut self, f: &mut F, start: &Vector, stop_on_divergent: bool) {
@@ -546,20 +542,11 @@ impl FunctionSetRoot {
             let n = inf[i].max(-PRECISION_INFINITE);
             inv_length_max[i] = 1. / ((s - n) / 4.).max(1.0e-9);
         }
-        let mut dd = DirData {
-            p0: Vector::new(1, ninc),
-            dir: Vector::new(1, ninc),
-            p: Vector::new(1, ninc),
-            fv: Vector::new(1, neq),
-        };
         let mut descente_iter;
         self.done = false;
         self.sol.assign(start);
         self.kount = 0;
-        self.is_divergent = false;
-        for i in 1..=ninc {
-            self.is_divergent = self.is_divergent || self.sol[i] < inf[i] || self.sol[i] > sup[i];
-        }
+        self.is_divergent = is_outside(&self.sol, inf, sup);
         if stop_on_divergent && self.is_divergent {
             return;
         }
@@ -577,9 +564,7 @@ impl FunctionSetRoot {
         }
         macro_rules! divergence_check {
             () => {
-                for i in 1..=ninc {
-                    self.is_divergent = self.is_divergent || self.sol[i] < inf[i] || self.sol[i] > sup[i];
-                }
+                self.is_divergent = self.is_divergent || is_outside(&self.sol, inf, sup);
                 if stop_on_divergent && self.is_divergent {
                     return;
                 }
@@ -640,9 +625,7 @@ impl FunctionSetRoot {
                 ambda = 1.0;
                 ambda2 = 0.5 * ambda / self.dh.norm();
             }
-            for i in self.sol.lower()..=self.sol.upper() {
-                self.sol[i] += ambda * self.dh[i];
-            }
+            step(&mut self.sol, ambda, &self.dh);
             divergence_check!();
             sort = bounds(
                 inf,
@@ -674,9 +657,7 @@ impl FunctionSetRoot {
                             descente_iter += 1;
                             self.sol_save.assign(&self.sol);
                             old_f = f2;
-                            for i in self.sol.lower()..=self.sol.upper() {
-                                self.sol[i] += ambda * self.dh[i];
-                            }
+                            step(&mut self.sol, ambda, &self.dh);
                             divergence_check!();
                             stop = bounds(
                                 inf,
@@ -702,7 +683,6 @@ impl FunctionSetRoot {
                                         &self.dh_save,
                                         &self.gh,
                                         &self.tol,
-                                        &mut dd,
                                         f,
                                     );
                                 } else if change_direction || descente_iter > 1 || old_f > previous_minimum {
@@ -714,7 +694,6 @@ impl FunctionSetRoot {
                                         old_f,
                                         &mut self.delta,
                                         &self.tol,
-                                        &mut dd,
                                         f,
                                     );
                                 }
@@ -788,9 +767,7 @@ impl FunctionSetRoot {
                                     ambda2 = 0.5 * ambda / self.dh.norm();
                                 }
                             }
-                            for i in self.sol.lower()..=self.sol.upper() {
-                                self.sol[i] += ambda * self.dh[i];
-                            }
+                            step(&mut self.sol, ambda, &self.dh);
                             divergence_check!();
                             sortbis = bounds(
                                 inf,
@@ -815,9 +792,7 @@ impl FunctionSetRoot {
                             if f2 < old_f && dy < 0.0 {
                                 self.sol_save.assign(&self.sol);
                                 old_f = f2;
-                                for i in self.sol.lower()..=self.sol.upper() {
-                                    self.sol[i] += ambda * self.dh[i];
-                                }
+                                step(&mut self.sol, ambda, &self.dh);
                                 divergence_check!();
                                 sortbis = bounds(
                                     inf,
@@ -849,7 +824,6 @@ impl FunctionSetRoot {
                             &self.dh_save,
                             &self.gh,
                             &self.tol,
-                            &mut dd,
                             f,
                         );
                         if !good {
@@ -892,9 +866,7 @@ impl FunctionSetRoot {
                 }
             }
             if verif {
-                for i in self.delta.lower()..=self.delta.upper() {
-                    self.delta[i] = self.previous_solution[i] - self.sol[i];
-                }
+                self.delta.set_subtracted(&self.previous_solution, &self.sol);
                 if self.is_solution_reached() {
                     if previous_minimum < f2 {
                         self.sol.assign(&self.sol_save);
@@ -925,9 +897,7 @@ impl FunctionSetRoot {
                     change_direction = true;
                 }
                 if !change_direction && !verif {
-                    for i in self.delta.lower()..=self.delta.upper() {
-                        self.delta[i] = self.previous_solution[i] - self.sol[i];
-                    }
+                    self.delta.set_subtracted(&self.previous_solution, &self.sol);
                     if self.is_solution_reached() {
                         done_return!();
                     }

@@ -291,16 +291,13 @@ impl Vector {
     /// TMultiply(theTLeft: Matrix, theRight: Vector): this = M^T * v.
     pub fn set_tmat_vec(&mut self, m: &Matrix, v: &Vector) {
         dim(self.length() == m.col_number() && m.row_number() == v.length());
-        let nc = m.col_number() as usize;
-        let nr = m.row_number() as usize;
-        let md = m.as_slice();
-        let rv = v.as_slice();
-        for (c, out) in self.as_mut_slice().iter_mut().enumerate() {
-            let mut s = 0.0;
-            for r in 0..nr {
-                s += md[r * nc + c] * rv[r];
+        let out = self.as_mut_slice();
+        out.fill(0.0);
+        // Row by row adds up every item in OCCT's order.
+        for (row, x) in m.as_slice().chunks_exact(out.len().max(1)).zip(v.as_slice()) {
+            for (sum, a) in out.iter_mut().zip(row) {
+                *sum += a * x;
             }
-            *out = s;
         }
     }
     /// TMultiply(theLeft: Vector, theTRight: Matrix): this = v * M^T.
@@ -361,7 +358,13 @@ impl Vector {
     #[inline]
     pub fn assign(&mut self, o: &Vector) {
         dim(self.length() == o.length());
-        self.as_mut_slice().copy_from_slice(o.as_slice());
+        // Most vectors are this short, where a call of memmove takes longer than the copy.
+        match (self.as_mut_slice(), o.as_slice()) {
+            ([a], [x]) => *a = *x,
+            ([a, b], [x, y]) => (*a, *b) = (*x, *y),
+            ([a, b, c], [x, y, z]) => (*a, *b, *c) = (*x, *y, *z),
+            (to, from) => to.copy_from_slice(from),
+        }
     }
     /// Resize(theSize): keeps the lower bound and the first values.
     pub fn resize(&mut self, size: i32) {

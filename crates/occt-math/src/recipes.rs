@@ -28,10 +28,20 @@ fn sub_products<'a>(mut sum: f64, row: &[f64], col: impl Iterator<Item = &'a f64
 }
 
 /// LU_Decompose(a, indx, d, vv, TINY): Crout's LU with implicit partial pivoting. `a` is n x n row-major,
-/// `indx` and `vv` have n items (indx receives 1-based pivot rows). OCCT's 1-based loops run 0-based here, with
-/// the same order of every operation; rows and columns go through iterators so the hot loops carry no bounds
-/// checks.
+/// `indx` and `vv` have n items (indx receives 1-based pivot rows).
 pub fn lu_decompose_slice(a: &mut [f64], n: usize, indx: &mut [i32], d: &mut f64, vv: &mut [f64], tiny: f64) -> i32 {
+    // The sizes that intersections solve over and over get code of their own, with the loops unrolled.
+    match n {
+        2 => lu_decompose_sized(a, 2, indx, d, vv, tiny),
+        3 => lu_decompose_sized(a, 3, indx, d, vv, tiny),
+        _ => lu_decompose_sized(a, n, indx, d, vv, tiny),
+    }
+}
+
+/// OCCT's 1-based loops run 0-based here, with the same order of every operation; rows and columns go through
+/// iterators so the hot loops carry no bounds checks.
+#[inline(always)]
+fn lu_decompose_sized(a: &mut [f64], n: usize, indx: &mut [i32], d: &mut f64, vv: &mut [f64], tiny: f64) -> i32 {
     let a = &mut a[..n * n];
     let vv = &mut vv[..n];
     let indx = &mut indx[..n];
@@ -90,6 +100,15 @@ pub fn lu_decompose_slice(a: &mut [f64], n: usize, indx: &mut [i32], d: &mut f64
 
 /// LU_Solve(a, indx, b): forward and back substitution in place in `b` (n items, any lower bound in OCCT).
 pub fn lu_solve_slice(a: &[f64], n: usize, indx: &[i32], b: &mut [f64]) {
+    match n {
+        2 => lu_solve_sized(a, 2, indx, b),
+        3 => lu_solve_sized(a, 3, indx, b),
+        _ => lu_solve_sized(a, n, indx, b),
+    }
+}
+
+#[inline(always)]
+fn lu_solve_sized(a: &[f64], n: usize, indx: &[i32], b: &mut [f64]) {
     let a = &a[..n * n];
     let b = &mut b[..n];
     let mut ii = 0usize; // OCCT's ii, 1-based; 0 = no non-zero yet.
@@ -187,6 +206,26 @@ fn sign(a: f64, b: f64) -> f64 {
 /// SVD_Decompose(a, w, v, rv1): Golub-Kahan-Reinsch. `a` is m x n (row-major) and becomes U, `w` (n) the singular
 /// values, `v` (n x n) the right vectors, `rv1` (n) scratch.
 pub fn svd_decompose_slice(a: &mut [f64], m: usize, n: usize, w: &mut [f64], v: &mut [f64], rv1: &mut [f64]) -> i32 {
+    if (m, n) != (2, 2) {
+        return svd_decompose_sized(a, m, n, w, v, rv1);
+    }
+    // Two unknowns, as for a point on a surface, get code of their own: the loops unrolled, all numbers in registers.
+    let (mut a2, mut w2, mut v2, mut r2) = ([0.0; 4], [0.0; 2], [0.0; 4], [0.0; 2]);
+    a2.copy_from_slice(&a[..4]);
+    w2.copy_from_slice(&w[..2]);
+    v2.copy_from_slice(&v[..4]);
+    r2.copy_from_slice(&rv1[..2]);
+    let status = svd_decompose_sized(&mut a2, 2, 2, &mut w2, &mut v2, &mut r2);
+    a[..4].copy_from_slice(&a2);
+    w[..2].copy_from_slice(&w2);
+    v[..4].copy_from_slice(&v2);
+    rv1[..2].copy_from_slice(&r2);
+    status
+}
+
+#[inline(always)]
+fn svd_decompose_sized(a: &mut [f64], m: usize, n: usize, w: &mut [f64], v: &mut [f64], rv1: &mut [f64]) -> i32 {
+    let (a, w, v, rv1) = (&mut a[..m * n], &mut w[..n], &mut v[..n * n], &mut rv1[..n]);
     let mi = m as i32;
     let ni = n as i32;
     macro_rules! a {
@@ -480,8 +519,16 @@ pub fn svd_decompose(a: &mut Matrix, w: &mut Vector, v: &mut Matrix) -> i32 {
 
 /// SVD_Solve(u, w, v, b, x): x = V diag(1/w) U^T b, skipping zero singular values.
 pub fn svd_solve_slice(u: &[f64], m: usize, n: usize, w: &[f64], v: &[f64], b: &[f64], x: &mut [f64]) {
-    let mut tmp = Vector::new(1, n as i32);
-    let tmp = tmp.as_mut_slice();
+    if (m, n) == (2, 2) {
+        return svd_solve_sized(u, 2, 2, w, v, b, x, &mut [0.0; 2]);
+    }
+    svd_solve_sized(u, m, n, w, v, b, x, Vector::new(1, n as i32).as_mut_slice())
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn svd_solve_sized(u: &[f64], m: usize, n: usize, w: &[f64], v: &[f64], b: &[f64], x: &mut [f64], tmp: &mut [f64]) {
+    let (u, w, v, b, x) = (&u[..m * n], &w[..n], &v[..n * n], &b[..m], &mut x[..n]);
     for j in 0..n {
         let mut s = 0.0;
         if w[j] != 0.0 {
