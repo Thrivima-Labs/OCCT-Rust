@@ -24,6 +24,7 @@ use occt_intss::intsurf::quadric::Quadric;
 use occt_topo::brep::tool as bt;
 use occt_topo::{Explorer, Face, Orientation, ShapeEnum, State};
 
+use crate::coaxial;
 use crate::context::Context;
 use crate::curve::Curve3d;
 use crate::error::{Error, Result};
@@ -257,6 +258,65 @@ impl FaceFace {
         let hs2 = GeomAdaptorSurface::with_bounds(&s2, u2f, u2l, v2f, v2l, 0.0, 0.0)?;
         self.my_hs1 = Some(hs1.clone());
         self.my_hs2 = Some(hs2.clone());
+
+        // Coaxial surfaces of revolution: the section is the parallels through the meridians' crossings.
+        if coaxial::applies(type1, type2) && !f1.as_shape().is_same(f2.as_shape()) {
+            let b1 = ctx.uv_bounds(&face1)?;
+            let b2 = ctx.uv_bounds(&face2)?;
+            if let Some((axis, pars, rev)) = coaxial::parallels(&hs1, b1, &hs2, b2, self.my_tol)? {
+                let x = coaxial::x_direction(&axis, &rev);
+                for p in &pars {
+                    let c3d = coaxial::circle(&axis, p, x)?;
+                    let mut a_curve = Curve3d::empty();
+                    a_curve.set_curve(Some(Arc::new(Curve::Trimmed(TrimmedCurve::new(
+                        c3d.clone(),
+                        0.0,
+                        std::f64::consts::TAU,
+                        true,
+                        true,
+                    )?))));
+                    for (k, approx) in [(0, self.my_approx1), (1, self.my_approx2)] {
+                        if !approx {
+                            continue;
+                        }
+                        let (hs, w) = if k == 0 { (&hs1, p.s1) } else { (&hs2, p.s2) };
+                        let c2d = match rev[k] {
+                            Some((xr, sg)) => Some(coaxial::iso_pcurve(&axis, x, xr, sg, w)?),
+                            None => {
+                                let mut tol_pc = self.my_tol_approx;
+                                let mut c2d = None;
+                                IntSS::build_pcurves(
+                                    0.0,
+                                    std::f64::consts::TAU,
+                                    &mut tol_pc,
+                                    hs.surface().unwrap(),
+                                    &c3d,
+                                    &mut c2d,
+                                )?;
+                                c2d
+                            }
+                        };
+                        if k == 0 {
+                            a_curve.set_first_curve2d(c2d);
+                        } else {
+                            a_curve.set_second_curve2d(c2d);
+                        }
+                    }
+                    self.my_seq_of_curve.push(a_curve);
+                }
+                self.compute_tol_reached3d(&hs1, &hs2, ctx)?;
+                if b_reverse {
+                    for ic in &mut self.my_seq_of_curve {
+                        let c1 = ic.first_curve2d().cloned();
+                        let c2 = ic.second_curve2d().cloned();
+                        ic.set_first_curve2d(c2);
+                        ic.set_second_curve2d(c1);
+                    }
+                }
+                self.my_is_done = true;
+                return Ok(());
+            }
+        }
 
         let sa1 = SurfaceAdaptor::Geom(hs1.clone());
         let sa2 = SurfaceAdaptor::Geom(hs2.clone());

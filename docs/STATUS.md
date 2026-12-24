@@ -159,3 +159,12 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   323 m, patch 0.03 mm, from an Onshape -> HOOPS Exchange STEP) got ~16 million U steps and never finished, in
   OCCT 7.9.3 and 8.0.2 alike; faces whose V range includes v = 0 mesh exactly as in OCCT. Thrivima's own OCCT
   build carries the same patch.
+- inttools: `coaxial.rs` intersects two faces turning about one axis (at least one a surface of revolution with
+  a plane meridian; the other a surface of revolution, or a coaxial plane, cylinder, cone, sphere or torus) on
+  their meridians with `Geom2dInt_GInter`, and returns the parallels through the crossings as exact circles with
+  iso-line pcurves. OCCT walks such pairs as free-form surfaces; where the meridians agree to high order the walk
+  finds nothing and the faces come back unsplit (`tangent/annular-dies-crossing-at-equal-curvature` lost 5.8% of
+  its volume without the meridians split by hand). A cluster of 2D roots in a high-order contact is one contact:
+  a change of sign of the meridians' separation across it is a crossing (bisected), none is a touch and is left
+  out. A tangent zone (meridians coinciding over an interval) still goes to the general intersection.
+  `occt-bop/tests/coaxial_revolutions.rs`.
