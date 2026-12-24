@@ -56,7 +56,7 @@ use crate::chfi3d::rolling_ball::{
     project_pnt_on_surface, sample_var_rad_plane_cyl_sections, skin_sections_to_tool_solid,
     RollingBallSegment,
 };
-use crate::chfi3d::blend_section::{BlendSection, SectionNet};
+use crate::chfi3d::blend_section::{BlendSection, SectionNet, VariableSection};
 use crate::chfi3d::solid_builder::{ChamferEdgeSpec, FilletEdgeSpec, FilletHistory, RadiusLaw};
 use crate::error::{Error, Result};
 
@@ -217,6 +217,8 @@ enum OpParams {
         r2: f64,
         variable: bool,
         law: RadiusLaw,
+        /// A variable radius makes the envelope of its rolling balls, not OCCT's circles square to the spine.
+        envelope: bool,
     },
     Chamfer {
         method: ChamfMethod,
@@ -2403,7 +2405,7 @@ fn build_step_tool(
             let tan_h = half.tan();
 
             // Handle variable-radius planar-planar fillet (`r1 != r2`).
-            if let OpParams::Fillet { r1, r2, variable: true, .. } = &spec.op {
+            if let OpParams::Fillet { r1, r2, variable: true, envelope, .. } = &spec.op {
                 if !r1.is_finite() || !r2.is_finite() || *r1 <= 1e-9 || *r2 <= 1e-9 {
                     return Err(Error::Domain("variable fillet radii must be positive"));
                 }
@@ -2463,7 +2465,7 @@ fn build_step_tool(
                     safe_concave_embed(clf, &anchors, n1, n2, &w1, &w2, max_t, max_t, sin_h, max_emb)
                 };
                 let (tool, bf_opt) = build_var_rad_planar_tool(
-                    p0, u_e, *len, n1, n2, *is_convex, *r1, *r2, ext0, ext1, margin,
+                    p0, u_e, *len, n1, n2, *is_convex, *r1, *r2, ext0, ext1, margin, *envelope,
                 )?;
                 return Ok((tool, bf_opt.into_iter().collect(), *is_convex));
             }
@@ -3702,8 +3704,11 @@ fn extract_planar_chain_candidate(
     sp: &PreparedSpec,
     plane_choice: usize,
 ) -> Option<PlanarChainCandidate> {
-    // A section blend is built edge by edge, with its own profile.
-    if matches!(sp.op, OpParams::Chamfer { section: Some(_), .. }) {
+    // A section blend, or a ball envelope, is built edge by edge with its own surface.
+    if matches!(
+        sp.op,
+        OpParams::Chamfer { section: Some(_), .. } | OpParams::Fillet { variable: true, envelope: true, .. }
+    ) {
         return None;
     }
     match &sp.geom {
@@ -3736,6 +3741,7 @@ fn extract_planar_chain_candidate(
                     r2,
                     variable: true,
                     law: RadiusLaw::CubicS | RadiusLaw::Linear,
+                    envelope: false,
                 } => (true, *r1, *r1, *r1, *r2),
                 OpParams::Fillet { variable: true, .. } => return None,
                 OpParams::Chamfer { method, d1, d2, angle, ref_face_fp, .. } => {
@@ -4585,6 +4591,7 @@ fn build_tangent_chain_tool(
                         ext0,
                         ext1,
                         margin,
+                        false,
                     )?;
                     let p_start_cap = p0.translated(&ue_v.scaled(-ext0));
                     let p_end_cap = p1.translated(&ue_v.scaled(ext1));
@@ -5175,6 +5182,18 @@ fn run_general_ops(
                 "a non-circular blend section needs a straight edge between two planes or a circular edge between two surfaces of revolution about one axis",
             ));
         }
+        if let OpParams::Fillet { variable: true, envelope: true, law, .. } = &sp.op {
+            if !matches!(sp.geom, PreparedGeom::PlanarPlanar { swallowed_tiny_face: false, .. }) {
+                return Err(Error::NotImplemented(
+                    "the rolling-ball envelope of a variable radius is built on a straight edge between two planes",
+                ));
+            }
+            if *law != RadiusLaw::Linear {
+                return Err(Error::NotImplemented(
+                    "the rolling-ball envelope of a variable radius is built for a radius linear along the edge",
+                ));
+            }
+        }
     }
     merge_swallowed_tiny_face_specs(&mut prepared);
     // Reject unsupported 3+ convex planar-planar fillet edges meeting at a vertex in the general
@@ -5355,11 +5374,11 @@ fn run_general_ops(
         // full/partial Plane-Cylinder fillets (avoids SolidClassifier non-analytic limitations on BSpline tools).
         if let ExecutionStep::Single(sp_idx) = step {
             let sp = &prepared[*sp_idx];
-            if let OpParams::Fillet { r1, r2, variable: true, law } = &sp.op {
+            if let OpParams::Fillet { r1, r2, variable: true, law, envelope } = &sp.op {
                 let direct_res = match &sp.geom {
                     PreparedGeom::PlanarPlanar { p0, p1, u_e, len, n1, n2, is_convex, .. } => {
                         apply_var_rad_planar_direct(
-                            &current, p0, p1, u_e, *len, n1, n2, *is_convex, *r1, *r2,
+                            &current, p0, p1, u_e, *len, n1, n2, *is_convex, *r1, *r2, *envelope,
                         )?
                         .map(|r| (r, *is_convex))
                     }
@@ -5683,6 +5702,7 @@ pub(crate) fn build_general_fillet(
                 r2: sp.r2,
                 variable: sp.variable,
                 law: sp.law.clone(),
+                envelope: sp.var_section == VariableSection::Envelope,
             },
         };
         raw.push((sp.edge.clone(), op));

@@ -149,6 +149,14 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- fillet: `MakeFillet::set_variable_section(ic, VariableSection::Envelope)` makes a variable radius the envelope of
+  its rolling balls. The balls are OCCT's (`BlendFunc_EvolRad`: radius r(s), centre r(s) from both faces in the plane
+  square to the spine at s), but OCCT's surface is their circle in that plane, which the balls cut through once r
+  varies. For a radius linear along a straight edge between two planes the envelope is the right circular cone with
+  its apex on the edge where r = 0 and its axis the line of centres; it touches the planes along the same lines, so
+  only the middle weight of the section `(T2, E, T1)` changes (`envelope_section_weight` in `rolling_ball.rs`).
+  Other edges and laws are refused (`NotImplemented`). The default stays `SpineNormal`, OCCT's.
+  tests/section_blends.rs checks fillet/spherical-octant-variable-round's closed form at 1e-9.
 - fillet: `MakeFillet::add_section(section, d1, d2, edge, ref_face)` blends an edge with a non-circular section,
   which OCCT cannot make (its `ChFi3d_Rational`, `QuasiAngular` and `Polynomial` are three approximations of the
   same circular section). `BlendSection::{Conic { rho }, Elliptic, Curvature, Bezier { poles, weights }}` in

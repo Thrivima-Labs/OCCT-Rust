@@ -1,14 +1,16 @@
 //! Edge blends with non-circular sections (`MakeFillet::add_section`): conic, elliptic
 //! (asymmetric), curvature-continuous and caller-defined Bézier sections. Not in OCCT, whose blends
 //! are always circular, so the references are closed forms; where a section reduces to the circular
-//! round, the result is checked against `add_radius` on the same edge.
+//! round, the result is checked against `add_radius` on the same edge. Also the variable radius
+//! made as the envelope of its rolling balls (`VariableSection::Envelope`).
 
 use std::f64::consts::PI;
 use std::sync::Arc;
 
 use occt_brepbuilder::{MakeEdge, MakeFace, MakeWire};
 use occt_check::Analyzer;
-use occt_fillet::{BlendSection, MakeFillet};
+use occt_bop::{Common, Cut};
+use occt_fillet::{BlendSection, MakeFillet, VariableSection};
 use occt_geom::{GeomCurve, Plane, Surface};
 use occt_gp::{Ax2, Ax3, Dir, Pnt, Vec3};
 use occt_gprop::brep_gprop;
@@ -294,3 +296,70 @@ fn section_blend_refuses_what_it_cannot_make() {
     mk.build();
     assert!(!mk.is_done());
 }
+
+fn ball(r: f64) -> Shape {
+    MakeOneAxis::sphere(r).solid().unwrap().as_shape().clone()
+}
+
+/// The positive octant of the spherical wall 2 ≤ |p| ≤ 8.
+fn hollow_octant() -> Shape {
+    let shell = Cut::new(ball(8.0), ball(2.0));
+    assert!(shell.is_done() && !shell.has_errors());
+    let oct = Common::new(shell.shape().clone(), MakeBox::new(9.0, 9.0, 9.0).solid().unwrap().as_shape().clone());
+    assert!(oct.is_done() && !oct.has_errors());
+    oct.shape().clone()
+}
+
+fn octant_round(vs: VariableSection) -> Shape {
+    // fillet/spherical-octant-variable-round: the +z radial edge between x = 0 and y = 0, balls of
+    // radius r = z/√2 centred r from both planes, run out to both spheres.
+    let o = hollow_octant();
+    let e = edge_where(&o, |p| p.x().abs() < 1e-9 && p.y().abs() < 1e-9 && p.z() > 1.0);
+    let (Some(c), a, _) = bt::curve_transformed(&e).unwrap() else { panic!() };
+    let z_first = c.value(a).unwrap().z();
+    let (r_first, r_last) = if z_first < 5.0 { (2.0, 8.0) } else { (8.0, 2.0) };
+    let mut mk = MakeFillet::new(o);
+    mk.add_variable_linear(r_first / 2f64.sqrt(), r_last / 2f64.sqrt(), &e);
+    mk.set_variable_section(1, vs).unwrap();
+    mk.build();
+    assert!(mk.is_done(), "octant round failed: {:?}", mk.last_error());
+    mk.shape().unwrap().clone()
+}
+
+#[test]
+fn variable_round_as_the_envelope_of_its_balls() {
+    let r = octant_round(VariableSection::Envelope);
+    assert_valid("octant envelope", &r);
+    let (v, a) = vol_area(&r);
+    // 168Ω and 68Ω + 30P, Ω = π − √3β, P = 3π/2 − 2 atan(1/√2) + β, β = acos(1/√3).
+    let beta = (1.0 / 3f64.sqrt()).acos();
+    let omega = PI - 3f64.sqrt() * beta;
+    let perim = 1.5 * PI - 2.0 * (1.0 / 2f64.sqrt()).atan() + beta;
+    assert_close("octant envelope volume", v, 168.0 * omega, 1e-9);
+    assert_close("octant envelope area", a, 68.0 * omega + 30.0 * perim, 1e-9);
+    // OCCT's circles square to the spine cut deeper: the balls poke through them. (Its tool, swept
+    // past the spheres, used to get caps wound clockwise in (u, v) and the cut left the solid open.)
+    let occt = octant_round(VariableSection::SpineNormal);
+    assert_valid("octant spine-normal", &occt);
+    let (v_occt, _) = vol_area(&occt);
+    assert!(v_occt < v - 1e-3, "spine-normal {v_occt} vs envelope {v}");
+}
+
+#[test]
+fn envelope_needs_a_linear_radius_on_a_straight_edge() {
+    let c = cylinder(5.0, 10.0);
+    let e = top_rim(&c, 5.0, 10.0);
+    let mut mk = MakeFillet::new(c);
+    mk.add_variable_linear(1.0, 2.0, &e);
+    mk.set_variable_section(1, VariableSection::Envelope).unwrap();
+    mk.build();
+    assert!(!mk.is_done());
+    let b = block();
+    let e = edge_at(&b, Pnt::new(20.0, 5.0, 10.0));
+    let mut mk = MakeFillet::new(b);
+    mk.add_variable(1.0, 2.0, &e); // OCCT's S-shaped law
+    mk.set_variable_section(1, VariableSection::Envelope).unwrap();
+    mk.build();
+    assert!(!mk.is_done());
+}
+

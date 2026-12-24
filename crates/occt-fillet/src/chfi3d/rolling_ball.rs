@@ -1169,10 +1169,13 @@ fn make_planar_cap_face(
         if use_reversed_loop { -area } else { area }
     };
 
+    // A plane's (u, v) are along its X and Y: reversing only Z would flip the normal but leave the
+    // loop clockwise in (u, v), which BRepCheck reports as BadOrientationOfSubshape. Reverse Y too.
     let final_pos = if sample_loop_area(&pos) >= 0.0 {
         pos
     } else {
         let mut rev = pos;
+        rev.y_reverse();
         rev.z_reverse();
         rev
     };
@@ -1638,6 +1641,69 @@ pub(crate) fn build_rolling_ball_tool(
 /// Uses an EXACT rational quadratic × linear `BSplineSurface` (`3 × 2` poles, weights `[1, sin(θ/2), 1]`)
 /// for the fillet blend face, 4 exact planar/ruled backing faces, and 2 exact planar end caps.
 #[allow(clippy::too_many_arguments)]
+/// Middle weight of the rational quadratic `(T2, E, T1)` that is the section, square to a straight
+/// edge between two planes, of the envelope of the rolling balls of a radius linear along the edge.
+///
+/// The balls are OCCT's (`BlendFunc_EvolRad`): radius `r(s) = r0 + slope·s`, centre `r(s)` from both
+/// planes in the plane square to the edge at `s`, touching them at `T1`, `T2`. OCCT's surface is the
+/// circle through those points in that plane (weight `sin(θ/2)`), which is not tangent to the balls
+/// once the radius varies. Their envelope is the right circular cone with its apex on the edge where
+/// `r = 0`, its axis the line of centres and `sin α = |dr/dσ|` along it; it touches the planes along the
+/// same lines `T1(s)`, `T2(s)`, so its section square to the edge is still a conic tangent to both
+/// planes at `T1`, `T2`, and the sections are homothetic from the apex: one weight serves them all.
+pub(crate) fn envelope_section_weight(n1: &Vec3, n2: &Vec3, is_convex: bool, slope: f64) -> Result<f64> {
+    let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
+    let half = 0.5 * (PI - ndot.acos());
+    let (sin_h, tan_h) = (half.sin(), half.tan());
+    if slope.abs() < 1e-12 {
+        return Ok(sin_h);
+    }
+    let (w1, w2) = if is_convex {
+        (
+            n2.reversed().added(&n1.scaled(ndot)).normalized()?,
+            n1.reversed().added(&n2.scaled(ndot)).normalized()?,
+        )
+    } else {
+        (
+            n2.subtracted(&n1.scaled(ndot)).normalized()?,
+            n1.subtracted(&n2.scaled(ndot)).normalized()?,
+        )
+    };
+    let b_out = n1.added(n2).normalized()?;
+    // Centres run from the edge along m: inside the solid for a convex edge, outside for a concave one.
+    let m = b_out.scaled(if is_convex { -1.0 } else { 1.0 } / sin_h);
+    let u_e = n1.crossed(n2).normalized()?;
+    // Section at s = 0 with r = 1; the edge point is the origin.
+    let apex = u_e.scaled(-1.0 / slope);
+    let axis = u_e.added(&m.scaled(slope));
+    let sin_a = slope.abs() / axis.magnitude();
+    if sin_a >= 1.0 - 1e-9 {
+        return Err(Error::Domain("variable radius grows faster than its balls move: no envelope"));
+    }
+    let d_hat = axis.normalized()?;
+    let cos2 = 1.0 - sin_a * sin_a;
+    let t1 = w1.scaled(1.0 / tan_h);
+    let t2 = w2.scaled(1.0 / tan_h);
+    let mid = t1.added(&t2).scaled(0.5);
+    // Shoulder point mid + λ(E − mid) on the cone, E = origin.
+    let q0 = mid.subtracted(&apex);
+    let d = mid.reversed();
+    let (qd, dd) = (q0.dot(&d_hat), d.dot(&d_hat));
+    let a = dd * dd - cos2 * d.dot(&d);
+    let b = 2.0 * (qd * dd - cos2 * q0.dot(&d));
+    let c = qd * qd - cos2 * q0.dot(&q0);
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 || a.abs() < 1e-300 {
+        return Err(Error::Construction("rolling-ball envelope section"));
+    }
+    let sq = disc.sqrt();
+    let lam = [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)]
+        .into_iter()
+        .find(|l| *l > 1e-12 && *l < 1.0 - 1e-12)
+        .ok_or(Error::Construction("rolling-ball envelope section"))?;
+    Ok(lam / (1.0 - lam))
+}
+
 pub(crate) fn build_var_rad_planar_tool(
     p0: &Pnt,
     u_e: &Dir,
@@ -1650,6 +1716,7 @@ pub(crate) fn build_var_rad_planar_tool(
     ext0: f64,
     ext1: f64,
     margin: f64,
+    envelope: bool,
 ) -> Result<(Shape, Option<Shape>)> {
     let ue_v = Vec3::from_dir(u_e);
     let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
@@ -1714,9 +1781,14 @@ pub(crate) fn build_var_rad_planar_tool(
         t2a, ea, t1a, // u = 0
         t2b, eb, t1b, // u = l_tot
     ];
+    let w_mid = if envelope {
+        envelope_section_weight(n1, n2, is_convex, (r2 - r1) / len)?
+    } else {
+        sin_h
+    };
     let blend_weights = vec![
-        1.0, sin_h, 1.0,
-        1.0, sin_h, 1.0,
+        1.0, w_mid, 1.0,
+        1.0, w_mid, 1.0,
     ];
     let blend_surf = BSplineSurface::new_rational(
         &blend_poles,
@@ -2238,6 +2310,7 @@ pub(crate) fn apply_var_rad_planar_direct(
     is_convex: bool,
     r1: f64,
     r2: f64,
+    envelope: bool,
 ) -> Result<Option<(Shape, Vec<Shape>, Vec<(Shape, Shape)>)>> {
     let ue_v = Vec3::from_dir(u_e);
     let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
@@ -2451,7 +2524,12 @@ pub(crate) fn apply_var_rad_planar_direct(
         t2_0, *p0, t1_0, // u = 0
         t2_1, *p1, t1_1, // u = len
     ];
-    let blend_weights = vec![1.0, sin_h, 1.0, 1.0, sin_h, 1.0];
+    let w_mid = if envelope {
+        envelope_section_weight(n1, n2, is_convex, (r2 - r1) / len)?
+    } else {
+        sin_h
+    };
+    let blend_weights = vec![1.0, w_mid, 1.0, 1.0, w_mid, 1.0];
     let blend_surf = BSplineSurface::new_rational(
         &blend_poles,
         &blend_weights,

@@ -31,5 +31,5 @@ pub mod chfi3d;
 pub mod error;
 
 pub use brep_fillet_api::{LocalOperation, MakeChamfer, MakeFillet};
-pub use chfi3d::{BlendSection, ChFi3dBuilder, ChFi3dChBuilder, ChFi3dFilBuilder, FilletShape, SectionBlend};
+pub use chfi3d::{BlendSection, ChFi3dBuilder, ChFi3dChBuilder, ChFi3dFilBuilder, FilletShape, SectionBlend, VariableSection};
 pub use error::{Error, Result};

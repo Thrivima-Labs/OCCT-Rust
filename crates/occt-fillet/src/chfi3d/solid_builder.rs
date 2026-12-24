@@ -32,7 +32,7 @@ use occt_topo::{
     Orientation, Shape, ShapeEnum, Shell, Solid, Vertex,
 };
 
-use crate::chfi3d::blend_section::SectionBlend;
+use crate::chfi3d::blend_section::{SectionBlend, VariableSection};
 use crate::error::{Error, Result};
 
 const TOL: f64 = 1e-7;
@@ -129,6 +129,8 @@ pub struct FilletEdgeSpec {
     pub law: RadiusLaw,
     /// A non-circular section in place of the rolling ball (`r1`, `r2`, `law` are then unused).
     pub section: Option<SectionBlend>,
+    /// The surface a variable radius makes from its balls.
+    pub var_section: VariableSection,
 }
 
 /// Specification of a single chamfer edge request.
@@ -3476,8 +3478,11 @@ pub fn build_fillet(input: &Shape, specs: &[FilletEdgeSpec]) -> Result<(Shape, F
     if specs.is_empty() {
         return Err(Error::NotDone("no edges added to MakeFillet"));
     }
-    // The fast paths below all make circular sections.
-    if specs.iter().any(|s| s.section.is_some()) {
+    // The fast paths below all make circular sections square to the spine.
+    if specs
+        .iter()
+        .any(|s| s.section.is_some() || (s.variable && s.var_section == VariableSection::Envelope))
+    {
         return crate::chfi3d::general_builder::build_general_fillet(input, specs);
     }
 

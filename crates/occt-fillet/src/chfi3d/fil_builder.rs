@@ -10,7 +10,7 @@
 use occt_blend::chfids::{ChFiDSStripe, ErrorStatus};
 use occt_topo::{top_exp, Edge, Face, Shape, Vertex};
 
-use crate::chfi3d::blend_section::{BlendSection, SectionBlend};
+use crate::chfi3d::blend_section::{BlendSection, SectionBlend, VariableSection};
 use crate::chfi3d::builder::{ChFi3dBuilder, FilletShape};
 use crate::chfi3d::solid_builder::{build_fillet, FilletEdgeSpec, RadiusLaw};
 use crate::error::{Error, Result};
@@ -50,6 +50,7 @@ impl ChFi3dFilBuilder {
             variable: false,
             law: RadiusLaw::Constant,
             section: None,
+            var_section: VariableSection::SpineNormal,
         });
         self.contour_set.push(false);
         let st = ChFiDSStripe::new();
@@ -64,6 +65,7 @@ impl ChFi3dFilBuilder {
             variable: false,
             law: RadiusLaw::Constant,
             section: None,
+            var_section: VariableSection::SpineNormal,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -82,6 +84,7 @@ impl ChFi3dFilBuilder {
                 RadiusLaw::Constant
             },
             section: None,
+            var_section: VariableSection::SpineNormal,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -100,6 +103,7 @@ impl ChFi3dFilBuilder {
                 RadiusLaw::Constant
             },
             section: None,
+            var_section: VariableSection::SpineNormal,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -114,6 +118,7 @@ impl ChFi3dFilBuilder {
                 variable: false,
                 law: RadiusLaw::Constant,
                 section: None,
+                var_section: VariableSection::SpineNormal,
             });
             self.contour_set.push(true);
             self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -138,6 +143,7 @@ impl ChFi3dFilBuilder {
             variable: !is_const,
             law,
             section: None,
+            var_section: VariableSection::SpineNormal,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -164,9 +170,21 @@ impl ChFi3dFilBuilder {
             variable: false,
             law: RadiusLaw::Constant,
             section: Some(SectionBlend { section, d1, d2, ref_face }),
+            var_section: VariableSection::SpineNormal,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
+        Ok(())
+    }
+
+    /// Choose the surface contour `ic`'s variable radius makes from its balls. Not in OCCT, which
+    /// always makes `VariableSection::SpineNormal`.
+    pub fn set_variable_section(&mut self, ic: usize, vs: VariableSection) -> Result<()> {
+        if ic == 0 || ic > self.specs.len() {
+            return Err(Error::OutOfRange("ChFi3dFilBuilder::set_variable_section"));
+        }
+        self.specs[ic - 1].var_section = vs;
+        self.base.my_done = false;
         Ok(())
     }
 

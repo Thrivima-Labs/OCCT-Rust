@@ -134,6 +134,18 @@ impl BlendSection {
     }
 }
 
+/// The surface a variable-radius fillet makes from its rolling balls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VariableSection {
+    /// OCCT's `BlendFunc_EvolRad`: in each plane square to the spine, the circle of the ball whose
+    /// centre lies in that plane. Tangent to both faces, but not to the balls once the radius varies.
+    #[default]
+    SpineNormal,
+    /// The envelope of the same balls: the surface every ball touches. For a radius linear along a
+    /// straight edge between two planes it is a right circular cone. Not in OCCT.
+    Envelope,
+}
+
 /// A non-circular blend on one edge: the section and its setbacks.
 #[derive(Clone, Debug)]
 pub struct SectionBlend {
