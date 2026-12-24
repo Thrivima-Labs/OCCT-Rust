@@ -205,6 +205,18 @@ pub fn fit_curve<const D: usize>(
     tol: f64,
     spans0: usize,
 ) -> Result<CurveFit<D>, FitError> {
+    fit_curve_capped(f, a, b, tol, spans0, MAX_SPANS)
+}
+
+/// [`fit_curve`] with at most `max_spans` spans.
+pub fn fit_curve_capped<const D: usize>(
+    f: &dyn Fn(f64) -> [f64; D],
+    a: f64,
+    b: f64,
+    tol: f64,
+    spans0: usize,
+    max_spans: usize,
+) -> Result<CurveFit<D>, FitError> {
     let p = DEGREE;
     let mut spans = spans0.max(1);
     loop {
@@ -238,7 +250,7 @@ pub fn fit_curve<const D: usize>(
         if err <= tol {
             return Ok(CurveFit { degree: p, knots, mults, poles, error: err });
         }
-        if spans >= MAX_SPANS {
+        if spans >= max_spans {
             return Err(FitError(format!("curve fit: error {err:.3e} over {tol:.1e} at {spans} spans")));
         }
         spans *= 2;

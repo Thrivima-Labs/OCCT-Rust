@@ -15,10 +15,15 @@
 //!   swept region's boundary from the corners' paths and the sides' envelopes, cut at every
 //!   crossing and classified, then carried along the normal into a solid.
 
+pub mod assemble;
 pub mod brep;
+pub mod canal;
 pub mod fit;
 pub mod motion;
+pub mod patch;
 pub mod planar;
+pub mod ssi;
+pub mod trim;
 
 pub use motion::{CompoundMotion, Step, V3};
 pub use planar::{Frame, Op, Region, P2};
@@ -60,6 +65,11 @@ impl From<planar::PlanarError> for EnvelopeError {
 
 /// The relative tolerance every fit is asked for (of the problem's size).
 pub const FIT_TOLERANCE: f64 = 1e-10;
+
+/// Relative tolerance of the trimming curves of 3D envelope faces (their 3D curves and
+/// pcurves): looser than [`FIT_TOLERANCE`] because two sheets crossing at a small angle fix
+/// their crossing only to about the evaluation precision over the angle's sine.
+pub const EDGE_TOLERANCE: f64 = 1e-8;
 
 /// A prism tool: a polygon in a frame's plane, carried from `z0` to `z1` along the normal.
 #[derive(Clone, Debug)]
@@ -121,6 +131,35 @@ pub fn sweep_prism_with(
     brep::extrude(&face, &tool.frame, wlo, whi)
 }
 
+/// The solid a canal tool (a torus: a ball swept round a circle) fills under any rigid motion
+/// over `t ∈ [t0, t1]`.
+pub fn sweep_canal(tool: &canal::CanalTool, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError> {
+    sweep_canal_report(tool, motion, t0, t1).map(|x| x.0)
+}
+
+/// [`sweep_canal`] with what the construction measured.
+pub fn sweep_canal_report(
+    tool: &canal::CanalTool,
+    motion: &CompoundMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<(Shape, assemble::Report), EnvelopeError> {
+    if t1 <= t0 {
+        return Err(EnvelopeError::Unsupported("the motion's range is empty".into()));
+    }
+    if tool.r <= 0.0 || tool.r >= tool.spine.radius {
+        return Err(EnvelopeError::Unsupported("only ring tori (tube radius under the spine's) are swept".into()));
+    }
+    let raw = canal::raw_shell(tool, motion, t0, t1).map_err(EnvelopeError::Unsupported)?;
+    // mesh: fine enough that triangles sag well under the tube radius
+    let nth = 192;
+    let ratio = (raw.size / tool.r).max(1.0);
+    let nt = ((96.0 * (t1 - t0).abs().max(0.5)) as usize).clamp(64, 1024);
+    let ncap = ((8.0 + ratio.sqrt()) as usize).clamp(12, 64);
+    let grids = [(nth, nt), (nth, ncap), (nth, nt), (nth, ncap)];
+    assemble::solid_from_raw(&raw, &grids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +178,23 @@ mod tests {
         let v = volume_properties(&s, false, false).unwrap().mass();
         let expect = 2.0 * PI * (36.25 - 16.0);
         assert!((v - expect).abs() < 1e-9 * expect, "{v} vs {expect}");
+    }
+
+    #[test]
+    fn torus_slid_along_its_axis() {
+        let (rr, r, l) = (2.0, 0.5, 3.0);
+        let tool = canal::CanalTool {
+            spine: canal::CircleSpine { centre: [1.0, 0.0, 0.0], axis: [0.0, 0.0, 1.0], radius: rr },
+            r,
+        };
+        let m = CompoundMotion::new().slide([0.0, 0.0, l]);
+        let (s, rep) = sweep_canal_report(&tool, &m, 0.0, 1.0).unwrap();
+        let v = volume_properties(&s, false, false).unwrap().mass();
+        let expect = 2.0 * PI * PI * rr * r * r + 4.0 * PI * rr * r * l;
+        assert!((v - expect).abs() < 1e-8 * expect, "{v} vs {expect} ({rep:?})");
+        let a = occt_gprop::brep_gprop::surface_properties(&s, false).unwrap().mass();
+        let expect_a = 4.0 * PI * PI * rr * r + 4.0 * PI * rr * l;
+        assert!((a - expect_a).abs() < 1e-8 * expect_a, "area {a} vs {expect_a}");
     }
 
     #[test]

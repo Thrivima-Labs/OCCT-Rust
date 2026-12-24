@@ -304,7 +304,7 @@ fn fail<T>(s: impl Into<String>) -> R<T> {
 
 /// Minimum over t ∈ [t0, t1] of `g(t)`, by sampling and golden-section refinement of the lowest
 /// local minima.
-fn min_over_t(g: &dyn Fn(f64) -> f64, t0: f64, t1: f64, n: usize) -> f64 {
+pub(crate) fn min_over_t(g: &dyn Fn(f64) -> f64, t0: f64, t1: f64, n: usize) -> f64 {
     let h = (t1 - t0) / n as f64;
     let vals: Vec<f64> = (0..=n).map(|k| g(if k == n { t1 } else { t0 + h * k as f64 })).collect();
     let mut best = vals.iter().cloned().fold(f64::INFINITY, f64::min);

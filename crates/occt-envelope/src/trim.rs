@@ -1,0 +1,655 @@
+//! Trimming the raw boundary: on every patch, the regions whose points bound the swept solid.
+//!
+//! The trimming curves are global: every crossing curve of [`crate::ssi`] (seen by each of its
+//! two patches through one pre-image, or twice by a patch crossing itself) and every glue
+//! between patch sides (seen by both sides). On each patch's parameter rectangle the curves it
+//! sees are cut where they cross each other and where crossing curves end on sides; the cuts of
+//! a curve from all the patches that see it are merged, so that the pieces of a curve are the
+//! same everywhere and become one shared edge of the solid. Whether a point of the raw boundary
+//! bounds the swept solid changes only across those curves, so every piece is classified as in
+//! [`crate::planar`]: a point just to its left and one just to its right (in the parameter
+//! plane) are mapped onto the patch and tested — a point bounds the solid iff, stepped a hair
+//! along the normal each way, exactly one side is swept. The pieces with a bounding region on
+//! one side only are kept, oriented with that region on their left, and chained into the loops
+//! of the patch's trimmed faces. The side of the normal the solid lies on is recorded, so each
+//! face is oriented outward.
+
+use crate::patch::{normal, Side};
+use crate::ssi::Traced;
+use std::f64::consts::PI;
+
+pub type P2 = [f64; 2];
+
+/// A global trimming curve.
+#[derive(Clone, Copy, Debug)]
+pub enum GKind {
+    /// Traced crossing curve `c`, by its parameter (chord length) over `[0, len]`.
+    Pre { c: usize },
+    /// Glue `g`, by the fraction `t ∈ [0, 1]` along its first side (`g.a` of `g.pa`, in the
+    /// side's own direction: v for U sides, u for V sides).
+    Glue { g: usize },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GCurve {
+    pub kind: GKind,
+    pub len: f64,
+    pub closed: bool,
+}
+
+/// A curve as a patch sees it: global curve `g`, through its pre-image or glue side `side`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LCurve {
+    pub g: usize,
+    pub side: usize,
+}
+
+/// An edge of a trimmed face's loop: a piece of global curve `g` seen through `side`, in the
+/// loop's direction from `sa` to `sb` (global parameters).
+#[derive(Clone, Copy, Debug)]
+pub struct DEdge {
+    pub g: usize,
+    pub side: usize,
+    pub sa: f64,
+    pub sb: f64,
+}
+
+/// A trimmed face of a patch: its outer loop, its holes, and whether the solid's outward normal
+/// is the patch's own (`Pu × Pv`).
+#[derive(Clone, Debug)]
+pub struct DFace {
+    pub patch: usize,
+    pub outer: Vec<DEdge>,
+    pub holes: Vec<Vec<DEdge>>,
+    pub same_sense: bool,
+}
+
+/// The trimmed boundary: global curves, their merged cuts (sorted; ends included for open
+/// curves; in `[0, len)` for closed ones), and the faces.
+pub struct Trimmed {
+    pub curves: Vec<GCurve>,
+    pub cuts: Vec<Vec<f64>>,
+    pub faces: Vec<DFace>,
+}
+
+pub struct Ctx<'a> {
+    pub shell: &'a crate::patch::RawShell<'a>,
+    pub curves: &'a [Traced],
+    pub g: Vec<GCurve>,
+}
+
+fn side_point(d: [f64; 4], s: Side, f: f64) -> P2 {
+    match s {
+        Side::U0 => [d[0], d[2] + f * (d[3] - d[2])],
+        Side::U1 => [d[1], d[2] + f * (d[3] - d[2])],
+        Side::V0 => [d[0] + f * (d[1] - d[0]), d[2]],
+        Side::V1 => [d[0] + f * (d[1] - d[0]), d[3]],
+    }
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(shell: &'a crate::patch::RawShell<'a>, curves: &'a [Traced]) -> Ctx<'a> {
+        let mut g: Vec<GCurve> =
+            curves.iter().enumerate().map(|(c, t)| GCurve { kind: GKind::Pre { c }, len: t.length(), closed: t.closed }).collect();
+        for gi in 0..shell.glue.len() {
+            g.push(GCurve { kind: GKind::Glue { g: gi }, len: 1.0, closed: false });
+        }
+        Ctx { shell, curves, g }
+    }
+
+    /// The patch a local curve lies on.
+    pub fn patch_of(&self, lc: LCurve) -> usize {
+        match self.g[lc.g].kind {
+            GKind::Pre { c } => {
+                if lc.side == 0 {
+                    self.curves[c].pa
+                } else {
+                    self.curves[c].pb
+                }
+            }
+            GKind::Glue { g } => {
+                let gl = &self.shell.glue[g];
+                if lc.side == 0 {
+                    gl.pa
+                } else {
+                    gl.pb
+                }
+            }
+        }
+    }
+
+    /// The (u, v) of a local curve at global parameter `s`.
+    pub fn uv(&self, lc: LCurve, s: f64) -> P2 {
+        match self.g[lc.g].kind {
+            GKind::Pre { c } => {
+                let q = self.curves[c].eval(self.shell, s);
+                [q[2 * lc.side], q[2 * lc.side + 1]]
+            }
+            GKind::Glue { g } => {
+                let gl = &self.shell.glue[g];
+                if lc.side == 0 {
+                    side_point(self.shell.patches[gl.pa].domain(), gl.a, s)
+                } else {
+                    let f = if gl.flip { 1.0 - s } else { s };
+                    side_point(self.shell.patches[gl.pb].domain(), gl.b, f)
+                }
+            }
+        }
+    }
+
+    fn d1(&self, lc: LCurve, s: f64) -> P2 {
+        let c = &self.g[lc.g];
+        let h = 1e-5 * c.len.max(1e-9);
+        let (a, b) = if c.closed { (s - h, s + h) } else { ((s - h).max(0.0), (s + h).min(c.len)) };
+        let p1 = self.uv(lc, b);
+        let p0 = self.uv(lc, a);
+        [(p1[0] - p0[0]) / (b - a), (p1[1] - p0[1]) / (b - a)]
+    }
+
+    pub fn edge_uv(&self, e: &DEdge, w: f64) -> P2 {
+        self.uv(LCurve { g: e.g, side: e.side }, e.sa + (e.sb - e.sa) * w)
+    }
+
+    /// The local curves patch `k` sees.
+    fn local(&self, k: usize) -> Vec<LCurve> {
+        let mut v = Vec::new();
+        for gi in 0..self.g.len() {
+            for side in 0..2 {
+                let lc = LCurve { g: gi, side };
+                if self.patch_of(lc) == k {
+                    v.push(lc);
+                }
+            }
+        }
+        v
+    }
+}
+
+/// Whether the raw boundary at (u, v) of patch `k` bounds the swept solid, and if so whether
+/// the solid lies behind the patch's normal (outward normal = `Pu × Pv`).
+fn kept(ctx: &Ctx, k: usize, uv: P2, eps: f64) -> Option<bool> {
+    let p = &*ctx.shell.patches[k];
+    let d = p.domain();
+    if uv[0] < d[0] || uv[0] > d[1] || uv[1] < d[2] || uv[1] > d[3] {
+        return None;
+    }
+    let x = p.eval(uv[0], uv[1]);
+    let n = normal(p, uv[0], uv[1]);
+    let plus = (ctx.shell.inside)([x[0] + eps * n[0], x[1] + eps * n[1], x[2] + eps * n[2]]) < 0.0;
+    let minus = (ctx.shell.inside)([x[0] - eps * n[0], x[1] - eps * n[1], x[2] - eps * n[2]]) < 0.0;
+    match (plus, minus) {
+        (false, true) => Some(true),
+        (true, false) => Some(false),
+        _ => None,
+    }
+}
+
+/// Trims the whole raw boundary.
+pub fn trim_all(ctx: &Ctx) -> Result<Trimmed, String> {
+    let shell = ctx.shell;
+    // the raw boundary must be closed: every side glued exactly once
+    let mut count = std::collections::HashMap::new();
+    for gl in &shell.glue {
+        *count.entry((gl.pa, gl.a)).or_insert(0) += 1;
+        *count.entry((gl.pb, gl.b)).or_insert(0) += 1;
+    }
+    for k in 0..shell.patches.len() {
+        for sd in [Side::U0, Side::U1, Side::V0, Side::V1] {
+            if count.get(&(k, sd)).copied().unwrap_or(0) != 1 {
+                return Err(format!("side {sd:?} of patch {k} is not glued exactly once"));
+            }
+        }
+    }
+    let mut cuts: Vec<Vec<f64>> = ctx.g.iter().map(|c| if c.closed { vec![] } else { vec![0.0, c.len] }).collect();
+    for k in 0..shell.patches.len() {
+        cut_patch(ctx, k, &mut cuts)?;
+    }
+    // merge the cuts each patch found
+    for (gi, cs) in cuts.iter_mut().enumerate() {
+        let c = &ctx.g[gi];
+        let tol = match c.kind {
+            GKind::Pre { .. } => 1e-8,
+            GKind::Glue { .. } => 1e-9,
+        };
+        if c.closed {
+            for x in cs.iter_mut() {
+                *x = x.rem_euclid(c.len);
+            }
+        }
+        cs.sort_by(|a, b| a.total_cmp(b));
+        let mut merged: Vec<f64> = Vec::new();
+        for &x in cs.iter() {
+            if merged.last().is_some_and(|&m| x - m <= tol) {
+                continue;
+            }
+            merged.push(x);
+        }
+        if c.closed && merged.len() > 1 && merged[0] + c.len - merged.last().unwrap() <= tol {
+            merged.pop();
+        }
+        if !c.closed {
+            // the ends stay exact
+            merged[0] = 0.0;
+            let n = merged.len();
+            if n >= 2 && c.len - merged[n - 2] <= tol {
+                merged.remove(n - 2);
+            }
+            *merged.last_mut().unwrap() = c.len;
+        }
+        *cs = merged;
+    }
+    let mut faces = Vec::new();
+    for k in 0..shell.patches.len() {
+        faces.extend(trim_patch(ctx, k, &cuts)?);
+    }
+    Ok(Trimmed { curves: ctx.g.clone(), cuts, faces })
+}
+
+/// The cuts patch `k` makes on the curves it sees.
+fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>]) -> Result<(), String> {
+    let d = ctx.shell.patches[k].domain();
+    let sc = [d[1] - d[0], d[3] - d[2]];
+    let norm2 = |p: P2| [(p[0] - d[0]) / sc[0], (p[1] - d[2]) / sc[1]];
+    let lcs = ctx.local(k);
+    let pres: Vec<LCurve> = lcs.iter().copied().filter(|lc| matches!(ctx.g[lc.g].kind, GKind::Pre { .. })).collect();
+    let glues: Vec<LCurve> = lcs.iter().copied().filter(|lc| matches!(ctx.g[lc.g].kind, GKind::Glue { .. })).collect();
+    // crossing curves' ends on the sides cut the glues there
+    let side_tol = 1e-9;
+    for (i, lc) in pres.iter().enumerate() {
+        let c = &ctx.g[lc.g];
+        if c.closed {
+            continue;
+        }
+        for &s in &[0.0, c.len] {
+            let p = norm2(ctx.uv(*lc, s));
+            let mut on = false;
+            for gl in &glues {
+                let a = norm2(ctx.uv(*gl, 0.0));
+                let b = norm2(ctx.uv(*gl, 1.0));
+                let e = [b[0] - a[0], b[1] - a[1]];
+                let w = [p[0] - a[0], p[1] - a[1]];
+                let t = (w[0] * e[0] + w[1] * e[1]) / (e[0] * e[0] + e[1] * e[1]);
+                let dist = (w[0] - e[0] * t).hypot(w[1] - e[1] * t);
+                if dist <= side_tol && (-side_tol..=1.0 + side_tol).contains(&t) {
+                    cuts[gl.g].push(t.clamp(0.0, 1.0));
+                    on = true;
+                }
+            }
+            if !on {
+                // inside the patch a crossing may only end where another of its pre-images ends
+                // too (a fold's tip, where the two pre-images of one crossing meet)
+                let twin = pres.iter().enumerate().any(|(j, o)| {
+                    let oc = &ctx.g[o.g];
+                    !oc.closed
+                        && [0.0, oc.len].iter().any(|&so| {
+                            (j != i || so != s) && {
+                                let q = norm2(ctx.uv(*o, so));
+                                (q[0] - p[0]).hypot(q[1] - p[1]) <= 1e-9
+                            }
+                        })
+                });
+                if !twin {
+                    return Err(format!("a crossing curve on patch {k} ends inside it (curve {} side {} at {:?})", lc.g, lc.side, ctx.uv(*lc, s)));
+                }
+            }
+        }
+    }
+    // crossings among the pre-images: polylines of the traced points, refined by Newton
+    let polys: Vec<Vec<(f64, P2)>> = pres
+        .iter()
+        .map(|lc| {
+            let GKind::Pre { c } = ctx.g[lc.g].kind else { unreachable!() };
+            let t = &ctx.curves[c];
+            let side = lc.side;
+            let mut v: Vec<(f64, P2)> = t.q.iter().zip(&t.arc).map(|(q, &s)| (s, norm2([q[2 * side], q[2 * side + 1]]))).collect();
+            if t.closed {
+                let q = t.q[0];
+                v.push((t.length(), norm2([q[2 * side], q[2 * side + 1]])));
+            }
+            v
+        })
+        .collect();
+    let cell = 0.01;
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<(usize, usize)>> = std::collections::HashMap::new();
+    for (ci, pl) in polys.iter().enumerate() {
+        for j in 0..pl.len().saturating_sub(1) {
+            let (a, b) = (pl[j].1, pl[j + 1].1);
+            for gx in ((a[0].min(b[0]) / cell).floor() as i64)..=((a[0].max(b[0]) / cell).floor() as i64) {
+                for gy in ((a[1].min(b[1]) / cell).floor() as i64)..=((a[1].max(b[1]) / cell).floor() as i64) {
+                    grid.entry((gx, gy)).or_default().push((ci, j));
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for list in grid.values() {
+        for x in 0..list.len() {
+            for y in x + 1..list.len() {
+                let (ca, ja) = list[x];
+                let (cb, jb) = list[y];
+                let (la, lb) = (pres[ca], pres[cb]);
+                let (gca, gcb) = (&ctx.g[la.g], &ctx.g[lb.g]);
+                if ca == cb && (ja as isize - jb as isize).abs() <= 1 {
+                    continue;
+                }
+                if ca == cb && gca.closed && (ja == 0 || jb == 0) && (ja.max(jb) == polys[ca].len() - 2) {
+                    continue;
+                }
+                let key = if (ca, ja) < (cb, jb) { (ca, ja, cb, jb) } else { (cb, jb, ca, ja) };
+                if !seen.insert(key) {
+                    continue;
+                }
+                let (a0, a1) = (polys[ca][ja], polys[ca][ja + 1]);
+                let (b0, b1) = (polys[cb][jb], polys[cb][jb + 1]);
+                let da = [a1.1[0] - a0.1[0], a1.1[1] - a0.1[1]];
+                let db = [b1.1[0] - b0.1[0], b1.1[1] - b0.1[1]];
+                let den = da[0] * db[1] - da[1] * db[0];
+                if den.abs() < 1e-300 {
+                    continue;
+                }
+                let w = [b0.1[0] - a0.1[0], b0.1[1] - a0.1[1]];
+                let u = (w[0] * db[1] - w[1] * db[0]) / den;
+                let v = (w[0] * da[1] - w[1] * da[0]) / den;
+                if !(-1e-9..=1.0 + 1e-9).contains(&u) || !(-1e-9..=1.0 + 1e-9).contains(&v) {
+                    continue;
+                }
+                let mut sa = a0.0 + (a1.0 - a0.0) * u;
+                let mut sb = b0.0 + (b1.0 - b0.0) * v;
+                // Newton on the exact pre-images
+                let mut ok = false;
+                for _ in 0..30 {
+                    let pa = norm2(ctx.uv(la, sa));
+                    let pb = norm2(ctx.uv(lb, sb));
+                    let f = [pa[0] - pb[0], pa[1] - pb[1]];
+                    if f[0].hypot(f[1]) < 1e-12 {
+                        ok = true;
+                        break;
+                    }
+                    let ta = ctx.d1(la, sa);
+                    let tb = ctx.d1(lb, sb);
+                    let ta = [ta[0] / sc[0], ta[1] / sc[1]];
+                    let tb = [tb[0] / sc[0], tb[1] / sc[1]];
+                    let det = -ta[0] * tb[1] + ta[1] * tb[0];
+                    if det.abs() < 1e-300 {
+                        break;
+                    }
+                    // ta·dsa − tb·dsb = −f
+                    let dsa = (-f[0] * -tb[1] - -tb[0] * -f[1]) / det;
+                    let dsb = (ta[0] * -f[1] - ta[1] * -f[0]) / det;
+                    sa += dsa;
+                    sb += dsb;
+                }
+                if !ok {
+                    continue;
+                }
+                let inr = |c: &GCurve, s: f64| c.closed || (s > 1e-9 * c.len && s < c.len * (1.0 - 1e-9));
+                if !inr(gca, sa) || !inr(gcb, sb) {
+                    continue;
+                }
+                let wrap = |c: &GCurve, s: f64| if c.closed { s.rem_euclid(c.len) } else { s };
+                cuts[la.g].push(wrap(gca, sa));
+                cuts[lb.g].push(wrap(gcb, sb));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The trimmed faces of patch `k`, from the merged cuts.
+fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>]) -> Result<Vec<DFace>, String> {
+    let d = ctx.shell.patches[k].domain();
+    let sc = [d[1] - d[0], d[3] - d[2]];
+    let norm2 = |p: P2| [(p[0] - d[0]) / sc[0], (p[1] - d[2]) / sc[1]];
+    let lcs = ctx.local(k);
+    // classify the pieces: the step off the piece (in the parameter plane) must stay clear of
+    // other curves, and the step along the normal must be much smaller than the in-plane one
+    // times the sine of the crossing's angle (at least 2e-3, see ssi), or the normal step would
+    // reach the other sheet
+    let eps = 1e-10 * ctx.shell.size;
+    struct Sub {
+        lc: LCurve,
+        sa: f64,
+        sb: f64,
+        sense: bool,
+    }
+    let mut kept_subs: Vec<Sub> = Vec::new();
+    for lc in &lcs {
+        let c = &ctx.g[lc.g];
+        let ks = &cuts[lc.g];
+        let mut bounds = Vec::new();
+        if c.closed {
+            if ks.is_empty() {
+                bounds.push((0.0, c.len));
+            } else {
+                for i in 0..ks.len() {
+                    bounds.push((ks[i], if i + 1 < ks.len() { ks[i + 1] } else { ks[0] + c.len }));
+                }
+            }
+        } else {
+            for w in ks.windows(2) {
+                bounds.push((w[0], w[1]));
+            }
+        }
+        for (a, b) in bounds {
+            let len = {
+                let p0 = norm2(ctx.uv(*lc, a));
+                let p1 = norm2(ctx.uv(*lc, 0.5 * (a + b)));
+                let p2 = norm2(ctx.uv(*lc, b));
+                (p1[0] - p0[0]).hypot(p1[1] - p0[1]) + (p2[0] - p1[0]).hypot(p2[1] - p1[1])
+            };
+            let delta = (1e-5f64).min(1e-3 * len).max(1e-9);
+            let mut verdicts = Vec::new();
+            for &f in &[0.5, 0.25, 0.75] {
+                let s = a + (b - a) * f;
+                let p = ctx.uv(*lc, s);
+                let t = ctx.d1(*lc, s);
+                let tn = [t[0] / sc[0], t[1] / sc[1]];
+                let l = tn[0].hypot(tn[1]);
+                if l < 1e-300 {
+                    continue;
+                }
+                let nl = [-tn[1] / l, tn[0] / l];
+                let left = [p[0] + delta * nl[0] * sc[0], p[1] + delta * nl[1] * sc[1]];
+                let right = [p[0] - delta * nl[0] * sc[0], p[1] - delta * nl[1] * sc[1]];
+                let kl = kept(ctx, k, left, eps);
+                let kr = kept(ctx, k, right, eps);
+                verdicts.push(match (kl, kr) {
+                    (Some(sl), None) => (1, sl),
+                    (None, Some(sr)) => (-1, sr),
+                    (Some(sl), Some(sr)) if sl != sr => (2, sl),
+                    _ => (0, false),
+                });
+            }
+            if verdicts.is_empty() {
+                continue;
+            }
+            if verdicts.iter().any(|v| v.0 != verdicts[0].0 || (v.0 != 0 && v.1 != verdicts[0].1)) {
+                return Err(format!(
+                    "a piece of a trimming curve on patch {k} classifies differently along its length ({verdicts:?})"
+                ));
+            }
+            match verdicts[0] {
+                (1, s) => kept_subs.push(Sub { lc: *lc, sa: a, sb: b, sense: s }),
+                (-1, s) => kept_subs.push(Sub { lc: *lc, sa: b, sb: a, sense: s }),
+                (2, _) => {
+                    return Err(format!("the solid changes sides across a trimming curve on patch {k}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    // chain into loops
+    let ends: Vec<(P2, P2)> = kept_subs.iter().map(|s| (norm2(ctx.uv(s.lc, s.sa)), norm2(ctx.uv(s.lc, s.sb)))).collect();
+    let tol = 1e-7;
+    let dist = |a: P2, b: P2| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let dir_at = |s: &Sub, at_start: bool| -> P2 {
+        let t = ctx.d1(s.lc, if at_start { s.sa } else { s.sb });
+        let t = [t[0] / sc[0], t[1] / sc[1]];
+        if s.sb > s.sa { t } else { [-t[0], -t[1]] }
+    };
+    let mut used = vec![false; kept_subs.len()];
+    let mut loops: Vec<(Vec<DEdge>, bool)> = Vec::new();
+    for start in 0..kept_subs.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let mut lp = vec![start];
+        let mut cur = start;
+        loop {
+            let e = ends[cur].1;
+            if dist(e, ends[start].0) < tol {
+                break;
+            }
+            let cands: Vec<usize> = (0..kept_subs.len()).filter(|&j| !used[j] && dist(ends[j].0, e) < tol).collect();
+            let next = match cands.len() {
+                0 => return Err(format!("a trimmed face's boundary on patch {k} does not close")),
+                1 => cands[0],
+                _ => {
+                    let din = dir_at(&kept_subs[cur], false);
+                    let back = [-din[0], -din[1]];
+                    let ang = |j: usize| {
+                        let t = dir_at(&kept_subs[j], true);
+                        let a = (t[0] * back[1] - t[1] * back[0]).atan2(back[0] * t[0] + back[1] * t[1]);
+                        if a <= 0.0 { a + 2.0 * PI } else { a }
+                    };
+                    *cands.iter().min_by(|&&x, &&y| ang(x).total_cmp(&ang(y))).unwrap()
+                }
+            };
+            used[next] = true;
+            lp.push(next);
+            cur = next;
+            if lp.len() > kept_subs.len() {
+                return Err("a trimmed loop does not close".into());
+            }
+        }
+        let sense = kept_subs[lp[0]].sense;
+        if lp.iter().any(|&j| kept_subs[j].sense != sense) {
+            return Err(format!("a trimmed face on patch {k} faces both ways"));
+        }
+        let edges: Vec<DEdge> = lp
+            .iter()
+            .map(|&j| DEdge { g: kept_subs[j].lc.g, side: kept_subs[j].lc.side, sa: kept_subs[j].sa, sb: kept_subs[j].sb })
+            .collect();
+        loops.push((edges, sense));
+    }
+    // outer loops and holes, by signed area in the normalised plane
+    let poly = |lp: &[DEdge]| -> Vec<P2> {
+        let mut v = Vec::new();
+        for e in lp {
+            for j in 0..24 {
+                v.push(norm2(ctx.edge_uv(e, j as f64 / 24.0)));
+            }
+        }
+        v
+    };
+    let area = |p: &[P2]| -> f64 {
+        let mut a = 0.0;
+        for i in 0..p.len() {
+            let (x, y) = (p[i], p[(i + 1) % p.len()]);
+            a += x[0] * y[1] - x[1] * y[0];
+        }
+        0.5 * a
+    };
+    let polys: Vec<Vec<P2>> = loops.iter().map(|l| poly(&l.0)).collect();
+    let areas: Vec<f64> = polys.iter().map(|p| area(p)).collect();
+    let inside_poly = |p: &[P2], x: P2| {
+        let mut c = false;
+        for i in 0..p.len() {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            if (a[1] > x[1]) != (b[1] > x[1]) && x[0] < a[0] + (x[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
+                c = !c;
+            }
+        }
+        c
+    };
+    let mut faces: Vec<DFace> = Vec::new();
+    let mut owner = vec![usize::MAX; loops.len()];
+    let outers: Vec<usize> = (0..loops.len()).filter(|&i| areas[i] > 0.0).collect();
+    for &o in &outers {
+        owner[o] = faces.len();
+        faces.push(DFace { patch: k, outer: loops[o].0.clone(), holes: vec![], same_sense: loops[o].1 });
+    }
+    for i in 0..loops.len() {
+        if areas[i] > 0.0 {
+            continue;
+        }
+        // the smallest outer loop containing it
+        let x = polys[i][0];
+        let host = outers
+            .iter()
+            .filter(|&&o| inside_poly(&polys[o], x))
+            .min_by(|&&a, &&b| areas[a].total_cmp(&areas[b]))
+            .copied()
+            .ok_or_else(|| format!("a hole on patch {k} lies in no trimmed face"))?;
+        if loops[i].1 != loops[host].1 {
+            return Err(format!("a hole on patch {k} faces the other way from its face"));
+        }
+        faces[owner[host]].holes.push(loops[i].0.clone());
+    }
+    Ok(faces)
+}
+
+/// Debugging aid: an SVG of patch `k`'s parameter rectangle with the crossing curves' pre-images
+/// and a grid of the bounding test (green: bounds, normal outward; blue: bounds, normal inward;
+/// grey: inside the solid).
+pub fn debug_svg(ctx: &Ctx, k: usize, n: usize, zoom: bool) -> String {
+    let mut d = ctx.shell.patches[k].domain();
+    if zoom {
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for c in ctx.curves {
+            for side in 0..2 {
+                if (if side == 0 { c.pa } else { c.pb }) != k {
+                    continue;
+                }
+                for q in &c.q {
+                    for i in 0..2 {
+                        lo[i] = lo[i].min(q[2 * side + i]);
+                        hi[i] = hi[i].max(q[2 * side + i]);
+                    }
+                }
+            }
+        }
+        if lo[0].is_finite() {
+            let m = [(hi[0] - lo[0]).max(1e-6) * 0.15, (hi[1] - lo[1]).max(1e-6) * 0.15];
+            d = [lo[0] - m[0], hi[0] + m[0], lo[1] - m[1], hi[1] + m[1]];
+        }
+    }
+    let w = 800.0;
+    let px = |u: f64, v: f64| ((u - d[0]) / (d[1] - d[0]) * w, w - (v - d[2]) / (d[3] - d[2]) * w);
+    let mut s = format!("<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{w}'><rect width='{w}' height='{w}' fill='white' stroke='black'/>\n");
+    let eps = 1e-7 * ctx.shell.size;
+    for i in 0..n {
+        for j in 0..n {
+            let u = d[0] + (d[1] - d[0]) * (i as f64 + 0.5) / n as f64;
+            let v = d[2] + (d[3] - d[2]) * (j as f64 + 0.5) / n as f64;
+            let c = match kept(ctx, k, [u, v], eps) {
+                Some(true) => "green",
+                Some(false) => "blue",
+                None => "#ccc",
+            };
+            let (x, y) = px(u, v);
+            s += &format!("<circle cx='{x:.1}' cy='{y:.1}' r='2' fill='{c}'/>\n");
+        }
+    }
+    for (ci, c) in ctx.curves.iter().enumerate() {
+        for side in 0..2 {
+            let p = if side == 0 { c.pa } else { c.pb };
+            if p != k {
+                continue;
+            }
+            let mut pts = String::new();
+            for q in &c.q {
+                let (x, y) = px(q[2 * side], q[2 * side + 1]);
+                pts += &format!("{x:.1},{y:.1} ");
+            }
+            let col = if side == 0 { "red" } else { "orange" };
+            s += &format!("<polyline points='{pts}' fill='none' stroke='{col}' stroke-width='1.5'/>\n");
+            let (x, y) = px(c.q[0][2 * side], c.q[0][2 * side + 1]);
+            s += &format!("<text x='{x:.1}' y='{y:.1}' font-size='12'>c{ci}({}-{})</text>\n", c.pa, c.pb);
+        }
+    }
+    s += "</svg>\n";
+    s
+}

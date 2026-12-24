@@ -15,5 +15,6 @@ occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
 occt-prim = { path = "../occt-prim" }
 occt-bop = { path = "../occt-bop" }
 occt-gprop = { path = "../occt-gprop" }
+occt-sewing = { path = "../occt-sewing" }
 
 [dev-dependencies]
