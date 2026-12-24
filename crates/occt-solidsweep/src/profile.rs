@@ -33,6 +33,8 @@ pub(crate) struct Fit2 {
     pub knots: Vec<f64>,
     pub mults: Vec<i32>,
     pub degree: i32,
+    /// Rational weights, for a tool edge's exact projection (a slide's).
+    pub weights: Option<Vec<f64>>,
 }
 
 /// The profile: loops of fitted pieces, `D` on their left. Vertices are shared exactly.
@@ -46,7 +48,117 @@ fn curve2(f: &Fit2) -> Option<BSplineCurve> {
         .iter()
         .map(|p| occt_gp::Pnt::new(p[0], p[1], 0.0))
         .collect();
-    BSplineCurve::new(pts, f.knots.clone(), f.mults.clone(), f.degree, false).ok()
+    match &f.weights {
+        Some(w) => BSplineCurve::new_rational(
+            pts,
+            w.clone(),
+            f.knots.clone(),
+            f.mults.clone(),
+            f.degree,
+            false,
+            true,
+        )
+        .ok(),
+        None => BSplineCurve::new(pts, f.knots.clone(), f.mults.clone(), f.degree, false).ok(),
+    }
+}
+
+/// A tool edge's arc projected exactly. A slide projects linearly, so the B-spline form of the
+/// edge's curve (exact for lines, conics and B-splines) projects pole by pole, weights unchanged,
+/// onto the exact shadow arc: no fit, however thin the arc (a circle seen almost edge-on). The
+/// ends are put on the profile's shared vertices when they are within the fit's bound of them.
+fn exact_edge_arc(sh: &Shadow, edge: usize, s0: f64, s1: f64, p0: V2, p1: V2) -> Option<Fit2> {
+    let Frame::Linear { e1, e2, .. } = sh.fr else {
+        return None;
+    };
+    let eg = &sh.tool.edges[edge];
+    let (Some(c), loc, _, _) = occt_topo::brep::tool::curve(&eg.edge) else {
+        return None;
+    };
+    let (a, b) = (s0.min(s1), s0.max(s1));
+    let tc = occt_geom::TrimmedCurve::new(c, a, b, true, false).ok()?;
+    let bs = occt_convert::geom_convert::curve_to_bspline_curve(
+        &Curve::Trimmed(tc),
+        occt_convert::ParameterisationType::TgtThetaOver2,
+    )
+    .ok()?;
+    let tr = loc.transformation();
+    let mut poles: Vec<V2> = bs
+        .poles()
+        .iter()
+        .map(|p| {
+            let mut p = *p;
+            if !loc.is_identity() {
+                p.transform(tr);
+            }
+            let x = from_pnt(&p);
+            [dot(x, e1), dot(x, e2)]
+        })
+        .collect();
+    let mut weights = bs.weights_opt().map(|w| w.to_vec());
+    let mut knots = bs.knots().to_vec();
+    let mut mults = bs.multiplicities().to_vec();
+    if s0 > s1 {
+        poles.reverse();
+        if let Some(w) = weights.as_mut() {
+            w.reverse();
+        }
+        let (k0, k1) = (knots[0], *knots.last()?);
+        knots = knots.iter().rev().map(|k| k0 + k1 - k).collect();
+        mults.reverse();
+    }
+    let tol = FIT_TOL * sh.tool.scale;
+    let n = poles.len();
+    // ends on vertices merged from features closer than the vertex tolerance move by as much
+    let snap = crate::shadow::VERTEX_TOL * sh.tool.scale;
+    if dist2(poles[0], p0) > snap || dist2(poles[n - 1], p1) > snap {
+        return None;
+    }
+    poles[0] = p0;
+    poles[n - 1] = p1;
+    let f = Fit2 {
+        poles,
+        knots,
+        mults,
+        degree: bs.degree(),
+        weights,
+    };
+    // the projection agrees with the shadow's own evaluation of the edge, and is regular (a
+    // circle seen exactly edge-on projects onto a segment run with zero speed at its ends)
+    let c2 = curve2(&f)?;
+    let (k0, k1) = (f.knots[0], *f.knots.last()?);
+    let chord = dist2(p0, p1).max(tol);
+    for i in 0..=16 {
+        let u = k0 + (k1 - k0) * i as f64 / 16.0;
+        let (_, d) = bspline_eval(&c2, u);
+        let speed = norm2(d) * (k1 - k0);
+        if speed.is_nan() || speed <= 1e-6 * chord {
+            return None;
+        }
+    }
+    for i in 1..8 {
+        let u = k0 + (k1 - k0) * i as f64 / 8.0;
+        let (q, _) = bspline_eval(&c2, u);
+        // the nearest point of the exact arc: best of 64 samples, then golden section
+        let d = |t: f64| dist2(q, sh.eval_edge(edge, t));
+        let tt = |j: usize| s0 + (s1 - s0) * j as f64 / 64.0;
+        let jb = (0..=64).min_by(|&a, &b| d(tt(a)).total_cmp(&d(tt(b))))?;
+        let (mut a, mut b) = (tt(jb.saturating_sub(1)), tt((jb + 1).min(64)));
+        let g = 0.5 * (5f64.sqrt() - 1.0);
+        for _ in 0..90 {
+            let (c, e) = (b - g * (b - a), a + g * (b - a));
+            if d(c) < d(e) {
+                b = e;
+            } else {
+                a = c;
+            }
+        }
+        let best = d(0.5 * (a + b));
+        if best.is_nan() || best > 10.0 * tol {
+            return None;
+        }
+    }
+    Some(f)
 }
 
 fn bspline_eval(c: &BSplineCurve, u: f64) -> (V2, V2) {
@@ -75,8 +187,15 @@ fn fit_arc(
             knots: vec![0.0, 1.0],
             mults: vec![2, 2],
             degree: 1,
+            weights: None,
         });
         return Ok(());
+    }
+    if let Cand::Edge { edge, .. } = sh.cands[cand] {
+        if let Some(f) = exact_edge_arc(sh, edge, s0, s1, p0, p1) {
+            out.push(f);
+            return Ok(());
+        }
     }
     let mut n = 24usize;
     loop {
@@ -106,6 +225,7 @@ fn fit_arc(
                 knots: r.knots.clone(),
                 mults: r.mults.clone(),
                 degree: r.degree,
+                weights: None,
             })
         })();
         let mut err = f64::INFINITY;
@@ -243,8 +363,25 @@ const GAUSS8: [(f64, f64); 8] = [
 
 fn lift_curve(fr: &Frame, f: &Fit2, s: f64) -> Result<HCurve> {
     let poles: Vec<occt_gp::Pnt> = f.poles.iter().map(|q| pnt(fr.lift(*q, s))).collect();
-    let c = BSplineCurve::new(poles, f.knots.clone(), f.mults.clone(), f.degree, false)
-        .map_err(cons("profile curve"))?;
+    // a slide lifts linearly (plus a translation), so the weights carry over
+    let c = match (&f.weights, fr) {
+        (Some(w), Frame::Linear { .. }) => BSplineCurve::new_rational(
+            poles,
+            w.clone(),
+            f.knots.clone(),
+            f.mults.clone(),
+            f.degree,
+            false,
+            true,
+        ),
+        (Some(_), _) => {
+            return Err(SweepError::Construction(
+                "a rational profile curve lifted onto a turn".into(),
+            ))
+        }
+        (None, _) => BSplineCurve::new(poles, f.knots.clone(), f.mults.clone(), f.degree, false),
+    }
+    .map_err(cons("profile curve"))?;
     Ok(Rc::new(Curve::BSpline(c)))
 }
 

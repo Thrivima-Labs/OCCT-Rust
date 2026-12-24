@@ -202,6 +202,8 @@ fn is_smooth(faces: &[FaceGeom], e: &EdgeGeom) -> bool {
 }
 
 pub(crate) struct Tool {
+    /// The solid itself (for exact membership tests).
+    pub shape: Shape,
     pub faces: Vec<FaceGeom>,
     pub edges: Vec<EdgeGeom>,
     /// Diagonal of the tool's bounding box: the length scale of every tolerance.
@@ -407,6 +409,7 @@ impl Tool {
             return Err(SweepError::BadTool("the tool has no extent".into()));
         }
         Ok(Tool {
+            shape: shape.clone(),
             faces,
             edges,
             scale,
@@ -443,5 +446,129 @@ impl Tool {
             }
         }
         out
+    }
+
+    /// The least and greatest values of `l · x` over the tool, solved exactly: a solid's
+    /// extreme along a direction is on a face where the normal is along it (the gradient of
+    /// `l · S(u, v)` vanishes), on an edge where its tangent is square to it, or at a vertex.
+    /// Each is refined by Newton's method from the best of a grid of samples, so the extent is
+    /// found to rounding wherever the grid lands in the extreme's basin; it is never less than
+    /// the samples' extent.
+    pub fn extent_along(&self, l: V3) -> (f64, f64) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let n = 16;
+        for f in &self.faces {
+            let [u0, u1, v0, v1] = f.ub;
+            let mut best = [(f64::INFINITY, [0.0; 2]), (f64::NEG_INFINITY, [0.0; 2])];
+            for i in 0..=n {
+                for j in 0..=n {
+                    let u = u0 + (u1 - u0) * i as f64 / n as f64;
+                    let v = v0 + (v1 - v0) * j as f64 / n as f64;
+                    if !f.inside(u, v) {
+                        continue;
+                    }
+                    let h = dot(l, f.point(u, v));
+                    if !h.is_finite() {
+                        continue;
+                    }
+                    if h < best[0].0 {
+                        best[0] = (h, [u, v]);
+                    }
+                    if h > best[1].0 {
+                        best[1] = (h, [u, v]);
+                    }
+                }
+            }
+            for (k, (h0, uv0)) in best.into_iter().enumerate() {
+                if !h0.is_finite() {
+                    continue;
+                }
+                let mut h = h0;
+                let mut uv = uv0;
+                // Newton on the gradient of l·S, kept where it improves and stays on the face
+                for _ in 0..30 {
+                    let d = f.d2(uv[0], uv[1]);
+                    let (gu, gv) = (dot(l, d.su), dot(l, d.sv));
+                    let (huu, huv, hvv) = (dot(l, d.suu), dot(l, d.suv), dot(l, d.svv));
+                    let det = huu * hvv - huv * huv;
+                    if det.abs() < 1e-300 {
+                        break;
+                    }
+                    let du = -(hvv * gu - huv * gv) / det;
+                    let dv = -(huu * gv - huv * gu) / det;
+                    let nuv = [uv[0] + du, uv[1] + dv];
+                    if !f.inside(nuv[0], nuv[1]) {
+                        break;
+                    }
+                    let nh = dot(l, f.point(nuv[0], nuv[1]));
+                    let better = if k == 0 { nh <= h } else { nh >= h };
+                    if !better || !nh.is_finite() {
+                        break;
+                    }
+                    let small = (du.abs() + dv.abs()) <= 1e-15 * (1.0 + uv[0].abs() + uv[1].abs());
+                    uv = nuv;
+                    h = nh;
+                    if small {
+                        break;
+                    }
+                }
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+        }
+        for e in &self.edges {
+            if e.degenerate {
+                continue;
+            }
+            let m = 4 * n;
+            let tt = |i: usize| e.t0 + (e.t1 - e.t0) * i as f64 / m as f64;
+            let mut best = [(f64::INFINITY, 0usize), (f64::NEG_INFINITY, 0usize)];
+            for i in 0..=m {
+                let h = dot(l, e.point(tt(i)));
+                if !h.is_finite() {
+                    continue;
+                }
+                if h < best[0].0 {
+                    best[0] = (h, i);
+                }
+                if h > best[1].0 {
+                    best[1] = (h, i);
+                }
+            }
+            for (k, (h0, i0)) in best.into_iter().enumerate() {
+                if !h0.is_finite() {
+                    continue;
+                }
+                // golden-section search on the bracket around the best sample
+                let sgn = if k == 0 { 1.0 } else { -1.0 };
+                let (mut a, mut b) = (tt(i0.saturating_sub(1)), tt((i0 + 1).min(m)));
+                let g = 0.5 * (5f64.sqrt() - 1.0);
+                let fx = |t: f64| sgn * dot(l, e.point(t));
+                let mut c = b - g * (b - a);
+                let mut dd = a + g * (b - a);
+                let (mut fc, mut fd) = (fx(c), fx(dd));
+                for _ in 0..80 {
+                    if fc < fd {
+                        b = dd;
+                        dd = c;
+                        fd = fc;
+                        c = b - g * (b - a);
+                        fc = fx(c);
+                    } else {
+                        a = c;
+                        c = dd;
+                        fc = fd;
+                        dd = a + g * (b - a);
+                        fd = fx(dd);
+                    }
+                }
+                let hb = sgn * fc.min(fd);
+                let h = if k == 0 { h0.min(hb) } else { h0.max(hb) };
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+        }
+        (lo, hi)
     }
 }

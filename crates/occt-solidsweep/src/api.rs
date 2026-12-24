@@ -194,66 +194,90 @@ fn through(workpiece: &Shape, tl: &Tool, fr: &Frame, t0: f64, t1: f64) -> Result
 
     // How the workpiece sits along the orbits.
     let mid = sref + 0.5 * (t0 + t1);
-    let order = match fr {
-        Frame::Axial { o, a, k, .. } => {
-            let mut lo = f64::INFINITY;
-            let mut hi = f64::NEG_INFINITY;
-            for p in &wp_pts {
-                let (_, s) = fr.project(*p, mid);
-                lo = lo.min(s);
-                hi = hi.max(s);
-            }
-            if hi - lo < 2.0 * PI - 0.2 {
-                let pad = 0.02 * (hi - lo) + 1e-3;
-                Order::Angle(lo - pad, hi + pad)
-            } else if k != 0.0 {
-                let mut zl = f64::INFINITY;
-                let mut zh = f64::NEG_INFINITY;
-                for p in &wp_pts {
-                    let z = dot(sub(*p, o), a);
-                    zl = zl.min(z);
-                    zh = zh.max(z);
-                }
-                let pad = 0.002 * (zh - zl) + 1e-6 * scale;
-                Order::Height(zl - pad, zh + pad)
-            } else {
-                return Err(SweepError::NotThrough(
-                    "the workpiece surrounds the turn's axis, so a partial turn never carries the tool past it".into(),
-                ));
-            }
-        }
-        Frame::Linear { d, .. } => {
-            let mut best: Option<(f64, V3, f64, f64)> = None;
-            let dh = unit(d);
-            for l in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], dh] {
-                let ld = dot(l, d);
-                if ld.abs() < 1e-9 {
-                    continue;
-                }
-                let l = if ld < 0.0 { mul(l, -1.0) } else { l };
+    let mut exact_through = false;
+    let order = 'order: {
+        match fr {
+            Frame::Axial { o, a, k, .. } => {
                 let mut lo = f64::INFINITY;
                 let mut hi = f64::NEG_INFINITY;
                 for p in &wp_pts {
-                    lo = lo.min(dot(l, *p));
-                    hi = hi.max(dot(l, *p));
+                    let (_, s) = fr.project(*p, mid);
+                    lo = lo.min(s);
+                    hi = hi.max(s);
                 }
-                let pad = 0.002 * (hi - lo) + 1e-6 * scale;
-                let (lo, hi) = (lo - pad, hi + pad);
-                // margin by which the tool clears the workpiece before and after
-                let mut clear = f64::INFINITY;
-                for p in &tool_pts {
-                    let a = dot(l, add(*p, mul(d, t0)));
-                    let b = dot(l, add(*p, mul(d, t1)));
-                    clear = clear.min(lo - a).min(b - hi);
-                }
-                let score = clear / dot(l, d);
-                if best.as_ref().is_none_or(|bb| score > bb.0) {
-                    best = Some((score, l, lo, hi));
+                if hi - lo < 2.0 * PI - 0.2 {
+                    let pad = 0.02 * (hi - lo) + 1e-3;
+                    Order::Angle(lo - pad, hi + pad)
+                } else if k != 0.0 {
+                    let mut zl = f64::INFINITY;
+                    let mut zh = f64::NEG_INFINITY;
+                    for p in &wp_pts {
+                        let z = dot(sub(*p, o), a);
+                        zl = zl.min(z);
+                        zh = zh.max(z);
+                    }
+                    let pad = 0.002 * (zh - zl) + 1e-6 * scale;
+                    Order::Height(zl - pad, zh + pad)
+                } else {
+                    return Err(SweepError::NotThrough(
+                    "the workpiece surrounds the turn's axis, so a partial turn never carries the tool past it".into(),
+                ));
                 }
             }
-            let (_, l, lo, hi) =
-                best.ok_or_else(|| SweepError::BadMotion("the slide has no direction".into()))?;
-            Order::Linear { l, lo, hi }
+            Frame::Linear { d, .. } => {
+                let mut best: Option<(f64, V3, f64, f64)> = None;
+                let dh = unit(d);
+                for l in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], dh] {
+                    let ld = dot(l, d);
+                    if ld.abs() < 1e-9 {
+                        continue;
+                    }
+                    let l = if ld < 0.0 { mul(l, -1.0) } else { l };
+                    let mut lo = f64::INFINITY;
+                    let mut hi = f64::NEG_INFINITY;
+                    for p in &wp_pts {
+                        lo = lo.min(dot(l, *p));
+                        hi = hi.max(dot(l, *p));
+                    }
+                    let pad = 0.002 * (hi - lo) + 1e-6 * scale;
+                    let (lo, hi) = (lo - pad, hi + pad);
+                    // margin by which the tool clears the workpiece before and after
+                    let mut clear = f64::INFINITY;
+                    for p in &tool_pts {
+                        let a = dot(l, add(*p, mul(d, t0)));
+                        let b = dot(l, add(*p, mul(d, t1)));
+                        clear = clear.min(lo - a).min(b - hi);
+                    }
+                    let score = clear / dot(l, d);
+                    if best.as_ref().is_none_or(|bb| score > bb.0) {
+                        best = Some((score, l, lo, hi));
+                    }
+                }
+                let (_, l, lo, hi) =
+                    best.ok_or_else(|| SweepError::BadMotion("the slide has no direction".into()))?;
+                // the same test on the exact extents of the tool and the workpiece, which needs no
+                // allowance for sampling: through if the whole tool clears the workpiece
+                for l in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], dh] {
+                    let ld = dot(l, d);
+                    if ld.abs() < 1e-9 {
+                        continue;
+                    }
+                    let l = if ld < 0.0 { mul(l, -1.0) } else { l };
+                    let (wlo, whi) = wp.extent_along(l);
+                    let (tlo, thi) = tl.extent_along(l);
+                    let eps = 1e-9 * scale;
+                    if thi + t0 * dot(l, d) < wlo - eps && tlo + t1 * dot(l, d) > whi + eps {
+                        exact_through = true;
+                        let pad = 0.002 * (whi - wlo) + 1e-6 * scale;
+                        break 'order Order::Linear {
+                            l,
+                            lo: wlo - pad,
+                            hi: whi + pad,
+                        };
+                    }
+                }
+                Order::Linear { l, lo, hi }
+            }
         }
     };
 
@@ -310,7 +334,7 @@ fn through(workpiece: &Shape, tl: &Tool, fr: &Frame, t0: f64, t1: f64) -> Result
     let in_win =
         |q: V2| q[0] >= window[0] && q[0] <= window[1] && q[1] >= window[2] && q[1] <= window[3];
     let clear_tol = 1e-4 * scale;
-    for p in &tool_pts {
+    for p in tool_pts.iter().filter(|_| !exact_through) {
         let (q, s) = fr.project(*p, sref);
         if !in_win(q) {
             continue;

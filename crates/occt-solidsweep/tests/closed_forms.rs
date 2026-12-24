@@ -306,3 +306,98 @@ fn rounded_block_slid_aslant_obeys_steiner() {
     assert!(rel(v, ve) < 1e-7 && rel(ar, ae) < 1e-7);
     assert!(closed(&s));
 }
+
+fn plate_volume_cut_by_slide(tool: &Shape, plate: (f64, f64, f64), slide: f64) -> f64 {
+    let (a, b, h) = plate;
+    let p = MakeBox::from_corners(&Pnt::new(-a, -b, 0.0), &Pnt::new(a, b, h))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let cut = sweep_cut(
+        &p,
+        tool,
+        &Motion::slide(Vec3::new(0.0, 0.0, slide)),
+        0.0,
+        1.0,
+    )
+    .unwrap();
+    assert!(closed(&cut));
+    4.0 * a * b * h - vol(&cut)
+}
+
+#[test]
+fn torus_slid_square_to_its_axis_cuts_its_whole_outline() {
+    // Seen along the slide, a ring on an axis square to it covers |y| <= r, |x| <= R + sqrt(r² - y²)
+    // (its hole is hidden behind the ring), of area 4Rr + πr². The contact set is the two
+    // meridians in the plane of view and the two circles at y = ±r, crossing at four saddles of
+    // the contact function, and the circles' shadows are the outline's straight sides, each
+    // covered twice.
+    let (big, r, h) = (4.0, 1.5, 2.0);
+    let ring =
+        MakeOneAxis::torus_axes(Ax2::from_pnt_dir(Pnt::new(0.3, 0.2, -6.0), Dir::DY), big, r)
+            .solid()
+            .unwrap()
+            .into_shape();
+    let removed = plate_volume_cut_by_slide(&ring, (8.0, 3.0, h), 20.0);
+    let ve = (4.0 * big * r + PI * r * r) * h;
+    eprintln!(
+        "ring outline: removed {removed} vs {ve} ({:.2e})",
+        rel(removed, ve)
+    );
+    assert!(rel(removed, ve) < 1e-9);
+}
+
+#[test]
+fn capsule_slid_across_with_seams_on_its_outline_cuts_a_stadium() {
+    // The cylinder's seam and the end balls' seam meridians are put on the outline seen along the
+    // slide, so that the outline runs along smooth edges where the motion slides the surface
+    // within itself.
+    let (rho, len, h) = (1.25, 5.0, 2.0);
+    let ax = |x: f64| Ax2::new(Pnt::new(x, 0.1, -3.0), Dir::DX, Dir::DY).unwrap();
+    let drum = MakeOneAxis::cylinder_axes(ax(-len / 2.0), rho, len)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let b0 = MakeOneAxis::sphere_axes(ax(-len / 2.0), rho)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let b1 = MakeOneAxis::sphere_axes(ax(len / 2.0), rho)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let mut fuse = occt_bop::Fuse::new_multi(vec![drum], vec![b0, b1]);
+    fuse.build();
+    assert!(fuse.is_done());
+    let capsule = fuse.shape().clone();
+    let removed = plate_volume_cut_by_slide(&capsule, (6.0, 3.0, h), 10.0);
+    let ve = (2.0 * rho * len + PI * rho * rho) * h;
+    eprintln!(
+        "stadium: removed {removed} vs {ve} ({:.2e})",
+        rel(removed, ve)
+    );
+    assert!(rel(removed, ve) < 1e-9);
+}
+
+#[test]
+fn disc_almost_edge_on_bores_its_exact_outline() {
+    // A drum whose axis is a hair off square to the slide: its ends are seen as ellipses of
+    // half-width ρ·cos(lean) ≈ 1.7e-7 ρ, which are taken exactly from the end circles.
+    let (rho, len, h) = (1.5, 4.0, 2.0);
+    let lean = (89.999_99_f64).to_radians();
+    let axis = Dir::new(lean.sin(), 0.0, lean.cos()).unwrap();
+    let drum =
+        MakeOneAxis::cylinder_axes(Ax2::from_pnt_dir(Pnt::new(-2.0, 0.0, -4.0), axis), rho, len)
+            .solid()
+            .unwrap()
+            .into_shape();
+    let removed = plate_volume_cut_by_slide(&drum, (6.0, 3.0, h), 10.0);
+    // outline: a rectangle of len·sin(lean) by 2ρ, with half-ellipse caps of semi-axes
+    // ρ·|cos(lean)| and ρ
+    let ve = (2.0 * rho * len * lean.sin() + PI * rho * rho * lean.cos().abs()) * h;
+    eprintln!(
+        "edge-on drum: removed {removed} vs {ve} ({:.2e})",
+        rel(removed, ve)
+    );
+    assert!(rel(removed, ve) < 1e-9);
+}

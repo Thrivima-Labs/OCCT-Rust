@@ -207,7 +207,68 @@ fn bisect_line(f: &FaceGeom, fr: &Frame, a: V2, b: V2, ga: f64) -> V2 {
     p
 }
 
-/// Exact roots of `g_F` along every edge of face `fi`.
+/// Whether edge `ei` lies in the contact set of every face beside it (`g ≡ 0` along it): a
+/// smooth edge where the motion runs exactly along the surface, such as the seam of a cylinder
+/// or the split line of a torus lying on its silhouette. Such an edge is a characteristic curve
+/// itself, so it is a candidate for the shadow's boundary (exactly, through its own curve), and
+/// the contact curves traced on the faces beside it are cut where they run along it.
+pub(crate) fn contact_edge(tool: &Tool, fr: &Frame, ei: usize) -> bool {
+    let e = &tool.edges[ei];
+    if e.degenerate || e.sides.is_empty() {
+        return false;
+    }
+    e.sides.iter().all(|(fi, pc)| {
+        let f = &tool.faces[*fi];
+        (0..=8).all(|k| {
+            let t = e.t0 + (e.t1 - e.t0) * (0.03 + 0.94 * k as f64 / 8.0);
+            let uv = uv_on(pc, t);
+            let g = contact_gn(f, fr, uv[0], uv[1]);
+            let vel = norm(fr.velocity(e.point(t)));
+            g.is_finite() && g.abs() <= 1e-10 * vel.max(1e-300 + 1e-12 * tool.scale)
+        })
+    })
+}
+
+/// The distance from point `p` to edge `e` (golden-section refinement of the nearest of 64
+/// samples, so exact to rounding for a point near the edge).
+pub(crate) fn dist_to_edge(e: &crate::tool::EdgeGeom, p: V3) -> f64 {
+    let m = 64;
+    let tt = |i: usize| e.t0 + (e.t1 - e.t0) * i as f64 / m as f64;
+    let d = |t: f64| norm(sub(e.point(t), p));
+    let (mut bi, mut bd) = (0usize, f64::INFINITY);
+    for i in 0..=m {
+        let di = d(tt(i));
+        if di < bd {
+            bd = di;
+            bi = i;
+        }
+    }
+    let (mut a, mut b) = (tt(bi.saturating_sub(1)), tt((bi + 1).min(m)));
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    let mut c = b - g * (b - a);
+    let mut dd = a + g * (b - a);
+    let (mut fc, mut fd) = (d(c), d(dd));
+    for _ in 0..90 {
+        if fc < fd {
+            b = dd;
+            dd = c;
+            fd = fc;
+            c = b - g * (b - a);
+            fc = d(c);
+        } else {
+            a = c;
+            c = dd;
+            fc = fd;
+            dd = a + g * (b - a);
+            fd = d(dd);
+        }
+    }
+    bd.min(fc).min(fd)
+}
+
+/// Exact roots of `g_F` along every edge of face `fi`. On a contact edge, where `g ≡ 0`, a
+/// characteristic curve leaves the edge where `g`'s derivative across the edge changes sign
+/// (`g ≈ δ · ∂g/∂ν` at distance `δ` inside), so those are its roots.
 pub(crate) fn boundary_roots(tool: &Tool, fr: &Frame, fi: usize) -> Vec<Root> {
     let f = &tool.faces[fi];
     let mut roots = Vec::new();
@@ -223,9 +284,18 @@ pub(crate) fn boundary_roots(tool: &Tool, fr: &Frame, fi: usize) -> Vec<Root> {
                 continue;
             }
             let m = 256;
+            let on_contact = contact_edge(tool, fr, ei);
             let gt = |t: f64| {
                 let uv = uv_on(pc, t);
-                contact_gn(f, fr, uv[0], uv[1])
+                if on_contact {
+                    let h = 1e-6 * (e.t1 - e.t0).abs();
+                    let (ta, tb) = ((t - h).max(e.t0.min(e.t1)), (t + h).min(e.t0.max(e.t1)));
+                    let tan = sub2(uv_on(pc, tb), uv_on(pc, ta));
+                    let (_, dg, _) = contact_g(f, fr, uv[0], uv[1]);
+                    cross2(tan, dg)
+                } else {
+                    contact_gn(f, fr, uv[0], uv[1])
+                }
             };
             let mut tp = e.t0;
             let mut gp = gt(tp);
@@ -371,6 +441,7 @@ pub(crate) fn trace_face(tool: &Tool, fr: &Frame, fi: usize, roots: &[Root]) -> 
             adj[b].push(a);
         }
     };
+    let mut saddles: Vec<V2> = Vec::new();
     for i in 0..nu {
         for j in 0..nv {
             let bottom = hnode[i * (nv + 1) + j];
@@ -384,6 +455,21 @@ pub(crate) fn trace_face(tool: &Tool, fr: &Frame, fi: usize, roots: &[Root]) -> 
             match ids.len() {
                 2 => link(ids[0], ids[1], &mut adj),
                 4 => {
+                    // Two branches crossing at a saddle of `g` on the zero level (a torus slid
+                    // square to its axis: the meridians and the top and bottom circles all touch
+                    // the motion): the branches meet at the saddle, which becomes a node of the
+                    // curve network, so that every curve is a smooth branch ending there.
+                    let box_ = [gu(i), gu(i + 1), gv(j), gv(j + 1)];
+                    if let Some(q) = zero_saddle(f, fr, box_) {
+                        saddles.push(q);
+                        let k = nodes.len();
+                        nodes.push(q);
+                        adj.push(Vec::new());
+                        for &x in &ids {
+                            link(x, k, &mut adj);
+                        }
+                        continue;
+                    }
                     let c = contact_gn(f, fr, 0.5 * (gu(i) + gu(i + 1)), 0.5 * (gv(j) + gv(j + 1)));
                     // Corner (i,j) sign decides which pairs separate it.
                     let s00 = at(i, j) > 0.0;
@@ -399,9 +485,39 @@ pub(crate) fn trace_face(tool: &Tool, fr: &Frame, fi: usize, roots: &[Root]) -> 
             }
         }
     }
-    // Chain.
+    // Chain: first the branches out of every saddle node (degree 4), each ending at the next node
+    // that is not an ordinary one, then everything else.
     let mut used = vec![false; nodes.len()];
     let mut polys: Vec<(Vec<V2>, bool, V2)> = Vec::new();
+    let mut walked = std::collections::HashSet::new();
+    for start in 0..nodes.len() {
+        if adj[start].len() <= 2 {
+            continue;
+        }
+        used[start] = true;
+        for &first in &adj[start] {
+            if walked.contains(&(start, first)) {
+                continue;
+            }
+            let mut chain = vec![start, first];
+            let (mut prev, mut cur) = (start, first);
+            while adj[cur].len() == 2 && !used[cur] {
+                used[cur] = true;
+                let next = if adj[cur][0] == prev {
+                    adj[cur][1]
+                } else {
+                    adj[cur][0]
+                };
+                chain.push(next);
+                prev = cur;
+                cur = next;
+            }
+            walked.insert((cur, prev));
+            walked.insert((start, first));
+            let pts: Vec<V2> = chain.iter().map(|&k| nodes[k]).collect();
+            polys.push((pts, false, [0.0, 0.0]));
+        }
+    }
     for start in 0..nodes.len() {
         if used[start] || adj[start].is_empty() {
             continue;
@@ -452,7 +568,7 @@ pub(crate) fn trace_face(tool: &Tool, fr: &Frame, fi: usize, roots: &[Root]) -> 
         }
     }
     // Join open polylines across periodic seams (ends that are the same point in space).
-    join_across_seams(f, tool.scale, &mut polys);
+    join_across_seams(f, tool.scale, &saddles, &mut polys);
     // Refine: insert exact midpoints where the polyline turns.
     let mut out = Vec::new();
     for (pts, closed, wrap) in polys {
@@ -462,8 +578,68 @@ pub(crate) fn trace_face(tool: &Tool, fr: &Frame, fi: usize, roots: &[Root]) -> 
     out
 }
 
-fn join_across_seams(f: &FaceGeom, scale: f64, polys: &mut Vec<(Vec<V2>, bool, V2)>) {
+/// A saddle of `g` on its zero level inside the parameter box `[u0, u1, v0, v1]`: Newton on
+/// `∇g = 0` (Hessian by central differences of the exact gradient) from the box's centre,
+/// accepted where it stays in the box and `g` there is zero to rounding. Only then do two zero
+/// branches cross; a saddle just off the level leaves two separate curves, which marching
+/// squares pairs correctly by the centre value.
+fn zero_saddle(f: &FaceGeom, fr: &Frame, b: [f64; 4]) -> Option<V2> {
+    let (wu, wv) = (b[1] - b[0], b[3] - b[2]);
+    let mut q = [0.5 * (b[0] + b[1]), 0.5 * (b[2] + b[3])];
+    let (hu, hv) = (1e-6 * wu, 1e-6 * wv);
+    for _ in 0..40 {
+        let (_, g0, _) = contact_g(f, fr, q[0], q[1]);
+        let (_, gpu, _) = contact_g(f, fr, q[0] + hu, q[1]);
+        let (_, gmu, _) = contact_g(f, fr, q[0] - hu, q[1]);
+        let (_, gpv, _) = contact_g(f, fr, q[0], q[1] + hv);
+        let (_, gmv, _) = contact_g(f, fr, q[0], q[1] - hv);
+        let huu = (gpu[0] - gmu[0]) / (2.0 * hu);
+        let hvv = (gpv[1] - gmv[1]) / (2.0 * hv);
+        let huv = 0.5 * ((gpu[1] - gmu[1]) / (2.0 * hu) + (gpv[0] - gmv[0]) / (2.0 * hv));
+        let det = huu * hvv - huv * huv;
+        // a saddle has a Hessian of negative determinant
+        if det.is_nan() || det >= 0.0 {
+            return None;
+        }
+        let du = -(hvv * g0[0] - huv * g0[1]) / det;
+        let dv = -(huu * g0[1] - huv * g0[0]) / det;
+        q = [q[0] + du, q[1] + dv];
+        if q[0] < b[0] - 0.5 * wu
+            || q[0] > b[1] + 0.5 * wu
+            || q[1] < b[2] - 0.5 * wv
+            || q[1] > b[3] + 0.5 * wv
+        {
+            return None;
+        }
+        if du.abs() <= 1e-15 * (1.0 + q[0].abs()) && dv.abs() <= 1e-15 * (1.0 + q[1].abs()) {
+            break;
+        }
+    }
+    if q[0] < b[0] || q[0] > b[1] || q[1] < b[2] || q[1] > b[3] {
+        return None;
+    }
+    let (g, dg, _) = contact_g(f, fr, q[0], q[1]);
+    let (p, su, sv) = f.d1(q[0], q[1]);
+    let vel = norm(fr.velocity(p));
+    // the gradient's own scale: |∇g| per unit of parameter, against g's size over the box
+    let gscale = vel.max(1e-300);
+    let gradn = norm2([dg[0] * wu, dg[1] * wv]);
+    let _ = (su, sv);
+    if g.abs() <= 1e-13 * gscale && gradn <= 1e-8 * gscale {
+        Some(q)
+    } else {
+        None
+    }
+}
+
+fn join_across_seams(f: &FaceGeom, scale: f64, stops: &[V2], polys: &mut Vec<(Vec<V2>, bool, V2)>) {
     let tol = 1e-8 * scale;
+    // branches meeting at a saddle node stay apart
+    let is_stop = |a: V2| {
+        stops
+            .iter()
+            .any(|&q| dist2(unwrap_near(f, q, a), a) < 1e-12)
+    };
     let shift = |a: V2, b: V2| -> Option<V2> {
         // offset that maps b onto a, if b is a's image across a period
         let pa = f.point(a[0], a[1]);
@@ -496,7 +672,7 @@ fn join_across_seams(f: &FaceGeom, scale: f64, polys: &mut Vec<(Vec<V2>, bool, V
             {
                 let pts = &polys[i].0;
                 let (a, b) = (pts[0], *pts.last().unwrap());
-                if pts.len() > 2 && dist2(a, b) > 1e-12 {
+                if pts.len() > 2 && dist2(a, b) > 1e-12 && !is_stop(a) {
                     if let Some(d) = shift(b, a) {
                         if d != [0.0, 0.0] {
                             // the last vertex is the first one a period on: drop it, keep the wrap
@@ -514,6 +690,9 @@ fn join_across_seams(f: &FaceGeom, scale: f64, polys: &mut Vec<(Vec<V2>, bool, V
                     continue;
                 }
                 let end_i = *polys[i].0.last().unwrap();
+                if is_stop(end_i) {
+                    continue;
+                }
                 for rev in [false, true] {
                     let pj = if rev {
                         let mut v = polys[j].0.clone();
@@ -614,7 +793,30 @@ fn clip(
     roots: &[Root],
     out: &mut Vec<ContactCurve>,
 ) {
-    let inside: Vec<bool> = pts.iter().map(|p| f.inside(p[0], p[1])).collect();
+    // Points on a contact edge of the face are that edge's, which is a candidate in its own
+    // right: the curve is cut there.
+    let on_edges: Vec<usize> = (0..tool.edges.len())
+        .filter(|&ei| {
+            tool.edges[ei].sides.iter().any(|(sf, _)| *sf == fi) && contact_edge(tool, fr, ei)
+        })
+        .collect();
+    let on_tol = 1e-9 * tool.scale;
+    let inside: Vec<bool> = pts
+        .iter()
+        .map(|p| {
+            f.inside(p[0], p[1]) && {
+                let q = f.point(p[0], p[1]);
+                // near the edge's ends the point may belong to whatever meets the edge there
+                // (a pole, a sharp edge), so only the edge's inside counts
+                !on_edges.iter().any(|&ei| {
+                    let e = &tool.edges[ei];
+                    dist_to_edge(e, q) <= on_tol
+                        && norm(sub(e.point(e.t0), q)) > 1e3 * on_tol
+                        && norm(sub(e.point(e.t1), q)) > 1e3 * on_tol
+                })
+            }
+        })
+        .collect();
     if closed && inside.iter().all(|&b| b) {
         out.push(ContactCurve {
             face: fi,
@@ -819,7 +1021,13 @@ fn clip(
                 roots.iter().map(|r| (r.edge, r.uv)).collect::<Vec<_>>()
             );
         }
-        if uv.len() >= 2 {
+        // a piece lying wholly along a contact edge is that edge (a stub left where the edge
+        // ends, whose ends are kept above)
+        let along_edge = on_edges.iter().any(|&ei| {
+            uv.iter()
+                .all(|p| dist_to_edge(&tool.edges[ei], f.point(p[0], p[1])) <= on_tol)
+        });
+        if uv.len() >= 2 && !along_edge {
             out.push(ContactCurve {
                 face: fi,
                 uv,

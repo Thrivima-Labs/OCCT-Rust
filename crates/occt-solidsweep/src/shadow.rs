@@ -18,6 +18,11 @@ use crate::error::{Result, SweepError};
 use crate::motion::Frame;
 use crate::tool::Tool;
 use crate::v3::*;
+use occt_classify::brep_class3d::SolidClassifier;
+use occt_extrema2::int_cs::curves_face::CurvesFaceIntersector;
+use occt_geom::{BSplineCurve, Curve, GeomAdaptorCurve, GeomCurve, HCurve};
+use occt_gp::{Ax1, Dir, Lin};
+use occt_topo::State;
 use std::f64::consts::PI;
 
 /// A curve whose shadow may bound `D`.
@@ -62,6 +67,19 @@ pub(crate) struct Shadow<'a> {
     pub loops: Vec<Vec<Arc>>,
     pub window: [f64; 4],
     seeds: Vec<Vec<(V2, V2)>>,
+    /// Exact orbit–tool intersection, built on first use.
+    exact: std::cell::RefCell<Option<Exact>>,
+}
+
+/// The exact test of whether an orbit meets the tool: the orbit (a line, or a circle or helix
+/// through its degree-9 B-spline interpolant, 1e-13 off the exact curve) intersected with every
+/// face, and for a closed orbit that meets no face one of its points classified.
+struct Exact {
+    ints: Vec<CurvesFaceIntersector>,
+    cls: SolidClassifier,
+    /// The tool's extent along the frame's axis (axial frames), and its bounding radius.
+    axial: (f64, f64),
+    radius: f64,
 }
 
 impl<'a> Shadow<'a> {
@@ -79,6 +97,11 @@ impl<'a> Shadow<'a> {
             }
         }
         (lo, hi)
+    }
+
+    /// The 2D point of tool edge `edge` at its parameter `t`.
+    pub fn eval_edge(&self, edge: usize, t: f64) -> V2 {
+        self.fr.project(self.tool.edges[edge].point(t), self.sref).0
     }
 
     /// The 2D point of candidate `c` at `s`.
@@ -108,6 +131,7 @@ impl<'a> Shadow<'a> {
 
     /// Whether the orbit through `q` meets the tool.
     pub fn covered(&self, q: V2) -> bool {
+        const SHIFT_KICK: [f64; 2] = [0.7548776662466927, -0.5698402909980532];
         let tol = 1e-10 * self.tool.scale;
         // nearest seeds overall
         let mut best: Vec<(f64, usize, usize)> = Vec::new();
@@ -118,16 +142,17 @@ impl<'a> Shadow<'a> {
                 .map(|(k, (_, p))| (dist2(*p, q), k))
                 .collect();
             local.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for &(d, k) in local.iter().take(3) {
+            for &(d, k) in local.iter().take(6) {
                 best.push((d, fi, k));
             }
         }
         best.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for &(_, fi, k) in best.iter().take(12) {
+        for &(_, fi, k) in best.iter().take(18) {
             let f = &self.tool.faces[fi];
             let mut uv = self.seeds[fi][k].0;
             let [u0, u1, v0, v1] = f.ub;
             let mut mu = 1e-3;
+            let mut kicks = 0;
             let mut r = {
                 let p = f.point(uv[0], uv[1]);
                 sub2(self.fr.project(p, self.sref).0, q)
@@ -178,14 +203,146 @@ impl<'a> Shadow<'a> {
                     mu *= 8.0;
                 }
                 if !improved {
-                    break;
+                    // stalled where the projection folds (its derivative across the fold is
+                    // zero there): a small step along the face, and on
+                    if kicks >= 3 {
+                        break;
+                    }
+                    kicks += 1;
+                    let k = kicks as f64;
+                    let mut nuv = [
+                        uv[0] + 1e-3 * k * (u1 - u0) * SHIFT_KICK[0],
+                        uv[1] + 1e-3 * k * (v1 - v0) * SHIFT_KICK[1],
+                    ];
+                    if f.uper.is_none() {
+                        nuv[0] = nuv[0].clamp(u0, u1);
+                    }
+                    if f.vper.is_none() {
+                        nuv[1] = nuv[1].clamp(v0, v1);
+                    }
+                    uv = nuv;
+                    r = sub2(self.fr.project(f.point(uv[0], uv[1]), self.sref).0, q);
+                    mu = 1e-3;
                 }
             }
             if norm2(r) < tol && f.inside(uv[0], uv[1]) {
                 return true;
             }
         }
-        false
+        // no seed reached `q` (it may be covered only by a part of the tool whose shadow folds
+        // over, away from every seed): settle it exactly
+        self.covered_exact(q).unwrap_or(false)
+    }
+
+    fn covered_exact(&self, q: V2) -> Option<bool> {
+        let mut slot = self.exact.borrow_mut();
+        if slot.is_none() {
+            let mut ints = Vec::with_capacity(self.tool.faces.len());
+            for f in &self.tool.faces {
+                ints.push(CurvesFaceIntersector::new(&f.face, true).ok()?);
+            }
+            let cls = SolidClassifier::new(&self.tool.shape).ok()?;
+            let axial = match self.fr {
+                Frame::Axial { o, a, .. } => {
+                    let (lo, hi) = self.tool.extent_along(a);
+                    (lo - dot(o, a), hi - dot(o, a))
+                }
+                Frame::Linear { .. } => (0.0, 0.0),
+            };
+            let mut radius: f64 = 0.0;
+            for l in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+                let (lo, hi) = self.tool.extent_along(l);
+                radius += lo.abs().max(hi.abs()).powi(2);
+            }
+            *slot = Some(Exact {
+                ints,
+                cls,
+                axial,
+                radius: radius.sqrt(),
+            });
+        }
+        let ex = slot.as_mut()?;
+        let scale = self.tool.scale;
+        let meets =
+            |ex: &mut Exact, hit: &mut dyn FnMut(&mut CurvesFaceIntersector) -> Option<()>| {
+                for it in &mut ex.ints {
+                    hit(it)?;
+                    if !it.is_done() {
+                        return None;
+                    }
+                    if (1..=it.nb_pnt()).any(|i| matches!(it.state(i), State::In | State::On)) {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            };
+        let line = |ex: &mut Exact, p: V3, dir: V3| -> Option<bool> {
+            let reach = 2.0 * (norm(p) + ex.radius) + scale;
+            let lin = Lin::new(Ax1::new(pnt(p), Dir::new(dir[0], dir[1], dir[2]).ok()?));
+            meets(ex, &mut |it| it.perform(&lin, -reach, reach).ok())
+        };
+        let x = self.fr.lift(q, 0.0);
+        match self.fr {
+            Frame::Linear { d, .. } => line(ex, x, unit(d)),
+            Frame::Axial { o, a, k, .. } => {
+                let p = sub(x, o);
+                let h = dot(p, a);
+                let pp = sub(p, mul(a, h));
+                let r = norm(pp);
+                let classify = |ex: &mut Exact, y: V3| -> Option<bool> {
+                    ex.cls.perform(&pnt(y), 1e-9 * scale).ok()?;
+                    Some(ex.cls.state() == State::In)
+                };
+                if r <= 1e-12 * scale {
+                    // on the axis: a turn holds the point, a screw slides it along the axis
+                    if k != 0.0 && line(ex, x, a)? {
+                        return Some(true);
+                    }
+                    return classify(ex, x);
+                }
+                let e = mul(pp, 1.0 / r);
+                let fdir = cross(a, e);
+                // the stretch of the orbit level with the tool: a whole turn, or the screw's
+                // angles between the tool's lowest and highest points
+                let (pa, pb) = if k == 0.0 {
+                    (0.0, 2.0 * PI)
+                } else {
+                    let (zl, zh) = ex.axial;
+                    let pad = 1e-6 * scale;
+                    let (u, v) = ((zl - pad - h) / k, (zh + pad - h) / k);
+                    (u.min(v), u.max(v))
+                };
+                let n = (((pb - pa) / std::f64::consts::FRAC_PI_2).ceil() as usize).max(1);
+                for i in 0..n {
+                    let a0 = pa + (pb - pa) * i as f64 / n as f64;
+                    let a1 = pa + (pb - pa) * (i + 1) as f64 / n as f64;
+                    let trig = crate::profile::trig_bspline(a0, a1);
+                    let poles = (0..trig.cos.len())
+                        .map(|j| {
+                            pnt(add(
+                                add(o, mul(a, h + k * trig.phi[j])),
+                                add(mul(e, r * trig.cos[j]), mul(fdir, r * trig.sin[j])),
+                            ))
+                        })
+                        .collect();
+                    let c =
+                        BSplineCurve::new(poles, trig.knots.clone(), trig.mults.clone(), 9, false)
+                            .ok()?;
+                    let (lo, hi) = (c.first_parameter(), c.last_parameter());
+                    let hc: HCurve = std::sync::Arc::new(Curve::BSpline(c));
+                    let ad = GeomAdaptorCurve::new(&hc).ok()?;
+                    if meets(ex, &mut |it| it.perform_curve(&ad, lo, hi).ok())? {
+                        return Some(true);
+                    }
+                }
+                if k == 0.0 {
+                    // a whole circle that meets no face is wholly inside the tool or outside it
+                    classify(ex, x)
+                } else {
+                    Some(false)
+                }
+            }
+        }
     }
 
     fn inside(&self, q: V2) -> bool {
@@ -345,6 +502,7 @@ pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> R
         loops: Vec::new(),
         window,
         seeds: Vec::new(),
+        exact: std::cell::RefCell::new(None),
     };
     // Characteristic curves and the boundary roots they end on.
     let mut edge_splits: Vec<Vec<f64>> = vec![Vec::new(); tool.edges.len()];
@@ -355,15 +513,31 @@ pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> R
         }
         sh.curves.extend(trace_face(tool, &fr, fi, &roots));
     }
-    // Seeds for the orbit test.
+    // Seeds for the orbit test: a grid of the face's parameters, its inner lines shifted by
+    // irrational fractions so that none lies on a fold of the projection (where the projection's
+    // derivative across the fold vanishes, and a Newton step from it cannot leave it).
+    const SHIFT: [f64; 2] = [0.381966011250105, 0.267949192431123];
     for f in &tool.faces {
         let [u0, u1, v0, v1] = f.ub;
         let n = 24;
+        // the ends of a periodic direction are one line, and on a fold as likely as any other:
+        // shifted like the inner lines
+        let at = |i: usize, sh: f64, periodic: bool| -> f64 {
+            if !periodic && (i == 0 || i == n) {
+                i as f64 / n as f64
+            } else {
+                (i as f64 - 0.5 + sh) / n as f64
+            }
+        };
         let mut ss = Vec::new();
-        for i in 0..=n {
-            for j in 0..=n {
-                let u = u0 + (u1 - u0) * i as f64 / n as f64;
-                let v = v0 + (v1 - v0) * j as f64 / n as f64;
+        let (nu, nv) = (
+            if f.uper.is_some() { n - 1 } else { n },
+            if f.vper.is_some() { n - 1 } else { n },
+        );
+        for i in 0..=nu {
+            for j in 0..=nv {
+                let u = u0 + (u1 - u0) * at(i, SHIFT[0], f.uper.is_some());
+                let v = v0 + (v1 - v0) * at(j, SHIFT[1], f.vper.is_some());
                 if f.inside(u, v) {
                     let p = f.point(u, v);
                     if p[0].is_finite() {
@@ -376,7 +550,7 @@ pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> R
     }
     // Candidates.
     for (ei, e) in tool.edges.iter().enumerate() {
-        if e.degenerate || e.smooth {
+        if e.degenerate || (e.smooth && !crate::contact::contact_edge(tool, &fr, ei)) {
             continue;
         }
         let mut ts = vec![e.t0, e.t1];
@@ -411,9 +585,14 @@ pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> R
     Ok(sh)
 }
 
+/// Points of the arrangement closer than this (relative to the tool's size) are one vertex: the
+/// ends of arcs that meet are solved to ~1e-14, so this only merges features of the shadow that
+/// are genuinely that close (two sides of a circle seen almost edge-on).
+pub(crate) const VERTEX_TOL: f64 = 1e-8;
+
 fn arrange(sh: &mut Shadow) -> Result<()> {
     let scale = sh.tool.scale;
-    let tol_v = 1e-8 * scale;
+    let tol_v = VERTEX_TOL * scale;
     // Polylines.
     let polys: Vec<Vec<(f64, V2)>> = (0..sh.cands.len())
         .map(|c| sample(sh, c, 1e-4 * scale, 0.02 * scale))
@@ -507,7 +686,17 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
     for (ca, s, cb, t) in crossings {
         let ra = sh.cands[ca].range();
         let rb = sh.cands[cb].range();
-        if let Some((s2, t2, p)) = refine_crossing(sh, ca, cb, s, t, ra, rb) {
+        let rc = refine_crossing(sh, ca, cb, s, t, ra, rb);
+        if std::env::var_os("OCCT_SWEEP_DEBUG_X").is_some() {
+            eprintln!(
+                "   refine {:?} {s} / {:?} {t}: {rc:?} (at {:?} / {:?})",
+                sh.cands[ca],
+                sh.cands[cb],
+                sh.eval(ca, s),
+                sh.eval(cb, t)
+            );
+        }
+        if let Some((s2, t2, p)) = rc {
             splits[ca].push(s2);
             splits[cb].push(t2);
             points.push(p);
@@ -607,8 +796,9 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
         }
     }
     sh.verts = verts;
-    // Keep the arcs with D on exactly one side, oriented with D on the left.
-    let delta = 2e-6 * scale;
+    // Keep the arcs with D on exactly one side, oriented with D on the left. The side is
+    // probed a little off the arc's middle: closer than any other candidate comes to that point,
+    // so that a thin part of the shadow (a circle seen almost edge-on) is not stepped across.
     let mut kept: Vec<Arc> = Vec::new();
     for arc in arcs {
         let sm = 0.5 * (arc.s0 + arc.s1);
@@ -620,6 +810,27 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
             continue;
         }
         let nl = [-tg[1] / l, tg[0] / l];
+        let (alo, ahi) = (arc.s0.min(arc.s1), arc.s0.max(arc.s1));
+        let mut clear = f64::INFINITY;
+        for (c, poly) in polys.iter().enumerate() {
+            for k in 0..poly.len() - 1 {
+                let (q0, q1) = (poly[k], poly[k + 1]);
+                // the arc's own stretch passes through pm
+                if c == arc.cand && q0.0.max(q1.0) >= alo && q0.0.min(q1.0) <= ahi {
+                    continue;
+                }
+                let d = sub2(q1.1, q0.1);
+                let l2 = dot2(d, d);
+                let w = if l2 > 0.0 {
+                    (dot2(sub2(pm, q0.1), d) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                clear = clear.min(dist2(pm, lerp2(q0.1, q1.1, w)));
+            }
+        }
+        // the polylines sag up to their sampling tolerance from the exact curves
+        let delta = (2e-6 * scale).min(0.25 * clear).max(1e-9 * scale);
         let left = sh.inside(add2(pm, mul2(nl, delta)));
         let right = sh.inside(sub2(pm, mul2(nl, delta)));
         if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
@@ -655,6 +866,20 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
             sh.curves.len(),
             kept.len()
         );
+        for (ei, e) in sh.tool.edges.iter().enumerate() {
+            eprintln!(
+                "  edge {ei}: sides {:?} smooth {} degenerate {} contact {} from {:?} to {:?}",
+                e.sides.iter().map(|s| s.0).collect::<Vec<_>>(),
+                e.smooth,
+                e.degenerate,
+                crate::contact::contact_edge(sh.tool, &sh.fr, ei),
+                sh.fr.project(e.point(e.t0), sh.sref).0,
+                sh.fr.project(e.point(e.t1), sh.sref).0
+            );
+        }
+        for (i, f) in sh.tool.faces.iter().enumerate() {
+            eprintln!("  face {i}: ub {:?}", f.ub);
+        }
         for (i, c) in sh.curves.iter().enumerate() {
             eprintln!(
                 "  curve {i}: face {} closed {} n {} ends {:?}",
@@ -664,8 +889,10 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
                 c.ends.iter().map(|e| e.map(|r| r.edge)).collect::<Vec<_>>()
             );
             if std::env::var_os("OCCT_SWEEP_DEBUG_UV").is_some() {
+                let f = &sh.tool.faces[c.face];
                 for (k, p) in c.uv.iter().enumerate() {
-                    eprintln!("    uv {k} {p:?}");
+                    let q = sh.fr.project(f.point(p[0], p[1]), sh.sref).0;
+                    eprintln!("    uv {k} {p:?} -> {q:?}");
                 }
             }
         }
@@ -677,15 +904,34 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
         }
     }
     // Remove duplicates (a window side lying on an edge, two candidates on one curve).
+    // Two arcs between the same vertices are one when every point of one lies on the other
+    // (parameterized differently: the two halves of a circle seen edge-on cover one segment).
+    let on_arc = |b: &Arc, p: V2| -> bool {
+        let (lo, hi) = (b.s0.min(b.s1), b.s0.max(b.s1));
+        let poly = &polys[b.cand];
+        let mut best = f64::INFINITY;
+        for k in 0..poly.len() - 1 {
+            let (q0, q1) = (poly[k], poly[k + 1]);
+            if q0.0.max(q1.0) < lo || q0.0.min(q1.0) > hi {
+                continue;
+            }
+            let d = sub2(q1.1, q0.1);
+            let l2 = dot2(d, d);
+            let w = if l2 > 0.0 {
+                (dot2(sub2(p, q0.1), d) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            best = best.min(dist2(p, lerp2(q0.1, q1.1, w)));
+        }
+        best < 1e-7 * scale
+    };
     let mut uniq: Vec<Arc> = Vec::new();
     for a in kept {
         let dup = uniq.iter().any(|b| {
             b.v0 == a.v0
                 && b.v1 == a.v1
-                && dist2(
-                    sh.eval(a.cand, 0.5 * (a.s0 + a.s1)),
-                    sh.eval(b.cand, 0.5 * (b.s0 + b.s1)),
-                ) < 1e-7 * scale
+                && (1..8).all(|k| on_arc(b, sh.eval(a.cand, a.s0 + (a.s1 - a.s0) * k as f64 / 8.0)))
         });
         if !dup {
             uniq.push(a);
