@@ -506,7 +506,12 @@ fn classify(fg: &FaceGeom, fr: &Frame, face: &Face) -> Result<f64> {
 }
 
 /// The surface a curve sweeps under the motion from `t0` to `t1` (second parameter = time).
-fn wall_surface(fr: &Frame, c: &BSplineCurve, t0: f64, t1: f64) -> Result<(HSurface, Option<f64>)> {
+pub(crate) fn wall_surface(
+    fr: &Frame,
+    c: &BSplineCurve,
+    t0: f64,
+    t1: f64,
+) -> Result<(HSurface, Option<f64>)> {
     let poles = c.poles();
     let w: Vec<f64> = c.weights().to_vec();
     let nu = poles.len();
@@ -537,7 +542,7 @@ fn wall_surface(fr: &Frame, c: &BSplineCurve, t0: f64, t1: f64) -> Result<(HSurf
             .map_err(cons("wall"))?;
             Ok((Rc::new(Surface::BSpline(s)), None))
         }
-        Frame::Axial { o, a, k, .. } => {
+        Frame::Axial { o, a, k, .. } | Frame::Helical { o, a, k, .. } => {
             // split the turn into quarter turns at most is left to the caller
             let trig: Trig = trig_bspline(t0, t1);
             let nv = trig.cos.len();
@@ -596,22 +601,34 @@ fn edge_bspline(e: &Edge) -> Result<BSplineCurve> {
     .map_err(cons("edge curve"))
 }
 
-/// The solid `tool` fills under `motion` from `t0` to `t1`, by its envelope.
-pub(crate) fn envelope_solid(
-    tl: &Tool,
-    motion: &Motion,
-    fr: &Frame,
-    t0: f64,
-    t1: f64,
-    expect_extra: f64,
-    tool_volume: f64,
-) -> Result<Shape> {
-    let _ = motion;
+/// The tool's faces split along their characteristic curves into trailing and leading pieces,
+/// and the curves the motion carries along as walls (characteristic edges, and sharp edges
+/// between a trailing and a leading piece).
+pub(crate) struct Split {
+    pub trailing: Vec<(Face, usize)>,
+    pub leading: Vec<(Face, usize)>,
+    pub walls_from: Vec<BSplineCurve>,
+    /// Exact points on each wall's curve.
+    pub wall_samples: Vec<Vec<V3>>,
+    /// Largest tolerance of the fitted edges.
+    pub max_tol: f64,
+}
+
+/// Split the tool's faces along their characteristic curves (see [`Split`]). Faces that slide
+/// within themselves (made of paths of the motion) are refused, or left out when `allow_inert`
+/// (the layered sweep builds them as walls).
+pub(crate) fn split_tool(tl: &Tool, fr: &Frame, allow_inert: bool) -> Result<Split> {
     let scale = tl.scale;
+    let inert: Vec<bool> = (0..tl.faces.len())
+        .map(|fi| crate::contact::inert(tl, fr, fi))
+        .collect();
     // 1. characteristic curves
     let mut curves = Vec::new();
-    for fi in 0..tl.faces.len() {
-        if crate::contact::inert(tl, fr, fi) {
+    for (fi, &inert_face) in inert.iter().enumerate() {
+        if inert_face && allow_inert {
+            continue;
+        }
+        if inert_face {
             return Err(SweepError::Envelope(
                 "a face of the tool slides within itself under the motion; such faces are not swept yet".into(),
             ));
@@ -637,18 +654,43 @@ pub(crate) fn envelope_solid(
     // surface, and a line through a point that far inside crosses it twice, ~1e-3 away)
     let mut wall_samples: Vec<Vec<V3>> = Vec::new();
     let mut max_tol = 1e-7 * scale;
+    let mut inner: Vec<(V3, Vertex)> = Vec::new();
     for pc in &pcs {
         let fit = fit_piece(tl, fr, &curves, pc)?;
+        // an end inside the face (a saddle of the contact function, where curves cross) is one
+        // vertex for every curve through it
+        let mut inner_vertex = |p: V3| -> Vertex {
+            if let Some((_, v)) = inner.iter().find(|(q, _)| norm(sub(*q, p)) < 1e-7 * scale) {
+                return v.clone();
+            }
+            let v: Vertex = MakeVertex::new(&pnt(p));
+            inner.push((p, v.clone()));
+            v
+        };
+        let whole_closed = curves[pc.curve].closed && pc.ends[0].is_none() && pc.ends[1].is_none();
         let v0 = match pc.ends[0] {
             Some((e, t, p)) => verts.get(tl, e, t, p),
-            None => MakeVertex::new(&fit.c3.value(0.0).map_err(cons("vertex"))?),
+            None => inner_vertex(from_pnt(&fit.c3.value(0.0).map_err(cons("vertex"))?)),
         };
         let v1 = match pc.ends[1] {
             Some((e, t, p)) => verts.get(tl, e, t, p),
-            None if pc.ends[0].is_none() => v0.clone(),
-            None => MakeVertex::new(&fit.c3.value(fit.len).map_err(cons("vertex"))?),
+            None if whole_closed => v0.clone(),
+            None => inner_vertex(from_pnt(&fit.c3.value(fit.len).map_err(cons("vertex"))?)),
         };
         let c3: HCurve = Rc::new(Curve::BSpline(fit.c3.clone()));
+        if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+            eprintln!(
+                "char edge: face {} curve {} s {}..{} ends {:?} len {} v0 {:?} v1 {:?}",
+                pc.face,
+                pc.curve,
+                pc.sa,
+                pc.sb,
+                pc.ends.map(|e| e.map(|x| x.0)),
+                fit.len,
+                bt::pnt(&v0),
+                bt::pnt(&v1)
+            );
+        }
         let me = MakeEdge::curve_vertices_params(&c3, &v0, &v1, 0.0, fit.len)
             .map_err(cons("characteristic edge"))?;
         let e = me.edge().map_err(cons("characteristic edge"))?.clone();
@@ -744,6 +786,9 @@ pub(crate) fn envelope_solid(
     let mut sides = IndexedMapOfShape::new();
     let mut side_class: Vec<(u32, u32)> = Vec::new();
     for (fi, fg) in tl.faces.iter().enumerate() {
+        if inert[fi] {
+            continue;
+        }
         let face = &fg.face;
         let ff = Face::from_shape_unchecked(face.as_shape().oriented(Orientation::Forward));
         let mut shapes: Vec<Shape> = Vec::new();
@@ -842,6 +887,34 @@ pub(crate) fn envelope_solid(
             }
         }
     }
+    Ok(Split {
+        trailing,
+        leading,
+        walls_from,
+        wall_samples,
+        max_tol,
+    })
+}
+
+/// The solid `tool` fills under `motion` from `t0` to `t1`, by its envelope.
+pub(crate) fn envelope_solid(
+    tl: &Tool,
+    motion: &Motion,
+    fr: &Frame,
+    t0: f64,
+    t1: f64,
+    expect_extra: f64,
+    tool_volume: f64,
+) -> Result<Shape> {
+    let _ = motion;
+    let scale = tl.scale;
+    let Split {
+        trailing,
+        leading,
+        walls_from,
+        wall_samples,
+        max_tol,
+    } = split_tool(tl, fr, false)?;
     // 5b. a slide whose paths meet the tool more than once: some piece is hidden behind
     //     another part of the tool, and its sweep is not on the boundary (the certificate below
     //     would refuse it too; this says why, before the work of building it)
@@ -879,7 +952,7 @@ pub(crate) fn envelope_solid(
     // turns and screws: walls in quarter turns, as the steady solids
     let cuts: Vec<f64> = match fr {
         Frame::Linear { .. } => vec![t0, t1],
-        Frame::Axial { .. } => {
+        Frame::Axial { .. } | Frame::Helical { .. } => {
             let n = (((t1 - t0) / std::f64::consts::FRAC_PI_2).ceil() as usize).max(1);
             (0..=n)
                 .map(|i| {
@@ -913,38 +986,7 @@ pub(crate) fn envelope_solid(
     }
 
     // 6. sew, close, certify
-    let mut sewing =
-        occt_sewing::Sewing::new((10.0 * max_tol).max(1e-6 * scale), true, true, true, false);
-    for f in &faces {
-        sewing.add(f).map_err(cons("sewing"))?;
-    }
-    sewing.perform().map_err(cons("sewing"))?;
-    let sewn = sewing.sewed_shape().clone();
-    let mut shells = Vec::new();
-    let mut ex = Explorer::find(&sewn, ShapeEnum::Shell);
-    while ex.more() {
-        shells.push(Shell::from_shape_unchecked(ex.current().clone()));
-        ex.next();
-    }
-    if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
-        eprintln!(
-            "envelope: {} curves, {} pieces, {} trailing, {} leading, {} walls, {} shells, closed {:?}",
-            curves.len(),
-            pcs.len(),
-            trailing.len(),
-            leading.len(),
-            walls_from.len(),
-            shells.len(),
-            shells.iter().map(|s| bt::is_closed(s.as_shape())).collect::<Vec<_>>()
-        );
-    }
-    if shells.len() != 1 || !bt::is_closed(shells[0].as_shape()) {
-        return Err(SweepError::Envelope(
-            "the envelope did not close into one shell (it may fold through itself)".into(),
-        ));
-    }
-    let ms = occt_brepbuilder::MakeSolid::from_shells(&shells).map_err(cons("solid"))?;
-    let solid = crate::profile::outward(ms.solid().clone().into_shape());
+    let solid = sew_solid(&faces, max_tol, scale)?;
     let v = occt_gprop::volume_properties_eps(&solid, 1e-9, false, false)
         .map_err(cons("volume"))?
         .0
@@ -964,11 +1006,80 @@ pub(crate) fn envelope_solid(
     Ok(solid)
 }
 
-fn motion_trsf(fr: &Frame, t: f64) -> occt_gp::Trsf {
+/// Sew faces into one closed shell and make the solid, its normals outward.
+pub(crate) fn sew_solid(faces: &[Shape], max_tol: f64, scale: f64) -> Result<Shape> {
+    let mut sewing =
+        occt_sewing::Sewing::new((10.0 * max_tol).max(1e-6 * scale), true, true, true, false);
+    for f in faces {
+        sewing.add(f).map_err(cons("sewing"))?;
+    }
+    sewing.perform().map_err(cons("sewing"))?;
+    let sewn = sewing.sewed_shape().clone();
+    let mut shells = Vec::new();
+    let mut ex = Explorer::find(&sewn, ShapeEnum::Shell);
+    while ex.more() {
+        shells.push(Shell::from_shape_unchecked(ex.current().clone()));
+        ex.next();
+    }
+    if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+        eprintln!(
+            "sew: {} faces, {} shells, closed {:?}",
+            faces.len(),
+            shells.len(),
+            shells
+                .iter()
+                .map(|s| bt::is_closed(s.as_shape()))
+                .collect::<Vec<_>>()
+        );
+    }
+    if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+        // free edges: on one face only
+        let mut map = IndexedMapOfShape::new();
+        let mut count: Vec<u32> = Vec::new();
+        let mut fx = Explorer::find(&sewn, ShapeEnum::Face);
+        while fx.more() {
+            let mut ex = Explorer::find(fx.current(), ShapeEnum::Edge);
+            while ex.more() {
+                let k = map.find_index(ex.current());
+                if k == 0 {
+                    map.add(ex.current());
+                    count.push(1);
+                } else {
+                    count[k - 1] += 1;
+                }
+                ex.next();
+            }
+            fx.next();
+        }
+        for (i, c) in count.iter().enumerate() {
+            if *c == 1 {
+                let e = Edge::from_shape_unchecked(map.find_key(i + 1).clone());
+                if bt::degenerated(&e) {
+                    continue;
+                }
+                let (va, vb) = (
+                    occt_topo::top_exp::first_vertex(&e, false),
+                    occt_topo::top_exp::last_vertex(&e, false),
+                );
+                eprintln!("  free edge {:?} -> {:?}", bt::pnt(&va), bt::pnt(&vb));
+            }
+        }
+    }
+    if shells.len() != 1 || !bt::is_closed(shells[0].as_shape()) {
+        return Err(SweepError::Envelope(
+            "the envelope did not close into one shell (it may fold through itself)".into(),
+        ));
+    }
+    let ms = occt_brepbuilder::MakeSolid::from_shells(&shells).map_err(cons("solid"))?;
+    let solid = crate::profile::outward(ms.solid().clone().into_shape());
+    Ok(solid)
+}
+
+pub(crate) fn motion_trsf(fr: &Frame, t: f64) -> occt_gp::Trsf {
     let mut tr = occt_gp::Trsf::new();
     match *fr {
         Frame::Linear { d, .. } => tr.set_translation(&vec(mul(d, t))),
-        Frame::Axial { o, a, k, .. } => {
+        Frame::Axial { o, a, k, .. } | Frame::Helical { o, a, k, .. } => {
             let axis = occt_gp::Ax1::new(
                 pnt(o),
                 occt_gp::Dir::new(a[0], a[1], a[2]).unwrap_or(occt_gp::Dir::DZ),

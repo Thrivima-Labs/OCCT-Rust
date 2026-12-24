@@ -62,62 +62,80 @@
 //!    returned wrong. For slides, pieces hidden behind other parts of the tool are found first by
 //!    lines along the slide (`occlusion`) and refused with that reason.
 //!
+//! 5. **Layered (orbits that meet the tool more than once; see `layered`).** Taken only when the
+//!    envelope's certificate fails and the orbit test finds a path with more than one interval;
+//!    the single-interval envelope stays the fast path. In orbit coordinates the motion shifts
+//!    `s`, the path through `q` meets the tool in `[aᵢ, bᵢ]`, and the sweep is
+//!    `⋃ [aᵢ + t0, bᵢ + t1]`, intervals whose gap is at most `L = t1 − t0` merging into groups.
+//!    - The *full arrangement* of every edge's and characteristic curve's shadow (smooth edges and
+//!      seams too; cusps of contours split exactly where the contour's tangent runs along the
+//!      path; shadows that touch tangentially, or cross twice within a sliver thinner than the
+//!      vertex tolerance, meet at one point) is probed on both sides of every arc by exact path
+//!      intersection (`orbits`). The crossings are matched across the arc (dynamic programming:
+//!      matched, or a consecutive pair folding in), and the groups compared.
+//!    - A crossing that is a group start (end) on one side only is *cast*: the curve where its
+//!      face meets the paths over the arc, followed by pseudo-arclength continuation in
+//!      `(u, v, τ)` (`sheetcurve`), which stays regular where the sheet folds into its neighbour
+//!      at a vertex, and ends exactly on a fold point, or on the contour's own point at a cusp.
+//!      The trailing (leading) pieces are split along the casts and kept at `t0` (`t1`) where
+//!      three steep interior probes find a group start (end).
+//!    - Over each arc the two sides' sets differ by spans, each a *wall*: the exact orbit surface
+//!      over one bounding curve (a contour when there is one), trimmed by the other, whose pcurve
+//!      is solved point by point (the base point on the same path, and the span), fitted in the
+//!      other curve's own length.
+//!    - Certified twice: the B-rep volume against the flux `Σ ±∫ (s + t + C) n·V dA` of the kept
+//!      sheets (Green's theorem on their pcurves, panels per knot span), to 1e-6; and a 17 × 17
+//!      grid of exact paths whose crossings with the result must be the exact groups. A gap equal
+//!      to `L` inside a piece is refused. A cut by a layered sweep is checked too: points just
+//!      inside the tool, carried along, must be gone from the cut wherever they are inside the
+//!      workpiece.
+//!
+//! **Global helical coordinates.** A screw whose axis runs through the tool (axial coordinates
+//! are singular on the axis) is swept in `q = R(−s)(x, y)`, `s = z/k` about the axis: an exact
+//! slide in `s` with Jacobian `|k|` and nothing singular on the axis, which is the orbit `q = 0`.
+//! Paths are helices, met with the faces as degree-9 B-spline interpolants in quarter turns. A
+//! turn has no such chart and is still refused when its axis runs through the tool.
+//!
 //! Faces whose boundary runs into a pole along one meridian and out along another with no
 //! degenerate edge (the corner balls `MakeOffsetShape` makes) get one first (`tool::healed`).
 //!
 //! ## What is reliable and what is refused
 //!
-//! Built: any motion that carries the tool through the workpiece (slides, turns, screws, any
-//! tool, including outlines with saddles, seams on the silhouette, overlapping arcs and circles
-//! seen almost edge-on); whole turns of any tool; stopped or free slides, turns and screws of
-//! tools that every orbit meets in one interval (convex tools under slides, tools clear of a
-//! turn's axis that no circle about it crosses twice). The through test compares exact extents
-//! of tool and workpiece along the slide, so a tool of any size relative to the workpiece is
-//! handled. Refused with a reason ([`SweepError`]): stopped sweeps whose orbits meet the tool
-//! twice (concave seams, rings leaning past their fold, a ring slid in its own plane, a slide
-//! shorter than a gap), stopped turns and screws whose axis passes through the tool, faces that
-//! slide within themselves in a stopped sweep, screws that carry the tool round onto its own
-//! path, general paths (not one-parameter subgroups), and cuts whose Boolean leaves a face
-//! that does not close (an outline sliver near the Boolean tolerance: a drum 1.5e-6° off
-//! edge-on is swept exactly, and `sweep_cut` checks every loop of the cut and refuses it).
+//! Built:
+//! - Any motion that carries the tool through the workpiece. This covers slides, turns and
+//!   screws, and any tool, including outlines with saddles, seams on the silhouette, overlapping
+//!   arcs, and circles seen almost edge-on.
+//! - Whole turns of any tool.
+//! - Stopped or free slides, turns and screws of tools that every orbit meets in one interval.
+//! - Stopped or free slides and screws whose paths meet the tool several times, layered:
+//!   - a ring slid in its own plane past its hole;
+//!   - a ring pushed in past its fold (cusped outline);
+//!   - a tube slid across past its bore;
+//!   - an annular sector screwed into itself (faces sliding within themselves become walls).
+//! - Screws whose axis passes through the tool (helical coordinates), such as a ball on the
+//!   axis.
 //!
-//! ## Next: sweeps whose orbits meet the tool more than once (design, not built)
+//! The through test compares exact extents of tool and workpiece along the slide, so a tool of
+//! any size relative to the workpiece is handled.
 //!
-//! *Layered sweep.* In translation coordinates (orbit coordinates `(q, s)` for a slide; for a
-//! screw the global helical coordinates `q = R(−z/k)(x, y)`, `s = z/k`, in which the screw is an
-//! exact slide of Jacobian `|k|` with nothing singular on the axis; for a turn `(r, z)` with `s`
-//! the angle, periodic) the orbit through `q` meets the tool in intervals `[aᵢ(q), bᵢ(q)]`, and
-//! the sweep over `[t0, t1]` is `⋃ [aᵢ + t0, bᵢ + t1]`: neighbours merge where the gap
-//! `aᵢ₊₁ − bᵢ ≤ t1 − t0` (for a turn, the last and first merge across the period). The full
-//! arrangement of the shadow's candidates (all arcs, not only the outer boundary), plus the
-//! *gap curves* `aᵢ₊₁ − bᵢ = t1 − t0` traced as zero sets on pairs of sheets like characteristic
-//! curves, cuts `D` into cells of constant interval structure, each read off by one exact orbit
-//! intersection (the machinery of the side test). Over a cell the boundary is the sheets
-//! `aᵢ + t0` that start a group and `bⱼ + t1` that end one: the tool face hit there, cut by the
-//! cell's arcs lifted onto it (orbit–face intersection, fitted with a measured bound), moved to
-//! `t0` or `t1`; walls rise over arcs where the number of groups changes. Certificate:
-//! `V = Σ_cells ∫ Σ_groups (end − start) J dq` against the B-rep volume. Adjacency comes from the
-//! arrangement, so no tangent surfaces are ever intersected: the general fuse of the raw envelope
-//! pieces, tried first, fails exactly there (walls are tangent to the pieces they join along
-//! every characteristic curve, so a fit error `ε` makes false crossings `√ε` away, and crossing
-//! curves reach a wall's base at cusps and T-junctions). This covers rings pushed past their
-//! fold, a ball on a leaning stem swung partway, a ring slid in its own plane, a sector screwed
-//! into itself, and screws whose axis passes through the tool (tight helices).
+//! Refused with a reason ([`SweepError`]):
+//! - Layered sweeps whose arrangement has features this construction does not resolve:
+//!   - a concave seam crossing an outline under a turn (a ball on a leaning stem swung partway:
+//!     its sewn shell does not close);
+//!   - shadows touching at a vertex along several curves at once (tight helices about an axis
+//!     through the ball: sliver arcs too short to build).
+//! - A gap equal to the motion's length across a piece of a sheet.
+//! - Stopped turns whose axis passes through the tool.
+//! - General paths (not one-parameter subgroups; see `MOTION.md` for the proposed trait).
+//! - Cuts whose Boolean leaves a face that does not close, or keeps a point the tool passes
+//!   through.
 //!
-//! *General motions* (paths along splines, following frames, rolling) have no fixed velocity
-//! field; they belong to a shared core with `occt-envelope`: a `Motion` trait (pose and velocity
-//! at `t`, exact for one-parameter subgroups, compound motions and paths), point membership by
-//! meeting the tool with the point's path in the tool's frame, characteristic curves per
-//! instant, its patch/raw-shell/SSI/trim/assemble pipeline, and the volume certificate. This
-//! crate's steady routes stay as fast paths when the velocity field is constant; canal tools
-//! (balls, tori) under any motion use the exact Minkowski route `spine sweep ⊕ ball`.
+//! ## Next
 //!
-//! *Many slides of one upright tool* (three-axis CAM): the plate less the union is
-//! `plate ∩ {z ≤ H(x, y)}`, `H` the lower envelope of the moves' swept tool bottoms (each an exact
-//! oblique half-cylinder and two quarter balls); a planar arrangement of the pairwise curves
-//! `hᵢ = hⱼ` with spatial hashing (each move meets O(1) neighbours), cells labelled by the lowest
-//! move and lifted onto its surface, certified by `∫∫ (H − z_bottom) dA`. O(n log n) in the moves,
-//! against an n-way fuse.
+//! *General motions*: a `RigidMotion` trait shared with `occt-envelope`, with these steady routes
+//! as fast paths behind `steady()`. The proposal is in `MOTION.md`, and nothing is built until it
+//! is matched with that crate. *Many slides of one upright tool* (CAM): a height-field lower
+//! envelope, now in another worktree's scope.
 //!
 //! ## Accuracy and speed (release build, closed forms in `tests/closed_forms.rs`)
 //!
@@ -133,16 +151,21 @@
 //! | torus slid square to its axis through a plate (saddles, doubled sides) | 4.6e-11 |
 //! | capsule with seams on its outline through a plate | 6.3e-10 |
 //! | drum 1e-5° off edge-on through a plate | 3.0e-10 |
+//! | ring slid in its plane past its hole (layered; volume, area) | 2.0e-8, 2.5e-8 |
+//! | tube slid across past its bore (layered, flat ends as walls) | 7.6e-10 |
+//! | ring pushed in past its fold, cut (against two kernels, 2e-9 apart) | 2.2e-9 |
+//! | ball on a screw's axis (helical coordinates; capsule) | 9.6e-8 |
 //!
-//! Sweep times measured in the tests: capsule 34 ms, rounded block (26 faces) 0.11 s; on
-//! brep-bench, cuts take 0.03–1 s (two beads slid through a rod 0.05 s) and the coil spring (a
-//! sweep of a sweep) 2.5 s.
+//! Sweep times measured in the tests: capsule 34 ms, rounded block (26 faces) 0.11 s, ring in its
+//! plane (layered, 14 faces) 0.1 s, tube 0.09 s, ball on a screw's axis 0.17 s; on brep-bench,
+//! cuts take 0.03–1 s (two beads slid through a rod 0.05 s; the ring past its fold 0.5 s, the
+//! annular sector screwed into itself 1.8 s) and the coil spring (a sweep of a sweep) 2.5 s.
 //!
 //! ## API
 //!
 //! - [`sweep_solid`]`(tool, motion, t0, t1)`: the swept solid.
 //! - [`sweep_within`]`(workpiece, tool, motion, t0, t1)`: a solid equal to the sweep inside the
-//!   workpiece (the through route when it applies, else the envelope).
+//!   workpiece (the through route when it applies, else the envelope, else the layered sweep).
 //! - [`sweep_cut`]`(workpiece, tool, motion, t0, t1)`: the workpiece less the sweep.
 //!
 //! [`Motion`] is plain data: `Slide { direction }`, `Turn { axis }`, `Screw { axis, lead }`;
@@ -152,10 +175,13 @@ mod api;
 mod contact;
 mod envelope;
 pub mod error;
+mod layered;
 pub mod motion;
 mod occlusion;
+mod orbits;
 mod profile;
 mod shadow;
+mod sheetcurve;
 mod tool;
 mod v3;
 

@@ -109,9 +109,35 @@ pub(crate) enum Frame {
         a: V3,
         k: f64,
     },
+    /// Screw in global helical coordinates: `s = z / k` (height along the axis over the rise per
+    /// radian) and `q = R(−s)·(x, y)`, the point where the helix through `x` crosses the plane
+    /// `z = 0` through `o`. The screw is then an exact slide in `s`: every helix is one `q`, the
+    /// volume element is `|k| dq ds`, and nothing is singular on the axis (`q = 0` is the axis
+    /// itself, a line the screw slides along). Used where the axis passes through the tool.
+    Helical {
+        o: V3,
+        e1: V3,
+        e2: V3,
+        a: V3,
+        k: f64,
+    },
 }
 
 impl Frame {
+    /// Global helical coordinates for the screw about `axis` rising `k` per radian (`k ≠ 0`).
+    pub fn helical(axis: &Ax1, k: f64) -> Frame {
+        let a = from_dir(axis.direction());
+        let e1 = perpendicular(a);
+        let e2 = cross(a, e1);
+        Frame::Helical {
+            o: from_pnt(axis.location()),
+            e1,
+            e2,
+            a,
+            k,
+        }
+    }
+
     fn axial(axis: &Ax1, k: f64) -> Frame {
         let a = from_dir(axis.direction());
         let e1 = perpendicular(a);
@@ -130,7 +156,9 @@ impl Frame {
     pub fn velocity(&self, x: V3) -> V3 {
         match *self {
             Frame::Linear { d, .. } => d,
-            Frame::Axial { o, a, k, .. } => add(cross(a, sub(x, o)), mul(a, k)),
+            Frame::Axial { o, a, k, .. } | Frame::Helical { o, a, k, .. } => {
+                add(cross(a, sub(x, o)), mul(a, k))
+            }
         }
     }
 
@@ -139,7 +167,7 @@ impl Frame {
     pub fn dvelocity(&self, w: V3) -> V3 {
         match *self {
             Frame::Linear { .. } => [0.0; 3],
-            Frame::Axial { a, .. } => cross(a, w),
+            Frame::Axial { a, .. } | Frame::Helical { a, .. } => cross(a, w),
         }
     }
 
@@ -155,6 +183,13 @@ impl Frame {
                 let mut th = py.atan2(px);
                 th += 2.0 * PI * ((sref - th) / (2.0 * PI)).round();
                 ([r, pz - k * th], th)
+            }
+            Frame::Helical { o, e1, e2, a, k } => {
+                let p = sub(x, o);
+                let (px, py, pz) = (dot(p, e1), dot(p, e2), dot(p, a));
+                let s = pz / k;
+                let (sn, c) = s.sin_cos();
+                ([px * c + py * sn, -px * sn + py * c], s)
             }
         }
     }
@@ -173,6 +208,16 @@ impl Frame {
                 let dth = add(mul(e1, -py / r2.max(1e-300)), mul(e2, px / r2.max(1e-300)));
                 [dr, sub(a, mul(dth, k))]
             }
+            Frame::Helical { o, e1, e2, a, k } => {
+                let p = sub(x, o);
+                let (px, py, pz) = (dot(p, e1), dot(p, e2), dot(p, a));
+                let (sn, c) = (pz / k).sin_cos();
+                let (q0, q1) = (px * c + py * sn, -px * sn + py * c);
+                [
+                    add(add(mul(e1, c), mul(e2, sn)), mul(a, q1 / k)),
+                    add(add(mul(e1, -sn), mul(e2, c)), mul(a, -q0 / k)),
+                ]
+            }
         }
     }
 
@@ -188,6 +233,16 @@ impl Frame {
                     add(
                         add(mul(e1, q[0] * c), mul(e2, q[0] * sn)),
                         mul(a, q[1] + k * s),
+                    ),
+                )
+            }
+            Frame::Helical { o, e1, e2, a, k } => {
+                let (sn, c) = s.sin_cos();
+                add(
+                    o,
+                    add(
+                        add(mul(e1, q[0] * c - q[1] * sn), mul(e2, q[0] * sn + q[1] * c)),
+                        mul(a, k * s),
                     ),
                 )
             }

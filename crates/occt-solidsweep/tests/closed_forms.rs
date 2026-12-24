@@ -401,3 +401,143 @@ fn disc_almost_edge_on_bores_its_exact_outline() {
     );
     assert!(rel(removed, ve) < 1e-9);
 }
+
+/// A ball centred on a screw's axis: the axis runs through the tool, so the screw is swept in
+/// global helical coordinates (where it is a slide, and the axis an ordinary orbit `q = 0` whose
+/// parameter range is the ball's height over the rise per radian). The ball turns about its own
+/// centre's line and rises, so the sweep is a capsule along the axis.
+#[test]
+fn ball_on_the_screw_axis_is_a_capsule() {
+    let (r, lead, turns) = (1.5, 2.0, 1.25);
+    let ball = MakeOneAxis::sphere_center(Pnt::new(0.3, -0.2, 0.5), r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let axis = Ax1::new(Pnt::new(0.3, -0.2, -4.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let t = std::time::Instant::now();
+    let s = sweep_solid(&ball, &Motion::screw(axis, lead), 0.0, 2.0 * PI * turns).unwrap();
+    eprintln!("axis ball {:?}", t.elapsed());
+    let h = lead * turns;
+    let (v, a) = (vol(&s), area(&s));
+    let ve = 4.0 / 3.0 * PI * r.powi(3) + PI * r * r * h;
+    let ae = 4.0 * PI * r * r + 2.0 * PI * r * h;
+    eprintln!(
+        "axis ball: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(a, ae)
+    );
+    // the characteristic curve is fitted to 1e-7 of the ball's size
+    assert!(rel(v, ve) < 2e-7 && rel(a, ae) < 2e-7);
+    assert!(closed(&s));
+}
+
+/// A ring slid in its own plane by at least its diameter: lines along the slide through the hole
+/// meet the tube twice (the layered route), and the slide fills the hole. The sweep is the
+/// stadium the spine circle sweeps, thickened by the tube's radius.
+#[test]
+fn torus_slid_in_its_plane_past_its_hole_is_a_thick_stadium() {
+    let (big, r, l) = (10.0, 3.0, 24.0);
+    let ring = MakeOneAxis::torus_axes(Ax2::from_pnt_dir(Pnt::new(0.0, 0.0, 0.0), Dir::DZ), big, r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let t = std::time::Instant::now();
+    let s = sweep_solid(&ring, &Motion::slide(Vec3::new(l, 0.0, 0.0)), 0.0, 1.0).unwrap();
+    eprintln!("thick stadium {:?}", t.elapsed());
+    let (v, a) = (vol(&s), area(&s));
+    let ve = 2.0 * PI * r * big * big
+        + PI * PI * big * r * r
+        + 4.0 * PI * r.powi(3) / 3.0
+        + 4.0 * l * big * r
+        + PI * l * r * r;
+    let ae = 2.0 * (PI * big * big + 2.0 * l * big)
+        + 2.0 * PI * r * (PI * big + 2.0 * r)
+        + 2.0 * PI * l * r;
+    eprintln!(
+        "thick stadium: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(a, ae)
+    );
+    assert!(rel(v, ve) < 1e-7 && rel(a, ae) < 1e-7);
+    assert!(closed(&s));
+}
+
+/// A tube slid across its axis by more than its bore: every path through the bore meets the
+/// tube twice, and the gap closes, so the bore fills: a stadium prism of the outer radius. The
+/// tube's flat ends slide within themselves.
+#[test]
+fn tube_slid_across_past_its_bore_is_a_stadium_prism() {
+    let (ro, ri, h, l) = (3.0, 1.75, 2.0, 5.0);
+    let ax = Ax2::from_pnt_dir(Pnt::new(0.4, -0.3, -1.0), Dir::DZ);
+    let outer = MakeOneAxis::cylinder_axes(ax, ro, h)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let inner = MakeOneAxis::cylinder_axes(ax, ri, h)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let mut cut = occt_bop::Cut::new(outer, inner);
+    cut.build();
+    let tube = cut.shape().clone();
+    let t = std::time::Instant::now();
+    let s = sweep_solid(
+        &tube,
+        &Motion::slide(Vec3::new(0.6 * l, 0.8 * l, 0.0)),
+        0.0,
+        1.0,
+    )
+    .unwrap();
+    eprintln!("stadium prism {:?}", t.elapsed());
+    let (v, a) = (vol(&s), area(&s));
+    let ve = h * (PI * ro * ro + 2.0 * ro * l);
+    let ae = 2.0 * (PI * ro * ro + 2.0 * ro * l) + h * (2.0 * PI * ro + 2.0 * l);
+    eprintln!(
+        "stadium prism: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(a, ae)
+    );
+    assert!(rel(v, ve) < 1e-7 && rel(a, ae) < 1e-7);
+    assert!(closed(&s));
+}
+
+/// A ring pushed into a block at so steep a lean that its inner outline cusps (geomsolver #721,
+/// box X8): paths through the hole meet the tube twice, and some of them part-way. The swept
+/// solid is centrally symmetric about the block's top face, so it has twice the volume it cuts
+/// away; and the cut agrees with two independent kernels (2e-9 apart). The ring's outline and its
+/// seam touch tangentially in the shadow: those must not leave sliver walls the Boolean misjudges.
+#[test]
+fn ring_pushed_in_past_its_fold() {
+    let lean = 65f64.to_radians();
+    let ring = MakeOneAxis::torus_axes(
+        Ax2::from_pnt_dir(
+            Pnt::new(0.0, 0.0, 4.0),
+            Dir::new(lean.sin(), 0.0, lean.cos()).unwrap(),
+        ),
+        3.0,
+        1.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let block = MakeBox::from_corners(&Pnt::new(-8.0, -8.0, -8.0), &Pnt::new(8.0, 8.0, 0.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let m = Motion::slide(Vec3::new(0.0, 0.0, -8.0));
+    let t = std::time::Instant::now();
+    let c = sweep_cut(&block, &ring, &m, 0.0, 1.0).unwrap();
+    eprintln!("ring cut {:?}", t.elapsed());
+    let s = sweep_solid(&ring, &m, 0.0, 1.0).unwrap();
+    let (vc, vs) = (vol(&c), vol(&s));
+    let reference = 1907.002117765;
+    eprintln!(
+        "ring: cut {vc} vs {reference} ({:.2e}); swept {vs} vs twice the cut-away {} ({:.2e})",
+        rel(vc, reference),
+        2.0 * (2048.0 - vc),
+        rel(vs, 2.0 * (2048.0 - vc))
+    );
+    assert!(rel(vc, reference) < 1e-7);
+    assert!(rel(vs, 2.0 * (2048.0 - vc)) < 1e-6);
+    assert!(closed(&s));
+}

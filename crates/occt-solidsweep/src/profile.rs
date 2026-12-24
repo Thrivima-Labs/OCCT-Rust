@@ -637,6 +637,12 @@ pub(crate) fn steady_solid(fr: &Frame, prof: &Profile, a: f64, b: f64) -> Result
             r.shape().clone()
         }
         Frame::Axial { .. } => screw_solid(fr, prof, a, b)?,
+        Frame::Helical { .. } => {
+            return Err(SweepError::Construction(
+                "the steady sweep of a profile is built in axial coordinates, not helical ones"
+                    .into(),
+            ))
+        }
     };
     Ok(outward(solid))
 }

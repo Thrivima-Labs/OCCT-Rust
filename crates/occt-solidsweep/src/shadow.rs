@@ -66,9 +66,22 @@ pub(crate) struct Shadow<'a> {
     pub verts: Vec<V2>,
     pub loops: Vec<Vec<Arc>>,
     pub window: [f64; 4],
+    /// Every arc of the arrangement, unclassified (kept for the layered sweep).
+    pub all_arcs: Vec<Arc>,
+    /// The candidates' polylines (parameter, point), within `1e-4 ×` the size of the exact curves.
+    pub polys: Vec<Vec<(f64, V2)>>,
+    /// Arrangement of every edge (smooth ones too), arcs left unclassified.
+    full: bool,
+    /// For each candidate, the candidates dropped because their shadows coincide with it point
+    /// for point (the two halves of a circle seen edge-on).
+    pub aliases: Vec<Vec<Cand>>,
+    /// For each of `all_arcs`, the arcs of other candidates over the same piece of the shadow.
+    pub arc_aliases: Vec<Vec<Arc>>,
     seeds: Vec<Vec<(V2, V2)>>,
     /// Exact orbit–tool intersection, built on first use.
     exact: std::cell::RefCell<Option<Exact>>,
+    /// The same for helical frames.
+    orb: std::cell::RefCell<Option<crate::orbits::Orbits<'a>>>,
 }
 
 /// The exact test of whether an orbit meets the tool: the orbit (a line, or the circle or the
@@ -235,6 +248,15 @@ impl<'a> Shadow<'a> {
     }
 
     fn covered_exact(&self, q: V2) -> Option<bool> {
+        if let Frame::Helical { .. } = self.fr {
+            let mut slot = self.orb.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(crate::orbits::Orbits::new(self.tool, self.fr, self.sref).ok()?);
+            }
+            let ob = slot.as_mut()?;
+            // a path that grazes the tool touches it
+            return Some(ob.hits(q).ok()?.is_none_or(|h| !h.is_empty()));
+        }
         let mut slot = self.exact.borrow_mut();
         if slot.is_none() {
             let mut ints = Vec::with_capacity(self.tool.faces.len());
@@ -290,6 +312,7 @@ impl<'a> Shadow<'a> {
                 let x = self.fr.lift(q, 0.0);
                 line(ex, x, unit(d))
             }
+            Frame::Helical { .. } => None,
             Frame::Axial { o, e1, e2, a, k } => {
                 let classify = |ex: &mut Exact, y: V3| -> Option<bool> {
                     ex.cls.perform(&pnt(y), 1e-9 * scale).ok()?;
@@ -432,6 +455,89 @@ fn refine_crossing(
     }
 }
 
+/// The cusp of a contour's shadow in `[lo, hi]`: where the contour's tangent `T` runs along the
+/// path, a simple root of `(T × V) · n̂` (`T = −g_v S_u + g_u S_v` for the contact function `g`),
+/// found by bisection on the exact contour.
+fn contour_cusp(sh: &Shadow, c: usize, lo: f64, hi: f64) -> Option<f64> {
+    let Cand::Contact { curve, .. } = sh.cands[c] else {
+        return None;
+    };
+    let cc = &sh.curves[curve];
+    let f = &sh.tool.faces[cc.face];
+    let h = |t: f64| -> f64 {
+        let uv = cc.eval(f, &sh.fr, t);
+        let (_, g, _) = crate::contact::contact_g(f, &sh.fr, uv[0], uv[1]);
+        let (p, su, sv) = f.d1(uv[0], uv[1]);
+        let tg = add(mul(su, -g[1]), mul(sv, g[0]));
+        let n = cross(su, sv);
+        dot(cross(tg, sh.fr.velocity(p)), n) / (norm(n) * norm(tg)).max(1e-300)
+    };
+    let (mut a, mut b) = (lo, hi);
+    let (mut ha, hb) = (h(a), h(b));
+    if (ha * hb).is_nan() || ha * hb >= 0.0 {
+        return None;
+    }
+    for _ in 0..200 {
+        let m = 0.5 * (a + b);
+        if m <= a || m >= b {
+            break;
+        }
+        let hm = h(m);
+        if (hm < 0.0) == (ha < 0.0) {
+            a = m;
+            ha = hm;
+        } else {
+            b = m;
+        }
+    }
+    Some(0.5 * (a + b))
+}
+
+/// Whether candidates `ca` and `cb` run along one another through their common point at `s`, `t`:
+/// a little way along `ca` either side, the point lies on `cb` too.
+fn overlapping(
+    sh: &Shadow,
+    ca: usize,
+    cb: usize,
+    s: f64,
+    t: f64,
+    ra: (f64, f64),
+    rb: (f64, f64),
+) -> bool {
+    let tol = VERTEX_TOL * sh.tool.scale;
+    let (alo, ahi) = (ra.0.min(ra.1), ra.0.max(ra.1));
+    let (blo, bhi) = (rb.0.min(rb.1), rb.0.max(rb.1));
+    let ha = 1e-3 * (ahi - alo);
+    let near_b = |p: V2, t0: f64| -> bool {
+        // nearest point of cb to p, by golden search about t0
+        let w = 3e-3 * (bhi - blo);
+        let (mut a, mut c) = ((t0 - w).max(blo), (t0 + w).min(bhi));
+        let g = 0.5 * (5f64.sqrt() - 1.0);
+        let d = |x: f64| dist2(p, sh.eval(cb, x));
+        for _ in 0..90 {
+            let (x, y) = (c - g * (c - a), a + g * (c - a));
+            if d(x) < d(y) {
+                c = y;
+            } else {
+                a = x;
+            }
+        }
+        d(0.5 * (a + c)) < tol
+    };
+    let mut hits = 0;
+    for sgn in [-1.0, 1.0] {
+        let x = s + sgn * ha;
+        if x < alo || x > ahi {
+            continue;
+        }
+        if !near_b(sh.eval(ca, x), t) {
+            return false;
+        }
+        hits += 1;
+    }
+    hits > 0
+}
+
 fn seg_cross(p1: V2, p2: V2, q1: V2, q2: V2) -> Option<(f64, f64)> {
     let r = sub2(p2, p1);
     let s = sub2(q2, q1);
@@ -489,6 +595,21 @@ pub(crate) fn angular_frame(tool: &Tool, fr: &Frame) -> Result<f64> {
 /// Build the shadow of `tool` under the motion with orbit frame `fr`, clipped to `window`
 /// (`[q0min, q0max, q1min, q1max]`).
 pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> Result<Shadow<'a>> {
+    build(tool, fr, window, false)
+}
+
+/// The full arrangement for the layered sweep: every edge of the tool (smooth ones and seams too,
+/// across which the visible sheet passes from face to face) and every characteristic curve, split
+/// at all their crossings; the arcs are left unclassified and no outline is chained.
+pub(crate) fn build_arrangement<'a>(
+    tool: &'a Tool,
+    fr: Frame,
+    window: [f64; 4],
+) -> Result<Shadow<'a>> {
+    build(tool, fr, window, true)
+}
+
+fn build<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4], full: bool) -> Result<Shadow<'a>> {
     let sref = angular_frame(tool, &fr)?;
     let mut sh = Shadow {
         tool,
@@ -499,8 +620,14 @@ pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> R
         verts: Vec::new(),
         loops: Vec::new(),
         window,
+        all_arcs: Vec::new(),
+        polys: Vec::new(),
+        full,
+        aliases: Vec::new(),
+        arc_aliases: Vec::new(),
         seeds: Vec::new(),
         exact: std::cell::RefCell::new(None),
+        orb: std::cell::RefCell::new(None),
     };
     // Characteristic curves and the boundary roots they end on.
     let mut edge_splits: Vec<Vec<f64>> = vec![Vec::new(); tool.edges.len()];
@@ -548,7 +675,7 @@ pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> R
     }
     // Candidates.
     for (ei, e) in tool.edges.iter().enumerate() {
-        if e.degenerate || (e.smooth && !crate::contact::contact_edge(tool, &fr, ei)) {
+        if e.degenerate || (!full && e.smooth && !crate::contact::contact_edge(tool, &fr, ei)) {
             continue;
         }
         let mut ts = vec![e.t0, e.t1];
@@ -573,6 +700,7 @@ pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> R
     // Candidates whose shadows coincide point for point (the two rims of a drum along a slide)
     // are one: keeping both would only split each at every point of the other.
     let mut keep = vec![true; sh.cands.len()];
+    let mut alias: Vec<Vec<Cand>> = vec![Vec::new(); sh.cands.len()];
     for i in 0..sh.cands.len() {
         if !keep[i] {
             continue;
@@ -594,6 +722,7 @@ pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> R
                 || pi.iter().zip(pj.iter().rev()).all(|(p, q)| near(p, q))
             {
                 *kj = false;
+                alias[i].push(sh.cands[j].clone());
             }
         }
     }
@@ -602,6 +731,12 @@ pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> R
         k += 1;
         keep[k - 1]
     });
+    sh.aliases = alias
+        .into_iter()
+        .zip(&keep)
+        .filter(|(_, k)| **k)
+        .map(|(a, _)| a)
+        .collect();
     let [x0, x1, y0, y1] = window;
     for (a, b) in [
         ([x0, y0], [x1, y0]),
@@ -611,6 +746,7 @@ pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> R
     ] {
         sh.cands.push(Cand::Line { a, b });
     }
+    sh.aliases.resize(sh.cands.len(), Vec::new());
     arrange(&mut sh)?;
     Ok(sh)
 }
@@ -713,10 +849,21 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
         }
     }
     let mut points: Vec<V2> = Vec::new();
+    let mut refined: Vec<(usize, f64, usize, f64, V2)> = Vec::new();
     for (ca, s, cb, t) in crossings {
         let ra = sh.cands[ca].range();
         let rb = sh.cands[cb].range();
-        let rc = refine_crossing(sh, ca, cb, s, t, ra, rb);
+        let mut rc = refine_crossing(sh, ca, cb, s, t, ra, rb);
+        if sh.full {
+            // two shadows running along one another (the edges of a face made of paths, all on
+            // that face's shadow) cross nowhere: their stretch in common is bounded by the ends
+            // the incidences below find
+            if let Some((s2, t2, _)) = rc {
+                if overlapping(sh, ca, cb, s2, t2, ra, rb) {
+                    rc = None;
+                }
+            }
+        }
         if std::env::var_os("OCCT_SWEEP_DEBUG_X").is_some() {
             eprintln!(
                 "   refine {:?} {s} / {:?} {t}: {rc:?} (at {:?} / {:?})",
@@ -727,9 +874,139 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
             );
         }
         if let Some((s2, t2, p)) = rc {
-            splits[ca].push(s2);
-            splits[cb].push(t2);
-            points.push(p);
+            refined.push((ca, s2, cb, t2, p));
+        }
+    }
+    // Two crossings of the same two shadows that touch (tangent, or crossing twice so close that
+    // the sliver between them is thinner than the vertex tolerance) are one touching point: the
+    // sliver is not resolvable, and its arcs would be walls of no width.
+    if sh.full {
+        let mut gone = vec![false; refined.len()];
+        let mut merged: Vec<(usize, f64, usize, f64, V2)> = Vec::new();
+        for i in 0..refined.len() {
+            for j in i + 1..refined.len() {
+                if gone[i] || gone[j] {
+                    continue;
+                }
+                let (a, b) = (refined[i], refined[j]);
+                let same = (a.0, a.2) == (b.0, b.2);
+                let swapped = (a.0, a.2) == (b.2, b.0);
+                if !(same || swapped) || dist2(a.4, b.4) > 1e-6 * scale {
+                    continue;
+                }
+                let (bs, bt) = if same { (b.1, b.3) } else { (b.3, b.1) };
+                // the sliver's width: the gap between the two shadows along it
+                let thin = (1..8).all(|k| {
+                    let w = k as f64 / 8.0;
+                    let pa = sh.eval(a.0, a.1 + w * (bs - a.1));
+                    let pb = sh.eval(a.2, a.3 + w * (bt - a.3));
+                    dist2(pa, pb) <= tol_v
+                });
+                if thin {
+                    gone[i] = true;
+                    gone[j] = true;
+                    let (sm, tm) = (0.5 * (a.1 + bs), 0.5 * (a.3 + bt));
+                    merged.push((a.0, sm, a.2, tm, sh.eval(a.0, sm)));
+                }
+            }
+        }
+        // likewise a crossing next to an end of either candidate where the two shadows touch
+        // (an edge ending on a contour seen tangentially): the end is the junction, and the
+        // incidences below split the other candidate there
+        let dist_to = |c: usize, t: f64, p: V2, reach: f64| -> f64 {
+            let (r0, r1) = sh.cands[c].range();
+            let (rl, rh) = (r0.min(r1), r0.max(r1));
+            let (mut lo, mut hi) = ((t - reach).max(rl), (t + reach).min(rh));
+            let g = 0.5 * (5f64.sqrt() - 1.0);
+            let d = |x: f64| dist2(sh.eval(c, x), p);
+            for _ in 0..80 {
+                let (x, y) = (hi - g * (hi - lo), lo + g * (hi - lo));
+                if d(x) < d(y) {
+                    hi = y;
+                } else {
+                    lo = x;
+                }
+            }
+            d(0.5 * (lo + hi))
+        };
+        for (i, r) in refined.iter().enumerate() {
+            if gone[i] {
+                continue;
+            }
+            for (c, s0, other, t0) in [(r.0, r.1, r.2, r.3), (r.2, r.3, r.0, r.1)] {
+                let (e0, e1) = sh.cands[c].range();
+                for e in [e0, e1] {
+                    let pe = sh.eval(c, e);
+                    if e == s0 || dist2(pe, r.4) > 1e-6 * scale {
+                        continue;
+                    }
+                    // a reach in the other's parameter wide enough to cover the stretch
+                    let (o0, o1) = sh.cands[other].range();
+                    let reach = 1e-3 * (o1 - o0).abs();
+                    let thin = (1..=8).all(|k| {
+                        let w = k as f64 / 8.0;
+                        dist_to(other, t0, sh.eval(c, s0 + w * (e - s0)), reach) <= tol_v
+                    });
+                    if thin {
+                        gone[i] = true;
+                    }
+                }
+            }
+        }
+        refined = refined
+            .into_iter()
+            .zip(gone)
+            .filter(|(_, g)| !g)
+            .map(|(r, _)| r)
+            .chain(merged)
+            .collect();
+    }
+    for (ca, s2, cb, t2, p) in refined {
+        splits[ca].push(s2);
+        splits[cb].push(t2);
+        points.push(p);
+    }
+    // Cusps: where a candidate's shadow turns back on itself (its tangent along the orbit), the
+    // sides of the arc swap; the layered sweep probes each arc on its sides, so each branch must
+    // be an arc of its own.
+    if sh.full {
+        for (c, poly) in polys.iter().enumerate() {
+            if let Cand::Line { .. } = sh.cands[c] {
+                continue;
+            }
+            for k in 1..poly.len().saturating_sub(1) {
+                let d0 = sub2(poly[k].1, poly[k - 1].1);
+                let d1 = sub2(poly[k + 1].1, poly[k].1);
+                if dot2(d0, d1) >= 0.0 {
+                    continue;
+                }
+                let (lo, hi) = (
+                    poly[k - 1].0.min(poly[k + 1].0),
+                    poly[k - 1].0.max(poly[k + 1].0),
+                );
+                // on a contour, exactly: where its tangent runs along the path
+                if let Some(t) = contour_cusp(sh, c, lo, hi) {
+                    splits[c].push(t);
+                    continue;
+                }
+                // the projection's speed is least at the cusp
+                let h = 1e-9 * (hi - lo).max(1e-300);
+                let speed = |x: f64| {
+                    let (a, b) = ((x - h).max(lo), (x + h).min(hi));
+                    norm2(sub2(sh.eval(c, b), sh.eval(c, a))) / (b - a)
+                };
+                let (mut a, mut b) = (lo, hi);
+                let g = 0.5 * (5f64.sqrt() - 1.0);
+                for _ in 0..100 {
+                    let (x, y) = (b - g * (b - a), a + g * (b - a));
+                    if speed(x) < speed(y) {
+                        b = y;
+                    } else {
+                        a = x;
+                    }
+                }
+                splits[c].push(0.5 * (a + b));
+            }
         }
     }
     // Incidences: an end of one candidate lying on another (T-junctions, and candidates that run
@@ -826,6 +1103,71 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
         }
     }
     sh.verts = verts;
+    let on_arc = |b: &Arc, p: V2| -> bool {
+        let (lo, hi) = (b.s0.min(b.s1), b.s0.max(b.s1));
+        let poly = &polys[b.cand];
+        // the nearest polyline segment (the polylines sag up to their sampling tolerance), then
+        // the nearest point of the exact curve around it
+        let mut best = (f64::INFINITY, lo, hi);
+        for k in 0..poly.len() - 1 {
+            let (q0, q1) = (poly[k], poly[k + 1]);
+            if q0.0.max(q1.0) < lo || q0.0.min(q1.0) > hi {
+                continue;
+            }
+            let d = sub2(q1.1, q0.1);
+            let l2 = dot2(d, d);
+            let w = if l2 > 0.0 {
+                (dot2(sub2(p, q0.1), d) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dd = dist2(p, lerp2(q0.1, q1.1, w));
+            if dd < best.0 {
+                best = (dd, q0.0.min(q1.0).max(lo), q0.0.max(q1.0).min(hi));
+            }
+        }
+        if best.0 > 1e-3 * scale {
+            return false;
+        }
+        let w = (best.2 - best.1).abs();
+        let (mut a, mut c) = ((best.1 - w).max(lo), (best.2 + w).min(hi));
+        let g = 0.5 * (5f64.sqrt() - 1.0);
+        let d = |t: f64| dist2(p, sh.eval(b.cand, t));
+        for _ in 0..80 {
+            let (x, y) = (c - g * (c - a), a + g * (c - a));
+            if d(x) < d(y) {
+                c = y;
+            } else {
+                a = x;
+            }
+        }
+        d(0.5 * (a + c)) < 1e-7 * scale
+    };
+    if sh.full {
+        // arcs of two candidates over one piece of the shadow (two halves of a circle seen
+        // edge-on, each a contour) are one arc, the other kept as an alias of it
+        let mut uniq: Vec<Arc> = Vec::new();
+        let mut alias: Vec<Vec<Arc>> = Vec::new();
+        for a in arcs {
+            let dup = uniq.iter().position(|b| {
+                ((b.v0 == a.v0 && b.v1 == a.v1) || (b.v0 == a.v1 && b.v1 == a.v0))
+                    && (1..8)
+                        .all(|k| on_arc(b, sh.eval(a.cand, a.s0 + (a.s1 - a.s0) * k as f64 / 8.0)))
+            });
+            match dup {
+                Some(k) => alias[k].push(a),
+                None => {
+                    uniq.push(a);
+                    alias.push(Vec::new());
+                }
+            }
+        }
+        sh.all_arcs = uniq;
+        sh.arc_aliases = alias;
+        sh.polys = polys;
+        return Ok(());
+    }
+
     // Keep the arcs with D on exactly one side, oriented with D on the left. The side is
     // probed a little off the arc's middle: closer than any other candidate comes to that point,
     // so that a thin part of the shadow (a circle seen almost edge-on) is not stepped across.
@@ -936,46 +1278,6 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
     // Remove duplicates (a window side lying on an edge, two candidates on one curve).
     // Two arcs between the same vertices are one when every point of one lies on the other
     // (parameterized differently: the two halves of a circle seen edge-on cover one segment).
-    let on_arc = |b: &Arc, p: V2| -> bool {
-        let (lo, hi) = (b.s0.min(b.s1), b.s0.max(b.s1));
-        let poly = &polys[b.cand];
-        // the nearest polyline segment (the polylines sag up to their sampling tolerance), then
-        // the nearest point of the exact curve around it
-        let mut best = (f64::INFINITY, lo, hi);
-        for k in 0..poly.len() - 1 {
-            let (q0, q1) = (poly[k], poly[k + 1]);
-            if q0.0.max(q1.0) < lo || q0.0.min(q1.0) > hi {
-                continue;
-            }
-            let d = sub2(q1.1, q0.1);
-            let l2 = dot2(d, d);
-            let w = if l2 > 0.0 {
-                (dot2(sub2(p, q0.1), d) / l2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let dd = dist2(p, lerp2(q0.1, q1.1, w));
-            if dd < best.0 {
-                best = (dd, q0.0.min(q1.0).max(lo), q0.0.max(q1.0).min(hi));
-            }
-        }
-        if best.0 > 1e-3 * scale {
-            return false;
-        }
-        let w = (best.2 - best.1).abs();
-        let (mut a, mut c) = ((best.1 - w).max(lo), (best.2 + w).min(hi));
-        let g = 0.5 * (5f64.sqrt() - 1.0);
-        let d = |t: f64| dist2(p, sh.eval(b.cand, t));
-        for _ in 0..80 {
-            let (x, y) = (c - g * (c - a), a + g * (c - a));
-            if d(x) < d(y) {
-                c = y;
-            } else {
-                a = x;
-            }
-        }
-        d(0.5 * (a + c)) < 1e-7 * scale
-    };
     let mut uniq: Vec<Arc> = Vec::new();
     for a in kept {
         let dup = uniq.iter().any(|b| {

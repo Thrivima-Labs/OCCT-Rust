@@ -174,6 +174,14 @@ impl EdgeGeom {
     }
 }
 
+/// A pcurve's point and derivative.
+pub(crate) fn uv_d1(c: &HCurve2d, t: f64) -> (V2, V2) {
+    match c.d1(t) {
+        Ok(d) => ([d.p.x(), d.p.y()], [d.d1.x(), d.d1.y()]),
+        Err(_) => ([f64::NAN; 2], [f64::NAN; 2]),
+    }
+}
+
 pub(crate) fn uv_on(c: &HCurve2d, t: f64) -> V2 {
     match c.d0(t) {
         Ok(p) => [p.x(), p.y()],

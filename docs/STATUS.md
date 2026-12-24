@@ -92,9 +92,21 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   aslant, drum with rounded ends and two beads slid through a rod moved onto the sweep (all probes pass; of 16
   secret sets at seed 7 the aslant drum refuses one, a drum 1.5e-6° off edge-on whose Boolean cut leaves an open
   loop, which `sweep_cut` now detects and refuses rather than returning).
-- **Designed, not built** (crate docs, "Next"): layered sweeps for orbits meeting the tool more than once
-  (helical coordinates make a screw a slide, so tight helices fit too), a core shared with `occt-envelope` for
-  general motions, and a height-field union for many slides of one upright CAM tool.
+- **Layered sweeps (round 3):** when the single-interval envelope's certificate fails and a path meets the tool
+  in several intervals, the full arrangement of all edge and contact shadows is probed on both sides of every arc
+  by exact path intersection. The groups of intervals (gap ≤ motion length) are compared across each arc: sheets
+  that start or end a group on one side only are *cast* (pseudo-arclength continuation of face ∩ paths in
+  `(u, v, τ)`, regular through folds and cusps), and the difference of the two sides becomes exact orbit-surface
+  walls trimmed by fitted pcurves. The result is certified by volume against the flux of the kept sheets
+  (Green's theorem, 1e-6) and by a 17 × 17 grid of exact paths. Layered cuts are also checked by carrying interior
+  tool points. Screws whose axis passes through the tool use global helical coordinates (an exact slide).
+  Closed forms: ring slid in its plane past its hole 2.0e-8 (volume) and 2.5e-8 (area); tube slid past its bore
+  7.6e-10; ring pushed past its fold (cut, against two kernels) 2.2e-9; ball on the screw axis (capsule) 9.6e-8.
+  brep-bench: torus slid past its hole, annular sector screwed into itself (both new case files) and ring pushed in
+  past its fold now pass. Ball on a leaning stem swung partway and the three tight-helix balls are refused with
+  reasons (open sewn shell; sliver arcs at a vertex).
+- **General motions:** a `RigidMotion` trait proposal (`crates/occt-solidsweep/MOTION.md`) keeps these steady
+  routes as fast paths behind `steady()` and shares a core with `occt-envelope`. It is not built yet.
 
 ## Open follow-ups across crates
 

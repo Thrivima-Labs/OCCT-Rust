@@ -51,10 +51,11 @@ pub fn sweep_solid(tool: &Shape, motion: &Motion, t0: f64, t1: f64) -> Result<Sh
     if let (Motion::Turn { .. }, true) = (motion, t1 - t0 >= 2.0 * PI - 1e-12) {
         return whole_turn(&tl, &fr);
     }
-    partial(tool, &tl, motion, &fr, t0, t1)
+    partial(tool, &tl, motion, &fr, t0, t1).map(|r| r.0)
 }
 
-/// The envelope route for a motion that is neither a whole turn nor carries the tool through.
+/// The envelope route for a motion that is neither a whole turn nor carries the tool through;
+/// with whether the layered route built it.
 fn partial(
     tool: &Shape,
     tl: &Tool,
@@ -62,17 +63,25 @@ fn partial(
     fr: &Frame,
     t0: f64,
     t1: f64,
-) -> Result<Shape> {
-    if let Frame::Axial { o, a, .. } = *fr {
-        // On the axis the paths shrink to points (a turn) or to lines (a screw), and orbit
-        // coordinates are singular there: the shadow and its measure are not built across it.
+) -> Result<(Shape, bool)> {
+    let mut fr = *fr;
+    if let Frame::Axial { o, a, k, .. } = fr {
+        // On the axis the paths shrink to points (a turn) or to lines (a screw), and axial
+        // coordinates are singular there. A screw is then swept in global helical coordinates,
+        // where it is an exact slide; a turn has no such chart.
         let mut rays = crate::occlusion::Rays::new(tl, a)?;
         if !rays.hits(o, -1e3 * tl.scale, 1e3 * tl.scale)?.is_empty() {
-            return Err(SweepError::Envelope(
-                "the motion's axis passes through the tool; a sweep that stops partway is built only for tools clear of the axis".into(),
-            ));
+            match motion {
+                Motion::Screw { axis, .. } if k != 0.0 => fr = Frame::helical(axis, k),
+                _ => {
+                    return Err(SweepError::Envelope(
+                        "the turn's axis passes through the tool; a turn that stops partway is built only for tools clear of the axis".into(),
+                    ))
+                }
+            }
         }
     }
+    let fr = &fr;
     let sref = angular_frame(tl, fr)?;
     let pts = tl.samples(24);
     if let Frame::Axial { k, .. } = *fr {
@@ -99,13 +108,41 @@ fn partial(
     let measure = match *fr {
         Frame::Linear { d, .. } => norm(d) * prof.area(),
         Frame::Axial { .. } => prof.moment(),
+        Frame::Helical { k, .. } => k.abs() * prof.area(),
     };
     let tool_volume = occt_gprop::volume_properties_eps(tool, 1e-10, false, false)
         .map_err(|e| SweepError::BadTool(format!("volume: {e}")))?
         .0
         .mass()
         .abs();
-    crate::envelope::envelope_solid(tl, motion, fr, t0, t1, (t1 - t0) * measure, tool_volume)
+    let layered = || {
+        // a screw is layered in global helical coordinates, where its paths are whole helices
+        let (lfr, lwin) = match (*fr, motion) {
+            (Frame::Axial { k, .. }, Motion::Screw { axis, .. }) if k != 0.0 => {
+                let h = Frame::helical(axis, k);
+                (h, shadow_box(&h, 0.0, &pts, 0.05 * tl.scale))
+            }
+            _ => (*fr, window),
+        };
+        crate::layered::layered_solid(tl, &lfr, t0, t1, lwin)
+    };
+    match crate::envelope::envelope_solid(tl, motion, fr, t0, t1, (t1 - t0) * measure, tool_volume)
+        .map(|s| (s, false))
+    {
+        // The single-interval route refused: if some path meets the tool more than once, the
+        // layered route builds the sweep; otherwise the refusal stands.
+        Err(SweepError::Envelope(why)) => match layered() {
+            Ok(Some(s)) => Ok((s, true)),
+            Ok(None) => Err(SweepError::Envelope(why)),
+            Err(e) => Err(match e {
+                SweepError::Envelope(l) => SweepError::Envelope(format!(
+                    "{why}; the layered route, for paths that meet the tool more than once: {l}"
+                )),
+                other => other,
+            }),
+        },
+        other => other,
+    }
 }
 
 fn whole_turn(tl: &Tool, fr: &Frame) -> Result<Shape> {
@@ -141,8 +178,8 @@ pub fn sweep_cut(
     t0: f64,
     t1: f64,
 ) -> Result<Shape> {
-    let swept = sweep_within(workpiece, tool, motion, t0, t1)?;
-    let mut op = occt_bop::Cut::new(workpiece.clone(), swept);
+    let (swept, layered) = within(workpiece, tool, motion, t0, t1)?;
+    let mut op = occt_bop::Cut::new(workpiece.clone(), swept.clone());
     op.build();
     if !op.is_done() {
         return Err(SweepError::Construction(
@@ -150,6 +187,9 @@ pub fn sweep_cut(
         ));
     }
     let out = op.shape().clone();
+    if layered {
+        cut_misses_nothing(workpiece, tool, motion, t0, t1, &out)?;
+    }
     if !loops_close(&out) {
         return Err(SweepError::Construction(
             "the Boolean cut of the swept solid left a face whose boundary does not close (a \
@@ -158,6 +198,54 @@ pub fn sweep_cut(
         ));
     }
     Ok(out)
+}
+
+/// A check of a cut by a layered sweep (whose walls pinch to points at cusps and meet the tool's
+/// sheets edge-on, which a Boolean can misjudge without failing): points well inside the tool
+/// (a little inside its faces), carried along the motion, must be gone from the cut wherever they
+/// are inside the workpiece.
+fn cut_misses_nothing(
+    workpiece: &Shape,
+    tool: &Shape,
+    motion: &Motion,
+    t0: f64,
+    t1: f64,
+    out: &Shape,
+) -> Result<()> {
+    use occt_classify::brep_class3d::SolidClassifier;
+    use occt_topo::State;
+    let tool = &crate::tool::healed(tool)?;
+    let tl = Tool::new(tool)?;
+    let fr = motion.frame()?;
+    let scale = tl.scale;
+    let eps = 1e-4 * scale;
+    let mut tc = SolidClassifier::new(tool).map_err(cons("classifier"))?;
+    let mut wc = SolidClassifier::new(workpiece).map_err(cons("classifier"))?;
+    let mut oc = SolidClassifier::new(out).map_err(cons("classifier"))?;
+    let state = |c: &mut SolidClassifier, x: V3| -> Result<State> {
+        c.perform(&pnt(x), 1e-9 * scale)
+            .map_err(cons("classifier"))?;
+        Ok(c.state())
+    };
+    for f in &tl.faces {
+        for uv in crate::occlusion::interior_points(&f.face, 3)? {
+            let (p, n) = (f.point(uv[0], uv[1]), f.normal(uv[0], uv[1]));
+            let q = sub(p, mul(unit(n), eps));
+            if state(&mut tc, q)? != State::In {
+                continue;
+            }
+            for t in [t0, 0.5 * (t0 + t1), t1] {
+                let x = from_pnt(&pnt(q).transformed(&crate::envelope::motion_trsf(&fr, t)));
+                if state(&mut wc, x)? == State::In && state(&mut oc, x)? != State::Out {
+                    return Err(SweepError::Construction(
+                        "the Boolean cut of the swept solid kept a point the tool passes through"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A solid that agrees with the swept solid everywhere inside `workpiece` (it may differ outside
@@ -169,14 +257,25 @@ pub fn sweep_within(
     t0: f64,
     t1: f64,
 ) -> Result<Shape> {
+    within(workpiece, tool, motion, t0, t1).map(|r| r.0)
+}
+
+/// [`sweep_within`], with whether the layered route built it.
+fn within(
+    workpiece: &Shape,
+    tool: &Shape,
+    motion: &Motion,
+    t0: f64,
+    t1: f64,
+) -> Result<(Shape, bool)> {
     check_range(t0, t1)?;
     let tool = &crate::tool::healed(tool)?;
     let fr = motion.frame()?;
     let tl = Tool::new(tool)?;
     if let (Motion::Turn { .. }, true) = (motion, t1 - t0 >= 2.0 * PI - 1e-12) {
-        return whole_turn(&tl, &fr);
+        return whole_turn(&tl, &fr).map(|s| (s, false));
     }
-    match through(workpiece, &tl, &fr, t0, t1) {
+    match through(workpiece, &tl, &fr, t0, t1).map(|s| (s, false)) {
         Err(SweepError::NotThrough(why)) => {
             partial(tool, &tl, motion, &fr, t0, t1).map_err(|e| match e {
                 SweepError::Envelope(env) => SweepError::Envelope(format!("{why}; and {env}")),
@@ -231,6 +330,11 @@ fn through(workpiece: &Shape, tl: &Tool, fr: &Frame, t0: f64, t1: f64) -> Result
                     "the workpiece surrounds the turn's axis, so a partial turn never carries the tool past it".into(),
                 ));
                 }
+            }
+            Frame::Helical { .. } => {
+                return Err(SweepError::NotThrough(
+                    "the through route works in axial coordinates".into(),
+                ))
             }
             Frame::Linear { d, .. } => {
                 let mut best: Option<(f64, V3, f64, f64)> = None;
