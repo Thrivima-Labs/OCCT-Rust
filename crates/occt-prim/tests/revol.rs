@@ -205,17 +205,25 @@ fn test_revol_full_hollow_cylinder_tube() {
         let rev = MakeRevol::full(&face, &z_axis(), copy).unwrap();
         let solid = rev.shape();
         assert_eq!(solid.shape_type(), ShapeEnum::Solid);
-        assert!(rev.first_shape().is_none());
-        assert!(rev.last_shape().is_none());
+        // OCCT's FirstShape / LastShape of a full turn are the profile (or its copy).
+        assert_eq!(count_shapes(rev.first_shape().unwrap(), ShapeEnum::Face), 1);
+        assert_eq!(count_shapes(rev.last_shape().unwrap(), ShapeEnum::Face), 1);
         assert_eq!(count_shapes(solid, ShapeEnum::Face), 4);
         assert_eq!(count_shapes(solid, ShapeEnum::Shell), 1);
 
         // Verify canonical surface types and generated() traceability for every edge
         let mut cyl_count = 0;
         let mut plane_count = 0;
+        // As in OCCT, without Copy the plane faces of a full turn are not reported by Generated (their edges
+        // count as deleted: the sweep's IsUsed sees no copy of them used); with Copy they are.
         for e in &edges {
             let gen = rev.generated(e);
-            assert_eq!(gen.len(), 1, "each offset edge must generate 1 face (copy={copy})");
+            if gen.is_empty() {
+                assert!(!copy && rev.is_deleted(e));
+                plane_count += 1;
+                continue;
+            }
+            assert_eq!(gen.len(), 1, "each offset edge generates at most 1 face (copy={copy})");
             let f = Face::from_shape_unchecked(gen[0].clone());
             match tool::surface(&f).0.as_deref() {
                 Some(Surface::Cylinder(_)) => cyl_count += 1,
@@ -263,13 +271,15 @@ fn test_revol_full_solid_cylinder_touching_axis() {
         assert_eq!(solid.shape_type(), ShapeEnum::Solid);
         assert_eq!(count_shapes(solid, ShapeEnum::Face), 3);
 
-        // edges[3] lies on the Z axis -> must not generate a face
+        // edges[3] lies on the Z axis -> must not generate a face (OCCT: deleted without Copy only)
         assert!(rev.generated(&edges[3]).is_empty());
-        assert!(rev.is_deleted(&edges[3]));
-        // bottom, outer, top each generate 1 face
-        assert_eq!(rev.generated(&edges[0]).len(), 1);
+        assert_eq!(rev.is_deleted(&edges[3]), !copy);
+        // the outer side generates its face; the bottom and top discs of a full turn are reported with Copy only
+        // (OCCT)
+        let discs = if copy { 1 } else { 0 };
+        assert_eq!(rev.generated(&edges[0]).len(), discs);
         assert_eq!(rev.generated(&edges[1]).len(), 1);
-        assert_eq!(rev.generated(&edges[2]).len(), 1);
+        assert_eq!(rev.generated(&edges[2]).len(), discs);
 
         assert_valid(&format!("solid cylinder copy={copy}"), solid);
         assert_volume(&format!("solid cylinder copy={copy}"), solid, expected_vol, 1e-6);
@@ -457,8 +467,9 @@ fn test_revol_stepped_shaft_pulley_profile() {
     // 7 non-axis edges -> 7 swept faces (3 cylinders, 1 cone, 3 planes)
     assert_eq!(count_shapes(rev_full.shape(), ShapeEnum::Face), 7);
     assert!(rev_full.generated(&edges[7]).is_empty());
-    for e in &edges[..7] {
-        assert_eq!(rev_full.generated(e).len(), 1);
+    // The 3 plane faces of a full turn are not reported by Generated (OCCT); the cylinders and the cone are.
+    for (i, e) in edges[..7].iter().enumerate() {
+        assert_eq!(rev_full.generated(e).len(), if i % 2 == 0 && i != 4 { 0 } else { 1 }, "edge {i}");
     }
     assert_valid("stepped shaft full", rev_full.shape());
     assert_volume("stepped shaft full", rev_full.shape(), expected_full, 1e-6);
@@ -657,7 +668,8 @@ fn test_revol_tilted_3d_axis() {
 fn test_revol_error_cases() {
     let (face, _) = make_xz_polygon_face(&[(1.0, 0.0), (2.0, 0.0), (2.0, 3.0), (1.0, 3.0)], false);
     assert!(matches!(MakeRevol::new(&face, &z_axis(), 0.0, false), Err(Error::Construction(_))));
-    assert!(matches!(MakeRevol::new(&face, &z_axis(), 3.0 * PI, false), Err(Error::Construction(_))));
+    // BRepSweep_Revol reduces an angle past a full turn by whole turns: 3π is a half turn.
+    assert!((MakeRevol::new(&face, &z_axis(), 3.0 * PI, false).unwrap().revol.angle() - PI).abs() < 1e-15);
     assert!(matches!(MakeRevol::full(&Shape::default(), &z_axis(), false), Err(Error::NoSuchObject(_))));
 }
 

@@ -819,63 +819,65 @@ fn min_step_3d(
     p: &Pnt,
     ctx: &mut Context,
 ) -> (f64, bool) {
+    // the current pair of edge/face is checked as well
+    let mut all: Vec<&Face> = lcs.iter().map(|(_, f)| f).collect();
+    all.push(f1);
+
     let tol_e = brep_tool::tolerance_edge(e1);
     let mut dt_max = -1.0_f64;
     let mut dt_min = 5.0e-6_f64;
-    let mut small_faces = false;
-
-    let mut all: Vec<(&Edge, &Face)> = lcs.iter().map(|(e, f)| (e, f)).collect();
-    all.push((e1, f1));
-
-    for (_, f) in all {
-        let tol_f = brep_tool::tolerance_face(f);
-        let dt = 2.0 * (tol_e + tol_f);
+    for f in &all {
+        let dt = 2.0 * (tol_e + brep_tool::tolerance_face(f));
         if dt > dt_max {
             dt_max = dt;
         }
-        let (surf_opt, _) = brep_tool::surface(f);
-        if let Some(ref s) = surf_opt {
-            match s.as_ref() {
-                Surface::Plane(_) => continue,
-                Surface::Cylinder(c) => {
-                    let r = c.radius();
-                    if r > 0.0 && r < dt_max {
-                        small_faces = true;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
+        // try to compute the minimal 3D step
         let Ok(bas) = ctx.surface_adaptor(f) else {
             continue;
         };
         let r = match bas.get_type() {
             occt_geom::SurfaceType::Cylinder => bas.cylinder().map(|c| c.radius()).unwrap_or(0.0),
-            occt_geom::SurfaceType::Cone => bas
-                .cone()
-                .map(|c| {
-                    let ax = c.axis();
-                    Lin::new(*ax).distance(p)
-                })
-                .unwrap_or(0.0),
+            occt_geom::SurfaceType::Cone => bas.cone().map(|c| Lin::new(*c.axis()).distance(p)).unwrap_or(0.0),
             occt_geom::SurfaceType::Sphere => {
                 dt_min = dt_min.max(5.0e-4);
                 bas.sphere().map(|s| s.radius()).unwrap_or(0.0)
             }
             occt_geom::SurfaceType::Torus => bas.torus().map(|t| t.major_radius()).unwrap_or(0.0),
-            _ => 0.0,
+            _ => {
+                dt_min = dt_min.max(5.0e-4);
+                0.0
+            }
         };
-        if r > 0.0 && r < dt_max {
-            small_faces = true;
+        if r > 100.0 {
+            let d = 10.0 * precision::p_confusion();
+            dt_min = dt_min.max((d * d + 2.0 * d * r).sqrt());
         }
     }
-
-    let mut dt = dt_max.max(dt_min);
-    if small_faces {
-        dt = dt_min;
+    if dt_max < dt_min {
+        dt_max = dt_min;
     }
-    (dt, small_faces)
+
+    // check if the computed 3D step is too big for any of the faces in the list
+    let mut small_faces = false;
+    for f in &all {
+        let Ok((u_min, u_max, v_min, v_max)) = ctx.uv_bounds(f) else {
+            continue;
+        };
+        let Ok(bas) = ctx.surface_adaptor(f) else {
+            continue;
+        };
+        let du = u_max - u_min;
+        if du > 0.0 && 2.0 * bas.u_resolution(dt_max) > du {
+            small_faces = true;
+            break;
+        }
+        let dv = v_max - v_min;
+        if dv > 0.0 && 2.0 * bas.v_resolution(dt_max) > dv {
+            small_faces = true;
+            break;
+        }
+    }
+    (dt_max, small_faces)
 }
 
 #[inline]

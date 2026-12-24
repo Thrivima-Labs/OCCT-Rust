@@ -10,15 +10,41 @@
 
 use occt_bnd::BndBox;
 use occt_geom::{Shape as Cont, SurfaceType};
-use occt_gp::{elclib, elslib, precision, Dir, Lin, Pnt, Vec3};
+use occt_gp::{elclib, elslib, precision, Circ, Dir, Lin, Pnt, Vec3};
 use occt_intana::{IntConicQuad, IntLinTorus, Quadric};
 use std::f64::consts::PI;
 
 use crate::util::{BRepAdaptorSurface, REAL_LAST};
-use crate::Result;
+use crate::{Error, Result};
 
 const THE_TOLTANGENCY: f64 = 0.00000001;
 const THE_TOLERANCE_ANGULAIRE: f64 = 1.0e-12;
+const THE_TOLERANCE: f64 = 0.00000001;
+
+/// The conics the analytic paths take: an unbounded Geom_Line, or a Geom_Circle over [0, 2 PI] (both in a
+/// GeomAdaptor_Curve).
+#[derive(Clone, Copy, Debug)]
+enum Conic<'a> {
+    Line(&'a Lin),
+    Circle(&'a Circ),
+}
+
+impl Conic<'_> {
+    fn value(&self, w: f64) -> Pnt {
+        match self {
+            Conic::Line(l) => elclib::value_lin(w, l),
+            Conic::Circle(c) => elclib::circle_value(w, c.position(), c.radius()),
+        }
+    }
+
+    fn d1(&self, w: f64) -> Vec3 {
+        match self {
+            Conic::Line(l) => elclib::line_d1(w, l.position()).1,
+            Conic::Circle(c) => elclib::circle_d1(w, c.position(), c.radius()).1,
+        }
+    }
+}
+
 
 /// IntCurveSurface_TransitionOnCurve
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,8 +159,33 @@ impl LineSurfInter {
         Ok(me)
     }
 
+    /// Perform(curve, surface) with the curve a Geom_Circle: PerformConicSurfCircle. Planes, cylinders, cones and
+    /// spheres go through IntAna_IntConicQuad; OCCT's polygon / polyhedron interference for the other surfaces is
+    /// not ported.
+    pub fn perform_circle(circ: &Circ, s: &BRepAdaptorSurface) -> Result<LineSurfInter> {
+        let mut me = LineSurfInter { done: true, ..Default::default() };
+        let c = Conic::Circle(circ);
+        let ana = match s.get_type() {
+            SurfaceType::Plane => IntConicQuad::circ_pln(circ, &s.plane()?, THE_TOLERANCE_ANGULAIRE, THE_TOLERANCE),
+            SurfaceType::Cylinder => IntConicQuad::circ_quadric(circ, &Quadric::from_cylinder(&s.cylinder()?)),
+            SurfaceType::Cone => IntConicQuad::circ_quadric(circ, &Quadric::from_cone(&s.cone()?)),
+            SurfaceType::Sphere => IntConicQuad::circ_quadric(circ, &Quadric::from_sphere(&s.sphere()?)),
+            _ => {
+                return Err(Error::NotImplemented(
+                    "IntCurveSurface: a circle against a surface other than a plane, cylinder, cone or sphere",
+                ))
+            }
+        };
+        me.append_int_ana_conic(c, s, &ana)?;
+        Ok(me)
+    }
+
     /// AppendIntAna with ProcessIntAna.
     fn append_int_ana(&mut self, line: &Lin, s: &BRepAdaptorSurface, ana: &IntConicQuad) -> Result<()> {
+        self.append_int_ana_conic(Conic::Line(line), s, ana)
+    }
+
+    fn append_int_ana_conic(&mut self, c: Conic<'_>, s: &BRepAdaptorSurface, ana: &IntConicQuad) -> Result<()> {
         if !ana.is_done() {
             return Ok(());
         }
@@ -147,7 +198,7 @@ impl LineSurfInter {
             let p = *ana.point(i)?;
             let w = ana.param_on_conic(i)?;
             let (u, v) = params_on_quadric(s, &p)?;
-            if let Some(pt) = compute_append_point(line, w, s, u, v)? {
+            if let Some(pt) = compute_append_point_conic(c, w, s, u, v)? {
                 pts.push(pt);
             }
         }
@@ -172,13 +223,29 @@ fn params_on_quadric(s: &BRepAdaptorSurface, p: &Pnt) -> Result<(f64, f64)> {
 
 /// ComputeAppendPoint for the unbounded line.
 fn compute_append_point(line: &Lin, lw: f64, s: &BRepAdaptorSurface, su: f64, sv: f64) -> Result<Option<CSPoint>> {
-    let w0 = -precision::infinite();
-    let w1 = precision::infinite();
+    compute_append_point_conic(Conic::Line(line), lw, s, su, sv)
+}
+
+/// ComputeAppendPoint
+fn compute_append_point_conic(
+    c: Conic<'_>,
+    lw: f64,
+    s: &BRepAdaptorSurface,
+    su: f64,
+    sv: f64,
+) -> Result<Option<CSPoint>> {
+    let (w0, w1) = match c {
+        Conic::Line(_) => (-precision::infinite(), precision::infinite()),
+        Conic::Circle(_) => (0.0, 2.0 * PI),
+    };
     let u0 = s.first_u_parameter();
     let u1 = s.last_u_parameter();
     let v0 = s.first_v_parameter();
     let v1 = s.last_v_parameter();
-    let (w, mut u, mut v) = (lw, su, sv);
+    let (mut w, mut u, mut v) = (lw, su, sv);
+    if let Conic::Circle(_) = c {
+        w = elclib::in_period(w, w0, w0 + 2.0 * PI);
+    }
     if (w0 - w) >= THE_TOLTANGENCY || (w - w1) >= THE_TOLTANGENCY {
         return Ok(None);
     }
@@ -195,8 +262,8 @@ fn compute_append_point(line: &Lin, lw: f64, s: &BRepAdaptorSurface, su: f64, sv
     if (v0 - v) >= THE_TOLTANGENCY || (v - v1) >= THE_TOLTANGENCY {
         return Ok(None);
     }
-    let trans = compute_transitions(line, w, s, u, v)?;
-    let p = elclib::value_lin(w, line);
+    let trans = compute_transitions(c, w, s, u, v)?;
+    let p = c.value(w);
     Ok(Some(CSPoint { p, u, v, w, trans }))
 }
 
@@ -210,13 +277,13 @@ fn scale_direction(v: &mut Vec3) -> bool {
 }
 
 /// ComputeTransitions
-fn compute_transitions(line: &Lin, w: f64, s: &BRepAdaptorSurface, u: f64, v: f64) -> Result<TransitionOnCurve> {
+fn compute_transitions(c: Conic<'_>, w: f64, s: &BRepAdaptorSurface, u: f64, v: f64) -> Result<TransitionOnCurve> {
     let (_, mut d1u, mut d1v) = s.d1(u, v)?;
     if !scale_direction(&mut d1u) || !scale_direction(&mut d1v) {
         return Ok(TransitionOnCurve::Tangent);
     }
     let mut nsurf = d1u.crossed(&d1v);
-    let (_, mut dc) = elclib::line_d1(w, line.position());
+    let mut dc = c.d1(w);
     if scale_direction(&mut nsurf) && scale_direction(&mut dc) {
         let dot = nsurf.dot(&dc);
         let sq_tol =
@@ -568,7 +635,7 @@ impl SurfacePolyhedron {
                     continue;
                 }
 
-                let trans = compute_transitions(line, w, s, u, v)?;
+                let trans = compute_transitions(Conic::Line(line), w, s, u, v)?;
                 me.points.push(CSPoint { p, u, v, w, trans });
             }
         }

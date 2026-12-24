@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use occt_bnd::BndBox;
 use occt_brepadaptor::{BRepAdaptorSurface, SurfaceAdaptor};
-use occt_classify::brep_class3d::TopolTool;
+use occt_classify::brep_class3d::{boundary_tolerances, classify_with_boundary_tolerance, TopolTool};
 use occt_geom::{GeomAdaptorCurve, Shape, SurfaceType};
 use occt_gp::{precision, Lin, Pnt, Pnt2d};
 use occt_topo::top_abs::{Orientation, State};
@@ -175,6 +175,9 @@ pub struct CurvesFaceIntersector {
     pts: Vec<IntersectionPoint>,
     states: Vec<i32>,
     parallel: bool,
+    /// Tol and UseBToler (IntCurvesFace_Intersector's constructor arguments; 0 and false by default)
+    tol: f64,
+    use_btoler: bool,
 }
 
 impl CurvesFaceIntersector {
@@ -192,6 +195,8 @@ impl CurvesFaceIntersector {
             pts: Vec::new(),
             states: Vec::new(),
             parallel: false,
+            tol: 0.0,
+            use_btoler: false,
         };
         let s = &me.surf;
         let st = s.get_type()?;
@@ -240,10 +245,30 @@ impl CurvesFaceIntersector {
         Ok(me)
     }
 
+    /// IntCurvesFace_Intersector(Face, Tol, aRestr, UseBToler)
+    pub fn with_tolerance(face: &Face, tol: f64, restr: bool, use_btoler: bool) -> Result<CurvesFaceIntersector> {
+        let mut me = CurvesFaceIntersector::new(face, restr)?;
+        me.tol = tol;
+        me.use_btoler = use_btoler;
+        Ok(me)
+    }
+
     fn internal_call(&mut self, hics: &HInter, parinf: f64, parsup: f64) -> Result<()> {
         if hics.done && !hics.points.is_empty() {
+            let tols = if self.use_btoler {
+                let surf = &self.surf;
+                let res = |r: f64| -> Result<f64> { Ok(surf.u_resolution(r)?.max(surf.v_resolution(r)?)) };
+                Some(boundary_tolerances(&self.face, res, self.tol)?)
+            } else {
+                None
+            };
+            let mut additional = None;
             for p in hics.points.iter().rev() {
-                let st = self.topol.classify(&Pnt2d::new(p.u, p.v), 0.0)?;
+                let puv = Pnt2d::new(p.u, p.v);
+                let st = match tols {
+                    Some(t) => classify_with_boundary_tolerance(&self.face, &mut self.topol, &puv, &p.p, t, &mut additional)?,
+                    None => self.topol.classify(&puv, 0.0)?,
+                };
                 if (st == State::In || st == State::On) && p.w >= parinf && p.w <= parsup {
                     let mut tr = p.trans;
                     if tr != TransitionOnCurve::Tangent && self.face.orientation() == Orientation::Reversed {

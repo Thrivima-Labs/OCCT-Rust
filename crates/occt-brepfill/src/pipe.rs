@@ -636,11 +636,9 @@ impl Pipe {
                 let sec = ShapeLaw::from_wire(&w, false)?;
                 let nb_law = sec.nb_law();
                 for ii in 1..=nb_law {
-                    if let Some(se) = sec.edge(ii) {
-                        if e.as_shape().is_same(se.as_shape()) {
-                            result = *initial_length + ii;
-                            break;
-                        }
+                    if e.as_shape().is_same(sec.edge_at(ii)?.as_shape()) {
+                        result = *initial_length + ii;
+                        break;
                     }
                 }
                 *initial_length += nb_law;

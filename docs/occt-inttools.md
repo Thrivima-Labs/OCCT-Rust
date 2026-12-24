@@ -100,6 +100,5 @@ All 5 benchmark checksums match to every printed digit.
    - `src/bnd_curve_helper.rs`: `BndLib_Add3dCurve::Add` over `CurveAdaptor`.
    - `src/face_face.rs`: `project_line_on_plane` (`ProjLib_Plane::Project(gp_Lin)`).
    - `src/fclass2d.rs`: `polygon_properties` (`Poly::PolygonProperties`).
-3. **`IntTools_FaceFace::MakeCurve` `IsCurveValid`** (single-curve 2D self-intersection) is skipped because `occt-int2d` does not yet port single-curve self-intersection.
-4. **`IntTools_Context`:** `Bnd_OBB` and `Geom2dHatch_Hatcher` caches are not yet ported (not needed for V/E, V/F, E/E, E/F, F/F intersections).
-5. **Sequential `FaceFace::Perform`:** `theToRunParallel` is not yet wired to parallel execution.
+3. **`IntTools_Context`:** `Bnd_OBB` and `Geom2dHatch_Hatcher` caches are not yet ported (not needed for V/E, V/F, E/E, E/F, F/F intersections).
+4. **Sequential `FaceFace::Perform`:** `theToRunParallel` is not yet wired to parallel execution.

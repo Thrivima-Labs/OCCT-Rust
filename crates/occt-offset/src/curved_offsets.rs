@@ -946,7 +946,7 @@ pub(crate) fn try_offset_spheroid(shape: &Shape, offset: f64, tol: f64) -> Optio
     let Surface::Revolution(rev) = unwrap_surface(surf.as_ref()) else {
         return None;
     };
-    let Curve::Ellipse(el) = rev.basis_curve().as_ref() else {
+    let Curve::Ellipse(el) = unwrap_curve(rev.basis_curve().as_ref()) else {
         return None;
     };
 

@@ -203,7 +203,8 @@ fn pnt3d_in_aabb(p: &Pnt, b: &[f64; 6], pad: f64) -> bool {
         && p.z() <= b[5] + pad
 }
 
-/// IntCurvesFace_Intersector for straight lines, with UseBToler false (as BRepClass3d_SolidExplorer builds it).
+/// IntCurvesFace_Intersector for straight lines. `new` is the UseBToler = false, Tol = 0 form BRepClass3d_SolidExplorer
+/// builds; `with_tolerance` takes OCCT's Tol and UseBToler (LocOpe_CSIntersector builds it with UseBToler = true).
 /// Analytic surfaces use IntAna; non-analytic surfaces (and near-flat cones) use a lazily cached UV
 /// `SurfacePolyhedron` with Möller–Trumbore seeding and Newton-Raphson refinement.
 pub struct CurvesFaceIntersector {
@@ -220,9 +221,19 @@ pub struct CurvesFaceIntersector {
     pts: Vec<(Pnt, f64, f64, f64, TransitionOnCurve)>,
     states: Vec<i32>,
     parallel: bool,
+    tol: f64,
+    use_btoler: bool,
 }
 
 impl CurvesFaceIntersector {
+    /// IntCurvesFace_Intersector(Face, aTol, aRestr, UseBToler)
+    pub fn with_tolerance(face: &Face, tol: f64, restr: bool, use_btoler: bool) -> Result<CurvesFaceIntersector> {
+        let mut it = CurvesFaceIntersector::new(face, restr)?;
+        it.tol = tol;
+        it.use_btoler = use_btoler;
+        Ok(it)
+    }
+
     /// IntCurvesFace_Intersector(Face, Tol, aRestr, UseBToler = false)
     pub fn new(face: &Face, restr: bool) -> Result<CurvesFaceIntersector> {
         let surf = BRepAdaptorSurface::new(face, restr)?;
@@ -254,6 +265,8 @@ impl CurvesFaceIntersector {
             pts: Vec::new(),
             states: Vec::new(),
             parallel: false,
+            tol: 0.0,
+            use_btoler: false,
         })
     }
 
@@ -348,16 +361,62 @@ impl CurvesFaceIntersector {
         self.internal_call(&hics, par_min, par_max)
     }
 
+    /// Perform(HCurve, ParMin, ParMax) with the curve a Geom_Circle (parameters on [0, 2 PI]).
+    pub fn perform_circle(&mut self, c: &Circ, par_min: f64, par_max: f64) -> Result<()> {
+        self.done = true;
+        self.pts.clear();
+        self.states.clear();
+        if self.needs_polyhedron {
+            return Err(Error::NotImplemented(
+                "IntCurvesFace_Intersector: a circle against a face that needs a polyhedron",
+            ));
+        }
+        let hics = LineSurfInter::perform_circle(c, &self.surf)?;
+        self.internal_call(&hics, par_min, par_max)
+    }
+
+    /// The 2D classification tolerances of InternalCall: (mintol2d, maxtol2d, maxtol3d) from the face's and its
+    /// edges' tolerances through the surface resolution, never below Tol.
+    fn boundary_tolerances(&self) -> (f64, f64, f64) {
+        let res = |r: f64| Ok::<f64, std::convert::Infallible>(self.surf.u_resolution(r).max(self.surf.v_resolution(r)));
+        match boundary_tolerances(&self.face, res, self.tol) {
+            Ok(t) => t,
+            Err(never) => match never {},
+        }
+    }
+
+    fn classify_with_boundary_tolerance(
+        &mut self,
+        puv: &Pnt2d,
+        p3d: &Pnt,
+        tols: (f64, f64, f64),
+        additional: &mut Option<TopolTool>,
+    ) -> Result<State> {
+        classify_with_boundary_tolerance(&self.face, &mut self.topol, puv, p3d, tols, additional)
+    }
+
     fn internal_call(&mut self, hics: &LineSurfInter, parinf: f64, parsup: f64) -> Result<()> {
         if hics.done && !hics.points.is_empty() {
-            self.topol.seen_perform_hit = true;
+            let tols = if self.use_btoler { Some(self.boundary_tolerances()) } else { None };
+            if !self.use_btoler {
+                self.topol.seen_perform_hit = true;
+            }
+            let mut additional: Option<TopolTool> = None;
             for p in hics.points.iter().rev() {
                 let w = p.w;
+                let puv = Pnt2d::new(p.u, p.v);
+                let st = match tols {
+                    Some(t) => self.classify_with_boundary_tolerance(&puv, &p.p, t, &mut additional)?,
+                    None => {
+                        if w < parinf || w > parsup {
+                            continue;
+                        }
+                        self.topol.classify(&puv, 0.0)?
+                    }
+                };
                 if w < parinf || w > parsup {
                     continue;
                 }
-                let puv = Pnt2d::new(p.u, p.v);
-                let st = self.topol.classify(&puv, 0.0)?;
                 if st == State::In || st == State::On {
                     let mut tr = p.trans;
                     if tr != TransitionOnCurve::Tangent && self.face.orientation() == Orientation::Reversed {
@@ -1763,4 +1822,58 @@ impl SolidClassifier {
         }
         Ok(())
     }
+}
+
+/// IntCurvesFace_Intersector::InternalCall's 2D classification tolerances with UseBToler: (mintol2d, maxtol2d,
+/// maxtol3d) from the face's and its edges' tolerances through the surface resolution (`res`, the larger of the U
+/// and V resolutions of a 3D length), never below `tol`.
+pub fn boundary_tolerances<E>(
+    face: &Face,
+    res: impl Fn(f64) -> std::result::Result<f64, E>,
+    tol: f64,
+) -> std::result::Result<(f64, f64, f64), E> {
+    let mut mintol3d = bt::tolerance_face(face);
+    let mut maxtol3d = mintol3d;
+    let mut exp = Explorer::new(face.as_shape(), ShapeEnum::Edge, ShapeEnum::Shape);
+    while exp.more() {
+        let curtol = bt::tolerance_edge(&Edge::from_shape_unchecked(exp.current().clone()));
+        mintol3d = mintol3d.min(curtol);
+        maxtol3d = maxtol3d.max(curtol);
+        exp.next();
+    }
+    Ok((res(mintol3d)?.max(tol), res(maxtol3d)?.max(tol), maxtol3d))
+}
+
+/// The UseBToler classification of one hit: OUT at the boundary tolerance of the closest edges is looked at again
+/// with the largest edge tolerance, and kept ON only when an edge's 3D curve passes within it.
+pub fn classify_with_boundary_tolerance(
+    face: &Face,
+    topol: &mut TopolTool,
+    puv: &Pnt2d,
+    p3d: &Pnt,
+    tols: (f64, f64, f64),
+    additional: &mut Option<TopolTool>,
+) -> Result<State> {
+    let (mintol2d, maxtol2d, maxtol3d) = tols;
+    let mut st = topol.classify(puv, mintol2d)?;
+    if st == State::Out && maxtol2d > mintol2d {
+        let add = additional.get_or_insert_with(|| TopolTool::new(face));
+        st = add.classify(puv, maxtol2d)?;
+        if st == State::On {
+            st = State::Out;
+            let mut exp = Explorer::new(face.as_shape(), ShapeEnum::Edge, ShapeEnum::Shape);
+            while exp.more() {
+                let e = Edge::from_shape_unchecked(exp.current().clone());
+                exp.next();
+                let Ok((Some(c), f, l)) = bt::curve_transformed(&e) else { continue };
+                if let Ok(proj) = occt_extrema::geom_api::ProjectPointOnCurve::with_range(p3d, &c, f, l) {
+                    if proj.nb_points() > 0 && proj.lower_distance()? <= maxtol3d {
+                        st = State::On;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(st)
 }

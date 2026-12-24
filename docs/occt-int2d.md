@@ -49,15 +49,17 @@ Points of fidelity that the goldens depend on:
 
 ### Not ported
 
-- The self-intersection entry points: `Geom2dInt_GInter::Perform(C, D, TolConf, Tol)` and the
-  `IntCurve_IntPolyPolyGen::Perform(C1, D1, ...)` overload with its Intf self-interference.
-- `Geom2dAPI_InterCurveCurve(C1, Tol)` (self-intersection).
+- `Geom2dAPI_InterCurveCurve(C1, Tol)`: the API wrapper of the self-intersection. Its engine,
+  `GInter::perform_self` (`Geom2dInt_GInter::Perform(C, D, TolConf, Tol)` with IntCurve_IntPolyPolyGen's
+  one-curve Perform and Intf's auto-interference), is ported, and so is the domain-less overload
+  `GInter::perform_self_whole` (`Perform(C, TolConf, Tol)`: the domain from the adaptor's first and last
+  parameters with the larger tolerance at both ends, not ComputeDomain's periodic one).
 - `IntCurve_IntConicConic` constructors with implicit Perform are plain `new` + `perform_*`. There are no
   separate SetMinNbSamples/GetMinNbSamples on GInter: IntPolyPoly uses OCCT's default of 20.
 
 ## Tests and agreement
 
-Five C++ oracles link OCCT 8.0.2 and build with `-O2 -std=c++17 -ffp-contract=off`. Their cases come from
+Six C++ oracles link OCCT 8.0.2 and build with `-O2 -std=c++17 -ffp-contract=off`. Their cases come from
 splitmix64 (`oracle::Rng`) and favour hard cases: tangencies, coincident and nearly coincident curves (offsets
 1e-9 to 1e-3), end points on the other curve, degenerate radii, domains with one end, closed domains starting
 anywhere, and tolerances from 1e-9 to 1e-3. Every number in the result is compared: points (coordinates,
@@ -70,9 +72,10 @@ The structure (counts, kinds, done/exception) must match exactly.
 | int2d_conic2 | int2d_conic2.cpp | IntConicConic with parabolas/hyperbolas (all 9 pairs) | 4000 (425 OCCT exceptions) | 2392 | 157 | 10824 | 0 ulps |
 | int2d_ginter | int2d_ginter.cpp | Geom2dAPI_InterCurveCurve: conic/conic, conic/freeform, coincident, tangent, parabola/hyperbola | 5100 | 5105 | 360 | 23300 | 0 ulps |
 | int2d_polypoly | int2d_polypoly.cpp | Geom2dAPI_InterCurveCurve freeform/freeform: random, overlapping/reversed/shifted copies, mirrored tangencies, shared ends, offset curves | 3460 | 34329 | 2865 | 160236 | 0 ulps |
+| int2d_self | int2d_self.cpp | Geom2dInt_GInter::Perform(C, D, TolConf, Tol), one curve's self-intersections: random B-splines and Beziers, looped and retraced curves, folded offsets, trimmed circles, whole and part domains, tolerances 1e-10 to 1e-5; plus 370 cases of the domain-less Geom2dInt_GInter(C, TolConf, Tol) on bounded adaptors | 1690 | 858 | 455 | 7072 | 0 ulps |
 
-In total: 24460 cases, 233148 values, all bit-identical (0 ulps), with 0 structure mismatches. The tests
-(`tests/conic.rs`, `tests/ginter.rs`) use `occt_testkit::Agreement` with a 0-ulp budget. `INT2D_GOLDEN=<name>
+In total: 25780 cases, 238624 values, all bit-identical (0 ulps), with 0 structure mismatches. The tests
+(`tests/conic.rs`, `tests/ginter.rs`, `tests/self_inter.rs`) use `occt_testkit::Agreement` with a 0-ulp budget. `INT2D_GOLDEN=<name>
 INT2D_CASE=<n> cargo test -p occt-int2d --test ginter ginter_one -- --nocapture` prints one case.
 
 Regenerate a golden with `make -C oracle bin/<name> && oracle/bin/<name> > goldens/<name>.json`.
@@ -106,14 +109,13 @@ an earlier run gave 683/635 and 310/307.
 
 ## Gaps and follow-ups
 
-- **Self-intersection** of one curve (GInter/PolyPoly single-curve paths, Intf self-interference) is not ported.
 - **math_FunctionSample / math_FunctionAllRoots** are ported privately in `all_roots.rs`. They belong in
   occt-math.
 - **Extrema 2D point/curve** (Extrema_GCurveLocator, Extrema_GenLocateExtPC, Extrema_GFuncExtPC on
   Adaptor2d_Curve2d) is ported privately in `curve_tool.rs`, and **Extrema_ExtElC2d(Lin2d, Elips2d)** in
   `conic_conic1.rs`. They belong in occt-extrema.
-- **Intf** (InterferencePolygon2d, SectionPoint, TangentZone) is private in `poly_poly.rs` and covers only the
-  two-polygon case. A shared Intf crate would also need the 3D polygon/polyhedron classes.
+- **Intf** (InterferencePolygon2d, SectionPoint, TangentZone) is private in `poly_poly.rs` and covers the
+  two-polygon case and one polygon against itself. A shared Intf crate would also need the 3D polygon/polyhedron classes.
 - No goldens cover `IntConicCurve` (the UserIntConicCurveGen class) on its own, apart from what GInter exercises.
   GInter uses only IntConicCurveGen.
 - Offset curves are covered only in int2d_polypoly (an offset of a Bezier), so OffsetCurve in other roles is
