@@ -113,6 +113,20 @@ machine:
 The slot-wire prism is dominated in OCCT by BRepLProp::Continuity on BRepAdaptor_Curve (adaptor construction and
 CLProps per vertex/edge pair); the port evaluates the same derivatives on GeomAdaptor_Curve directly.
 
+## Beyond OCCT: the ellipsoid (`src/ellipsoid.rs`)
+
+OCCT has no ellipsoid primitive. Its way to make one is `BRepBuilderAPI_GTransform` of `BRepPrimAPI_MakeSphere` by
+diag(a, b, c), and `MakeEllipsoid` does exactly that (`occt_projapprox::brep_convert::gtransform`). NurbsConvert gives
+the sphere's exact rational B-spline (`Convert_SphereToBSplineSurface`), and an affine map of its poles, with the
+weights kept, is the exact image. API: `MakeEllipsoid::new(a, b, c)` or `from_axes(ax2, a, b, c)`, then optionally
+`.between_planes(z1, z2)` (planes across the c axis), `.with_latitudes(v1, v2)` (parametric latitudes) and
+`.with_angle(angle)` (parametric angle about the c axis). Finish with `.solid()` / `.shape()`. The topology is
+OCCT's GTransformed sphere: whole 1/3/2 F/E/V, halved 2/3/2, slab 3/3/2, wedge 3/5/2 (oracle
+`a1-scratch/ell/ell.cpp`). `tests/ellipsoid.rs` checks volume, centroid and the inertia diagonal against the closed
+forms (4πabc/3, V(b² + c²)/5, ...), and the area against Legendre's formula evaluated with Carlson's R_F and R_D,
+all to 1e-10. On the same shape, OCCT's own `BRepGProp::SurfaceProperties` is off by 1.7e-7 (3.7e-3 without eps).
+The surface is exact (implicit residual 1e-15), so the error is in OCCT's integration on rational patches.
+
 ## Not ported (gaps)
 
 - **BRepPrimAPI_MakeRevol / BRepSweep_Revol / BRepSweep_Rotation** (rotational sweep of a shape). Needs:

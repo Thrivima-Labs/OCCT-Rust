@@ -13,6 +13,8 @@ pub mod sweep;
 pub mod prism;
 pub mod revol;
 pub mod api;
+pub mod ellipsoid;
 
 pub use error::{Error, Result};
+pub use ellipsoid::MakeEllipsoid;
 pub use revol::MakeRevol;

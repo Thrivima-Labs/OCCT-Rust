@@ -12,6 +12,8 @@ occt-geom = { path = "../occt-geom" }
 occt-topo = { path = "../occt-topo" }
 occt-gprop = { path = "../occt-gprop" }
 occt-extrema = { path = "../occt-extrema" }
+occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
+occt-projapprox = { path = "../occt-projapprox" }
 
 [dev-dependencies]
 occt-check = { path = "../occt-check" }

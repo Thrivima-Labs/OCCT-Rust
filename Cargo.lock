@@ -628,11 +628,13 @@ version = "0.1.0"
 name = "occt-prim"
 version = "0.1.0"
 dependencies = [
+ "occt-brepbuilder2",
  "occt-check",
  "occt-extrema",
  "occt-geom",
  "occt-gp",
  "occt-gprop",
+ "occt-projapprox",
  "occt-testkit",
  "occt-topo",
  "serde_json",
