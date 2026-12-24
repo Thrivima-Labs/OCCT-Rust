@@ -24,3 +24,4 @@ occt-check = { path = "../occt-check" }
 occt-prim = { path = "../occt-prim" }
 occt-bnd = { path = "../occt-bnd" }
 occt-bop = { path = "../occt-bop" }
+occt-offset = { path = "../occt-offset" }

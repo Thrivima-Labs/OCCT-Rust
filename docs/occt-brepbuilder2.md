@@ -11,8 +11,9 @@ areas:
 - BRepLib functions: SameParameter (edge and shape forms), SameRange, BuildCurve3d / BuildCurves3d,
   CheckSameRange, UpdateEdgeTolerance, EncodeRegularity (shape, edge list, edge), ContinuityOfFaces and
   OrientClosedSolid.
-- BRepTools modifications and reshaping: BRepTools_GTrsfModification, BRepTools_NurbsConvertModification (without
-  the pcurve projection branches), BRepBuilderAPI_GTransform and BRepBuilderAPI_NurbsConvert, BRepTools_ReShape
+- BRepTools modifications and reshaping: BRepTools_GTrsfModification, BRepTools_NurbsConvertModification (its
+  pcurve projections through a `PCurveProjector` that occt-projapprox gives), BRepBuilderAPI_GTransform and
+  BRepBuilderAPI_NurbsConvert (with CorrectVertexTol in `nurbs_convert_with`), BRepTools_ReShape
   (without History) and BRepTools_Substitution.
 - BRepLib builders: BRepLib_FindSurface, BRepLib_MakeFace(wire), BRepLib_MakeShell, BRepLib_MakeEdge2d and
   BRepLib_MakeWire::Add(list), with BRepBuilderAPI_FindPlane and BRepBuilderAPI_MakeShell (a thin wrapper of
@@ -143,7 +144,13 @@ are compiled into whichever translation unit includes them. Two quirks follow fr
   Curves come back as a Geom_TrimmedCurve on the moved B-spline, pcurves as a Geom2d_TrimmedCurve of the old one.
 - `BRepTools_NurbsConvertModification::NewCurve2d` trims the pcurve before testing whether it is a B-spline or
   Bezier, so that test never passes: every non-degenerated pcurve goes to the projection, even on an
-  already-converted shape (which is why GTransform of a NurbsConverted solid is a gap here).
+  already-converted shape.
+- The projections of NewCurve2d (ProjLib_ComputeApprox, ProjLib_ComputeApproxOnPolarSurface and the
+  GeomLib_CheckCurveOnSurface of BRepTools::EvalAndUpdateTol) live in occt-projapprox, which depends on this crate.
+  They come in through the `PCurveProjector` trait; `occt_projapprox::brep_convert::{nurbs_convert, gtransform}`
+  are BRepBuilderAPI_NurbsConvert and BRepBuilderAPI_GTransform with them. The projector-free
+  `nurbs_convert`/`gtransform` here still return `Err(NotImplemented)` on a pcurve that needs projecting. On a
+  seam whose new edge has no 3D curve OCCT dereferences a null curve; the port returns `Err(NullObject)`.
 - `BRepTools_ReShape`: `TopLoc_Location(gp_Trsf())` is an elementary location with an identity datum, not an
   identity location, so a shape moved by it is not IsSame with the original (the oracle's op 5 uses this).
   CopyVertex on a vertex whose recorded replacement chain ends in a removal dereferences a null vertex in OCCT;
@@ -312,11 +319,10 @@ These parts of the original scope are left to a follow-up task:
   ported; ReShape now exists, so it is a follow-up.
 - **BRepLib::UpdateDeflection** only updates meshes, which occt-topo does not have.
 - **BRepLib::Plane(P)** (changing MakeEdge2d's plane): the plane is always XOY here.
-- **NurbsConvert pcurves.** ProjLib_ComputeApprox, ProjLib_ComputeApproxOnPolarSurface and
-  BRepTools::EvalAndUpdateTol (GeomLib_CheckCurveOnSurface with math_GlobOptMin) are not ported anywhere; the
-  branches of NewCurve2d that need them return `Err(NotImplemented)`. CorrectVertexTol has nothing to do without
-  them (only EvalAndUpdateTol fills the updated-edge list). Follow-up: port the two ProjLib approximations (they
-  need Approx_FitAndDivide2d over AppCont, also not ported) and GeomLib_CheckCurveOnSurface.
+- **NurbsConvert pcurves** without a projector: the branches of NewCurve2d that project return
+  `Err(NotImplemented)`; use occt-projapprox's `brep_convert` (see the design notes). Its test
+  (`crates/occt-projapprox/tests/nurbs_convert_pcurves.rs`) checks closed-form volume and area and BRepCheck
+  validity; there is no golden against OCCT's B-spline coefficients yet.
 - **BRepTools_ReShape::History** (BRepTools_History is not ported).
 - **BRepBuilderAPI_Sewing** (all phases) and **MakeSolid(CompSolid)**: not started. Sewing (5,946 lines) also needs
   BRepTools_Quilt, BndLib_Add2dCurve/Add3dCurve and the BRepBuilderAPI_BndBoxTreeSelector/VertexInspector cell

@@ -21,6 +21,7 @@ pub mod analyse;
 pub mod api;
 pub mod brep_offset;
 pub(crate) mod curved_offsets;
+pub mod engine;
 pub mod enums;
 pub mod error;
 pub mod inter2d;
