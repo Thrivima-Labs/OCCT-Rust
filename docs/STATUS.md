@@ -149,6 +149,17 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- fillet: `MakeFillet::add_section(section, d1, d2, edge, ref_face)` blends an edge with a non-circular section,
+  which OCCT cannot make (its `ChFi3d_Rational`, `QuasiAngular` and `Polynomial` are three approximations of the
+  same circular section). `BlendSection::{Conic { rho }, Elliptic, Curvature, Bezier { poles, weights }}` in
+  `chfi3d/blend_section.rs`: a rational Bézier in contact coordinates `(a, b) -> corner + a·d1·w1 + b·d2·w2`,
+  running from its contact with `ref_face` at `(1, 0)` to the other at `(0, 1)`. That map is affine, so tangency
+  (and zero end curvature, for `Curvature` and any Bézier whose first and last three poles are collinear) holds for
+  every dihedral angle and pair of setbacks; `Elliptic` is the affine image of the circular round (middle weight
+  sin(θ/2)), so with equal setbacks it is the round of radius d·tan(θ/2). Built like the general builder's
+  straight-edge and circular-edge tools, the profile swept along a straight edge between two planes or revolved
+  about the axis of a circular edge between two surfaces of revolution; other edges are refused
+  (`NotImplemented`). tests/section_blends.rs checks closed forms (and add_radius at 120°), at 1e-9.
 - bop: BOPAlgo_WireSplitter's test that a path has come back to a vertex of a closed (seam) edge on the same side
   takes the vertex's u and v tolerance at the vertex: the larger of the surface's resolution (OCCT's
   UTolerance2D/VTolerance2D, for a cone the resolution of its widest iso) and the tolerance over |dS/du|, |dS/dv|

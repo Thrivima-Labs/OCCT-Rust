@@ -32,6 +32,7 @@ use occt_topo::{
     Orientation, Shape, ShapeEnum, Shell, Solid, Vertex,
 };
 
+use crate::chfi3d::blend_section::SectionBlend;
 use crate::error::{Error, Result};
 
 const TOL: f64 = 1e-7;
@@ -126,6 +127,8 @@ pub struct FilletEdgeSpec {
     pub r2: f64,
     pub variable: bool,
     pub law: RadiusLaw,
+    /// A non-circular section in place of the rolling ball (`r1`, `r2`, `law` are then unused).
+    pub section: Option<SectionBlend>,
 }
 
 /// Specification of a single chamfer edge request.
@@ -3472,6 +3475,10 @@ fn try_build_sphere_plane_fillet(
 pub fn build_fillet(input: &Shape, specs: &[FilletEdgeSpec]) -> Result<(Shape, FilletHistory)> {
     if specs.is_empty() {
         return Err(Error::NotDone("no edges added to MakeFillet"));
+    }
+    // The fast paths below all make circular sections.
+    if specs.iter().any(|s| s.section.is_some()) {
+        return crate::chfi3d::general_builder::build_general_fillet(input, specs);
     }
 
     // 1. Axis-aligned box path (covers 1-edge, 2-edge chain, 3-edge corner, face edges, all 12, var-rad).

@@ -14,7 +14,7 @@ use occt_blend::chfids::ChamfMode;
 use occt_geom::Shape as GeomAbsShape;
 use occt_topo::{Edge, Face, Shape, Vertex};
 
-use crate::chfi3d::{ChFi3dChBuilder, ChFi3dFilBuilder, FilletShape};
+use crate::chfi3d::{BlendSection, ChFi3dChBuilder, ChFi3dFilBuilder, FilletShape};
 use crate::error::Result;
 
 /// Port of `BRepFilletAPI_LocalOperation`.
@@ -104,6 +104,21 @@ impl MakeFillet {
     /// `Add(UandR, E)`: add an edge with a piecewise-linear / interpolated `(param, radius)` law.
     pub fn add_par_and_rad(&mut self, par_and_rad: &[(f64, f64)], e: &Edge) {
         self.my_builder.add_par_and_rad(par_and_rad, e.clone());
+    }
+
+    /// Add an edge blended with a non-circular section: a conic, an elliptic (asymmetric) round, a
+    /// curvature-continuous blend or a Bézier section of the caller's own. `d1` is the setback on
+    /// `ref_face` (the edge's first face when `None`), `d2` on the other face. Not in OCCT, whose
+    /// sections are always circular; see `BlendSection`.
+    pub fn add_section(
+        &mut self,
+        section: BlendSection,
+        d1: f64,
+        d2: f64,
+        e: &Edge,
+        ref_face: Option<&Face>,
+    ) -> Result<()> {
+        self.my_builder.add_section(section, d1, d2, e.clone(), ref_face.cloned())
     }
 
     pub fn contour(&self, e: &Edge) -> usize {
