@@ -22,7 +22,7 @@ use occt_brepbuilder::{MakeEdge, MakeSolid};
 use occt_geom::geom2d::{BSplineCurve2d, Curve2d, HCurve2d, Line2d};
 use occt_geom::{
     Circle, ConicalSurface, Curve, CurveType, CylindricalSurface, HCurve,
-    HSurface, Line, Plane, SphericalSurface, Surface,
+    GeomCurve, HSurface, Line, Plane, SphericalSurface, Surface, SurfaceOfRevolution,
 };
 use occt_gp::{Ax2, Ax3, Circ, Dir, Dir2d, Pln, Pnt, Pnt2d, Vec3};
 use occt_gprop::brep_gprop;
@@ -182,6 +182,49 @@ fn handedness(pos: &Ax3) -> f64 {
     }
 }
 
+/// The straight meridian of a surface of revolution: its basis curve when that is a line (through
+/// trims) lying in one plane with the axis. `MakeRevol` keeps such a surface as a
+/// `SurfaceOfRevolution` where the line is within `Precision::Confusion` of parallel to the axis
+/// without being on it (OCCT's `GeomAdaptor_SurfaceOfRevolution::GetType`): a needle-thin cone.
+fn straight_meridian(rev: &SurfaceOfRevolution) -> Option<Line> {
+    let mut c = rev.basis_curve().as_ref();
+    while let Curve::Trimmed(t) = c {
+        c = t.basis_curve().as_ref();
+    }
+    let Curve::Line(l) = c else { return None };
+    let a = Vec3::from_dir(rev.direction());
+    let d = Vec3::from_dir(l.position().direction());
+    let w = Vec3::from_points(rev.location(), l.position().location());
+    let n = a.crossed(&d);
+    // Coplanar with the axis (or parallel to it).
+    if n.magnitude() > 1e-12 && w.dot(&n.normalized().ok()?).abs() > 1e-7 {
+        return None;
+    }
+    Some(*l)
+}
+
+/// The unit radial direction of the half-plane a straight meridian lies in.
+fn meridian_radial(rev: &SurfaceOfRevolution) -> Option<Vec3> {
+    let a = Vec3::from_dir(rev.direction());
+    let radial = |p: &Pnt| {
+        let dv = Vec3::from_points(rev.location(), p);
+        dv.subtracted(&a.scaled(dv.dot(&a)))
+    };
+    let basis = rev.basis_curve();
+    let (f, last) = (basis.first_parameter(), basis.last_parameter());
+    let mut best: Option<Vec3> = None;
+    for t in [f, 0.5 * (f + last), last] {
+        if !t.is_finite() {
+            continue;
+        }
+        let r = radial(&basis.value(t).ok()?);
+        if best.as_ref().is_none_or(|b| r.magnitude() > b.magnitude()) {
+            best = Some(r);
+        }
+    }
+    best?.normalized().ok()
+}
+
 /// Evaluate the outward unit normal `(nr, nz)` of a face `f` at a 3D point `p_test` lying in the
 /// `x_dir` meridian half-plane (`phi = 0`).
 fn face_outward_normal_rz(
@@ -221,6 +264,18 @@ fn face_outward_normal_rz(
         Surface::Sphere(sph) => {
             let dv = Vec3::from_points(sph.position().location(), p_test);
             dv.normalized().ok()?.scaled(handedness(sph.position()))
+        }
+        Surface::Revolution(rev) => {
+            // S(u, v) = rotation by u about the axis a of the line's point at v: at p_test,
+            // dS/du = a × (p − O) = ρ (a × r̂) and dS/dv = (d·a) a + (d·r̂₀) r̂, so
+            // dS/du × dS/dv = ρ ((d·a) r̂ − (d·r̂₀) a).
+            let l = straight_meridian(rev)?;
+            let a = Vec3::from_dir(rev.direction());
+            let d = Vec3::from_dir(l.position().direction());
+            let r0 = meridian_radial(rev)?;
+            let dv = Vec3::from_points(rev.location(), p_test);
+            let r_hat = dv.subtracted(&a.scaled(dv.dot(&a))).normalized().ok()?;
+            r_hat.scaled(d.dot(&a)).subtracted(&a.scaled(d.dot(&r0))).normalized().ok()?
         }
         _ => return None,
     };
@@ -617,6 +672,65 @@ pub(crate) fn try_build_axisymmetric_chamfer(
                         let apex_p = cone.apex();
                         let z_ap = Vec3::from_points(&origin, &apex_p).dot(&z_vec);
                         (RZ::new(0.0, z_ap), circles[0])
+                    }
+                    2 => (circles[0], circles[1]),
+                    _ => return Ok(None),
+                };
+                let p_mid = origin
+                    .translated(&x_vec.scaled(0.5 * (p_a.r + p_b.r)))
+                    .translated(&z_vec.scaled(0.5 * (p_a.z + p_b.z)));
+                let Some((nr, nz)) = face_outward_normal_rz(
+                    &face,
+                    &surf,
+                    ori_in_solid,
+                    vol_sign,
+                    &p_mid,
+                    &x_vec,
+                    &z_vec,
+                ) else {
+                    return Ok(None);
+                };
+                let cross_dot = (p_b.z - p_a.z) * nr - (p_b.r - p_a.r) * nz;
+                let (a, b) = if cross_dot >= 0.0 {
+                    (p_a, p_b)
+                } else {
+                    (p_b, p_a)
+                };
+                MeridianSeg {
+                    start: a,
+                    end: b,
+                    kind: MeridianKind::Line,
+                    orig_face: Some(face),
+                    generated_from_edge: None,
+                }
+            }
+            Surface::Revolution(rev) => {
+                let Some(l) = straight_meridian(rev) else {
+                    return Ok(None);
+                };
+                if rev.direction().dot(&z_dir).abs() < 1.0 - 1e-5 {
+                    return Ok(None);
+                }
+                let dv = Vec3::from_points(&origin, rev.location());
+                let perp = dv.subtracted(&z_vec.scaled(dv.dot(&z_vec)));
+                if perp.magnitude() > 1e-4 {
+                    return Ok(None);
+                }
+                let (p_a, p_b) = match circles.len() {
+                    1 => {
+                        // The other end is where the line meets the axis.
+                        let Some(r0) = meridian_radial(rev) else {
+                            return Ok(None);
+                        };
+                        let l0 = l.position().location();
+                        let d = Vec3::from_dir(l.position().direction());
+                        let w = Vec3::from_points(&origin, l0);
+                        let (rw, rd) = (w.dot(&r0), d.dot(&r0));
+                        if rd.abs() < 1e-15 {
+                            return Ok(None);
+                        }
+                        let t = -rw / rd;
+                        (RZ::new(0.0, w.dot(&z_vec) + t * d.dot(&z_vec)), circles[0])
                     }
                     2 => (circles[0], circles[1]),
                     _ => return Ok(None),
