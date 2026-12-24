@@ -2,7 +2,7 @@
 //!
 //! OCCT sweeps faces and wires but has no sweep of a *solid*: the region a tool occupies at some
 //! instant of a rigid motion. This crate adds one for the motions that are one-parameter subgroups
-//! of the rigid motions — slides, turns and screws ([`Motion`]).
+//! of the rigid motions: slides, turns and screws ([`Motion`]).
 //!
 //! ## Design
 //!
@@ -27,15 +27,60 @@
 //! every orbit, after it at the end), the swept solid inside the workpiece *is* the swept profile,
 //! whatever the tool's shape: folds of the envelope, a tool that is not convex along the orbits,
 //! the gaps it leaves between its parts are all settled by the shadow. A whole turn sweeps the
-//! solid of revolution of the shadow outright. Anything else is refused with a reason
-//! ([`SweepError`]), never approximated silently.
+//! solid of revolution of the shadow outright.
+//!
+//! 4. **Envelope (any other slide, turn or screw; see `envelope`).** Each face of the tool is split
+//!    along its characteristic curves (`BOPAlgo_BuilderFace` on fitted edges: cubic splines in
+//!    Richardson-corrected arc length, clamped to the exact end tangents, every midpoint within
+//!    1e-7 × size of the exact curve). Pieces that trail the motion (`n̂ · V < 0`) stay at the
+//!    start, pieces that lead go to the end, and every characteristic curve and every sharp edge
+//!    between a trailing and a leading piece is carried between them as an exact extrusion,
+//!    revolution or helicoid (quarter-turn faces, rotation interpolant error ≤ 1e-13). The sewn
+//!    solid is **certified**: its volume must equal `vol(tool) + (t1 − t0) ∫_D J dq` (`J = |d|` for
+//!    a slide, `r` for a turn or screw; the shadow's measure, integrated exactly on its fitted
+//!    cubics) to 1e-6. That holds exactly when every orbit meets the tool in one interval and the
+//!    envelope does not fold through itself, so a tool that is not orbit-convex is refused, never
+//!    returned wrong. For slides, pieces hidden behind other parts of the tool are found first by
+//!    lines along the slide (`occlusion`) and refused with that reason.
+//!
+//! Faces whose boundary runs into a pole along one meridian and out along another with no
+//! degenerate edge (the corner balls `MakeOffsetShape` makes) get one first (`tool::healed`).
+//!
+//! ## What is reliable and what is refused
+//!
+//! Built: any motion that carries the tool through the workpiece (slides, turns, screws, any
+//! tool); whole turns of any tool; stopped or free slides, turns and screws of tools that every
+//! orbit meets in one interval (convex tools under slides, tools clear of a turn's axis that no
+//! circle about it crosses twice). Refused with a reason ([`SweepError`]): orbits that meet the
+//! tool twice (concave seams, rings leaning past their fold, a slide shorter than a gap), stopped
+//! turns and screws whose axis passes through the tool, faces that slide within themselves (a
+//! plane along a slide, a surface of revolution about a turn) in a stopped sweep, screws that
+//! carry the tool round onto its own path, and general paths (not one-parameter subgroups).
+//!
+//! ## Accuracy and speed (release build, closed forms in `tests/closed_forms.rs`)
+//!
+//! | sweep | relative volume error |
+//! |---|---:|
+//! | ball turned a whole turn (torus) | 3.7e-10 |
+//! | ball slid (capsule) | 1.7e-9 |
+//! | ball turned partway | 2.1e-11 |
+//! | ball screwed three turns (Pappus) | 4.8e-10 |
+//! | rounded block slid aslant (Steiner) | 9.4e-11 |
+//! | ball pushed aslant through a plate | 1.4e-11 |
+//! | ball screwed through a rod (groove) | 3.2e-10 |
+//!
+//! Sweep times measured in the tests: capsule 34 ms, rounded block (26 faces) 0.11 s; on
+//! brep-bench, cuts take 0.06–1 s and the coil spring (a sweep of a sweep) 2.5 s.
 //!
 //! ## API
 //!
-//! - [`sweep_solid`]`(tool, motion, t0, t1)`: the swept solid (whole turns).
+//! - [`sweep_solid`]`(tool, motion, t0, t1)`: the swept solid.
 //! - [`sweep_within`]`(workpiece, tool, motion, t0, t1)`: a solid equal to the sweep inside the
-//!   workpiece.
+//!   workpiece (the through route when it applies, else the envelope).
 //! - [`sweep_cut`]`(workpiece, tool, motion, t0, t1)`: the workpiece less the sweep.
+//!
+//! [`Motion`] is plain data: `Slide { direction }`, `Turn { axis }`, `Screw { axis, lead }`;
+//! `t` is the slide's fraction of `direction`, or the angle in radians for turns and screws.
 
 mod api;
 mod contact;

@@ -63,6 +63,28 @@ Milestone 4 is complete.
 
 Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-classify` using `occt-extrema2`'s `CurvesFaceIntersector`, `occt-geomint` using `occt-projapprox`, `occt-brepbuilder2` C0 SameParameter), then start **Milestone 5: T7 booleans (`occt-bop`)**.
 
+## Beyond OCCT: occt-solidsweep (sweep of a solid along a rigid motion)
+
+OCCT has no sweep of a solid. `crates/occt-solidsweep` (design in its crate docs) builds the solid a tool
+fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0, t1)`,
+`sweep_within(workpiece, tool, &Motion, t0, t1)`, `sweep_cut(workpiece, tool, &Motion, t0, t1)`, all
+`-> Result<Shape, SweepError>`; `Motion::{Slide { direction }, Turn { axis }, Screw { axis, lead }}`.
+
+- **Through a workpiece, or a whole turn:** the tool's shadow in orbit coordinates (exact characteristic
+  curves `n̂·V = 0`, planar arrangement, cubic fits within 1e-9 × size) swept as an exact prism, revolution,
+  or helicoid (degree-9 trigonometric interpolant, error ≤ 1e-13). Any tool shape; folds and gaps are settled
+  by the shadow.
+- **Stopped or free:** the tool's faces split along their characteristic curves, trailing pieces at the start,
+  leading pieces at the end, characteristic curves and silhouette edges carried between as exact sweeps;
+  returned only when the volume equals `vol(tool) + (t1 − t0)·∫_D J` to 1e-6, which holds exactly when every
+  orbit meets the tool once. Otherwise refused with the reason (orbits meeting the tool twice, found for slides
+  by lines along the motion; an axis through the tool; faces sliding in themselves; general paths).
+- **Closed forms** (`tests/closed_forms.rs`, 8 tests): torus 3.7e-10, capsule 1.7e-9, ball turned partway
+  2.1e-11, three-turn coil (Pappus) 4.8e-10, rounded block slid aslant (Steiner) 9.4e-11 in 0.11 s, oblique
+  bore 1.4e-11, helical groove 3.2e-10 (relative volume errors).
+- **brep-bench:** 18 cases newly pass through it (13 by the through route, 5 using the envelope); the rest of the
+  solid-sweep cases are refused by it with reasons.
+
 ## Open follow-ups across crates
 
 - Performance, all crates: small occt-gp accessors are not inlined across crates without LTO. Benchmark with `cargo run --release --config profile.release.lto="fat" --example bench`, and consider `#[inline]` on gp accessors (side card S1).
