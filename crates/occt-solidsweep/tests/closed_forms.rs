@@ -1,0 +1,632 @@
+//! Swept solids with closed forms.
+
+use occt_gp::{Ax1, Ax2, Dir, Pnt, Vec3};
+use occt_gprop::{surface_properties_eps, volume_properties_eps};
+use occt_prim::api::{MakeBox, MakeOneAxis};
+use occt_solidsweep::{sweep_cut, sweep_solid, Motion};
+use occt_topo::Shape;
+use std::f64::consts::PI;
+
+// Adaptive integration: the fixed-order rule loses ~1e-3 on faces bounded by intersection
+// B-splines, far above what these tests measure.
+fn vol(s: &Shape) -> f64 {
+    volume_properties_eps(s, 1e-10, false, false)
+        .unwrap()
+        .0
+        .mass()
+}
+fn area(s: &Shape) -> f64 {
+    surface_properties_eps(s, 1e-10, false).unwrap().0.mass()
+}
+fn closed(s: &Shape) -> bool {
+    let mut ex = occt_topo::top_exp::Explorer::find(s, occt_topo::ShapeEnum::Shell);
+    let mut n = 0;
+    while ex.more() {
+        if !occt_topo::brep::tool::is_closed(ex.current()) {
+            return false;
+        }
+        n += 1;
+        ex.next();
+    }
+    n > 0
+}
+fn rel(a: f64, b: f64) -> f64 {
+    (a - b).abs() / b.abs()
+}
+
+#[test]
+fn ball_turned_whole_is_a_torus() {
+    let (big, r) = (5.0, 1.5);
+    let ball = MakeOneAxis::sphere_center(Pnt::new(big, 0.0, 0.7), r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let t = std::time::Instant::now();
+    let s = sweep_solid(&ball, &Motion::turn(axis), 0.0, 2.0 * PI).unwrap();
+    eprintln!("torus sweep {:?}", t.elapsed());
+    let v = vol(&s);
+    let a = area(&s);
+    let ve = 2.0 * PI * PI * big * r * r;
+    let ae = 4.0 * PI * PI * big * r;
+    eprintln!(
+        "torus: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(a, ae)
+    );
+    assert!(rel(v, ve) < 1e-8 && rel(a, ae) < 1e-8);
+    assert!(closed(&s));
+}
+
+#[test]
+fn drum_turned_whole_about_a_parallel_axis_is_a_ring() {
+    let (big, rho, h) = (4.0, 1.0, 2.0);
+    let drum =
+        MakeOneAxis::cylinder_axes(Ax2::from_pnt_dir(Pnt::new(0.0, big, -1.0), Dir::DZ), rho, h)
+            .solid()
+            .unwrap()
+            .into_shape();
+    let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let s = sweep_solid(&drum, &Motion::turn(axis), -1.0, -1.0 + 2.0 * PI).unwrap();
+    let ve = PI * ((big + rho).powi(2) - (big - rho).powi(2)) * h;
+    let v = vol(&s);
+    eprintln!("ring: volume {v} vs {ve} ({:.2e})", rel(v, ve));
+    assert!(rel(v, ve) < 1e-8);
+}
+
+#[test]
+fn ball_pushed_aslant_through_a_plate_bores_an_oblique_cylinder() {
+    let r = 1.2;
+    let plate = MakeBox::from_corners(&Pnt::new(-10.0, -10.0, 0.0), &Pnt::new(10.0, 10.0, 3.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let ball = MakeOneAxis::sphere_center(Pnt::new(-1.0, -0.5, -3.0), r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let d = Vec3::new(2.0, 1.0, 9.0);
+    let cut = sweep_cut(&plate, &ball, &Motion::slide(d), 0.0, 1.0).unwrap();
+    let cosg = 9.0 / (4.0f64 + 1.0 + 81.0).sqrt();
+    let ve = 20.0 * 20.0 * 3.0 - PI * r * r * 3.0 / cosg;
+    let v = vol(&cut);
+    eprintln!("plate: volume {v} vs {ve} ({:.2e})", rel(v, ve));
+    assert!(rel(v, ve) < 1e-9);
+    assert!(closed(&cut));
+}
+
+#[test]
+fn ball_screwed_through_a_rod_cuts_a_uniform_helical_groove() {
+    for height in [0.5, 5.0] {
+        screw_groove(height);
+    }
+}
+
+/// `max` over the circle where the cylinder of radius `r` meets the ball (centre `(c, 0, 0)`,
+/// radius `rho`) of `±z − kθ`: the extent along the orbit coordinate `w = z − kθ` of the
+/// screw's shadow at radius `r`, found independently of the crate (golden section on a dense
+/// bracket).
+fn ball_shadow_w(r: f64, c: f64, rho: f64, k: f64, sign: f64) -> f64 {
+    // z² = ρ² − r² − c² + 2rc cos θ ≥ 0
+    let cmax = ((r * r + c * c - rho * rho) / (2.0 * r * c))
+        .clamp(-1.0, 1.0)
+        .acos();
+    let f = |th: f64| {
+        let z2 = (rho * rho - r * r - c * c + 2.0 * r * c * th.cos()).max(0.0);
+        sign * z2.sqrt() - k * th
+    };
+    let g = |th: f64| sign * f(th);
+    let n = 2000;
+    let mut best = (f64::NEG_INFINITY, 0.0);
+    for i in 0..=n {
+        let th = -cmax + 2.0 * cmax * i as f64 / n as f64;
+        if g(th) > best.0 {
+            best = (g(th), th);
+        }
+    }
+    let h = 2.0 * cmax / n as f64;
+    let (mut lo, mut hi) = ((best.1 - h).max(-cmax), (best.1 + h).min(cmax));
+    let gr = (5f64.sqrt() - 1.0) / 2.0;
+    for _ in 0..200 {
+        let m1 = hi - gr * (hi - lo);
+        let m2 = lo + gr * (hi - lo);
+        if g(m1) < g(m2) {
+            lo = m1;
+        } else {
+            hi = m2;
+        }
+    }
+    f(0.5 * (lo + hi))
+}
+
+/// `∫ r dA` over the screw's shadow of the ball: Gauss–Legendre in `φ` with `r = c + ρ sin φ`,
+/// which smooths the square-root ends.
+fn ball_shadow_moment(c: f64, rho: f64, k: f64) -> f64 {
+    let n = 400;
+    let mut m = 0.0;
+    // composite midpoint-Simpson on φ ∈ (−π/2, π/2)
+    for i in 0..n {
+        for (x, wt) in [
+            (-0.774_596_669_241_483_4, 5.0 / 9.0),
+            (0.0, 8.0 / 9.0),
+            (0.774_596_669_241_483_4, 5.0 / 9.0),
+        ] {
+            let a = -PI / 2.0 + PI * i as f64 / n as f64;
+            let b = a + PI / n as f64;
+            let phi = 0.5 * (a + b) + 0.5 * (b - a) * x;
+            let r = c + rho * phi.sin();
+            let ext = ball_shadow_w(r, c, rho, k, 1.0) - ball_shadow_w(r, c, rho, k, -1.0);
+            m += wt * 0.5 * (b - a) * r * ext * rho * phi.cos();
+        }
+    }
+    m
+}
+
+fn screw_groove(height: f64) {
+    // A screw-invariant groove loses the same area in every plane across the axis:
+    // removed = H · (2π / lead) · ∫ r dA over the shadow in (r, w = z − kθ).
+    let (big, rho, lead) = (4.0, 0.8, 3.0);
+    let rod = MakeOneAxis::cylinder(big + rho + 0.5, height)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let ball = MakeOneAxis::sphere_center(Pnt::new(big, 0.0, 0.0), rho)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let t0 = -2.0 * PI * (rho + 0.3) / lead;
+    let t1 = 2.0 * PI * (height + rho + 0.3) / lead;
+    let t = std::time::Instant::now();
+    let cut = sweep_cut(&rod, &ball, &Motion::screw(axis, lead), t0, t1).unwrap();
+    eprintln!("screw cut (H {height}) {:?}", t.elapsed());
+    let removed = PI * (big + rho + 0.5).powi(2) * height - vol(&cut);
+    let expect = height * 2.0 * PI / lead * ball_shadow_moment(big, rho, lead / (2.0 * PI));
+    eprintln!(
+        "groove: removed {removed} vs {expect} ({:.2e})",
+        rel(removed, expect)
+    );
+    assert!(rel(removed, expect) < 1e-8);
+    assert!(closed(&cut));
+}
+
+#[test]
+fn ball_slid_is_a_capsule() {
+    let (r, d) = (1.5, Vec3::new(4.0, 3.0, 12.0));
+    let ball = MakeOneAxis::sphere_center(Pnt::new(1.0, -2.0, 0.5), r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let t = std::time::Instant::now();
+    let s = sweep_solid(&ball, &Motion::slide(d), 0.0, 1.0).unwrap();
+    eprintln!("capsule sweep {:?}", t.elapsed());
+    let l = d.magnitude();
+    let (v, ve) = (vol(&s), 4.0 / 3.0 * PI * r.powi(3) + PI * r * r * l);
+    let (a, ae) = (area(&s), 4.0 * PI * r * r + 2.0 * PI * r * l);
+    eprintln!(
+        "capsule: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(a, ae)
+    );
+    assert!(rel(v, ve) < 1e-7 && rel(a, ae) < 1e-7);
+    assert!(closed(&s));
+}
+
+#[test]
+fn ball_turned_partway_is_a_torus_piece_with_round_ends() {
+    let (big, r, turn) = (5.0, 1.0, 2.0);
+    let ball = MakeOneAxis::sphere_center(Pnt::new(big, 0.0, 0.0), r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let s = sweep_solid(&ball, &Motion::turn(axis), 0.0, turn).unwrap();
+    let (v, ve) = (
+        vol(&s),
+        4.0 / 3.0 * PI * r.powi(3) + turn * PI * r * r * big,
+    );
+    eprintln!("turned ball: volume {v} vs {ve} ({:.2e})", rel(v, ve));
+    assert!(rel(v, ve) < 1e-7);
+    assert!(closed(&s));
+}
+
+#[test]
+fn ball_screwed_partway_is_a_spring_coil() {
+    // Pappus for a helical tube: the volume is the disc's area times the length of the helix
+    // its centre runs along, plus the two half balls at the ends.
+    let (big, r, lead, turn) = (2.0, 0.4, 1.5, 3.0 * 2.0 * PI);
+    let ball = MakeOneAxis::sphere_center(Pnt::new(big, 0.0, 0.0), r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let s = sweep_solid(&ball, &Motion::screw(axis, lead), 0.0, turn).unwrap();
+    let k = lead / (2.0 * PI);
+    let path = turn * (big * big + k * k).sqrt();
+    let (v, ve) = (vol(&s), 4.0 / 3.0 * PI * r.powi(3) + PI * r * r * path);
+    eprintln!("coil: volume {v} vs {ve} ({:.2e})", rel(v, ve));
+    assert!(rel(v, ve) < 1e-7);
+    assert!(closed(&s));
+}
+
+#[test]
+fn rounded_block_slid_aslant_obeys_steiner() {
+    // Everything within r of the box B slid along d is the zonotope Z = B ⊕ [0, d] grown by r:
+    // V = V(Z) + S(Z) r + π (a + b + c + |d|) r² + 4πr³/3 (Steiner's formula).
+    use occt_offset::{JoinType, MakeOffsetShape, OffsetMode};
+    let (a, b, c, r) = (8.0, 4.0, 2.0, 1.0);
+    let d = [8.0f64, 5.0, 3.0];
+    let core = MakeBox::from_corners(&Pnt::new(1.0, 1.0, 1.0), &Pnt::new(9.0, 5.0, 3.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let mut grown = MakeOffsetShape::new();
+    grown.perform_by_join(
+        &core,
+        r,
+        1e-7,
+        OffsetMode::Skin,
+        false,
+        false,
+        JoinType::Arc,
+        false,
+    );
+    assert!(grown.is_done());
+    let block = grown.shape().clone();
+    let t = std::time::Instant::now();
+    let s = sweep_solid(
+        &block,
+        &Motion::slide(Vec3::new(d[0], d[1], d[2])),
+        0.0,
+        1.0,
+    )
+    .unwrap();
+    eprintln!("rounded block sweep {:?}", t.elapsed());
+    let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let vz = a * b * c + d[0].abs() * b * c + d[1].abs() * c * a + d[2].abs() * a * b;
+    let cr = |u: [f64; 3]| {
+        let w = [
+            u[1] * d[2] - u[2] * d[1],
+            u[2] * d[0] - u[0] * d[2],
+            u[0] * d[1] - u[1] * d[0],
+        ];
+        (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt()
+    };
+    let sz = 2.0 * (a * b + b * c + c * a)
+        + 2.0 * (a * cr([1.0, 0.0, 0.0]) + b * cr([0.0, 1.0, 0.0]) + c * cr([0.0, 0.0, 1.0]));
+    let ve = vz + sz * r + PI * (a + b + c + dl) * r * r + 4.0 / 3.0 * PI * r.powi(3);
+    let ae = sz + 2.0 * PI * (a + b + c + dl) * r + 4.0 * PI * r * r;
+    let (v, ar) = (vol(&s), area(&s));
+    eprintln!(
+        "rounded block: volume {v} vs {ve} ({:.2e}); area {ar} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(ar, ae)
+    );
+    assert!((ve - 694.654_452_730_443_5).abs() < 1e-9 && (ae - 474.11451085738198).abs() < 1e-9);
+    assert!(rel(v, ve) < 1e-7 && rel(ar, ae) < 1e-7);
+    assert!(closed(&s));
+}
+
+fn plate_volume_cut_by_slide(tool: &Shape, plate: (f64, f64, f64), slide: f64) -> f64 {
+    let (a, b, h) = plate;
+    let p = MakeBox::from_corners(&Pnt::new(-a, -b, 0.0), &Pnt::new(a, b, h))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let cut = sweep_cut(
+        &p,
+        tool,
+        &Motion::slide(Vec3::new(0.0, 0.0, slide)),
+        0.0,
+        1.0,
+    )
+    .unwrap();
+    assert!(closed(&cut));
+    4.0 * a * b * h - vol(&cut)
+}
+
+#[test]
+fn torus_slid_square_to_its_axis_cuts_its_whole_outline() {
+    // Seen along the slide, a ring on an axis square to it covers |y| <= r, |x| <= R + sqrt(r² - y²)
+    // (its hole is hidden behind the ring), of area 4Rr + πr². The contact set is the two
+    // meridians in the plane of view and the two circles at y = ±r, crossing at four saddles of
+    // the contact function, and the circles' shadows are the outline's straight sides, each
+    // covered twice.
+    let (big, r, h) = (4.0, 1.5, 2.0);
+    let ring =
+        MakeOneAxis::torus_axes(Ax2::from_pnt_dir(Pnt::new(0.3, 0.2, -6.0), Dir::DY), big, r)
+            .solid()
+            .unwrap()
+            .into_shape();
+    let removed = plate_volume_cut_by_slide(&ring, (8.0, 3.0, h), 20.0);
+    let ve = (4.0 * big * r + PI * r * r) * h;
+    eprintln!(
+        "ring outline: removed {removed} vs {ve} ({:.2e})",
+        rel(removed, ve)
+    );
+    assert!(rel(removed, ve) < 1e-9);
+}
+
+#[test]
+fn capsule_slid_across_with_seams_on_its_outline_cuts_a_stadium() {
+    // The cylinder's seam and the end balls' seam meridians are put on the outline seen along the
+    // slide, so that the outline runs along smooth edges where the motion slides the surface
+    // within itself.
+    let (rho, len, h) = (1.25, 5.0, 2.0);
+    let ax = |x: f64| Ax2::new(Pnt::new(x, 0.1, -3.0), Dir::DX, Dir::DY).unwrap();
+    let drum = MakeOneAxis::cylinder_axes(ax(-len / 2.0), rho, len)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let b0 = MakeOneAxis::sphere_axes(ax(-len / 2.0), rho)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let b1 = MakeOneAxis::sphere_axes(ax(len / 2.0), rho)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let mut fuse = occt_bop::Fuse::new_multi(vec![drum], vec![b0, b1]);
+    fuse.build();
+    assert!(fuse.is_done());
+    let capsule = fuse.shape().clone();
+    let removed = plate_volume_cut_by_slide(&capsule, (6.0, 3.0, h), 10.0);
+    let ve = (2.0 * rho * len + PI * rho * rho) * h;
+    eprintln!(
+        "stadium: removed {removed} vs {ve} ({:.2e})",
+        rel(removed, ve)
+    );
+    assert!(rel(removed, ve) < 1e-9);
+}
+
+#[test]
+fn disc_almost_edge_on_bores_its_exact_outline() {
+    // A drum whose axis is a hair off square to the slide: its ends are seen as ellipses of
+    // half-width ρ·cos(lean) ≈ 1.7e-7 ρ, which are taken exactly from the end circles.
+    let (rho, len, h) = (1.5, 4.0, 2.0);
+    let lean = (89.999_99_f64).to_radians();
+    let axis = Dir::new(lean.sin(), 0.0, lean.cos()).unwrap();
+    let drum =
+        MakeOneAxis::cylinder_axes(Ax2::from_pnt_dir(Pnt::new(-2.0, 0.0, -4.0), axis), rho, len)
+            .solid()
+            .unwrap()
+            .into_shape();
+    let removed = plate_volume_cut_by_slide(&drum, (6.0, 3.0, h), 10.0);
+    // outline: a rectangle of len·sin(lean) by 2ρ, with half-ellipse caps of semi-axes
+    // ρ·|cos(lean)| and ρ
+    let ve = (2.0 * rho * len * lean.sin() + PI * rho * rho * lean.cos().abs()) * h;
+    eprintln!(
+        "edge-on drum: removed {removed} vs {ve} ({:.2e})",
+        rel(removed, ve)
+    );
+    assert!(rel(removed, ve) < 1e-9);
+}
+
+/// A ball centred on a screw's axis: the axis runs through the tool, so the screw is swept in
+/// global helical coordinates (where it is a slide, and the axis an ordinary orbit `q = 0` whose
+/// parameter range is the ball's height over the rise per radian). The ball turns about its own
+/// centre's line and rises, so the sweep is a capsule along the axis.
+#[test]
+fn ball_on_the_screw_axis_is_a_capsule() {
+    let (r, lead, turns) = (1.5, 2.0, 1.25);
+    let ball = MakeOneAxis::sphere_center(Pnt::new(0.3, -0.2, 0.5), r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let axis = Ax1::new(Pnt::new(0.3, -0.2, -4.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let t = std::time::Instant::now();
+    let s = sweep_solid(&ball, &Motion::screw(axis, lead), 0.0, 2.0 * PI * turns).unwrap();
+    eprintln!("axis ball {:?}", t.elapsed());
+    let h = lead * turns;
+    let (v, a) = (vol(&s), area(&s));
+    let ve = 4.0 / 3.0 * PI * r.powi(3) + PI * r * r * h;
+    let ae = 4.0 * PI * r * r + 2.0 * PI * r * h;
+    eprintln!(
+        "axis ball: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(a, ae)
+    );
+    // the characteristic curve is fitted to 1e-7 of the ball's size
+    assert!(rel(v, ve) < 2e-7 && rel(a, ae) < 2e-7);
+    assert!(closed(&s));
+}
+
+/// A ring slid in its own plane by at least its diameter: lines along the slide through the hole
+/// meet the tube twice (the layered route), and the slide fills the hole. The sweep is the
+/// stadium the spine circle sweeps, thickened by the tube's radius.
+#[test]
+fn torus_slid_in_its_plane_past_its_hole_is_a_thick_stadium() {
+    let (big, r, l) = (10.0, 3.0, 24.0);
+    let ring = MakeOneAxis::torus_axes(Ax2::from_pnt_dir(Pnt::new(0.0, 0.0, 0.0), Dir::DZ), big, r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let t = std::time::Instant::now();
+    let s = sweep_solid(&ring, &Motion::slide(Vec3::new(l, 0.0, 0.0)), 0.0, 1.0).unwrap();
+    eprintln!("thick stadium {:?}", t.elapsed());
+    let (v, a) = (vol(&s), area(&s));
+    let ve = 2.0 * PI * r * big * big
+        + PI * PI * big * r * r
+        + 4.0 * PI * r.powi(3) / 3.0
+        + 4.0 * l * big * r
+        + PI * l * r * r;
+    let ae = 2.0 * (PI * big * big + 2.0 * l * big)
+        + 2.0 * PI * r * (PI * big + 2.0 * r)
+        + 2.0 * PI * l * r;
+    eprintln!(
+        "thick stadium: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(a, ae)
+    );
+    assert!(rel(v, ve) < 1e-7 && rel(a, ae) < 1e-7);
+    assert!(closed(&s));
+}
+
+/// A tube slid across its axis by more than its bore: every path through the bore meets the
+/// tube twice, and the gap closes, so the bore fills: a stadium prism of the outer radius. The
+/// tube's flat ends slide within themselves.
+#[test]
+fn tube_slid_across_past_its_bore_is_a_stadium_prism() {
+    let (ro, ri, h, l) = (3.0, 1.75, 2.0, 5.0);
+    let ax = Ax2::from_pnt_dir(Pnt::new(0.4, -0.3, -1.0), Dir::DZ);
+    let outer = MakeOneAxis::cylinder_axes(ax, ro, h)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let inner = MakeOneAxis::cylinder_axes(ax, ri, h)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let mut cut = occt_bop::Cut::new(outer, inner);
+    cut.build();
+    let tube = cut.shape().clone();
+    let t = std::time::Instant::now();
+    let s = sweep_solid(
+        &tube,
+        &Motion::slide(Vec3::new(0.6 * l, 0.8 * l, 0.0)),
+        0.0,
+        1.0,
+    )
+    .unwrap();
+    eprintln!("stadium prism {:?}", t.elapsed());
+    let (v, a) = (vol(&s), area(&s));
+    let ve = h * (PI * ro * ro + 2.0 * ro * l);
+    let ae = 2.0 * (PI * ro * ro + 2.0 * ro * l) + h * (2.0 * PI * ro + 2.0 * l);
+    eprintln!(
+        "stadium prism: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(a, ae)
+    );
+    assert!(rel(v, ve) < 1e-7 && rel(a, ae) < 1e-7);
+    assert!(closed(&s));
+}
+
+/// A ring pushed into a block at so steep a lean that its inner outline cusps (geomsolver #721,
+/// box X8): paths through the hole meet the tube twice, and some of them part-way. The swept
+/// solid is centrally symmetric about the block's top face, so it has twice the volume it cuts
+/// away; and the cut agrees with two independent kernels (2e-9 apart). The ring's outline and its
+/// seam touch tangentially in the shadow: those must not leave sliver walls the Boolean misjudges.
+#[test]
+fn ring_pushed_in_past_its_fold() {
+    let lean = 65f64.to_radians();
+    let ring = MakeOneAxis::torus_axes(
+        Ax2::from_pnt_dir(
+            Pnt::new(0.0, 0.0, 4.0),
+            Dir::new(lean.sin(), 0.0, lean.cos()).unwrap(),
+        ),
+        3.0,
+        1.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let block = MakeBox::from_corners(&Pnt::new(-8.0, -8.0, -8.0), &Pnt::new(8.0, 8.0, 0.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let m = Motion::slide(Vec3::new(0.0, 0.0, -8.0));
+    let t = std::time::Instant::now();
+    let c = sweep_cut(&block, &ring, &m, 0.0, 1.0).unwrap();
+    eprintln!("ring cut {:?}", t.elapsed());
+    let s = sweep_solid(&ring, &m, 0.0, 1.0).unwrap();
+    let (vc, vs) = (vol(&c), vol(&s));
+    let reference = 1907.002117765;
+    eprintln!(
+        "ring: cut {vc} vs {reference} ({:.2e}); swept {vs} vs twice the cut-away {} ({:.2e})",
+        rel(vc, reference),
+        2.0 * (2048.0 - vc),
+        rel(vs, 2.0 * (2048.0 - vc))
+    );
+    assert!(rel(vc, reference) < 1e-7);
+    assert!(rel(vs, 2.0 * (2048.0 - vc)) < 1e-6);
+    assert!(closed(&s));
+}
+
+/// A ball screwed two turns round an axis through it (a helix tighter than the ball): every path
+/// is a helix meeting the ball in several intervals that the screw merges, swept layered in
+/// global helical coordinates. Against the reference both other kernels agree on.
+///
+/// Upright, the ball's outline passes exactly through the seam's ends, where outline and seam
+/// touch tangentially in the shadow (numerical crossings scatter along the touch); tilted, the
+/// outline crosses itself, so a wall runs over a loop whose two ends are one point.
+#[test]
+fn ball_screwed_round_a_tight_helix() {
+    let reference = 253.449373663;
+    let cases = [
+        ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+        (
+            (2.0 / 3.0, -2.0 / 3.0, 1.0 / 3.0),
+            (1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0),
+        ),
+    ];
+    for (u, w) in cases {
+        let ball = MakeOneAxis::sphere_center(Pnt::new(1.5 * u.0, 1.5 * u.1, 1.5 * u.2), 2.0)
+            .solid()
+            .unwrap()
+            .into_shape();
+        let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(w.0, w.1, w.2).unwrap());
+        let t = std::time::Instant::now();
+        let s = sweep_solid(&ball, &Motion::screw(axis, 3.0), 0.0, 4.0 * PI).unwrap();
+        let v = vol(&s);
+        eprintln!(
+            "tight helix {w:?}: {:?}, volume {v} vs {reference} ({:.2e})",
+            t.elapsed(),
+            rel(v, reference)
+        );
+        assert!(rel(v, reference) < 1e-7);
+        assert!(closed(&s));
+    }
+}
+
+/// A ball on a leaning stem swung partway through a ring sector: paths beside the stem's outline
+/// meet it twice within a hair, next to the ball, and that pair decides where the ball's leading
+/// sheet stops being the sweep's boundary. Against the reference both other kernels agree on.
+#[test]
+fn ball_on_a_leaning_stem_swung_partway() {
+    let lean = 20f64.to_radians();
+    let center = Pnt::new(10.0, 0.0, 0.0);
+    let ball = MakeOneAxis::sphere_center(center, 0.8)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let stem = MakeOneAxis::cylinder_axes(
+        Ax2::from_pnt_dir(center, Dir::new(0.0, lean.sin(), lean.cos()).unwrap()),
+        0.4,
+        3.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let mut fuse = occt_bop::Fuse::new(ball, stem);
+    fuse.build();
+    let tool = fuse.shape().clone();
+    let base = Ax2::from_pnt_dir(Pnt::new(0.0, 0.0, -1.0), Dir::DZ);
+    let sector = |r: f64| {
+        MakeOneAxis::cylinder_axes_angle(base, r, 2.0, 60f64.to_radians())
+            .unwrap()
+            .solid()
+            .unwrap()
+            .into_shape()
+    };
+    let mut ring = occt_bop::Cut::new(sector(12.0), sector(8.0));
+    ring.build();
+    let block = ring.shape().clone();
+    let z = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::DZ);
+    let t = std::time::Instant::now();
+    let c = sweep_cut(
+        &block,
+        &tool,
+        &Motion::turn(z),
+        (-140f64).to_radians(),
+        30f64.to_radians(),
+    )
+    .unwrap();
+    let v = vol(&c);
+    let reference = 71.03324855515;
+    eprintln!(
+        "stem: {:?}, cut {v} vs {reference} ({:.2e})",
+        t.elapsed(),
+        rel(v, reference)
+    );
+    assert!(rel(v, reference) < 1e-7);
+}

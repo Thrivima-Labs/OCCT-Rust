@@ -64,6 +64,52 @@ Milestone 4 is complete.
 
 Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-classify` using `occt-extrema2`'s `CurvesFaceIntersector`, `occt-geomint` using `occt-projapprox`, `occt-brepbuilder2` C0 SameParameter), then start **Milestone 5: T7 booleans (`occt-bop`)**.
 
+## Beyond OCCT: occt-solidsweep (sweep of a solid along a rigid motion)
+
+OCCT has no sweep of a solid. `crates/occt-solidsweep` (design in its crate docs) builds the solid a tool
+fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0, t1)`,
+`sweep_within(workpiece, tool, &Motion, t0, t1)`, `sweep_cut(workpiece, tool, &Motion, t0, t1)`, all
+`-> Result<Shape, SweepError>`; `Motion::{Slide { direction }, Turn { axis }, Screw { axis, lead }}`.
+
+- **Through a workpiece, or a whole turn:** the tool's shadow in orbit coordinates (exact characteristic
+  curves `n̂·V = 0`, planar arrangement, cubic fits within 1e-9 × size) swept as an exact prism, revolution,
+  or helicoid (degree-9 trigonometric interpolant, error ≤ 1e-13). Any tool shape; folds and gaps are settled
+  by the shadow.
+- **Stopped or free:** the tool's faces split along their characteristic curves, trailing pieces at the start,
+  leading pieces at the end, characteristic curves and silhouette edges carried between as exact sweeps;
+  returned only when the volume equals `vol(tool) + (t1 − t0)·∫_D J` to 1e-6, which holds exactly when every
+  orbit meets the tool once. Otherwise refused with the reason (orbits meeting the tool twice, found for slides
+  by lines along the motion; an axis through the tool; faces sliding in themselves; general paths).
+- **Closed forms** (`tests/closed_forms.rs`, 8 tests): torus 3.7e-10, capsule 1.7e-9, ball turned partway
+  2.1e-11, three-turn coil (Pappus) 4.8e-10, rounded block slid aslant (Steiner) 9.4e-11 in 0.11 s, oblique
+  bore 1.4e-11, helical groove 3.2e-10 (relative volume errors).
+- **brep-bench:** 18 cases newly pass through it (13 by the through route, 5 using the envelope); the rest of the
+  solid-sweep cases are refused by it with reasons.
+- **Degenerate outlines (round 2):** saddles of `n̂·V` on its zero level become curve-network nodes; smooth
+  edges in the contact set (seams on the silhouette) are candidates; arcs lying on one another are merged; side
+  probes no seed reaches are settled by exact orbit–face intersection; slides project tool edges exactly
+  (rational poles); the through test uses exact extents. Three more closed forms (torus slid square to its axis
+  4.6e-11, capsule with seams on its outline 6.3e-10, drum 1e-5° off edge-on 3.0e-10). brep-bench: drum pushed
+  aslant, drum with rounded ends and two beads slid through a rod moved onto the sweep (all probes pass; of 16
+  secret sets at seed 7 the aslant drum refuses one, a drum 1.5e-6° off edge-on whose Boolean cut leaves an open
+  loop, which `sweep_cut` now detects and refuses rather than returning).
+- **Layered sweeps (round 3):** when the single-interval envelope's certificate fails and a path meets the tool
+  in several intervals, the full arrangement of all edge and contact shadows is probed on both sides of every arc
+  by exact path intersection. The groups of intervals (gap ≤ motion length) are compared across each arc: sheets
+  that start or end a group on one side only are *cast* (pseudo-arclength continuation of face ∩ paths in
+  `(u, v, τ)`, regular through folds and cusps), and the difference of the two sides becomes exact orbit-surface
+  walls trimmed by fitted pcurves. The result is certified by volume against the flux of the kept sheets
+  (Green's theorem, 1e-6) and by a 17 × 17 grid of exact paths. Layered cuts are also checked by carrying interior
+  tool points. Screws whose axis passes through the tool use global helical coordinates (an exact slide).
+  Closed forms: ring slid in its plane past its hole 2.0e-8 (volume) and 2.5e-8 (area); tube slid past its bore
+  7.6e-10; ring pushed past its fold (cut, against two kernels) 2.2e-9; ball on the screw axis (capsule) 9.6e-8.
+  Ball screwed round a tight helix 1.0e-8 (upright) and 1.9e-9 (tilted), stem swung partway (cut) 8.1e-9, both
+  against the reference two other kernels agree on. brep-bench: torus slid past its hole, annular sector screwed
+  into itself (both new case files), ring pushed in past its fold, ball on a leaning stem swung partway and the
+  three tight-helix balls now pass (0.1–3.5 s).
+- **General motions:** a `RigidMotion` trait proposal (`crates/occt-solidsweep/MOTION.md`) keeps these steady
+  routes as fast paths behind `steady()` and shares a core with `occt-envelope`. It is not built yet.
+
 ## Open follow-ups across crates
 
 - Performance, all crates: small occt-gp accessors are not inlined across crates without LTO. Benchmark with `cargo run --release --config profile.release.lto="fat" --example bench`, and consider `#[inline]` on gp accessors (side card S1).
