@@ -112,7 +112,9 @@ fn scale_cone_spun_10x() {
     // At scale 1 the pieces meet at a tangent corner where the section curves end ~1e-4 from the
     // shared vertex; OCCT 8.0.2's fuse of revolved pieces 3 and 5 loses all material there (it
     // reports BOPAlgo_AlertAcquiredSelfIntersection), and the port's pave filler, now identical to
-    // OCCT's on these inputs, does the same, so only scale 10 is asserted.
+    // OCCT's on these inputs, does the same, so only scale 10 is asserted. The pairs with the cone
+    // are checked too: its common with piece 4 was empty while MinStep3D was not ported whole (a
+    // split face classified across a sliver edge with a 3D step a hundred times too small).
     for &(scale, exp_vol, exp_area) in &[(10.0_f64, 288_495.056_967, 26_700.882_366)] {
         let reach = 100.0;
         let point = -2.0 * scale;
@@ -232,7 +234,7 @@ fn scale_cone_spun_10x() {
         // Every pair of swept pieces obeys inclusion-exclusion: before IsExistingPaveBlock was
         // ported whole, the common of two coaxial revolved pieces sharing a surface of revolution
         // came out at -2654 (OCCT: 0.0153) because section curves were matched to unrelated edges.
-        for i in 1..swept.len() {
+        for i in 0..swept.len() {
             for j in i + 1..swept.len() {
                 let f = Fuse::new_multi(vec![swept[i].clone()], vec![swept[j].clone()]);
                 let c = Common::new_multi(vec![swept[i].clone()], vec![swept[j].clone()]);
