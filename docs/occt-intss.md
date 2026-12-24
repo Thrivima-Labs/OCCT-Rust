@@ -189,7 +189,10 @@ surface evaluation through the adaptor enum.
   - GeomGridEval_OffsetSurface, 14 cases (offset surfaces in IntPolyh sampling);
   - PrmPrm polyhedron self-intersection, 21 cases;
   - ProjLib_ProjectOnPlane::PerformApprox, 3 cases (approximation, T6b / occt-approx2);
-  - Geom2dInt_GInter self-intersection of a single curve, 2 cases.
+  - the extrusion branch of the self-intersection Perform, 2 cases: occt-int2d now has the one-curve
+    intersection (`GInter::perform_self`); the branch still needs the domain-less overload GInter(C, TolConf, Tol),
+    ProjLib_ProjectOnPlane + ProjLib::MakePCurveOfType to build the curve, and PrmPrm self-intersection when it
+    crosses itself.
 
   The 27 ImpPrm cases and 2 inter cases that needed Extrema_ExtPExtS / ExtPRevS now run through occt-extrema2
   (commits af3a649 and the following one), and all are bit-identical.
