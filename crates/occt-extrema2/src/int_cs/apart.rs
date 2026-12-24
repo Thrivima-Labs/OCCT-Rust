@@ -153,7 +153,7 @@ enum Half {
 
 impl Pair {
     /// `None` when there is a direction in which the two pieces are more than `gap` apart, else which of them to halve.
-    fn to_halve(&self, gap: f64) -> Option<Half> {
+    fn to_halve(self, gap: f64) -> Option<Half> {
         let [[s00, s01], [s10, s11]] = self.s;
         // From the first end of the chord, so that far from the origin no digits are lost.
         let corners = [s00 - self.c[0], s01 - self.c[0], s10 - self.c[0], s11 - self.c[0]];
@@ -649,7 +649,7 @@ mod tests {
         let around = |r: f64, z: f64| {
             (0..24).map(move |i| {
                 let a = i as f64 * 0.28;
-                let (x, y, z) = (r * a.cos(), r * a.sin(), z + 2.0 * a / 6.28);
+                let (x, y, z) = (r * a.cos(), r * a.sin(), z + 2.0 * a / std::f64::consts::TAU);
                 Pnt::new(x, y * tilt.cos() - z * tilt.sin(), y * tilt.sin() + z * tilt.cos())
             })
         };

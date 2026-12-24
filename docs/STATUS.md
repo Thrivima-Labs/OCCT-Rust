@@ -143,3 +143,19 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
 - extrema: ProjLib_ComputeApprox segfaults on some curves not lying on the surface; ExtPC segfaults when a range's start is past its end.
 - geom: release-build crashes in BSpline Segment with a wide tolerance, IncreaseDegree on unclamped curves, Geom2d
   SetNotPeriodic (full list in occt-geom.md).
+
+## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
+
+- brepalgoapi (PR #1): `build()` after `new()` does not run the boolean a second time (`Built::holds` in
+  `algo.rs`, `boolean_op.rs`, `section.rs`). OCCT reruns it on arguments whose tolerances the first run raised;
+  `integration/nist-ctc-05` gets 729 STEP edges instead of 725 and a 1.2e-12 volume difference. No golden covers it.
+- inttools (PR #1): `bean_face.rs` widens each edge's boxes by that edge's own tolerance (OCCT keeps the first
+  edge's). No golden covers it.
+- parallel (PR #1): loops in booleans, meshing and section lines run on every core by default (`OCCT_THREADS`
+  caps it; 1 = OCCT's serial order). Same output on 1 and many threads; peak memory is higher (brep-bench sum of
+  peaks +19%), so a server embedding the kernel should set `OCCT_THREADS`.
+- mesh: `range_splitter.rs` sizes a torus face's U grid from its real largest distance to the axis,
+  max |R + r cos v| over the face's V range, not from R. A narrow patch at the axis of a spindle torus (radii
+  323 m, patch 0.03 mm, from an Onshape -> HOOPS Exchange STEP) got ~16 million U steps and never finished, in
+  OCCT 7.9.3 and 8.0.2 alike; faces whose V range includes v = 0 mesh exactly as in OCCT. Thrivima's own OCCT
+  build carries the same patch.

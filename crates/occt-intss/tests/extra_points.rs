@@ -42,7 +42,7 @@ fn extra_points_do_not_depend_on_idle_cores() {
         for count in [10, 40, 150] {
             // A surface keeps the patch it was last evaluated in, so every run has its own.
             let run = || {
-                let floor = patch(wavy, |x, y, h| Pnt::new(x, y, h));
+                let floor = patch(wavy, Pnt::new);
                 let wall = patch(wavy, |x, z, h| Pnt::new(x, 5.0 + h + tilt * z, z - 5.0));
                 filled(&floor, &wall, [1.5; 4], 0.4, count)
             };

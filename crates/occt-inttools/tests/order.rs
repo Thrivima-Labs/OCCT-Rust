@@ -58,7 +58,7 @@ fn lines(seed: u64) -> Vec<Edge> {
     let line = |i: usize| {
         let mut end = |z: f64| {
             let (x, y) = (0.5 + 9.0 * dice.roll(), 0.5 + 9.0 * dice.roll());
-            Pnt::new(x, y, if i % 2 == 0 { 1.4 * (dice.roll() - 0.5) } else { z })
+            Pnt::new(x, y, if i.is_multiple_of(2) { 1.4 * (dice.roll() - 0.5) } else { z })
         };
         let (a, b) = (end(-3.0), end(3.0));
         let e = MakeEdge::from_points(&a, &b).unwrap().edge().unwrap().clone();
