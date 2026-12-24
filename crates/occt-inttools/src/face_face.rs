@@ -315,6 +315,7 @@ impl FaceFace {
                 lines.push(self.my_intersector.line(i)?.clone());
             }
             snap_tangent_wline_endpoints(&mut lines, &hs1, &hs2, &face1, &face2, tol_arc, ctx)?;
+            clean_tangent_zones(&mut lines, &hs1, &hs2, &face1, &face2, tol_arc, ctx)?;
             for line in &lines {
                 self.make_curve(line, &hs1, &hs2, &mut dom1, &mut dom2, tol_arc, ctx)?;
             }
@@ -2896,6 +2897,253 @@ fn snap_tangent_wline_endpoints(
     }
 
     Ok(())
+}
+
+/// Where two surfaces are tangent along a stretch of a section (two tori sharing a tube circle,
+/// each tangent there to a plane, meeting at a seam), the section runs inside a crescent between
+/// the boundary arcs of the two faces that is narrower than the walk's accuracy. The walk then
+/// records a crossing of one arc a little way before the point where the section really leaves
+/// the face (the end of the line on a face vertex, or another face's boundary crossing), and
+/// `LineConstructor`, testing the midpoint of the short stretch in between with a parametric
+/// tolerance far below that accuracy, finds it just outside and drops it: the curve stops short
+/// and the Boolean makes a sliver there, or leaves the tool's region as a separate solid.
+///
+/// A point of the walk is only known, across the curve inside the common tangent plane, to about
+/// `tol / sin θ`, θ the angle between the two normals. A crossing X is dropped in favour of the
+/// next vertex B of the line when the stretch on X's other side is inside both faces, the
+/// surfaces are tangent at both, and every walk point from X to B is inside X's face or nearer
+/// its boundary than that band (capped at `max_band`): at the walk's accuracy the section leaves
+/// the face at B.
+struct TangentZone<'a> {
+    hs1: &'a GeomAdaptorSurface,
+    hs2: &'a GeomAdaptorSurface,
+    face1: &'a Face,
+    face2: &'a Face,
+    tol_arc: f64,
+    max_band: f64,
+}
+
+impl TangentZone<'_> {
+    const SIN_TANG_LIMIT: f64 = 0.05;
+    /// Walk points tested between X and B, at most.
+    const NB_TESTS: usize = 16;
+
+    fn sin_at(&self, p: &PntOn2S) -> Option<f64> {
+        let (u1, v1, u2, v2) = p.parameters();
+        let n1 = surface_unit_normal(self.hs1, u1, v1)?;
+        let n2 = surface_unit_normal(self.hs2, u2, v2)?;
+        Some(n1.crossed(&n2).magnitude())
+    }
+
+    fn drop_crossings(
+        &self,
+        wl: &mut occt_intss::intpatch::wline::WLine,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        'restart: loop {
+            let nv = wl.nb_vertex();
+            if nv < 3 {
+                return Ok(());
+            }
+            let mut order: Vec<(f64, i32)> = (1..=nv)
+                .map(|i| (wl.vertex(i).parameter_on_line(), i))
+                .collect();
+            order.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for w in 0..order.len() - 1 {
+                // (X, B, the vertex on X's other side)
+                let pairs = [
+                    (w, w + 1, w.checked_sub(1)),
+                    (w + 1, w, (w + 2 < order.len()).then_some(w + 2)),
+                ];
+                for (xi, bi, oi) in pairs {
+                    let Some(oi) = oi else { continue };
+                    if self.is_spurious(wl, order[xi], order[bi], order[oi], ctx)? {
+                        wl.remove_vertex(order[xi].1)?;
+                        continue 'restart;
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    fn is_spurious(
+        &self,
+        wl: &occt_intss::intpatch::wline::WLine,
+        (x_prm, x_idx): (f64, i32),
+        (b_prm, b_idx): (f64, i32),
+        (o_prm, _): (f64, i32),
+        ctx: &mut Context,
+    ) -> Result<bool> {
+        let x = wl.vertex(x_idx);
+        if !(x.is_on_dom_s1() || x.is_on_dom_s2()) || x.is_vertex_on_s1() || x.is_vertex_on_s2() {
+            return Ok(false);
+        }
+        let b = wl.vertex(b_idx);
+        if x.value().distance(b.value()) > self.max_band || (x_prm - b_prm).abs() < 0.5 {
+            return Ok(false);
+        }
+        let to_pnt = |v: &occt_intss::intpatch::point::Point| {
+            let mut p = PntOn2S::new();
+            let (u1, v1, u2, v2) = v.parameters();
+            p.set_value(v.value(), u1, v1, u2, v2);
+            p
+        };
+        for v in [x, b] {
+            if self
+                .sin_at(&to_pnt(v))
+                .is_none_or(|s| s >= Self::SIN_TANG_LIMIT)
+            {
+                return Ok(false);
+            }
+        }
+        // LineConstructor's test point for the stretch on X's other side: inside both faces.
+        if (o_prm - x_prm).abs() < 2.0 {
+            return Ok(false);
+        }
+        let inner = *wl.point(((o_prm + x_prm) / 2.0) as i32);
+        let (iu1, iv1, iu2, iv2) = inner.parameters();
+        if ctx.state_point_face(self.face1, &Pnt2d::new(iu1, iv1))? == State::Out
+            || ctx.state_point_face(self.face2, &Pnt2d::new(iu2, iv2))? == State::Out
+        {
+            return Ok(false);
+        }
+        // The walk points strictly between X and B, and B.
+        let (lo, hi) = if x_prm < b_prm {
+            (x_prm.floor() as i32 + 1, b_prm.ceil() as i32 - 1)
+        } else {
+            (b_prm.floor() as i32 + 1, x_prm.ceil() as i32 - 1)
+        };
+        let mut tests: Vec<PntOn2S> = Vec::new();
+        if hi >= lo {
+            let nb = (hi - lo + 1) as usize;
+            let stride = nb.div_ceil(Self::NB_TESTS).max(1);
+            tests.extend((lo..=hi).step_by(stride).map(|k| *wl.point(k)));
+        }
+        tests.push(to_pnt(b));
+        let on_s = [x.is_on_dom_s1(), x.is_on_dom_s2()];
+        for p in &tests {
+            let Some(sin_p) = self.sin_at(p) else {
+                return Ok(false);
+            };
+            let band = if sin_p * self.max_band > self.tol_arc {
+                self.tol_arc / sin_p
+            } else {
+                self.max_band
+            };
+            let (u1, v1, u2, v2) = p.parameters();
+            for (k, (face, uv)) in [
+                (self.face1, Pnt2d::new(u1, v1)),
+                (self.face2, Pnt2d::new(u2, v2)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if !on_s[k] || ctx.state_point_face(face, &uv)? != State::Out {
+                    continue;
+                }
+                if distance_to_boundary(p.value(), face, ctx)? > band {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// At an end where the surfaces are tangent, a last step much shorter than the one before it
+    /// lets the approximation, which only passes through the points, overshoot the end along the
+    /// common tangent and turn back: the hook is within tolerance of both surfaces, so nothing
+    /// catches it, but its pcurves cross the face boundary that touches the section there. The
+    /// point before the end is dropped while the last step is under half the previous one, unless
+    /// a vertex of the line sits on it.
+    fn even_end_step(&self, wl: &mut occt_intss::intpatch::wline::WLine, is_start: bool) {
+        loop {
+            let n = wl.nb_pnts();
+            if n < 4 {
+                return;
+            }
+            let (e, a, b) = if is_start {
+                (1, 2, 3)
+            } else {
+                (n, n - 1, n - 2)
+            };
+            if self
+                .sin_at(wl.point(e))
+                .is_none_or(|s| s >= Self::SIN_TANG_LIMIT)
+            {
+                return;
+            }
+            let last = wl.point(e).value().distance(wl.point(a).value());
+            let prev = wl.point(a).value().distance(wl.point(b).value());
+            if last >= 0.5 * prev {
+                return;
+            }
+            if (1..=wl.nb_vertex())
+                .any(|i| (wl.vertex(i).parameter_on_line() - a as f64).abs() < 0.5)
+            {
+                return;
+            }
+            wl.curve_mut().remove_point(a);
+            for i in 1..=wl.nb_vertex() {
+                let vtx = wl.vertex_mut(i);
+                let p = vtx.parameter_on_line();
+                if p > a as f64 {
+                    vtx.set_parameter(p - 1.0);
+                }
+            }
+        }
+    }
+}
+
+/// The tangent-zone clean-up of every walked line, before `LineConstructor` splits them.
+fn clean_tangent_zones(
+    lines: &mut [PatchLine],
+    hs1: &GeomAdaptorSurface,
+    hs2: &GeomAdaptorSurface,
+    face1: &Face,
+    face2: &Face,
+    tol_arc: f64,
+    ctx: &mut Context,
+) -> Result<()> {
+    let zone = TangentZone {
+        hs1,
+        hs2,
+        face1,
+        face2,
+        tol_arc,
+        max_band: cmax(1.0e-2, 100.0 * tol_arc),
+    };
+    for line in lines.iter_mut() {
+        let PatchLine::W(wl) = line else {
+            continue;
+        };
+        zone.drop_crossings(wl, ctx)?;
+        for is_start in [true, false] {
+            zone.even_end_step(wl, is_start);
+        }
+    }
+    Ok(())
+}
+
+/// The 3D distance from `p` to the nearest edge of `face`.
+fn distance_to_boundary(p: &Pnt, face: &Face, ctx: &mut Context) -> Result<f64> {
+    let mut best = f64::INFINITY;
+    let mut ex = occt_topo::Explorer::find(face.as_shape(), occt_topo::ShapeEnum::Edge);
+    while ex.more() {
+        let e = occt_topo::Edge::from_shape_unchecked(ex.current().clone());
+        ex.next();
+        if bt::degenerated(&e) {
+            continue;
+        }
+        let Some(t) = ctx.project_point_on_edge(p, &e)? else {
+            continue;
+        };
+        let (Some(c), _, _) = bt::curve_transformed(&e)? else {
+            continue;
+        };
+        best = cmin(best, c.d0(t)?.distance(p));
+    }
+    Ok(best)
 }
 
 /// A point of `wl` some way back from its end `end` (the first or the last point), for the

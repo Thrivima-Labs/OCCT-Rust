@@ -182,4 +182,23 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   not); it keeps the surfaces' own periods across a seam. Common and Cut come out valid and summing to the
   block (`occt-bop/tests/tangent_tori.rs`). Not yet: the same touch off both faces' seams with the plunge at
   exactly 180° gives a Common right in volume but with a self-intersecting wire (OCCT passes the check only by
-  raising the vertex tolerance to 2e-3).
+  raising the vertex tolerance to 2e-3); and now that BRepCheck_Wire analyses free-form pcurves instead of
+  refusing them, the touch where both seams meet does too (the section runs within tolerance along the floor's
+  edge for some 0.05 and the pcurves cross there three times). OCCT gives a self-intersecting wire there as
+  well, with a Common 3e-6 short; ours is 1e-7 off.
+- inttools (bench/a3): `clean_tangent_zones` (`face_face.rs`), after the walk and before `LineConstructor`. On a
+  stretch where the two surfaces are tangent the section runs inside a crescent between the faces' boundary arcs
+  that is narrower than the walk's accuracy (about `tol / sin θ` across the curve), so the walk records a
+  crossing of one face's arc a little before the point where the section really leaves that face, at the line's
+  end on a face vertex or at the other face's crossing; `LineConstructor` then drops the short stretch between,
+  and the curve stops short (a sliver, or the tool's region left as a separate solid). Such a crossing is dropped
+  when the stretch on its other side is inside both faces, the surfaces are tangent (sin θ < 0.05) at it and at
+  the next vertex, and every walk point up to that vertex is inside the crossing's face or nearer its boundary
+  than `tol / sin θ` (capped at 1e-2). At a tangent end, the point before the end is also dropped while the last
+  step is under half the previous one: the approximation, which only passes through the points, otherwise
+  overshoots the end along the common tangent and turns back, a hook within tolerance of both surfaces whose
+  pcurve crosses the face boundary touching the section there. Cases: a groove cut in two half turns with a
+  plunge 1e-4 out on the seams (Common was 0 with an invalid Cut; now 1.3e-6 from the quadrature), and the
+  five-axis-dome block before its 59th cut (self-intersecting wire), both in `occt-bop/tests/tangent_tori.rs`.
+  OCCT 8.0.2 is valid on both (on the first its Common is 1.0e-6 short, ours 1.3e-6): its walk happens to stop
+  short and it grows the vertex tolerances to reach.
