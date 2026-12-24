@@ -283,6 +283,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "occt-envelope"
+version = "0.1.0"
+dependencies = [
+ "occt-bop",
+ "occt-brepbuilder",
+ "occt-brepbuilder2",
+ "occt-geom",
+ "occt-gp",
+ "occt-gprop",
+ "occt-parallel",
+ "occt-prim",
+ "occt-topo",
+]
+
+[[package]]
 name = "occt-extrema"
 version = "0.1.0"
 dependencies = [
