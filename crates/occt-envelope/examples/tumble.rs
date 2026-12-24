@@ -26,11 +26,27 @@ fn main() {
     };
     let tool = CanalTool { spine: CircleSpine { centre: c, axis: [0.0, 0.0, 1.0], radius: 1.0 }, r };
     let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], ka).turn(q, u, kb);
+    if let Ok(spec) = std::env::var("PROBE") {
+        // PROBE=patch,u : the patch's derivatives along v at u
+        let mut it = spec.split(',');
+        let (pi, u): (usize, f64) = (it.next().unwrap().parse().unwrap(), it.next().unwrap().parse().unwrap());
+        let shell = occt_envelope::canal::raw_shell(&tool, &m, d0.to_radians(), d1.to_radians(), &|_| (192, 96, 16)).unwrap().0;
+        let p = &shell.patches[pi];
+        let d = p.domain();
+        for k in 0..=20 {
+            let v = d[2] + (d[3] - d[2]) * k as f64 / 20.0;
+            let (pu, pv) = occt_envelope::patch::derivs(&**p, u, v);
+            let c = [pu[1] * pv[2] - pu[2] * pv[1], pu[2] * pv[0] - pu[0] * pv[2], pu[0] * pv[1] - pu[1] * pv[0]];
+            let n = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            println!("v {v:.3} x {:?} |Pu| {:.3e} |Pv| {:.3e} |PuxPv| {:.3e}", p.eval(u, v), n(pu), n(pv), n(c));
+        }
+        return;
+    }
     if let Ok(n) = std::env::var("KEPT") {
         // the kept area of every raw patch by midpoint integration on an n×n grid: what the
         // trimmed faces' areas must add up to
         let n: usize = n.parse().unwrap();
-        let shell = occt_envelope::canal::raw_shell(&tool, &m, d0.to_radians(), d1.to_radians()).unwrap();
+        let shell = occt_envelope::canal::raw_shell(&tool, &m, d0.to_radians(), d1.to_radians(), &|_| (192, 96, 16)).unwrap().0;
         let eps = 1e-9 * shell.size;
         let mut total = 0.0;
         for (k, p) in shell.patches.iter().enumerate() {

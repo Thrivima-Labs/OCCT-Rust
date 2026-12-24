@@ -1043,7 +1043,7 @@ fn fold_end(pair: &Pair, pts: &[[f64; 4]], snap: &[f64; 4]) -> Result<(usize, Ve
 /// is the coordinate that runs into its `bound`, from the side `sgn`), or, for a patch's
 /// crossing with itself, the diagonal (both pre-images the same point: a swallowtail's tip),
 /// approached along coordinate `c` of the two pre-images' difference.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Degenerate {
     Glue { c: usize, bound: f64, sgn: f64 },
     Diagonal { c: usize, sgn: f64 },
@@ -1107,6 +1107,12 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     let seed_at = |r: f64| *pts.iter().min_by(|a, b| (rho(a) - r).abs().total_cmp(&(rho(b) - r).abs())).unwrap();
     // solve from the top down while accurate: nodes r_top / 2^k
     let mut nodes: Vec<(f64, [f64; 4])> = Vec::new();
+    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+        eprintln!("  degenerate end: run {} of {} points, reach {reach:.3e}, r_top {r_top:.3e}, last {:?}", pts.len(), pts_all.len(), pts.last());
+        for p in pts_all.iter().rev().take(6) {
+            eprintln!("    pt {p:?} rho {:.3e} sin {:?}", rho(p), pair.tangent(p).map(|t| t.2));
+        }
+    }
     let mut seed = seed_at(r_top);
     let mut r = r_top;
     while let Some(q) = solve(r, seed).or_else(|| solve(r, seed_at(r))) {

@@ -2,10 +2,11 @@
 //!
 //! Every envelope curve and surface this crate builds is known exactly as a function (of the
 //! motion parameter and a position on the tool) that can be evaluated to rounding. It is
-//! represented by the B-spline that interpolates the function at the Greville points of a
-//! uniform knot vector of degree [`DEGREE`]; the knot vector is refined (spans doubled) until the
-//! deviation, measured against the exact function at [`CHECKS`] points inside every span, is under
-//! the asked tolerance. Interpolation error of a smooth function falls as `h^(p+1)`, so a span
+//! represented by the B-spline that interpolates the function at the Greville points of a knot
+//! vector of degree [`DEGREE`]; the knot vector is refined where the fit misses (the failing spans
+//! and their neighbours are split, neighbouring spans kept within a factor of two of each other)
+//! until the deviation, measured against the exact function at [`CHECKS`] points inside every
+//! span, is under the asked tolerance. Interpolation error of a smooth function falls as `h^(p+1)`, so a span
 //! count that meets the tolerance at the check points meets it between them by a wide margin;
 //! the fits are asked for a tolerance a hundred times under what the result needs.
 
