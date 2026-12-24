@@ -169,3 +169,7 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   bore down its whole length, a distance-angle bevel onto a ball's pole) by removing that face from the
   meridian; OCCT's ChFi3d refuses or fails such chamfers. Its distance-angle bevels are exact cones, where
   OCCT's `AddDA` fits a B-spline.
+- brepfill (bench/a3): `developable::developable_surface(c1, c2, from, to, tol)` builds the developable surface
+  ruled between two curves (each ruling where one plane touches both), which OCCT does not have (its
+  `ThruSections` joins equal parameters). The relation is traced by pseudo-arclength continuation and the
+  rails interpolated to `tol`; the oloid's quarter comes out with its area π r² to 1e-10.
