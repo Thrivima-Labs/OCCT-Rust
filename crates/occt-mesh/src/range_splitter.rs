@@ -435,7 +435,27 @@ impl RangeSplitter {
         let nb_v = ((diff_v / dv) as i32).max(2);
         dv = diff_v / (nb_v + 1) as f64;
 
-        let ru = big_r + r;
+        // Deliberate divergence from OCCT 8.0.2 (same as Thrivima's OCCT patch
+        // V7_9_3-torus-mesh.patch): the U circles of this face are no larger than
+        // the largest |R + r cos v| over its V range. A narrow patch at the axis of
+        // a spindle torus (radii 323 m, patch 0.03 mm) otherwise got ~16 million U
+        // steps. A face whose V range includes v = 0 keeps R + r and R as before.
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let (c0, c1) = (self.range_v.0.cos(), self.range_v.1.cos());
+        let mut cos_min = c0.min(c1);
+        let mut cos_max = c0.max(c1);
+        if two_pi * (self.range_v.0 / two_pi).ceil() <= self.range_v.1 {
+            cos_max = 1.0;
+        }
+        if two_pi * ((self.range_v.0 - std::f64::consts::PI) / two_pi).ceil()
+            + std::f64::consts::PI
+            <= self.range_v.1
+        {
+            cos_min = -1.0;
+        }
+        let rho = (big_r + r * cos_min).abs().max((big_r + r * cos_max).abs());
+
+        let ru = (big_r + r).min(rho);
         let mut du = if ru > 1.0e-16 {
             let mut du0 = TangentialDeflection::arc_angular_step(
                 ru,
@@ -453,7 +473,7 @@ impl RangeSplitter {
             dv
         };
         let mut nb_u = ((diff_u / du) as i32).max(2);
-        nb_u = nb_u.max((nb_v as f64 * diff_u * big_r / (diff_v * r) / 5.0) as i32);
+        nb_u = nb_u.max((nb_v as f64 * diff_u * big_r.min(rho) / (diff_v * r) / 5.0) as i32);
         du = diff_u / (nb_u + 1) as f64;
 
         let param_u = if big_r < r {

@@ -229,3 +229,46 @@ fn occt_issue_1906_coarse_bspline_face_triangulation() {
         }
     }
 }
+
+/// A narrow patch at the axis of a spindle torus (minor radius a hair over the
+/// major), with the radii and UV box of a face from an Onshape -> HOOPS
+/// Exchange STEP export. OCCT 7.9.3 and 8.0.2 size the U grid from the major
+/// radius (323 m), not the patch's real distance to the axis (0.03 mm), give it
+/// ~16 million U steps and never finish. Deliberate divergence from OCCT.
+#[test]
+fn spindle_torus_patch_at_the_axis_meshes_quickly() {
+    use occt_geom::ToroidalSurface;
+    use occt_gp::Ax3;
+    let (big_r, r) = (322_863.708_159_297, 322_863.738_422_838);
+    let tor = ToroidalSurface::new(Ax3::default(), big_r, r).unwrap();
+    let hs = Arc::new(Surface::Torus(tor));
+    let face = MakeFace::surface_bounds(
+        &hs,
+        1.56671773447,
+        3.14293388321,
+        3.14163176803,
+        3.14163180682,
+        1e-7,
+    )
+    .unwrap()
+    .face_result()
+    .unwrap()
+    .clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let mesher = IncrementalMesh::new(face.as_shape(), 0.05, false, 0.25);
+        let nt = mesher
+            .result()
+            .triangulation_for_face(&face)
+            .map(|t| t.nb_triangles())
+            .unwrap_or(0);
+        let _ = tx.send((t0.elapsed(), mesher.status_flags(), nt));
+    });
+    let (took, status, nt) = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("meshing the spindle patch did not finish in 30 s");
+    println!("spindle patch: {took:?}, status {status}, {nt} triangles");
+    assert_eq!(status & STATUS_FAILURE, 0, "status={status}");
+    assert!(nt > 0, "the patch is meshed");
+}
