@@ -391,7 +391,9 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   when the stretch on its other side is inside both faces, the surfaces are tangent (sin θ < 0.05) at it and at
   the next vertex, and every walk point up to that vertex is inside the crossing's face or nearer its boundary
   than `tol / sin θ` (capped at 1e-2). At a tangent end, the point before the end is also dropped while the last
-  step is under half the previous one: the approximation, which only passes through the points, otherwise
+  step is under half the previous one and the walk kinks there (its turn per unit length 100 times the one
+  before; a smoothly turning section whose steps shrink toward a high-order contact keeps its points, or
+  swept/cone-spun's fuse of the cone and piece 3 came out 1e-4 off): the approximation, which only passes through the points, otherwise
   overshoots the end along the common tangent and turns back, a hook within tolerance of both surfaces whose
   pcurve crosses the face boundary touching the section there. Cases: a groove cut in two half turns with a
   plunge 1e-4 out on the seams (Common was 0 with an invalid Cut; now 1.3e-6 from the quadrature), and the

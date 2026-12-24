@@ -2985,6 +2985,9 @@ struct TangentZone<'a> {
 
 impl TangentZone<'_> {
     const SIN_TANG_LIMIT: f64 = 0.05;
+    /// How much sharper than the walk's previous turn (per unit length) the turn at the point
+    /// before an end must be for `even_end_step` to drop that point as a kink.
+    const KINK_RATIO: f64 = 100.0;
     /// Walk points tested between X and B, at most.
     const NB_TESTS: usize = 16;
 
@@ -3141,6 +3144,24 @@ impl TangentZone<'_> {
             if (1..=wl.nb_vertex())
                 .any(|i| (wl.vertex(i).parameter_on_line() - a as f64).abs() < 0.5)
             {
+                return;
+            }
+            // Only a kink: the turn per unit length at the point before the end two orders above
+            // the one before it. A short last step on a smoothly turning section (a trajectory
+            // circle touching a cone to high order, its steps shrinking as the walk nears the
+            // contact) is geometry, and dropping its point moved swept/cone-spun's fuse 1e-4 off.
+            let c = if is_start { 4 } else { n - 3 };
+            let turn = |p: Pnt, q: Pnt, r: Pnt| {
+                let (u, w) = (q.xyz() - p.xyz(), r.xyz() - q.xyz());
+                u.crossed(w).modulus().atan2(u.dot(w))
+            };
+            let (pe, pa, pb, pc) = (
+                *wl.point(e).value(),
+                *wl.point(a).value(),
+                *wl.point(b).value(),
+                *wl.point(c).value(),
+            );
+            if turn(pb, pa, pe) * prev <= Self::KINK_RATIO * turn(pc, pb, pa) * last {
                 return;
             }
             wl.curve_mut().remove_point(a);
