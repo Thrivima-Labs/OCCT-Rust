@@ -405,8 +405,8 @@ fn trace_path(
                 if same_v2d {
                     let udist = (pa_prev.x() - pb.x()).abs();
                     let vdist = (pa_prev.y() - pb.y()).abs();
-                    let tol_u = 2.0 * u_tolerance_2d(&vb, bas);
-                    let tol_v = 2.0 * v_tolerance_2d(&vb, bas);
+                    let (tol_u, tol_v) = uv_tolerance_2d_at(&vb, bas, &pb);
+                    let (tol_u, tol_v) = (2.0 * tol_u, 2.0 * tol_v);
                     if udist > tol_u || vdist > tol_v {
                         same_v2d = false;
                     }
@@ -663,12 +663,29 @@ fn tolerance_2d(v: &occt_topo::Vertex, bas: &BRepAdaptorSurface) -> f64 {
     tol_2d
 }
 
-fn u_tolerance_2d(v: &occt_topo::Vertex, bas: &BRepAdaptorSurface) -> f64 {
-    bas.u_resolution(brep_tool::tolerance_vertex(v))
-}
-
-fn v_tolerance_2d(v: &occt_topo::Vertex, bas: &BRepAdaptorSurface) -> f64 {
-    bas.v_resolution(brep_tool::tolerance_vertex(v))
+/// The vertex's tolerance in u and in v at `p2d`.
+///
+/// Departure from OCCT, whose UTolerance2D/VTolerance2D are the surface's resolutions, a bound for the
+/// whole surface: for a cone that is the resolution of its widest iso. Where a section ends on a vertex
+/// of the seam of a cone or a revolved face, far from that iso, a vertex tolerance grown to take the
+/// section's end then reaches further in u than the global resolution allows, the loop through it is
+/// never closed and its edges are left out of the split face (a region of the face lost). The local
+/// resolution, the tolerance over the first derivatives at the point, says how far the vertex really
+/// reaches there; the larger of the two is taken, so nothing OCCT finds closed stops being closed. The
+/// two sides of a seam stay a period apart, far beyond either.
+fn uv_tolerance_2d_at(v: &occt_topo::Vertex, bas: &BRepAdaptorSurface, p2d: &Pnt2d) -> (f64, f64) {
+    let tol_v3d = brep_tool::tolerance_vertex(v);
+    let (mut tol_u, mut tol_v) = (bas.u_resolution(tol_v3d), bas.v_resolution(tol_v3d));
+    if let Ok(d1) = bas.d1(p2d.x(), p2d.y()) {
+        let (nu, nv) = (d1.d1u.magnitude(), d1.d1v.magnitude());
+        if nu > precision::confusion() {
+            tol_u = tol_u.max(tol_v3d / nu);
+        }
+        if nv > precision::confusion() {
+            tol_v = tol_v.max(tol_v3d / nv);
+        }
+    }
+    (tol_u, tol_v)
 }
 
 fn refine_angles_map(

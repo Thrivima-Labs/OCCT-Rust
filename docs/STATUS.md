@@ -149,6 +149,18 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- bop: BOPAlgo_WireSplitter's test that a path has come back to a vertex of a closed (seam) edge on the same side
+  takes the vertex's u and v tolerance at the vertex: the larger of the surface's resolution (OCCT's
+  UTolerance2D/VTolerance2D, for a cone the resolution of its widest iso) and the tolerance over |dS/du|, |dS/dv|
+  there (`uv_tolerance_2d_at` in `wire_splitter.rs`). Where a section ends 5e-6 beside a seam vertex of a cone and
+  the vertex's tolerance grows to take it, OCCT finds the vertex reached 5.6e-6 off in u, more than twice the
+  resolution of the widest iso (3.3e-6) though well inside the vertex's tolerance where it sits (6.9e-6): the loop
+  through it is never closed, its edges are left over (BOPAlgo_AlertFaceBuilderUnusedEdges) and that region of the
+  cone is lost. swept/cone-spun-about-a-line-through-it: OCCT's common of the cone with piece 4 is empty; the port
+  gives 0.3476 and the fused sweep 288.4950564 (reference 288.495056967). Nothing OCCT finds closed stops being
+  closed, and the two sides of a seam stay a period apart. tests/wave2_missions.rs scale_cone_spun_10x checks both
+  scales.
+
 - feat: LocOpe_Pipe keeps the last plane face of a profile edge whose plane faces lie on different planes (OCCT
   drops it: the pipe is open and BRepFeat_MakePipe's Boolean comes out empty, e.g. a rib along an L), and orients
   the faces it merges in the reference face's frame (OCCT reverses the edges of a face lying the other way round

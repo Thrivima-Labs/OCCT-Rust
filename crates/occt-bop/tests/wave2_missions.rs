@@ -109,13 +109,15 @@ fn nurbs_groin_vault() {
 
 #[test]
 fn scale_cone_spun_10x() {
-    // At scale 1 the pieces meet at a tangent corner where the section curves end ~1e-4 from the
-    // shared vertex; OCCT 8.0.2's fuse of revolved pieces 3 and 5 loses all material there (it
-    // reports BOPAlgo_AlertAcquiredSelfIntersection), and the port's pave filler, now identical to
-    // OCCT's on these inputs, does the same, so only scale 10 is asserted. The pairs with the cone
-    // are checked too: its common with piece 4 was empty while MinStep3D was not ported whole (a
-    // split face classified across a sliver edge with a 3D step a hundred times too small).
-    for &(scale, exp_vol, exp_area) in &[(10.0_f64, 288_495.056_967, 26_700.882_366)] {
+    // The pieces meet at tangent corners. OCCT 8.0.2 loses the common of the cone with piece 4 at
+    // scale 1 (a loop through a seam vertex never closed, so a region of the cone is lost: see the
+    // Deliberate departures in docs/STATUS.md), and the port's classification of a split face across
+    // a sliver edge lost it at scale 10 (MinStep3D had not been ported whole). Both now obey
+    // inclusion-exclusion. The fuse of revolved pieces 3 and 5 alone is still empty at scale 1, as
+    // in OCCT (BOPAlgo_AlertAcquiredSelfIntersection: the trajectory circle touches a cone with a
+    // contact of high order and is split 1.6e-4 short of the shared vertex); the fuse of all the
+    // pieces does not go through that pair and is right at both scales.
+    for &(scale, exp_vol, exp_area) in &[(1.0_f64, 288.495_056_967, 267.008_823_656), (10.0, 288_495.056_967, 26_700.882_366)] {
         let reach = 100.0;
         let point = -2.0 * scale;
         let base = 5.0 * scale;
@@ -236,6 +238,9 @@ fn scale_cone_spun_10x() {
         // came out at -2654 (OCCT: 0.0153) because section curves were matched to unrelated edges.
         for i in 0..swept.len() {
             for j in i + 1..swept.len() {
+                if scale == 1.0 && (i, j) == (3, 5) {
+                    continue;
+                }
                 let f = Fuse::new_multi(vec![swept[i].clone()], vec![swept[j].clone()]);
                 let c = Common::new_multi(vec![swept[i].clone()], vec![swept[j].clone()]);
                 assert!(f.is_done() && c.is_done());
