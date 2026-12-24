@@ -678,6 +678,7 @@ dependencies = [
  "occt-geom",
  "occt-gp",
  "occt-gprop",
+ "occt-projapprox",
  "occt-sewing",
  "occt-shapediff",
  "occt-testkit",

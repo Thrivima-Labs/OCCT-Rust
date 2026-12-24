@@ -4,13 +4,20 @@
 //! otherwise) → `Intersection2D` → `MakeLoops` → `MakeFaces` → `MakeMissingWalls` (thickening) →
 //! `MakeShells` (`BRepTools_Quilt`) → `SelectShells` → `MakeSolid`.
 //!
+//! With caps (`MakeThickSolid`'s closing faces, `with_closing_faces`) the caps are taken out of
+//! the shape (`RemoveCorks`), the offset faces along them are extended to them (`ToContext`), cut
+//! against them (`ContextIntByArc`), the caps are rebuilt on the offsets' traces
+//! (`BuildOnContext`), and `make_thick_solid` glues the shape and the reversed offset into the
+//! thick solid.
+//!
 //! It takes no shape-specific short cut: every face, edge and vertex goes through the same steps
-//! as in OCCT. What it does not port yet (the intersection join's `BuildOffsetByInter`, caps given
-//! by `MakeThickSolid`, free-edge tubes, `RemoveInternalEdges`, `CorrectConicalFaces`) is refused
-//! with `NotImplemented` rather than approximated.
+//! as in OCCT. What it does not port yet (the intersection join's `BuildOffsetByInter` with caps,
+//! `ContextIntByInt`, free-edge tubes, `RemoveInternalEdges`, `CorrectConicalFaces`,
+//! `UpdateTolerance`) is refused with `NotImplemented` or left out rather than approximated.
 //!
 //! Licensed under LGPL-2.1-only WITH OCCT-exception-1.0.
 
+pub mod context;
 pub mod extent;
 pub mod inter2d;
 pub mod inter2d_join;
@@ -40,9 +47,11 @@ use inter3d::{explore, Inter3dEngine};
 use loops::MakeLoopsEngine;
 use tool::Side;
 
-/// Port of the classic `BRepOffset_MakeOffset` (mode Skin, no caps).
+/// Port of the classic `BRepOffset_MakeOffset` (mode Skin).
 pub struct OffsetEngine {
     shape: Shape,
+    /// `myFaces`: the caps, oriented as in the shape once `RemoveCorks` has run.
+    faces: Vec<Shape>,
     offset: f64,
     tol: f64,
     inter: bool,
@@ -73,6 +82,7 @@ impl OffsetEngine {
     ) -> Self {
         Self {
             shape: shape.clone(),
+            faces: Vec::new(),
             offset,
             tol,
             inter,
@@ -91,6 +101,67 @@ impl OffsetEngine {
         }
     }
 
+    /// `AddFace` for each face: the closing faces (caps) of `MakeThickSolid`, faces of the shape
+    /// that the thick solid leaves open.
+    pub fn with_closing_faces(mut self, faces: Vec<Face>) -> Self {
+        for f in faces {
+            if !self.faces.iter().any(|x| x.is_same(f.as_shape())) {
+                self.faces.push(f.as_shape().clone());
+            }
+        }
+        self
+    }
+
+    /// `MakeThickSolid`: the offset shape (`perform`) and, with caps, the solid bounded by the
+    /// shape's faces other than the caps and the reversed offset faces (the caps rebuilt on the
+    /// offsets' traces among them), glued by `BRepTools_Quilt`; refused when it has fewer faces
+    /// than the shape. Reversed when the offset goes outwards.
+    pub fn make_thick_solid(&mut self) -> Result<Shape> {
+        self.perform()?;
+        if !self.faces.is_empty() {
+            let bb = Builder;
+            let res = bb.make_solid();
+            let mut nb_f = self.faces.len();
+            let mut glue = occt_sewing::quilt::Quilt::new();
+            for f in explore(&self.shape, ShapeEnum::Face) {
+                nb_f += 1;
+                glue.add(&f)?;
+            }
+            let mut ya_result = false;
+            if !self.offset_shape.is_null() {
+                for f in explore(&self.offset_shape, ShapeEnum::Face) {
+                    ya_result = true;
+                    glue.add(&f.reversed())?;
+                }
+            }
+            if !ya_result {
+                return Err(Error::NotDone(
+                    "BRepOffset_MakeOffset::MakeThickSolid: the offset has no face",
+                ));
+            }
+            let shells = glue.shells()?;
+            for sh in explore(&shells, ShapeEnum::Shell) {
+                bb.add(res.as_shape(), &sh)?;
+            }
+            res.as_shape().set_closed(true);
+            self.offset_shape = res.as_shape().clone();
+            // the thick solid has more faces than the initial solid
+            let nb_of = explore(&self.offset_shape, ShapeEnum::Face).len();
+            if nb_of < nb_f {
+                return Err(Error::NotDone(
+                    "BRepOffset_MakeOffset::MakeThickSolid: fewer faces than the shape",
+                ));
+            }
+            if nb_of == nb_f {
+                self.offset = 0.0;
+            }
+        }
+        if self.offset > 0.0 {
+            self.offset_shape = self.offset_shape.reversed();
+        }
+        Ok(self.offset_shape.clone())
+    }
+
     /// The result (`BRepOffset_MakeOffset::Shape`).
     pub fn result(&self) -> &Shape {
         &self.offset_shape
@@ -105,6 +176,11 @@ impl OffsetEngine {
             JoinType::Arc => false,
             JoinType::Intersection => {
                 let planar = inter_join::is_planar(&self.shape)?;
+                if !self.faces.is_empty() {
+                    return Err(Error::NotImplemented(
+                        "BRepOffset_Inter3d::ContextIntByInt (caps with the intersection join)",
+                    ));
+                }
                 if self.inter {
                     return Err(Error::NotImplemented(if planar {
                         "BRepOffset_MakeOffset::BuildSplitsOfExtendedFaces"
@@ -120,8 +196,19 @@ impl OffsetEngine {
                 ));
             }
         };
-        // BuildFaceComp: no caps, the faces themselves
+        // SetFaces: each cap is its own offset face
+        for f in self.faces.clone() {
+            self.init_offset_face.set_root(&f);
+            self.init_offset_face.bind(&f, &f)?;
+            self.image_offset.set_root(&f);
+        }
+        // BuildFaceComp
         self.face_comp = self.shape.clone();
+        // the shape without its caps
+        if !self.faces.is_empty() {
+            self.shape = remove_corks(&self.shape, &mut self.faces);
+            self.face_comp = self.shape.clone();
+        }
         let side = if self.offset < 0.0 {
             Side::Out
         } else {
@@ -160,7 +247,17 @@ impl OffsetEngine {
             self.intersection_2d(&modif, inter.new_edges())?;
         }
         let mut loops = MakeLoopsEngine;
-        loops.build(&modif, &self.as_des, &mut self.image_offset)?;
+        // the modified faces other than the caps, then the caps
+        let lf: Vec<Shape> = modif.iter().filter(|f| !self.is_cap(f)).cloned().collect();
+        loops.build(&lf, &self.as_des, &mut self.image_offset)?;
+        let faces = self.faces.clone();
+        loops.build_on_context(
+            &faces,
+            &self.analyse,
+            &self.as_des,
+            &mut self.image_offset,
+            self.offset <= 0.0,
+        )?;
         if !modif.is_empty() {
             self.make_faces(&mut loops)?;
         }
@@ -183,8 +280,125 @@ impl OffsetEngine {
         Ok(self.offset_shape.clone())
     }
 
+    /// One of the caps (`myFaces.Contains`).
+    fn is_cap(&self, f: &Shape) -> bool {
+        self.faces.iter().any(|c| c.is_same(f))
+    }
+
     fn face_offset_of(&self, _f: &Shape) -> f64 {
         self.offset
+    }
+
+    /// `ToContext`: the offset faces along the caps (those of the faces bounded by an edge of a cap,
+    /// and the tubes ending at a vertex of one) are extended to the caps (`ExtentFace`), stored in
+    /// place of their offsets and taken out of `map_sf`; the offsets of the free edges follow the
+    /// edges rebuilt.
+    fn offsets_to_context(&mut self, map_sf: &mut HashMap<ShapeKey, Offset>) -> Result<()> {
+        let mut created = context::ShapeMap::new();
+        let mut mef = context::ShapeMap::new();
+        let mut faces_to_build: Vec<Shape> = Vec::new();
+        let missing = || Error::Construction("BRepOffset_MakeOffset::ToContext: no offset");
+        let side = Side::Out;
+
+        // the edges and faces rebuilt by intersection
+        for cf in self.faces.clone() {
+            for es in explore(&cf.oriented(Orientation::Forward), ShapeEnum::Edge) {
+                if !self.analyse.has_ancestor(&es) {
+                    continue;
+                }
+                for anc in self.analyse.ancestors_of(&es).to_vec() {
+                    let of = map_sf.get(&ShapeKey(anc.clone())).ok_or_else(missing)?;
+                    mef.bind(&of.generated(&es), cf.clone());
+                    if !faces_to_build.iter().any(|x| x.is_same(&anc)) {
+                        faces_to_build.push(anc);
+                    }
+                }
+                let (va, vb) = top_exp::vertices(&Edge::from_shape_unchecked(es.clone()), false);
+                for v in [va, vb] {
+                    if v.is_null() {
+                        continue;
+                    }
+                    for ev in self.analyse.ancestors_of(v.as_shape()).to_vec() {
+                        if let Some(of) = map_sf.get(&ShapeKey(ev.clone())) {
+                            mef.bind(&of.generated(v.as_shape()), cf.clone());
+                            if !faces_to_build.iter().any(|x| x.is_same(&ev)) {
+                                faces_to_build.push(ev);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // reconstruction of the faces
+        let rt = if self.offset < 0.0 {
+            TypeOfConcavity::Convex
+        } else {
+            TypeOfConcavity::Concave
+        };
+        for s in faces_to_build {
+            let bof = map_sf.remove(&ShapeKey(s.clone())).ok_or_else(missing)?;
+            let f = bof.face().clone();
+            let nf = context::extent_face(&f, &mut created, &mut mef, side, self.tol)?;
+            let nfs = nf.as_shape().clone();
+            self.init_offset_face.bind(&s, &nfs)?;
+            self.init_offset_face.set_root(&s);
+            self.image_offset.set_root(&nfs);
+            if s.shape_type() == ShapeEnum::Face {
+                for es in explore(&s.oriented(Orientation::Forward), ShapeEnum::Edge) {
+                    let e = Edge::from_shape_unchecked(es.clone());
+                    let or = es.orientation();
+                    let oe = bof.generated(&es);
+                    if oe.is_null() {
+                        continue;
+                    }
+                    let oe = oe.oriented(or);
+                    let l = self.analyse.edge_type(&e);
+                    if l.first().is_some_and(|i| i.kind() != rt) {
+                        if let Some(ne) = created.get(&oe) {
+                            let ne = if ne.orientation() == Orientation::Reversed {
+                                ne.oriented(or.reverse())
+                            } else {
+                                ne.oriented(or)
+                            };
+                            self.as_des.add(&nfs, &ne);
+                        } else {
+                            self.as_des.add(&nfs, &oe);
+                        }
+                    }
+                }
+            } else {
+                // a tube
+                for es in explore(&nfs.oriented(Orientation::Forward), ShapeEnum::Edge) {
+                    self.as_des.add(&nfs, &es);
+                }
+            }
+        }
+
+        // the free borders follow
+        let pairs: Vec<(Shape, Shape)> = created
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (oe, ne) in pairs {
+            if !self.init_offset_edge.is_image(&oe) {
+                continue;
+            }
+            let e = self.init_offset_edge.image_from(&oe)?.clone();
+            let or = self
+                .init_offset_edge
+                .image(&e)
+                .first()
+                .map_or(Orientation::Forward, |x| x.orientation());
+            let ne = if ne.orientation() == Orientation::Reversed {
+                ne.oriented(or.reverse())
+            } else {
+                ne.oriented(or)
+            };
+            self.init_offset_edge.remove(&oe)?;
+            self.init_offset_edge.bind(&e, &ne)?;
+        }
+        Ok(())
     }
 
     /// `MakeOffsetFaces`: each face moved along its normal, tangent neighbours sharing the edges and
@@ -330,6 +544,12 @@ impl OffsetEngine {
             }
         }
 
+        // extension of the offset faces to the caps: the extended faces are stored and taken out
+        // of map_sf
+        if !self.faces.is_empty() {
+            self.offsets_to_context(&mut map_sf)?;
+        }
+
         // the faces are stored in AsDes, with the edges they keep
         let rt = if self.offset < 0.0 {
             TypeOfConcavity::Convex
@@ -372,11 +592,23 @@ impl OffsetEngine {
 
     /// `Intersection3D`.
     fn intersection_3d(&mut self, inter: &mut Inter3dEngine) -> Result<()> {
+        // MakeList: the offset faces, the caps left out
         let mut offset_faces = Vec::new();
         for root in self.init_offset_face.roots().to_vec() {
-            if self.init_offset_face.has_image(&root) {
+            if !self.is_cap(&root) && self.init_offset_face.has_image(&root) {
                 offset_faces.extend(self.init_offset_face.image(&root));
             }
+        }
+        if !self.faces.is_empty() && self.join == JoinType::Arc {
+            let faces = self.faces.clone();
+            inter.context_int_by_arc(
+                &mut self.as_des,
+                &faces,
+                self.offset < 0.0,
+                &self.analyse,
+                &self.init_offset_face,
+                &mut self.init_offset_edge,
+            )?;
         }
         if self.inter {
             inter.complet_int(&mut self.as_des, &offset_faces, &self.init_offset_face)
@@ -1228,8 +1460,8 @@ impl OffsetEngine {
         Ok(())
     }
 
-    /// `SelectShells`: without caps, a sheet keeps every shell; a solid only the closed ones
-    /// (`BRepOffset_Tool::Deboucle3D`).
+    /// `SelectShells`: without caps, a sheet keeps every shell; a solid, or a shape with caps,
+    /// only the shells open along its free edges at most (`BRepOffset_Tool::Deboucle3D`).
     fn select_shells(&mut self) {
         let mut free_edges = HashSet::new();
         for es in explore(&self.face_comp, ShapeEnum::Edge) {
@@ -1244,7 +1476,7 @@ impl OffsetEngine {
                 free_edges.insert(ShapeKey(es));
             }
         }
-        if !free_edges.is_empty() {
+        if !free_edges.is_empty() && self.faces.is_empty() {
             return;
         }
         self.offset_shape = deboucle_3d(&self.offset_shape, &free_edges);
@@ -1300,6 +1532,26 @@ impl OffsetEngine {
         };
         Ok(())
     }
+}
+
+/// `RemoveCorks`: the faces of `s` other than the caps, in a compound; each cap found in `s` is
+/// taken out of `faces` and put back at its end with its orientation in `s`
+/// (`NCollection_IndexedMap::RemoveKey` moves the last key into the place freed).
+fn remove_corks(s: &Shape, faces: &mut Vec<Shape>) -> Shape {
+    let bb = Builder;
+    let ss = bb.make_compound();
+    for cork in explore(s, ShapeEnum::Face) {
+        match faces.iter().position(|f| f.is_same(&cork)) {
+            None => {
+                let _ = bb.add(ss.as_shape(), &cork);
+            }
+            Some(i) => {
+                faces.swap_remove(i);
+                faces.push(cork);
+            }
+        }
+    }
+    ss.as_shape().clone()
 }
 
 /// `BRepLib::SortFaces`: planes, cylinders, cones, spheres, tori, the others.

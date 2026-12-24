@@ -657,7 +657,7 @@ pub(crate) fn put_in_bounds(f: &Face, e: &Edge, c2d: &HCurve2d) -> Result<HCurve
 
 /// `BuildPCurves` of `BRepOffset_Tool.cxx`: projects the edge on the face when it has no pcurve
 /// there yet.
-fn build_pcurves(e: &Edge, f: &Face) -> Result<()> {
+pub(crate) fn build_pcurves(e: &Edge, f: &Face) -> Result<()> {
     if bt::curve_on_surface(e, f).0.is_some() {
         return Ok(());
     }
