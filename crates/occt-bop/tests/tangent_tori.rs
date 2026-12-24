@@ -287,3 +287,39 @@ fn raster_sweeps_cut_at_once_leave_one_solid() {
     let v = volume(&out);
     assert!((v - 159_886.392_103_008).abs() <= 1e-9 * v, "volume {v}");
 }
+
+/// Part of the raster plate and two consecutive sweep pieces of the ball, which overlap in a strip
+/// some 1e-4 thick where their cylinders, both tangent to the ball between them, cross. In one Cut,
+/// the face of the first piece that bounds the strip was classified out of the second piece by the
+/// angle test at a short edge among those near-tangent faces (its other edges said in): the second
+/// piece's split then kept the strip, matched none of the plate's splits, and a 26.5 mm³ solid
+/// inside the second piece stayed in the result. OCCT 8.0.2 does the same (349.463, two solids);
+/// cutting the pieces one after the other, or their fuse, gives 322.937368.
+#[test]
+fn raster_sweeps_sharing_a_ball_cut_at_once() {
+    let all = occt_topo::brep_tools::read(include_str!("data/raster_two_sweeps_tangent_strip.brep"))
+        .unwrap()
+        .shape;
+    let mut it = occt_topo::topods::Iterator::new(&all, true, true);
+    let plate = it.value().clone();
+    it.next();
+    let mut tools = Vec::new();
+    while it.more() {
+        tools.push(it.value().clone());
+        it.next();
+    }
+    assert_eq!(tools.len(), 2);
+    let op = occt_bop::Cut::new_multi(vec![plate], tools);
+    assert!(op.is_done());
+    let out = op.shape().clone();
+    assert!(is_valid(&out), "Cut invalid");
+    let mut nb_solids = 0;
+    let mut ex = occt_topo::top_exp::Explorer::find(&out, occt_topo::ShapeEnum::Solid);
+    while ex.more() {
+        nb_solids += 1;
+        ex.next();
+    }
+    assert_eq!(nb_solids, 1);
+    let v = volume(&out);
+    assert!((v - 322.937_368).abs() <= 1e-6 * v, "volume {v}");
+}

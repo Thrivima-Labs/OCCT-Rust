@@ -146,6 +146,15 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- bop (bench/a3): BOPTools_AlgoTools::IsInternalFace trusts the angle test at the first edge the face shares
+  with two faces of the solid. A split face is all in or all out, so the port reads every such edge and, if
+  their answers differ, classifies the face by a point (OCCT's own fallback) instead. Where two sweep pieces of
+  a ball overlap in a strip 1e-4 thick, their cylinders both tangent to the ball, one short edge among those
+  near-tangent faces said out where three said in; the strip then stayed with the wrong piece and a 26.5 mm³
+  solid inside the tools survived a multi-tool Cut (OCCT 8.0.2 too: 349.463 for 322.937,
+  `raster_sweeps_sharing_a_ball_cut_at_once`). When the edges agree nothing changes. Not yet: the same
+  near-tangency fools every edge of a face at once when a piece's start sphere lies on the cavity an earlier
+  ball cut left (Common 0 for 30.98, both kernels); the angle test has no noise bound there.
 - prim (bench/a3): BRepSweep_Translation::DirectSolid orients a prism by the normal at the middle of the
   face's UV box, which can lie off the face: a half sphere cut through its centre across the seam has the
   whole period for its U bounds, the middle falls on the other half, and OCCT 8.0.2 returns the prism inside out

@@ -1478,6 +1478,10 @@ pub fn is_internal_face(
     is_internal_face_with_bounds(face, solid, mef, None, tol, ctx)
 }
 
+/// Departure from OCCT, here and in `is_internal_face_with_bounds`: OCCT trusts the angle test at the
+/// first edge the face shares with two faces of the solid. A split face is all in or all out, so the
+/// other such edges must agree; where one does not (a short edge among near-tangent faces, where the
+/// directions into the faces are lost), the face is classified by a point instead.
 fn is_internal_face_with_edge_map(
     face: &Face,
     solid: &Solid,
@@ -1495,7 +1499,7 @@ fn is_internal_face_with_edge_map(
         if let Some(e) = es.as_edge() {
             if let Some(lf) = mef_edges.get(&ShapeKey(es.clone())) {
                 if es.orientation() != Orientation::Internal && !brep_tool::degenerated(&e) {
-                    if lf.len() == 1 {
+                    if lf.len() == 1 && !found_edge {
                         if let Some(f1) = lf[0].0.as_face() {
                             if lf[0].1.as_shape().orientation() == Orientation::Internal {
                                 i_ret = is_internal_face_pair_edges(
@@ -1513,7 +1517,7 @@ fn is_internal_face_with_edge_map(
                         }
                     } else if lf.len() == 2 {
                         if let (Some(f1), Some(f2)) = (lf[0].0.as_face(), lf[1].0.as_face()) {
-                            i_ret = is_internal_face_pair_edges(
+                            let r = is_internal_face_pair_edges(
                                 face,
                                 &e,
                                 &f1,
@@ -1522,9 +1526,17 @@ fn is_internal_face_with_edge_map(
                                 lf[1].1.clone(),
                                 ctx,
                             );
-                            if i_ret != 2 {
-                                found_edge = true;
-                                break;
+                            match (r, found_edge) {
+                                (2, _) => {}
+                                (_, false) => {
+                                    i_ret = r;
+                                    found_edge = true;
+                                }
+                                (_, true) if r != i_ret => {
+                                    found_edge = false;
+                                    break;
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1558,7 +1570,7 @@ fn is_internal_face_with_bounds(
         if let Some(e) = es.as_edge() {
             if let Some(lf) = mef.get(&ShapeKey(es.clone())) {
                 if es.orientation() != Orientation::Internal && !brep_tool::degenerated(&e) {
-                    if lf.len() == 1 {
+                    if lf.len() == 1 && !found_edge {
                         if let Some(f1) = lf[0].as_face() {
                             if let Some(e1) = BopdsAlgoTools::get_edge_on_face(&e, &f1) {
                                 if e1.as_shape().orientation() == Orientation::Internal {
@@ -1570,10 +1582,18 @@ fn is_internal_face_with_bounds(
                         }
                     } else if lf.len() == 2 {
                         if let (Some(f1), Some(f2)) = (lf[0].as_face(), lf[1].as_face()) {
-                            i_ret = is_internal_face_pair(face, &e, &f1, &f2, ctx);
-                            if i_ret != 2 {
-                                found_edge = true;
-                                break;
+                            let r = is_internal_face_pair(face, &e, &f1, &f2, ctx);
+                            match (r, found_edge) {
+                                (2, _) => {}
+                                (_, false) => {
+                                    i_ret = r;
+                                    found_edge = true;
+                                }
+                                (_, true) if r != i_ret => {
+                                    found_edge = false;
+                                    break;
+                                }
+                                _ => {}
                             }
                         }
                     }
