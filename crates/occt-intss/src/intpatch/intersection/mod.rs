@@ -197,11 +197,7 @@ impl Intersection {
             SurfaceType::Plane | SurfaceType::Cylinder | SurfaceType::Sphere | SurfaceType::Cone | SurfaceType::Torus => {
                 return Ok(())
             }
-            SurfaceType::SurfaceOfExtrusion => {
-                return Err(Error::NotImplemented(
-                    "Geom2dInt_GInter self-intersection (IntPatch_Intersection::Perform on an extrusion)",
-                ))
-            }
+            SurfaceType::SurfaceOfExtrusion if !extrusion_profile_crosses_itself(s1)? => return Ok(()),
             _ => {}
         }
         let r = engines::prmprm_self(s1, d1, tol_tang, tol_arc, self.my_fleche, self.my_uv_max_step)?;
@@ -781,4 +777,56 @@ impl Intersection {
     pub fn points(&self) -> &[Point] {
         &self.spnt
     }
+}
+
+/// The extrusion branch of IntPatch_Intersection::Perform(S1, D1, TolArc, TolTang): the basis curve projected
+/// along the extrusion's direction onto the plane through the origin normal to it (ProjLib_ProjectOnPlane, then
+/// ProjLib_ProjectedCurve and ProjLib::MakePCurveOfType), and the self-intersections of that profile
+/// (Geom2dInt_GInter(C, TolConf, Tol)). False, and no lines, when the profile does not cross itself, or is closed
+/// and meets itself once (at its closure); otherwise the surface goes on to the PrmPrm self-intersection.
+fn extrusion_profile_crosses_itself(s1: &Surface) -> Result<bool> {
+    use occt_extrema::proj_lib::project_on_plane::ProjectOnPlane;
+    use occt_extrema::proj_lib::projected_curve::ProjectedCurve;
+    use occt_geom::geom2d::{
+        Circle2d, Curve2d, Ellipse2d, HCurve2d, Hyperbola2d, Line2d, Parabola2d,
+    };
+    use occt_geom::{CurveType, Geom2dAdaptorCurve, GeomAdaptorSurface, Plane};
+    use std::sync::Arc;
+    let direction = s1.direction()?;
+    let axis = occt_gp::Ax3::from_pnt_dir(Pnt::new(0.0, 0.0, 0.0), direction);
+    let occt_brepadaptor::CurveAdaptor::Geom(basis) = s1.basis_curve()? else {
+        return Err(Error::NotImplemented("IntPatch_Intersection: an extrusion over a curve that is not a GeomAdaptor_Curve"));
+    };
+    let projector = ProjectOnPlane::along_normal(&axis, &basis, precision::confusion(), true).map_err(infinite::ext_err)?;
+    let proj_curve = projector
+        .get_result()
+        .ok_or(Error::Failure("ProjLib_ProjectOnPlane::GetResult: null result"))?;
+    let plane = Arc::new(occt_geom::Surface::Plane(Plane::new(axis)));
+    let plane_adaptor = GeomAdaptorSurface::new(&plane)?;
+    let projected = ProjectedCurve::with_default_tolerance(&plane_adaptor, proj_curve).map_err(infinite::ext_err)?;
+    // ProjLib::MakePCurveOfType: a Bezier or anything else throws Standard_NotImplemented in OCCT itself.
+    let pcurve: HCurve2d = match projected.get_type() {
+        CurveType::Line => Arc::new(Curve2d::Line(Line2d::from_lin2d(&projected.line().map_err(infinite::ext_err)?))),
+        CurveType::Circle => Arc::new(Curve2d::Circle(Circle2d::from_circ2d(&projected.circle().map_err(infinite::ext_err)?))),
+        CurveType::Ellipse => Arc::new(Curve2d::Ellipse(Ellipse2d::from_elips2d(&projected.ellipse().map_err(infinite::ext_err)?))),
+        CurveType::Parabola => Arc::new(Curve2d::Parabola(Parabola2d::from_parab2d(&projected.parabola().map_err(infinite::ext_err)?))),
+        CurveType::Hyperbola => {
+            Arc::new(Curve2d::Hyperbola(Hyperbola2d::from_hypr2d(&projected.hyperbola().map_err(infinite::ext_err)?)))
+        }
+        CurveType::BSplineCurve => projected.bspline().map_err(infinite::ext_err)?,
+        _ => return Err(Error::Failure("ProjLib::MakePCurveOfType (Standard_NotImplemented)")),
+    };
+    let mut ac = Geom2dAdaptorCurve::default();
+    ac.load_with_bounds(&pcurve, projected.first_parameter(), projected.last_parameter())?;
+    let mut inter = occt_int2d::GInter::new();
+    inter
+        .perform_self_whole(&ac, precision::confusion(), precision::confusion())
+        .map_err(infinite::int2d_err)?;
+    if inter.is_done() {
+        let empty = inter.is_empty().map_err(infinite::int2d_err)?;
+        if empty || (ac.is_closed()? && inter.nb_points().map_err(infinite::int2d_err)? == 1) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

@@ -6,6 +6,9 @@
 // enough out to fold over, domains on the whole curve or a part of it, and tolerances from 1e-10 to 1e-5.
 // Case: {"c": curve description (oracle/geom2d_common.hxx), "dom": domain (oracle/int2d_common.hxx), "tc": TolConf,
 //        "t": Tol, then the result (oracle/int2d_common.hxx) or "e":1 when OCCT threw}.
+// A second pass (its own seed, after the first pass's cases) calls the domain-less overload
+// Geom2dInt_GInter(C, TolConf, Tol) on the adaptor bounded to [u1, u2] (IntPatch_Intersection's self-intersection
+// of an extrusion calls it); those cases carry "w":1 and their "dom" gives u1 and u2.
 #include "geom2d_common.hxx"
 #include "int2d_common.hxx"
 #include <Geom2dAdaptor_Curve.hxx>
@@ -21,6 +24,7 @@ using V = std::vector<double>;
 using H = occ::handle<Geom2d_Curve>;
 
 static oracle::Out out;
+static bool g_whole = false;
 
 static V dom_desc(const H &c, double u1, double u2, double tol) {
   gp_Pnt2d p1 = c->Value(u1), p2 = c->Value(u2);
@@ -32,6 +36,18 @@ static void run(const H &c, const V &vc, double u1, double u2, double dtol, doub
   V vd = dom_desc(c, u1, u2, dtol);
   std::string s = "{\"c\":" + oracle::arr(vc) + ",\"dom\":" + oracle::arr(vd) + ",\"tc\":" + oracle::num(tolconf) +
                   ",\"t\":" + oracle::num(tol) + ",";
+  if (g_whole) {
+    s += "\"w\":1,";
+    try {
+      Geom2dAdaptor_Curve AC(c, u1, u2);
+      Geom2dInt_GInter I(AC, tolconf, tol);
+      s += i2d::result(I);
+    } catch (Standard_Failure &) {
+      s += "\"e\":1";
+    }
+    out.case_(s + "}");
+    return;
+  }
   try {
     IntRes2d_Domain D;
     D.SetValues(c->Value(u1), u1, dtol, c->Value(u2), u2, dtol);
@@ -178,5 +194,12 @@ int main() {
   for (int i = 0; i < 150; ++i) retrace(r);
   for (int i = 0; i < 150; ++i) folded_offset(r);
   for (int i = 0; i < 20; ++i) circle(r);
+  g_whole = true;
+  Rng w(0x3b0e7);
+  for (int i = 0; i < 200; ++i) random_curve(w);
+  for (int i = 0; i < 80; ++i) looped(w);
+  for (int i = 0; i < 40; ++i) retrace(w);
+  for (int i = 0; i < 40; ++i) folded_offset(w);
+  for (int i = 0; i < 10; ++i) circle(w);
   out.end();
 }
