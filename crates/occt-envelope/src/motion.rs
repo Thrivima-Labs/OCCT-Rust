@@ -218,20 +218,66 @@ impl CompoundMotion {
     /// The world velocity field at `t` as a twist: the velocity of the body point at world `x`
     /// is `omega × x + v0`.
     pub fn twist(&self, t: f64) -> (V3, V3) {
-        // velocity is affine in x: read it at the origin and at three unit offsets
-        let b0 = self.inverse(t, [0.0; 3]);
-        let (_, v0) = self.apply_d1(t, b0);
-        let mut cols = [[0.0; 3]; 3];
-        for (i, c) in cols.iter_mut().enumerate() {
-            let mut e = [0.0; 3];
-            e[i] = 1.0;
-            let b = self.inverse(t, e);
-            let (_, v) = self.apply_d1(t, b);
-            *c = sub(v, v0);
+        self.twist_d1(t).0
+    }
+
+    /// The twist `(ω, v₀)` at `t` and its derivative `(ω̇, v̇₀)`, in closed form. Each step `S`
+    /// (pose `R_s, c_s`, constant twist `ω_s, v_s`) applied after the motion so far (twist
+    /// `ω, v`) gives `ω' = ω_s + R_s ω`, `v' = v_s + R_s v − (R_s ω) × c_s`; with
+    /// `Ṙ_s = [ω_s]× R_s` and `ċ_s = ω_s × c_s + v_s` (the step's own velocity at `c_s`),
+    /// `ω̇' = ω_s × (R_s ω) + R_s ω̇` and
+    /// `v̇' = ω_s × (R_s v) + R_s v̇ − ω̇_R × c_s − (R_s ω) × ċ_s`, with `ω̇_R = ω_s × (R_s ω) + R_s ω̇`.
+    pub fn twist_d1(&self, t: f64) -> ((V3, V3), (V3, V3)) {
+        let (mut w, mut v, mut dw, mut dv) = ([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]);
+        for s in &self.steps {
+            match *s {
+                Step::Turn { origin, axis, rate } => {
+                    let a = rate * t;
+                    let ws = scale(axis, rate);
+                    let vs = cross(origin, ws);
+                    let cs = sub(origin, rotate_vec(origin, axis, a));
+                    let rw = rotate_vec(w, axis, a);
+                    let rv = rotate_vec(v, axis, a);
+                    let rdw = rotate_vec(dw, axis, a);
+                    let rdv = rotate_vec(dv, axis, a);
+                    let dcs = add(cross(ws, cs), vs);
+                    let drw = add(cross(ws, rw), rdw);
+                    let nw = add(ws, rw);
+                    let nv = sub(add(vs, rv), cross(rw, cs));
+                    let ndv = sub(sub(add(cross(ws, rv), rdv), cross(drw, cs)), cross(rw, dcs));
+                    (w, v, dw, dv) = (nw, nv, drw, ndv);
+                }
+                Step::Slide { per_unit } => {
+                    // R_s = I, c_s = per_unit·t, ω_s = 0, v_s = per_unit
+                    let cs = scale(per_unit, t);
+                    let nv = sub(add(per_unit, v), cross(w, cs));
+                    let ndv = sub(sub(dv, cross(dw, cs)), cross(w, per_unit));
+                    (v, dv) = (nv, ndv);
+                }
+            }
         }
-        // skew matrix W with W e_i = cols[i]; omega = (W32, W13, W21)
-        let omega = [cols[1][2], cols[2][0], cols[0][1]];
-        (omega, v0)
+        ((w, v), (dw, dv))
+    }
+
+    /// The same motion as `occt_motion`'s [`occt_motion::Composed`]: steady steps at rates
+    /// (`None` if a turn's axis is no direction).
+    pub fn composed(&self) -> Option<occt_motion::Composed> {
+        use occt_gp::{Ax1, Dir, Pnt, Vec3};
+        let mut c = occt_motion::Composed::new();
+        for s in &self.steps {
+            c = match *s {
+                Step::Turn { origin, axis, rate } => c.then(
+                    occt_motion::Steady::Turn {
+                        axis: Ax1::new(Pnt::new(origin[0], origin[1], origin[2]), Dir::new(axis[0], axis[1], axis[2]).ok()?),
+                    },
+                    rate,
+                ),
+                Step::Slide { per_unit } => {
+                    c.then(occt_motion::Steady::Slide { direction: Vec3::new(per_unit[0], per_unit[1], per_unit[2]) }, 1.0)
+                }
+            };
+        }
+        Some(c)
     }
 
     /// Whether the pose at `t1` equals the pose at `t0` to `tol` over a body of size `size`.
@@ -247,6 +293,48 @@ impl CompoundMotion {
             Step::Turn { axis, .. } => norm(cross(axis, n)) < 1e-14,
             Step::Slide { per_unit } => dot(per_unit, n).abs() <= 1e-14 * norm(per_unit),
         })
+    }
+}
+
+/// The motion as the shared [`occt_motion::RigidMotion`]: pose, twist and its derivative in
+/// closed form; whether it is steady as `occt_motion`'s own classifier says (one source of truth
+/// for which compound motions reduce to a slide, a turn or a screw); the speed bound the tighter
+/// of this crate's and `occt_motion`'s (both are bounds).
+impl occt_motion::RigidMotion for CompoundMotion {
+    fn pose(&self, t: f64) -> occt_motion::Pose {
+        let c = self.apply(t, [0.0; 3]);
+        let cols = [self.apply_vec(t, [1.0, 0.0, 0.0]), self.apply_vec(t, [0.0, 1.0, 0.0]), self.apply_vec(t, [0.0, 0.0, 1.0])];
+        let mut r = [[0.0; 3]; 3];
+        for (i, row) in r.iter_mut().enumerate() {
+            for (j, x) in row.iter_mut().enumerate() {
+                *x = cols[j][i];
+            }
+        }
+        occt_motion::Pose { r, c }
+    }
+
+    fn twist(&self, t: f64) -> occt_motion::Twist {
+        let (w, v) = CompoundMotion::twist(self, t);
+        occt_motion::Twist { w, v }
+    }
+
+    fn twist_d1(&self, t: f64) -> occt_motion::Twist {
+        let (_, (w, v)) = CompoundMotion::twist_d1(self, t);
+        occt_motion::Twist { w, v }
+    }
+
+    fn steady(&self) -> Option<occt_motion::SteadyForm> {
+        self.composed()?.steady()
+    }
+
+    fn inverse_point(&self, y: V3, t: f64) -> V3 {
+        self.inverse(t, y)
+    }
+
+    fn speed_bound(&self, y: V3, t0: f64, t1: f64) -> Option<f64> {
+        let own = CompoundMotion::speed_bound(self, y, t0.abs().max(t1.abs()));
+        let other = self.composed().and_then(|c| c.speed_bound(y, t0, t1)).unwrap_or(f64::INFINITY);
+        Some(own.min(other))
     }
 }
 
@@ -307,6 +395,65 @@ mod tests {
         }
     }
 
+    fn skew() -> CompoundMotion {
+        CompoundMotion::new()
+            .turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7)
+            .slide([0.1, -0.2, 0.3])
+            .turn([0.0, 0.5, 0.5], [0.94, 0.24, 0.24], -1.3)
+            .turn([-5.0, 1.0, 0.0], [0.0, 0.0, 1.0], 2.0)
+    }
+
+    /// The closed-form twist is the velocity field, its derivative the twist's, and the shared
+    /// trait's defaults agree with this crate's own derivatives.
+    #[test]
+    fn rigid_motion_twist_and_derivatives() {
+        use occt_motion::RigidMotion;
+        let m = skew();
+        for &t in &[-1.1, 0.0, 0.37, 2.5] {
+            let (w, v) = m.twist(t);
+            for y in [[0.0, 0.0, 0.0], [1.0, -2.0, 0.5], [-3.0, 4.0, 2.0]] {
+                let vel = m.apply_d1(t, m.inverse(t, y)).1;
+                assert!(close(vel, add(cross(w, y), v), 1e-13), "{vel:?}");
+                let acc = m.apply_d2(t, m.inverse(t, y), false).2;
+                assert!(close(acc, RigidMotion::point_d2(&m, y, t), 1e-12), "{acc:?}");
+                assert!(close(RigidMotion::inverse_point(&m, y, t), m.inverse(t, y), 1e-15));
+                let p = RigidMotion::pose(&m, t);
+                assert!(close(p.apply(m.inverse(t, y)), y, 1e-13));
+            }
+            // fourth-order differences of the twist
+            let h = 1e-3;
+            let tw = |x: f64| m.twist_d1(x).0;
+            let d4 = |k: usize| -> V3 {
+                let pick = |x: f64| if k == 0 { tw(x).0 } else { tw(x).1 };
+                let mut out = [0.0; 3];
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = (-pick(t + 2.0 * h)[i] + 8.0 * pick(t + h)[i] - 8.0 * pick(t - h)[i] + pick(t - 2.0 * h)[i]) / (12.0 * h);
+                }
+                out
+            };
+            let (_, (dw, dv)) = m.twist_d1(t);
+            assert!(close(dw, d4(0), 1e-9), "{dw:?} vs {:?} at {t}", d4(0));
+            assert!(close(dv, d4(1), 1e-9), "{dv:?} vs {:?} at {t}", d4(1));
+        }
+    }
+
+    /// Which compound motions are steady: as `occt_motion` classifies them.
+    #[test]
+    fn rigid_motion_steady_forms() {
+        use occt_motion::{RigidMotion, Steady};
+        let z = [0.0, 0.0, 1.0];
+        let one = CompoundMotion::new().turn([1.0, 0.0, 0.0], z, 2.0);
+        assert!(matches!(one.steady().map(|f| f.motion), Some(Steady::Turn { .. })));
+        let slides = CompoundMotion::new().slide([1.0, 0.0, 0.0]).slide([0.0, 2.0, 0.0]);
+        assert!(matches!(slides.steady().map(|f| f.motion), Some(Steady::Slide { .. })));
+        let screw = CompoundMotion::new().turn([1.0, 0.0, 0.0], z, 1.0).slide([0.0, 0.0, 0.5]);
+        assert!(matches!(screw.steady().map(|f| f.motion), Some(Steady::Screw { .. })));
+        // opposite turns about parallel distinct lines: a translation round a circle, not steady
+        let parallel = CompoundMotion::new().turn([0.0; 3], z, 1.0).turn([-50.0, 0.0, 0.0], z, -1.0);
+        assert!(parallel.steady().is_none());
+        assert!(skew().steady().is_none());
+    }
+
     /// The speed bound holds for the pulled-back point of every world point and time.
     #[test]
     fn speed_bound_holds() {
@@ -324,6 +471,8 @@ mod tests {
                 let p = m.inverse(t, x);
                 let v = norm(m.apply_d1(t, p).1);
                 assert!(v <= bound * (1.0 + 1e-12), "speed {v} over the bound {bound} at x {x:?}, t {t}");
+                let shared = occt_motion::RigidMotion::speed_bound(&m, x, -tmax, tmax).unwrap();
+                assert!(shared <= bound && v <= shared * (1.0 + 1e-12), "speed {v} over the shared bound {shared}");
             }
         }
     }
