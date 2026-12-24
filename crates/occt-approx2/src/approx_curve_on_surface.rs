@@ -495,7 +495,7 @@ is_forward: bool,
                 return Ok(None);
             }
         }
-        let iso = surf.u_iso(param)?;
+        let iso = crate::offset_iso::u_iso(&surf, param)?;
         c3d = if is_to_trim { Curve::Trimmed(occt_geom::TrimmedCurve::new(Arc::new(iso), av1, av2, true, true)?) } else { iso };
     } else {
         let mut au1 = cmin(f2d.x(), l2d.x());
@@ -515,7 +515,7 @@ is_forward: bool,
                 return Ok(None);
             }
         }
-        let iso = surf.v_iso(param)?;
+        let iso = crate::offset_iso::v_iso(&surf, param)?;
         c3d = if is_to_trim { Curve::Trimmed(occt_geom::TrimmedCurve::new(Arc::new(iso), au1, au2, true, true)?) } else { iso };
     }
     let mut bs = occt_convert::geom_convert::curve_to_bspline_curve(&c3d, ParameterisationType::QuasiAngular)?;
