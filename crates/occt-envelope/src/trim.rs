@@ -241,8 +241,11 @@ pub fn trim_all(ctx: &Ctx) -> Result<Trimmed, String> {
         }
     }
     let mut cuts: Vec<Vec<f64>> = ctx.g.iter().map(|c| if c.closed { vec![] } else { vec![0.0, c.len] }).collect();
+    // where a curve, as one patch sees it, may change from bounding to not: where a crossing or
+    // a side's curve crosses or ends on it (not where a splitting line does)
+    let mut bnds: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ctx.g.len()];
     for k in 0..shell.patches.len() {
-        cut_patch(ctx, k, &mut cuts)?;
+        cut_patch(ctx, k, &mut cuts, &mut bnds)?;
     }
     // merge the cuts each patch found
     for (gi, cs) in cuts.iter_mut().enumerate() {
@@ -280,13 +283,13 @@ pub fn trim_all(ctx: &Ctx) -> Result<Trimmed, String> {
     }
     let mut faces = Vec::new();
     for k in 0..shell.patches.len() {
-        faces.extend(trim_patch(ctx, k, &cuts)?);
+        faces.extend(trim_patch(ctx, k, &cuts, &bnds)?);
     }
     Ok(Trimmed { curves: ctx.g.clone(), cuts, faces })
 }
 
 /// The cuts patch `k` makes on the curves it sees.
-fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>]) -> Result<(), String> {
+fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize, f64)>]) -> Result<(), String> {
     let d = ctx.shell.patches[k].domain();
     let sc = [d[1] - d[0], d[3] - d[2]];
     let norm2 = |p: P2| [(p[0] - d[0]) / sc[0], (p[1] - d[2]) / sc[1]];
@@ -322,6 +325,7 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>]) -> Result<(), String> {
                 let p = norm2(ctx.uv(*lc, s_end));
                 if (p[axis] - n_at).abs() <= 1e-9 && (1e-9..=1.0 - 1e-9).contains(&p[1 - axis]) {
                     cuts[il.g].push(p[1 - axis]);
+                    bnds[il.g].push((il.side, p[1 - axis]));
                 }
             }
         }
@@ -345,6 +349,7 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>]) -> Result<(), String> {
                 let dist = (w[0] - e[0] * t).hypot(w[1] - e[1] * t);
                 if dist <= side_tol && (-side_tol..=1.0 + side_tol).contains(&t) {
                     cuts[gl.g].push(t.clamp(0.0, 1.0));
+                    bnds[gl.g].push((gl.side, t.clamp(0.0, 1.0)));
                     on = true;
                 }
             }
@@ -469,6 +474,13 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>]) -> Result<(), String> {
                 }
                 cuts[la.g].push(wrap(gca, sa));
                 cuts[lb.g].push(wrap(gcb, sb));
+                let iso = |c: &GCurve| matches!(c.kind, GKind::Iso { .. });
+                if !iso(gcb) {
+                    bnds[la.g].push((la.side, wrap(gca, sa)));
+                }
+                if !iso(gca) {
+                    bnds[lb.g].push((lb.side, wrap(gcb, sb)));
+                }
             }
         }
     }
@@ -476,7 +488,7 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>]) -> Result<(), String> {
 }
 
 /// The trimmed faces of patch `k`, from the merged cuts.
-fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>]) -> Result<Vec<DFace>, String> {
+fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]) -> Result<Vec<DFace>, String> {
     let d = ctx.shell.patches[k].domain();
     let sc = [d[1] - d[0], d[3] - d[2]];
     let norm2 = |p: P2| [(p[0] - d[0]) / sc[0], (p[1] - d[2]) / sc[1]];
@@ -511,7 +523,33 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>]) -> Result<Vec<DFace>, Stri
                 bounds.push((w[0], w[1]));
             }
         }
-        for (a, b) in bounds {
+        // pieces between classification boundaries form runs, each classified once along its
+        // whole length (a piece cut only by a splitting line or by the other view of its curve
+        // can lie wholly where classification is ill-conditioned, next to a swallowtail's tip)
+        let tolc = 1e-8 * c.len.max(1.0);
+        let is_bound = |x: f64| {
+            bnds[lc.g].iter().any(|&(side, y)| {
+                side == lc.side && {
+                    let d = (x - y).abs();
+                    d <= tolc || (c.closed && (d - c.len).abs() <= tolc)
+                }
+            })
+        };
+        let n = bounds.len();
+        let starts: Vec<bool> = (0..n).map(|i| (i == 0 && !c.closed) || is_bound(bounds[i].0)).collect();
+        let first = if c.closed { starts.iter().position(|&b| b).unwrap_or(0) } else { 0 };
+        let mut runs: Vec<(f64, f64, Vec<usize>)> = Vec::new();
+        for j in 0..n {
+            let i = (first + j) % n;
+            if j == 0 || starts[i] {
+                runs.push((bounds[i].0, bounds[i].1, vec![i]));
+            } else {
+                let r = runs.last_mut().unwrap();
+                r.1 = bounds[i].1 + if bounds[i].1 < r.1 { c.len } else { 0.0 };
+                r.2.push(i);
+            }
+        }
+        for (a, b, pieces) in runs {
             let len = {
                 let p0 = norm2(ctx.uv(*lc, a));
                 let p1 = norm2(ctx.uv(*lc, 0.5 * (a + b)));
@@ -556,22 +594,24 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>]) -> Result<Vec<DFace>, Stri
                     "a piece of a trimming curve on patch {k} classifies differently along its length ({verdicts:?})"
                 ));
             }
-            match verdicts[0] {
-                (1 | -1, _) if is_iso => {
-                    return Err(format!("a splitting line on patch {k} runs along the trimmed boundary"));
+            for i in pieces {
+                let (a, b) = bounds[i];
+                match verdicts[0] {
+                    (1 | -1, _) if is_iso => {
+                        return Err(format!("a splitting line on patch {k} runs along the trimmed boundary"));
+                    }
+                    (1, s) => kept_subs.push(Sub { lc: *lc, sa: a, sb: b, sense: s }),
+                    (-1, s) => kept_subs.push(Sub { lc: *lc, sa: b, sb: a, sense: s }),
+                    (2, _) => {
+                        return Err(format!("the solid changes sides across a trimming curve on patch {k}"));
+                    }
+                    // a splitting line through a trimmed face: an edge between its two parts
+                    (3, s) => {
+                        kept_subs.push(Sub { lc: *lc, sa: a, sb: b, sense: s });
+                        kept_subs.push(Sub { lc: *lc, sa: b, sb: a, sense: s });
+                    }
+                    _ => {}
                 }
-                (1, s) => kept_subs.push(Sub { lc: *lc, sa: a, sb: b, sense: s }),
-                (-1, s) => kept_subs.push(Sub { lc: *lc, sa: b, sb: a, sense: s }),
-                (2, _) => {
-                    return Err(format!("the solid changes sides across a trimming curve on patch {k}"));
-                }
-                // a splitting line through a trimmed face: an edge between its two parts
-                (3, s) => {
-                    kept_subs.push(Sub { lc: *lc, sa: a, sb: b, sense: s });
-                    kept_subs.push(Sub { lc: *lc, sa: b, sb: a, sense: s });
-                }
-
-                _ => {}
             }
         }
     }

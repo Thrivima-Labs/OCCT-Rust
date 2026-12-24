@@ -9,11 +9,12 @@
 //! mapped through the fitted surfaces.
 
 use crate::brep::{bspline_curve, pnt};
-use crate::fit::{fit_curve_capped, fit_surface, CurveFit, SurfaceFit};
+use crate::fit::{fit_curve_capped, fit_curve_metric, fit_surface, fit_surface_graded, graded_knots, CurveFit, SurfaceFit};
 use crate::motion::{norm, sub, V3};
 use crate::patch::RawShell;
 use crate::ssi::{trace_all, Traced};
-use crate::trim::{trim_all, Ctx, DEdge, LCurve, Trimmed};
+use crate::trim::{trim_all, Ctx, DEdge, DFace, LCurve, Trimmed, P2};
+use crate::chart::{cell_for, Cell, Graph, Tip};
 use crate::EnvelopeError;
 use occt_brepbuilder::{MakeEdge, MakeSolid};
 use occt_brepbuilder2::brep_lib::orient_closed_solid;
@@ -72,21 +73,6 @@ fn pcurve_of(f: &CurveFit<2>) -> Result<HCurve2d, EnvelopeError> {
     Ok(Arc::new(Curve2d::BSpline(c)))
 }
 
-/// A bound on the patch's first derivatives (sampled with a margin): how far in space a step
-/// in its parameters can move.
-fn patch_speed(p: &dyn crate::patch::Patch) -> f64 {
-    let d = p.domain();
-    let mut m: f64 = 0.0;
-    for i in 0..=16 {
-        for j in 0..=16 {
-            let u = d[0] + (d[1] - d[0]) * i as f64 / 16.0;
-            let v = d[2] + (d[3] - d[2]) * j as f64 / 16.0;
-            let (pu, pv) = crate::patch::derivs(p, u, v);
-            m = m.max(norm(pu)).max(norm(pv));
-        }
-    }
-    2.0 * m.max(1e-300)
-}
 
 /// The parameter lines that split trimmed faces so that no face holds both pre-images of one of
 /// its patch's crossings with itself.
@@ -99,9 +85,10 @@ fn patch_speed(p: &dyn crate::patch::Patch) -> f64 {
 /// see one each. At a swallowtail's tip the pre-images meet, and the line runs through the tip;
 /// else it runs through the middle of the gap between them. A self-crossing no parameter line
 /// separates is left whole: its faces are still exact, only harder to read back.
-fn split_lines(shell: &RawShell, curves: &[Traced]) -> Vec<(usize, usize, f64)> {
+fn split_lines(shell: &RawShell, curves: &[Traced]) -> (Vec<(usize, usize, f64)>, Vec<Tip>) {
     let mut out: Vec<(usize, usize, f64)> = Vec::new();
-    for c in curves {
+    let mut tips: Vec<Tip> = Vec::new();
+    for (ci, c) in curves.iter().enumerate() {
         if c.pa != c.pb || c.closed {
             continue;
         }
@@ -140,6 +127,12 @@ fn split_lines(shell: &RawShell, curves: &[Traced]) -> Vec<(usize, usize, f64)> 
                     if !out.iter().any(|&(p, ax, x)| p == c.pa && ax == axis && (x - at).abs() <= 1e-6 * sc[axis]) {
                         out.push((c.pa, axis, at));
                     }
+                    if let Some(q) = tip {
+                        let end = if std::ptr::eq(q, &ends[0]) { 0 } else { 1 };
+                        let mut uv = [0.5 * (q[0] + q[2]), 0.5 * (q[1] + q[3])];
+                        uv[axis] = at;
+                        tips.push(Tip { patch: c.pa, uv, curve: ci, end, axis });
+                    }
                 }
                 break;
             }
@@ -148,7 +141,45 @@ fn split_lines(shell: &RawShell, curves: &[Traced]) -> Vec<(usize, usize, f64)> 
             }
         }
     }
-    out
+    (out, tips)
+}
+
+/// The graph charts of the faces at the tips: the two faces of each tip's cell that have the tip
+/// for a corner, one on each side of its split line.
+fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell]) -> Result<Vec<Option<Graph>>, EnvelopeError> {
+    let mut charts: Vec<Option<Graph>> = (0..tr.faces.len()).map(|_| None).collect();
+    for cell in cells {
+        let tip = cell.tip;
+        let d = ctx.shell.patches[tip.patch].domain();
+        let sc = [d[1] - d[0], d[3] - d[2]];
+        let mut found = 0;
+        for (fi, f) in tr.faces.iter().enumerate() {
+            if f.patch != tip.patch {
+                continue;
+            }
+            let touches = std::iter::once(&f.outer).chain(f.holes.iter()).flatten().any(|e| {
+                [0.0, 1.0].iter().any(|&w| {
+                    let uv = ctx.edge_uv(e, w);
+                    ((uv[0] - tip.uv[0]) / sc[0]).hypot((uv[1] - tip.uv[1]) / sc[1]) < 1e-7
+                })
+            });
+            if !touches {
+                continue;
+            }
+            let b = face_box(ctx, f);
+            if !cell.contains([b[0], b[2]], 1e-4) || !cell.contains([b[1], b[3]], 1e-4) {
+                return Err(EnvelopeError::Topology(format!("a face at a swallowtail's tip reaches out of its cell ({b:?}, {cell:?})")));
+            }
+            let mid = 0.5 * (b[2 * tip.axis] + b[2 * tip.axis + 1]);
+            let sign = if mid > tip.uv[tip.axis] { 1.0 } else { -1.0 };
+            charts[fi] = Some(Graph::new(ctx.shell, ctx.curves, cell, sign).map_err(EnvelopeError::Topology)?);
+            found += 1;
+        }
+        if found != 2 {
+            return Err(EnvelopeError::Topology(format!("{found} faces meet at a swallowtail's tip, not two")));
+        }
+    }
+    Ok(charts)
 }
 
 /// Builds the solid bounded by the trimmed raw boundary.
@@ -164,11 +195,25 @@ pub fn solid_from_raw(shell: &RawShell, grids: &[(usize, usize)]) -> Result<(Sha
         eprintln!("time: traced {:.2?}", t0.elapsed());
     }
     let mut ctx = Ctx::new(shell, &curves);
-    for (patch, axis, at) in split_lines(shell, &curves) {
+    let (lines, tips) = split_lines(shell, &curves);
+    for (patch, axis, at) in lines {
         if timing {
             eprintln!("split line: patch {patch} axis {axis} at {at}");
         }
         ctx.add_iso(patch, axis, at);
+    }
+    // a cell round each swallowtail's tip, cut off the rest of its patch, for the faces there to
+    // be given graph charts (crate::chart)
+    let mut cells: Vec<Cell> = Vec::new();
+    for tip in &tips {
+        let cell = cell_for(&*shell.patches[tip.patch], &curves[tip.curve], *tip, &tips).map_err(EnvelopeError::Topology)?;
+        if timing {
+            eprintln!("tip cell: {cell:?}");
+        }
+        for (axis, at) in [(0, tip.uv[0] - cell.hu), (0, tip.uv[0] + cell.hu), (1, tip.uv[1] - cell.hv), (1, tip.uv[1] + cell.hv)] {
+            ctx.add_iso(tip.patch, axis, at);
+        }
+        cells.push(cell);
     }
     let mut report = Report { crossing_curves: curves.len(), ..Default::default() };
     if std::env::var("ENVELOPE_DEBUG").is_ok() {
@@ -216,7 +261,8 @@ pub fn solid_from_raw(shell: &RawShell, grids: &[(usize, usize)]) -> Result<(Sha
     if tr.faces.is_empty() {
         return Err(EnvelopeError::Topology("nothing of the raw boundary bounds the swept solid".into()));
     }
-    let solid = build(&ctx, &tr, &mut report)?;
+    let charts = tip_charts(&ctx, &tr, &cells)?;
+    let solid = build(&ctx, &tr, &charts, &mut report)?;
     if timing {
         eprintln!("time: built {:.2?}", t0.elapsed());
     }
@@ -268,17 +314,94 @@ fn fit_escalating<const D: usize>(f: &dyn Fn(f64) -> [f64; D], tol: f64) -> Resu
     Err(last.unwrap())
 }
 
-fn dump(f: &dyn Fn(f64) -> V3) {
-    let mut out = String::new();
-    for i in 0..=4000 {
-        let w = i as f64 / 4000.0;
-        let p = f(w);
-        out += &format!("{w} {} {} {}\n", p[0], p[1], p[2]);
+/// [`fit_escalating`] with the error measured by `metric`.
+fn fit_escalating_metric<const D: usize>(
+    f: &dyn Fn(f64) -> [f64; D],
+    tol: f64,
+    metric: &dyn Fn(&[f64; D], &[f64; D]) -> f64,
+) -> Result<CurveFit<D>, crate::fit::FitError> {
+    let mut last = None;
+    for (mult, spans) in [(1.0, 512), (4.0, 512), (16.0, 1024), (64.0, 4096)] {
+        match fit_curve_metric::<D>(f, 0.0, 1.0, tol * mult, 4, spans, metric) {
+            Ok(c) => return Ok(c),
+            Err(e) => last = Some(e),
+        }
     }
-    let _ = std::fs::write("/data/occt-bench/a5-scratch/fitfail.txt", out);
+    Err(last.unwrap())
 }
 
-fn build(ctx: &Ctx, tr: &Trimmed, report: &mut Report) -> Result<Shape, EnvelopeError> {
+
+/// The face's box in its patch's parameter plane: the exact extent of its loops' pre-images,
+/// widened only by the pcurves' own rounding.
+///
+/// The box is the fitted surface's whole domain, and anything in it beyond the face is still
+/// surface a reader may land on: where a loop runs along a self-crossing of its sheet (the
+/// trimming curve of a swallowtail) the crossing's other pre-image comes up to the face's own
+/// at the swallowtail's tip, on the far side of the line split through the tip. A margin of any
+/// size there takes in the other pre-image, and a reader inverting the edge's points onto the
+/// surface finds two exact answers and may take either (the harness then integrates round a
+/// loop that jumps between them). So no margin beyond the pcurves' tolerance: the extremes are
+/// found on a dense sampling of each edge and refined to rounding by golden-section search.
+fn face_box(ctx: &Ctx, f: &DFace) -> [f64; 4] {
+    let pd = ctx.shell.patches[f.patch].domain();
+    let d = loops_box(ctx, f, &|uv| uv);
+    let (mu, mv) = (1e-8 * (pd[1] - pd[0]), 1e-8 * (pd[3] - pd[2]));
+    [(d[0] - mu).max(pd[0]), (d[1] + mu).min(pd[1]), (d[2] - mv).max(pd[2]), (d[3] + mv).min(pd[3])]
+}
+
+/// The box of a face's loops seen through `map` (its patch's parameters to a chart's).
+fn loops_box(ctx: &Ctx, f: &DFace, map: &dyn Fn(P2) -> P2) -> [f64; 4] {
+    let mut d = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+    const N: usize = 256;
+    for lp in std::iter::once(&f.outer).chain(f.holes.iter()) {
+        for e in lp {
+            let at = |w: f64| map(ctx.edge_uv(e, w));
+            let uv: Vec<P2> = (0..=N).map(|j| at(j as f64 / N as f64)).collect();
+            for k in 0..2 {
+                for (j, q) in uv.iter().enumerate() {
+                    d[2 * k] = d[2 * k].min(q[k]);
+                    d[2 * k + 1] = d[2 * k + 1].max(q[k]);
+                    if j == 0 || j == N {
+                        continue;
+                    }
+                    for sign in [-1.0, 1.0] {
+                        // a local extreme of sign·coordinate among the samples: refine it
+                        let g = |w: f64| sign * at(w)[k];
+                        let (gm, g0, gp) = (sign * uv[j - 1][k], sign * q[k], sign * uv[j + 1][k]);
+                        if !(g0 >= gm && g0 >= gp) {
+                            continue;
+                        }
+                        let (mut a, mut b) = ((j - 1) as f64 / N as f64, (j + 1) as f64 / N as f64);
+                        let r = 0.5 * (5f64.sqrt() - 1.0);
+                        let (mut x1, mut x2) = (b - r * (b - a), a + r * (b - a));
+                        let (mut f1, mut f2) = (g(x1), g(x2));
+                        for _ in 0..60 {
+                            if f1 > f2 {
+                                b = x2;
+                                x2 = x1;
+                                f2 = f1;
+                                x1 = b - r * (b - a);
+                                f1 = g(x1);
+                            } else {
+                                a = x1;
+                                x1 = x2;
+                                f1 = f2;
+                                x2 = a + r * (b - a);
+                                f2 = g(x2);
+                            }
+                        }
+                        let best = sign * f1.max(f2);
+                        d[2 * k] = d[2 * k].min(best);
+                        d[2 * k + 1] = d[2 * k + 1].max(best);
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
+fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report) -> Result<Shape, EnvelopeError> {
     let shell = ctx.shell;
     let size = shell.size;
     let tol = crate::FIT_TOLERANCE * size;
@@ -289,27 +412,32 @@ fn build(ctx: &Ctx, tr: &Trimmed, report: &mut Report) -> Result<Shape, Envelope
     let np = shell.patches.len();
     let _ = np;
     let mut fits: Vec<Option<SurfaceFit>> = vec![None; tr.faces.len()];
-    let speeds: Vec<f64> = shell.patches.iter().map(|p| patch_speed(&**p)).collect();
     for (fi, f) in tr.faces.iter().enumerate() {
         let k = f.patch;
         {
             let p = &*shell.patches[k];
-            // the face's own box in the parameter plane, a little wider where the patch goes on
-            // (the edges' pcurves stand their tolerance off the exact pre-images)
-            let pd = p.domain();
-            let mut d = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
-            for lp in std::iter::once(&f.outer).chain(f.holes.iter()) {
-                for e in lp {
-                    for j in 0..=32 {
-                        let uv = ctx.edge_uv(e, j as f64 / 32.0);
-                        d = [d[0].min(uv[0]), d[1].max(uv[0]), d[2].min(uv[1]), d[3].max(uv[1])];
-                    }
-                }
-            }
-            let (mu, mv) = (1e-3 * (pd[1] - pd[0]), 1e-3 * (pd[3] - pd[2]));
-            let d = [(d[0] - mu).max(pd[0]), (d[1] + mu).min(pd[1]), (d[2] - mv).max(pd[2]), (d[3] + mv).min(pd[3])];
+            let d = face_box(ctx, f);
             let ev = |u: f64, v: f64| p.eval(u, v);
-            let fit = fit_surface(&ev, (d[0], d[1]), (d[2], d[3]), tol, (8, 8)).map_err(approx)?;
+            let fit = if let Some(g) = &charts[fi] {
+                // a face at a swallowtail's tip, over its graph chart; the tip is (0, 0)
+                let map = |uv: P2| g.to_chart(p.eval(uv[0], uv[1])).unwrap_or([f64::NAN; 2]);
+                let b = loops_box(ctx, f, &map);
+                if !(b[0] >= g.ylo && b[1] <= g.yhi && b.iter().all(|x| x.is_finite())) {
+                    return Err(EnvelopeError::Topology(format!("a face at a swallowtail's tip leaves its chart ({b:?})")));
+                }
+                let gev = |s: f64, w: f64| g.eval(p, s, w).unwrap_or([f64::NAN; 3]);
+                let uk = graded_knots(b[0], b[1], 8, 0.0, 1e-9);
+                // (graded towards the box's side along the crossing, where the tip is)
+                let vk = graded_knots(b[2], b[3], 8, if b[2].abs() < b[3].abs() { b[2] } else { b[3] }, 1e-9);
+                let tf = std::time::Instant::now();
+                let fit = fit_surface_graded(&gev, uk, vk, tol).map_err(|e| EnvelopeError::Approximation(format!("a face at a swallowtail's tip: {}", e.0)))?;
+                if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                    eprintln!("tip face {fi}: chart box {b:?}, {}x{} spans, error {:.2e}, {:.2?}", fit.uknots.len() - 1, fit.vknots.len() - 1, fit.error, tf.elapsed());
+                }
+                fit
+            } else {
+                fit_surface(&ev, (d[0], d[1]), (d[2], d[3]), tol, (8, 8)).map_err(approx)?
+            };
             report.max_surface_error = report.max_surface_error.max(fit.error);
             fits[fi] = Some(fit);
         }
@@ -348,55 +476,57 @@ fn build(ctx: &Ctx, tr: &Trimmed, report: &mut Report) -> Result<Shape, Envelope
                 let forward = e.sb > e.sa;
                 let key = (e.g, i);
                 if let std::collections::hash_map::Entry::Vacant(slot) = edges.entry(key) {
-                    // one fit of the 3D curve and both views' pcurves together (one evaluation of
-                    // the exact curve per sample), the pcurves weighted by their patches' speeds
-                    // so that one tolerance bounds every component's error in space
+                    // the 3D curve, and each view's pcurve with its error measured in space on its
+                    // patch (next to a degenerate end the crossing's parameters are known to
+                    // rounding in space only: far less along the direction the patch's
+                    // derivative nearly loses)
                     let l0 = LCurve { g: e.g, side: 0 };
                     let l1 = LCurve { g: e.g, side: 1 };
                     let (p0, p1) = (ctx.patch_of(l0), ctx.patch_of(l1));
                     // a splitting line is seen by its patch alone
                     let p1 = if p1 == usize::MAX { p0 } else { p1 };
-                    let (w0, w1) = (speeds[p0], speeds[p1]);
-                    let joint = |w: f64| -> [f64; 7] {
-                        let s = lo + (hi - lo) * w;
-                        let (a, b) = ctx.uv_both(e.g, s);
-                        let x = shell.patches[p0].eval(a[0], a[1]);
-                        [x[0], x[1], x[2], a[0] * w0, a[1] * w0, b[0] * w1, b[1] * w1]
+                    let views = |w: f64| ctx.uv_both(e.g, lo + (hi - lo) * w);
+                    let space = |w: f64| -> V3 {
+                        let a = views(w).0;
+                        shell.patches[p0].eval(a[0], a[1])
                     };
                     let tf = std::time::Instant::now();
-                    let jf = fit_escalating::<7>(&joint, etol);
-                    if std::env::var("ENVELOPE_DEBUG").is_ok() {
-                        eprintln!(
-                            "edge fit: curve {:?} piece {lo:.4}..{hi:.4}: {:.2?}, {:?}",
-                            tr.curves[e.g].kind,
-                            tf.elapsed(),
-                            jf.as_ref().map(|c| (c.knots.len() - 1, c.error, c.knots.windows(2).map(|w| w[1] - w[0]).fold(f64::INFINITY, f64::min) / (hi - lo)))
-                        );
-                    }
-                    let jf = jf.map_err(|er| {
+                    let c3 = fit_escalating::<3>(&space, etol).map_err(|er| {
                         if std::env::var("ENVELOPE_DEBUG").is_ok() {
                             eprintln!("fit failed: curve {:?} piece {lo}..{hi}: {}", tr.curves[e.g], er.0);
-                            dump(&|w| {
-                                let j = joint(w);
-                                [j[0], j[1], j[2]]
-                            });
                         }
                         approx(er)
                     })?;
-                    let part = |off: usize, wgt: f64| CurveFit::<2> {
-                        degree: jf.degree,
-                        knots: jf.knots.clone(),
-                        mults: jf.mults.clone(),
-                        poles: jf.poles.iter().map(|q| [q[off] / wgt, q[off + 1] / wgt]).collect(),
-                        error: jf.error / wgt,
+                    let pcurve = |side: usize, pk: usize| -> Result<CurveFit<2>, EnvelopeError> {
+                        let pat = &*shell.patches[pk];
+                        let f = |w: f64| -> [f64; 2] {
+                            let v = views(w);
+                            if side == 0 {
+                                v.0
+                            } else {
+                                v.1
+                            }
+                        };
+                        let metric = |x: &[f64; 2], y: &[f64; 2]| norm(sub(pat.eval(x[0], x[1]), pat.eval(y[0], y[1])));
+                        fit_escalating_metric(&f, etol, &metric).map_err(|er| {
+                            if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                                eprintln!("pcurve fit failed: curve {:?} side {side} piece {lo}..{hi}: {}", tr.curves[e.g], er.0);
+                            }
+                            approx(er)
+                        })
                     };
-                    let c3 = CurveFit::<3> {
-                        degree: jf.degree,
-                        knots: jf.knots.clone(),
-                        mults: jf.mults.clone(),
-                        poles: jf.poles.iter().map(|q| [q[0], q[1], q[2]]).collect(),
-                        error: jf.error,
-                    };
+                    let pcs = [pcurve(0, p0)?, pcurve(1, p1)?];
+                    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                        eprintln!(
+                            "edge fit: curve {:?} piece {lo:.4}..{hi:.4}: {:.2?}, spans {} / {} / {}, error {:.2e}",
+                            tr.curves[e.g].kind,
+                            tf.elapsed(),
+                            c3.knots.len() - 1,
+                            pcs[0].knots.len() - 1,
+                            pcs[1].knots.len() - 1,
+                            c3.error
+                        );
+                    }
                     report.max_curve_error = report.max_curve_error.max(c3.error);
                     let v1 = pool.get(c3.eval(0.0));
                     let v2 = if tr.curves[e.g].closed && tr.cuts[e.g].len() <= 1 { v1.clone() } else { pool.get(c3.eval(1.0)) };
@@ -406,10 +536,21 @@ fn build(ctx: &Ctx, tr: &Trimmed, report: &mut Report) -> Result<Shape, Envelope
                         .edge()
                         .map_err(kernel("edge"))?
                         .clone();
-                    slot.insert(EdgeRec { edge, c3, pcs: [part(3, w0), part(5, w1)], uses: Vec::new() });
+                    slot.insert(EdgeRec { edge, c3, pcs, uses: Vec::new() });
                 }
                 let rec = edges.get_mut(&key).unwrap();
-                let pc = rec.pcs[e.side].clone();
+                let pc = if let Some(g) = &charts[fi] {
+                    // the edge seen through the face's chart
+                    let p = &*shell.patches[df.patch];
+                    let lc = LCurve { g: e.g, side: e.side };
+                    let at = |w: f64| -> [f64; 2] {
+                        let uv = ctx.uv(lc, lo + (hi - lo) * w);
+                        g.to_chart(p.eval(uv[0], uv[1])).unwrap_or([f64::NAN; 2])
+                    };
+                    fit_escalating::<2>(&at, 0.5 * etol).map_err(approx)?
+                } else {
+                    rec.pcs[e.side].clone()
+                };
                 rec.uses.push((fi, forward, pc));
                 let o = if forward { Orientation::Forward } else { Orientation::Reversed };
                 Builder.add(wire.as_shape(), &rec.edge.as_shape().oriented(o)).map_err(kernel("wire"))?;
@@ -438,6 +579,31 @@ fn build(ctx: &Ctx, tr: &Trimmed, report: &mut Report) -> Result<Shape, Envelope
                 let w = j as f64 / 32.0;
                 let uv = pc.eval(w);
                 dev = dev.max(norm(sub(fit.eval(uv[0], uv[1]), rec.c3.eval(w))));
+            }
+        }
+        if std::env::var("ENVELOPE_DEBUG").is_ok() && dev > 1e-9 * size {
+            for (fi, _, pc) in &rec.uses {
+                let fit = fits[*fi].as_ref().unwrap();
+                let mut worst = (0.0, 0.0, [0.0; 2]);
+                for j in 0..=256 {
+                    let w = j as f64 / 256.0;
+                    let uv = pc.eval(w);
+                    let e = norm(sub(fit.eval(uv[0], uv[1]), rec.c3.eval(w)));
+                    if e > worst.0 {
+                        worst = (e, w, uv);
+                    }
+                }
+                let b = [fit.uknots[0], *fit.uknots.last().unwrap(), fit.vknots[0], *fit.vknots.last().unwrap()];
+                eprintln!(
+                    "edge deviation on face {fi} (patch {}, chart {}): {:.2e} at w {} uv {:?}, box {b:?}, pcurve error {:.2e}, curve error {:.2e}",
+                    tr.faces[*fi].patch,
+                    charts[*fi].is_some(),
+                    worst.0,
+                    worst.1,
+                    worst.2,
+                    pc.error,
+                    rec.c3.error
+                );
             }
         }
         let etol_e = (1.5 * dev).max(1e-7);

@@ -94,8 +94,14 @@ fn main() {
                 occt_topo::top_exp::map_shapes(&s, occt_topo::ShapeEnum::Face, &mut map);
                 for i in 1..=map.extent() {
                     let f = map.find_key(i);
-                    let a = surface_properties(f, false).unwrap().mass();
-                    let v = volume_properties(f, false, false).unwrap().mass();
+                    let (a, v) = if std::env::var("FACES").unwrap() == "eps" {
+                        (
+                            surface_properties_eps(f, 1e-9, false).unwrap().0.mass(),
+                            volume_properties_eps(f, 1e-9, false, false).unwrap().0.mass(),
+                        )
+                    } else {
+                        (surface_properties(f, false).unwrap().mass(), volume_properties(f, false, false).unwrap().mass())
+                    };
                     println!("   face {i}: area {a:.9} volume part {v:.9}");
                 }
             }

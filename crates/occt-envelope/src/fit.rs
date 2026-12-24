@@ -218,6 +218,22 @@ pub fn fit_curve_capped<const D: usize>(
     spans0: usize,
     max_spans: usize,
 ) -> Result<CurveFit<D>, FitError> {
+    fit_curve_metric(f, a, b, tol, spans0, max_spans, &|x, y| dist(x, y))
+}
+
+/// [`fit_curve_capped`] with the error between the fit and the function measured by `metric`
+/// (a pcurve's error is what it costs in space on its surface, not its distance in the
+/// parameter plane: next to a surface's singular point the parameters that place a point to
+/// rounding in space are only known to far less along the singular direction).
+pub fn fit_curve_metric<const D: usize>(
+    f: &dyn Fn(f64) -> [f64; D],
+    a: f64,
+    b: f64,
+    tol: f64,
+    spans0: usize,
+    max_spans: usize,
+    metric: &dyn Fn(&[f64; D], &[f64; D]) -> f64,
+) -> Result<CurveFit<D>, FitError> {
     let p = DEGREE;
     // breakpoints, refined where the checks fail (a curve hard to follow near one end, as by a
     // crossing's degenerate end, is not refined everywhere)
@@ -248,7 +264,7 @@ pub fn fit_curve_capped<const D: usize>(
                 (0..CHECKS)
                     .map(|j| {
                         let x = x0 + (x1 - x0) * (j as f64 + 0.5) / CHECKS as f64;
-                        dist(&eval_flat(&u, p, &poles, x), &f(x))
+                        metric(&eval_flat(&u, p, &poles, x), &f(x))
                     })
                     .fold(0.0, f64::max)
             })
@@ -450,6 +466,177 @@ pub fn fit_surface(
     }
 }
 
+/// Splits the spans marked in `split` and, to keep each span within a factor of two of its
+/// neighbours, theirs.
+fn refine(knots: &[f64], mut split: Vec<bool>) -> Vec<f64> {
+    let spans = knots.len() - 1;
+    loop {
+        let lens: Vec<f64> = (0..spans).map(|k| (knots[k + 1] - knots[k]) * if split[k] { 0.5 } else { 1.0 }).collect();
+        let mut changed = false;
+        for k in 0..spans {
+            if split[k] {
+                continue;
+            }
+            let lk = lens[k];
+            if (k > 0 && lk > 2.0 * lens[k - 1] * 1.000001) || (k + 1 < spans && lk > 2.0 * lens[k + 1] * 1.000001) {
+                split[k] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut next = Vec::with_capacity(knots.len() * 2);
+    for k in 0..spans {
+        next.push(knots[k]);
+        if split[k] {
+            next.push(0.5 * (knots[k] + knots[k + 1]));
+        }
+    }
+    next.push(knots[spans]);
+    next
+}
+
+/// Breakpoints on [a, b] graded towards `at` (one of the ends or a point inside): `base` uniform
+/// spans, and spans halving towards `at` down to `finest` of the range, each within a factor of
+/// two of its neighbours.
+pub fn graded_knots(a: f64, b: f64, base: usize, at: f64, finest: f64) -> Vec<f64> {
+    let (mut knots, _) = uniform_knots(a, b, base.max(1), 1);
+    let len = b - a;
+    loop {
+        let spans = knots.len() - 1;
+        let split: Vec<bool> = (0..spans)
+            .map(|k| {
+                let (x0, x1) = (knots[k], knots[k + 1]);
+                x1 - x0 > finest * len && x0 - 1e-15 * len <= at && at <= x1 + 1e-15 * len
+            })
+            .collect();
+        if !split.iter().any(|&x| x) {
+            return knots;
+        }
+        knots = refine(&knots, split);
+    }
+}
+
+/// Fits `f(u, v)` over the tensor grid of breakpoints `uk × vk` (refined in each direction where
+/// the checks fail, span by span, as [`fit_curve_capped`] refines a curve), to `tol`.
+///
+/// For a surface smooth but at a point or along a line of its box, where a uniform grid would
+/// need a step everywhere as fine as the worst place asks: the knots start graded towards the
+/// singular place ([`graded_knots`]) and the failing spans are split where they fail.
+pub fn fit_surface_graded(
+    f: &(dyn Fn(f64, f64) -> [f64; 3] + Sync),
+    mut uk: Vec<f64>,
+    mut vk: Vec<f64>,
+    tol: f64,
+) -> Result<SurfaceFit, FitError> {
+    let p = DEGREE;
+    // a value that cannot be had fails its check
+    let fin = |x: f64| if x.is_finite() { x } else { f64::INFINITY };
+    for _ in 0..40 {
+        let (nu_spans, nv_spans) = (uk.len() - 1, vk.len() - 1);
+        if nu_spans > MAX_SPANS || nv_spans > MAX_SPANS {
+            break;
+        }
+        let um: Vec<i32> = (0..=nu_spans).map(|i| if i == 0 || i == nu_spans { p as i32 + 1 } else { 1 }).collect();
+        let vm: Vec<i32> = (0..=nv_spans).map(|i| if i == 0 || i == nv_spans { p as i32 + 1 } else { 1 }).collect();
+        let uu = flat(&uk, &um);
+        let vv = flat(&vk, &vm);
+        let us = greville(&uu, p);
+        let vs = greville(&vv, p);
+        let (nu, nv) = (us.len(), vs.len());
+        let mut rows: Vec<usize> = (0..nu).collect();
+        let solved: Vec<Result<Vec<f64>, FitError>> = occt_parallel::map_mut(
+            true,
+            false,
+            &mut rows,
+            &mut (),
+            || (),
+            |_, i, _| {
+                let mut row = vec![0.0; nv * 3];
+                for (j, &y) in vs.iter().enumerate() {
+                    row[j * 3..j * 3 + 3].copy_from_slice(&f(us[i], y));
+                }
+                solve_collocation(&vv, p, &vs, &mut row, 3)?;
+                Ok(row)
+            },
+        );
+        let mut grid = Vec::with_capacity(nu * nv * 3);
+        for r in solved {
+            grid.extend(r?);
+        }
+        if grid.iter().any(|x| !x.is_finite()) {
+            return Err(FitError("graded surface fit: the function cannot be evaluated everywhere in its box".into()));
+        }
+        let d = nv * 3;
+        solve_collocation(&uu, p, &us, &mut grid, d)?;
+        let poles: Vec<[f64; 3]> = (0..nu * nv).map(|k| [grid[k * 3], grid[k * 3 + 1], grid[k * 3 + 2]]).collect();
+        // per cell: the error inside its u span on its v lines, inside its v span on its u
+        // lines, and at its centre
+        let mut spans: Vec<usize> = (0..nu_spans).collect();
+        let errs: Vec<Vec<(f64, f64, f64)>> = occt_parallel::map_mut(
+            true,
+            false,
+            &mut spans,
+            &mut (),
+            || (),
+            |_, a, _| {
+                let xm = 0.5 * (uk[a] + uk[a + 1]);
+                (0..nv_spans)
+                    .map(|b| {
+                        let (mut eu, mut ev): (f64, f64) = (0.0, 0.0);
+                        let ym = 0.5 * (vk[b] + vk[b + 1]);
+                        for j in 0..CHECKS {
+                            let x = uk[a] + (uk[a + 1] - uk[a]) * (j as f64 + 0.5) / CHECKS as f64;
+                            let y = vk[b] + (vk[b + 1] - vk[b]) * (j as f64 + 0.5) / CHECKS as f64;
+                            for yl in [vk[b], vk[b + 1]] {
+                                eu = eu.max(fin(dist(&eval_surface(&uu, &vv, p, nv, &poles, x, yl), &f(x, yl))));
+                            }
+                            for xl in [uk[a], uk[a + 1]] {
+                                ev = ev.max(fin(dist(&eval_surface(&uu, &vv, p, nv, &poles, xl, y), &f(xl, y))));
+                            }
+                        }
+                        let e = fin(dist(&eval_surface(&uu, &vv, p, nv, &poles, xm, ym), &f(xm, ym)));
+                        (eu, ev, e)
+                    })
+                    .collect()
+            },
+        );
+        let mut err: f64 = 0.0;
+        let mut su = vec![false; nu_spans];
+        let mut sv = vec![false; nv_spans];
+        for a in 0..nu_spans {
+            for b in 0..nv_spans {
+                let (eu, ev, e) = errs[a][b];
+                err = err.max(eu).max(ev).max(e);
+                if eu > tol {
+                    su[a] = true;
+                }
+                if ev > tol {
+                    sv[b] = true;
+                }
+                if e > tol && eu <= tol && ev <= tol {
+                    su[a] = true;
+                    sv[b] = true;
+                }
+            }
+        }
+        if err <= tol {
+            return Ok(SurfaceFit { degree: p, uknots: uk, umults: um, vknots: vk, vmults: vm, nv, poles, error: err });
+        }
+        // neighbours of failing spans too
+        let grow = |s: &[bool]| -> Vec<bool> { (0..s.len()).map(|k| s[k] || (k > 0 && s[k - 1]) || (k + 1 < s.len() && s[k + 1])).collect() };
+        if su.iter().any(|&x| x) {
+            uk = refine(&uk, grow(&su));
+        }
+        if sv.iter().any(|&x| x) {
+            vk = refine(&vk, grow(&sv));
+        }
+    }
+    Err(FitError(format!("graded surface fit: over {tol:.1e} at {}×{} spans", uk.len() - 1, vk.len() - 1)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,6 +651,23 @@ mod tests {
             assert!(dist(&c.eval(t), &f(t)) < 1e-11);
         }
         assert_eq!(c.eval(0.0), f(0.0));
+    }
+
+    #[test]
+    fn fits_a_surface_with_a_singular_point() {
+        // z = |(x, y)|^(4/3) has unbounded curvature at the origin, a corner of the box
+        let f = |x: f64, y: f64| [x, y, (x * x + y * y).powf(2.0 / 3.0)];
+        let uk = graded_knots(0.0, 1.0, 4, 0.0, 1e-9);
+        let vk = graded_knots(0.0, 1.0, 4, 0.0, 1e-9);
+        let s = fit_surface_graded(&f, uk, vk, 1e-11).unwrap();
+        assert!(s.error <= 1e-11);
+        for k in 0..40 {
+            for l in 0..40 {
+                let x = (k as f64 / 39.0).powi(4);
+                let y = (l as f64 / 39.0).powi(3);
+                assert!(dist(&s.eval(x, y), &f(x, y)) < 1e-10, "{x} {y}");
+            }
+        }
     }
 
     #[test]

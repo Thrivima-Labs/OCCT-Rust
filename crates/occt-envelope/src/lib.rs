@@ -51,9 +51,14 @@
 //!   is classified by the oracle (a point bounds the solid iff, stepped a hair along the normal
 //!   each way, exactly one side is swept) and the kept pieces chained into face loops. Faces are
 //!   split along parameter lines where one face would hold both pre-images of a self-crossing.
-//! * [`assemble`]: per face, a B-spline surface fitted over its own box; per edge, a joint fit
-//!   of the 3D curve and both pcurves; every curve piece is one edge shared by its two faces (no
-//!   sewing), with its tolerance measured.
+//! * [`chart`]: the two faces that meet at a swallowtail's tip, where the sheet's
+//!   parametrisation is singular, are isolated in a cell of parameter lines. Each is rebuilt over
+//!   a graph chart on the tip's tangent plane, in which its surface is regular and the face lies
+//!   on one side of the curve `w = 0` (the crossing and the splitting line).
+//! * [`assemble`]: per face, a B-spline surface fitted over its own tight box (over its chart's
+//!   box at a tip, with knots graded towards it); per edge, a fit of the 3D curve and of each
+//!   pcurve, the pcurve's error measured in space on its surface. Every curve piece is one edge
+//!   shared by its two faces (no sewing), with its tolerance measured.
 //!
 //! The certified bounds: surfaces within [`FIT_TOLERANCE`] of the size (measured at every knot
 //! line and span centre after refinement), trimming curves within [`EDGE_TOLERANCE`], edge
@@ -79,6 +84,7 @@ pub mod api;
 pub mod assemble;
 pub mod brep;
 pub mod canal;
+pub mod chart;
 pub mod fit;
 pub mod motion;
 pub mod patch;
@@ -258,6 +264,35 @@ mod tests {
         let a = occt_gprop::brep_gprop::surface_properties(&s, false).unwrap().mass();
         let expect_a = 4.0 * PI * PI * rr * r + 4.0 * PI * rr * l;
         assert!((a - expect_a).abs() < 1e-8 * expect_a, "area {a} vs {expect_a}");
+    }
+
+    /// A torus tumbled by two turns about skew axes, through half a turn: its swept wall folds
+    /// at a swallowtail, whose tip sits on a kept face's boundary (built in a graph chart).
+    /// No closed form exists; the reference is where two independent kernels and occt-gprop at
+    /// 1e-9 agree (brep-bench `swept/tumbling-torus-half-turn`: 12.2377154880 / 79.6439923576).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "about 3 minutes unoptimised (1 s optimised): cargo test --release")]
+    fn torus_tumbled_through_a_swallowtail() {
+        let l = 30f64.to_radians();
+        let a = 20f64.to_radians();
+        // the benchmark's own number, not 1/√2
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let tool = canal::CanalTool {
+            spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 },
+            r: 0.16,
+        };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.375).turn(
+            [0.0, h * l.cos(), h * l.sin()],
+            [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()],
+            -1.0,
+        );
+        let (s, rep) = sweep_canal_report(&tool, &m, -0.5 * PI, 0.5 * PI).unwrap();
+        let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+        let ar = occt_gprop::brep_gprop::surface_properties_eps(&s, 1e-9, false).unwrap().0.mass();
+        let (ev, ea) = (12.2377154880, 79.6439923576);
+        assert!((v - ev).abs() < 1e-9 * ev, "volume {v} vs {ev} ({rep:?})");
+        assert!((ar - ea).abs() < 1e-9 * ea, "area {ar} vs {ea} ({rep:?})");
     }
 
     #[test]

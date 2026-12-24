@@ -1277,15 +1277,27 @@ impl Traced {
             g[c] = a * q0[c] + b * q1[c] + ((a * a * a - a) * m0[c] + (b * b * b - b) * m1[c]) * h * h / 6.0;
             t[c] = (q1[c] - q0[c]) / h - (3.0 * a * a - 1.0) / 6.0 * h * m0[c] + (3.0 * b * b - 1.0) / 6.0 * h * m1[c];
         }
-        if self.soft[k] || self.soft[(k + 1) % n] {
-            return g;
-        }
         let pair = Pair { shell, pa: self.pa, pb: self.pb };
         let sc = pair.scales();
         let mut w = [t[0] * sc[0], t[1] * sc[1], t[2] * sc[2], t[3] * sc[3]];
         let l: f64 = w.iter().map(|x| x * x).sum::<f64>().sqrt();
         for x in &mut w {
             *x /= l.max(1e-300);
+        }
+        if self.soft[k] || self.soft[(k + 1) % n] {
+            // next to a degenerate end the traced points are extrapolated, and the guide through
+            // them is only as good as they are; the exact crossing on the guide's hyperplane is
+            // still well defined in space (its position along the sheets' common tangent is
+            // what is ill-conditioned, and in space that costs the rounding over the sheets'
+            // angle), so it is taken where Newton settles near the guide
+            // (on a sheet's crossing with itself the swapped pair is a solution too, and next to
+            // the tip, where the two pre-images meet, it is near: the point must stay nearer the
+            // guide than a quarter of the pre-images' distance)
+            let apart = if self.pa == self.pb { ((g[0] - g[2]) / sc[0]).hypot((g[1] - g[3]) / sc[1]) } else { f64::INFINITY };
+            return match pair.newton(g, Some((w, g)), 1e-13 * shell.size) {
+                Some(q) if (0..4).map(|c| ((q[c] - g[c]) / sc[c]).powi(2)).sum::<f64>().sqrt() < (1e-4f64).min(0.25 * apart) => q,
+                _ => g,
+            };
         }
         match pair.newton(g, Some((w, g)), 1e-13 * shell.size) {
             Some(q) => q,

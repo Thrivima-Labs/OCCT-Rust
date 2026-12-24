@@ -63,24 +63,51 @@ acceleration) and `inverse`, so any rigid motion given as placement plus velocit
 - **Trimming** (`trim.rs`): crossing curves and glues cut every patch rectangle; each piece is
   classified by the oracle (stepped a hair along the normal each way, exactly one side swept); kept
   pieces chain into face loops. Parameter lines split faces that would hold both pre-images of one
-  self-crossing.
+  self-crossing. Pieces are classified per run (between crossings with other curves and ends on glues),
+  so no sample is taken in the ill-conditioned corner next to a swallowtail tip.
+- **Swallowtail tips** (`chart.rs`): a kept face never holds a cuspidal edge inside it (the cusps lie
+  inside the swept solid), but it touches one at the swallowtail's tip, where `Pu × Pv = 0`. Its
+  parametrisation is singular there, and every consumer that inverts points on it (meshers, mass
+  properties, Booleans) struggles. A cell of four full-patch parameter lines round each tip isolates the
+  two faces that meet at it, and each is rebuilt over a *graph chart*. Near the tip the sheet is a
+  graph over its tangent plane: the normal is smooth, and the crossing and the splitting line project
+  to one C¹ curve `Y(s)` through the tip, with height ~`dist^{4/3}`. Coordinates are
+  `(s, w) = (e1·(x − T), e2·(x − T) − Y(s))`, so each face lies wholly on `w ≥ 0` or `w ≤ 0`. The
+  surface over that chart is regular. It is evaluated exactly (Newton in the patch's parameters from
+  bucketed seeds, kept on the face's side of the fold, plus a tangent-plane correction of the residual)
+  and fitted with knots graded towards the tip (`fit_surface_graded`). Pcurves on chart faces are fitted
+  in chart coordinates.
+- **Soft crossing ends**: next to a degenerate end the traced points are extrapolated. A point of such
+  a segment is the exact crossing on the guide's normal hyperplane wherever Newton settles there (near
+  the guide, and on a self-crossing nearer it than a quarter of the two pre-images' distance). Pcurves
+  are fitted to an error measured in space on their patch, since along the singular direction the
+  parameters that place a point to rounding are known to far less.
 - **Assembly** (`assemble.rs`, `fit.rs`): per face a B-spline surface fitted over its own box (degree 7,
   graded adaptive knots, error measured on every knot line and span centre); per edge one joint fit of
   the 3D curve and both pcurves; each curve piece is one edge shared by its two faces (no sewing), its
   tolerance the measured distance between 3D curve and pcurves.
 
-Accuracy against independent results (`occt-gprop` volume/area with eps 1e-9 on the built solid):
+Accuracy. Each case is measured two ways: `occt-gprop` with eps 1e-9 on the built solid, and
+brep-bench's own `harness/mass` reading our STEP file (its point inversion and Green's-theorem
+integration, the path the board grades). The reference column is the closest independent kernel.
 
-| Case | Volume | Reference | Area | Reference |
-|---|---|---|---|---|
-| tumbling-torus-half-turn | 12.237715488 | 12.2377154547 | 79.643992356 | 79.6439922584 |
-| tumbling-torus-thin | 0.696302794286 | 0.6963027967 | 46.714152938 | 46.71415297 |
-| tumbling-torus | 25.275072765 | 25.2750727 (other kernels) | 59.179608794 | |
-| tumbling-torus-full-turn | 23.673885816 | 23.673885 (other kernels) | 149.388180728 | 149.38818 |
+| Case | Volume (gprop) | Volume (harness, STEP) | Reference | Area (gprop) | Area (harness, STEP) |
+|---|---|---|---|---|---|
+| tumbling-torus-half-turn | 12.237715487911 | 12.237715487974 | 12.237715487955 (leancad) | 79.643992358737 | 79.643992358379 |
+| tumbling-torus-thin | 0.696302794395 | 0.696302794404 | 0.696302793731 (kentron) | 46.714152938405 | 46.714152938595 |
+| tumbling-torus | 25.275072765171 | 25.275072749048 | 25.275072762367 (leancad) | 59.179608793756 | 59.179608758855 |
+| tumbling-torus-full-turn | 23.673885815539 | 23.673885814540 | 23.673885815353 (leancad) | 149.388180728278 | 149.388180695619 |
+
+The two measurements agree to ≤ 6.4e-10 relative in volume and ≤ 5.9e-10 in area. In round 1,
+full-turn and half-turn were graded from the runner's default-precision `occt-gprop` (about 1e-5 off,
+giving 23.673622 for full-turn) because `harness/mass` could not read the STEP. There were two causes:
+face boxes with a 1e-3 margin that took in the self-crossing's other pre-image at a tip, and inversion
+at the tips' singular corners. Both are gone: boxes are now the loops' tight box, and tip faces use
+graph charts.
 
 Bounds: surfaces within `FIT_TOLERANCE` = 1e-10 of the size, trimming curves within
 `EDGE_TOLERANCE` = 1e-10 of the size; `Report` returns the measured maxima (for the bench's tumbles:
-surface ≤ 8.5e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 3.3e-7).
+surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 
 ## What is handled
 
@@ -94,11 +121,13 @@ surface ≤ 8.5e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 3.3e-7).
 
 ## Tests
 
-`cargo test --release -p occt-envelope`: 18 pass — known volumes for prisms turned about a corner and
+`cargo test --release -p occt-envelope`: 20 pass — known volumes for prisms turned about a corner and
 about an outside axis, a plate cut by a turning bar (compound of two solids), a torus slid along its
 axis (volume and area to 1e-8, also through `sweep_solid` from an `occt-prim` torus), the motion's
 second derivative, the sheets' closed-form derivatives, the conical-point layout of the crossed tumble
-(closed mesh, the circle at distance r), surface and curve fits, refusals.
+(closed mesh, the circle at distance r), surface and curve fits (including a graded fit of a surface
+with a singular point, `z = r^{4/3}`), the half-turn tumble through a swallowtail against the
+two-kernel consensus to 1e-9 (optimised builds only: about 3 minutes unoptimised), refusals.
 
 ## brep-bench (occt-rs runner)
 
@@ -117,7 +146,4 @@ second derivative, the sheets' closed-form derivatives, the conical-point layout
   also runs; the tip's continuation needs a better-conditioned end condition (or tracing in the
   blown-up wedge with exact derivatives).
 - Grazing self-crossings (`near-orthogonal`): two sheets tangent along a curve.
-- `full-turn`: `occt-gprop` with eps 1e-9 gives V 23.673885816, A 149.388180728, agreeing with the
-  other kernels (23.673885, 149.38818); harness/mass reads our STEP as 23.6804 (its point inversion
-  struggles on a folded face), so the case stays "built".
 - Polyhedral tools under spatial motions (tumbling cube) need face/edge/vertex envelope sheets.
