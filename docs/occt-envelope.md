@@ -133,17 +133,29 @@ two-kernel consensus to 1e-9 (optimised builds only: about 3 minutes unoptimised
 
 | Case | Result | Time |
 |---|---|---|
-| swept/tumbling-torus-half-turn | pass | 0.43 s |
-| swept/tumbling-torus-thin | pass | 2.2 s |
-| swept/tumbling-torus | built (unsettled) | 2.1 s |
-| swept/tumbling-torus-full-turn | built (unsettled) | 3.1 s |
-| swept/tumbling-torus-crossed-forward, -reverse, -union, -intersection, -difference | refused (tip beside a conical point) | 0.4–0.9 s |
+| swept/tumbling-torus-half-turn | pass | 0.9 s |
+| swept/tumbling-torus-thin | pass | 2.5 s |
+| swept/tumbling-torus | built (unsettled; agrees with leancad to 6e-10) | 2.2 s |
+| swept/tumbling-torus-full-turn | built (unsettled; agrees with leancad to 7e-11) | 3.9 s |
+| swept/tumbling-torus-crossed-forward, -union, -intersection, -difference | refused (a tip face leaves its cell: the sheet is near-singular along the whole crossing) | 1.0 s |
+| swept/tumbling-torus-crossed-reverse | refused (a trimming-curve piece classifies inconsistently) | 1.0 s |
 | swept/tumbling-torus-near-orthogonal, -thick | refused (grazing self-crossing) | 0.4 s |
+| swept/plus-cut-wheel (planar, prism Boolean) | pass | 0.6 s (was 9.7 s) |
+
+Times come from a shared machine under load (load average 12 to 20 on 16 cores). The tip charts
+and the exact solves on soft crossing segments cost about 0.3 to 1 s per tumbling case. Planar
+classification asks only the sign of the swept set's signed distance. Its scan over `t` is
+certified by `CompoundMotion::speed_bound` (a bound on the pulled-back point's speed), so where
+the distance is positive it steps ahead as far as the bound proves the distance stays positive.
 
 ## Open
 
-- The crossed tumbles: a swallowtail tip next to a conical point, where a cuspidal edge of the sheet
-  also runs; the tip's continuation needs a better-conditioned end condition (or tracing in the
-  blown-up wedge with exact derivatives).
+- The crossed tumbles. Their degenerate ends are now placed, with nodes and uncertainty measured in
+  space. But the swallowtail is thin (crossing angle about 0.1·ρ), and its crossing hugs the
+  cuspidal edges along its whole length. There the sheet's parameters are fixed only to about
+  √ε, the guide polynomial misses by 1e-7, and the faces beside it are near-singular well outside
+  the tip's cell. They need a parametrisation that stays regular across the cuspidal edge (a chart
+  along the whole cusp-adjacent stretch, not only at the tip), with the cusp edge and the tip
+  solved from their own equations.
 - Grazing self-crossings (`near-orthogonal`): two sheets tangent along a curve.
 - Polyhedral tools under spatial motions (tumbling cube) need face/edge/vertex envelope sheets.
