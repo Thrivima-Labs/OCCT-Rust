@@ -33,8 +33,27 @@ pub enum EnvelopeError { Unsupported(String), Topology(String), Approximation(St
 ```
 
 Every downstream step only evaluates `CompoundMotion::apply_d1`/`apply_d2` (placement, velocity,
-acceleration) and `inverse`, so any rigid motion given as placement plus velocity at `t` can replace it
-(for example `occt-solidsweep`'s motions). No dependency on serde or occt-shadow.
+acceleration) and `inverse`, so any rigid motion given as placement plus velocity at `t` can replace it.
+No dependency on serde or occt-shadow.
+
+`CompoundMotion` implements `occt_motion::RigidMotion`, the trait shared with `occt-solidsweep`:
+
+- `pose(t)`;
+- `twist(t)` and `twist_d1(t)`, both in closed form, composed step by step;
+- `steady()`, which is `occt-motion`'s own classifier run on the equivalent `Composed`
+  (`CompoundMotion::composed()`). It recognises a single step, slides only, and a turn with slides
+  along its axis. Opposite turns about parallel, distinct lines are a translation round a circle,
+  so they are not steady.
+- `inverse_point`;
+- `speed_bound(y, t0, t1)`, the tighter of this crate's bound (`CompoundMotion::speed_bound`) and
+  `Composed`'s. The planar classification's certified scan uses it.
+
+```rust
+impl occt_motion::RigidMotion for CompoundMotion { /* pose, twist, twist_d1, steady, inverse_point, speed_bound */ }
+CompoundMotion::twist_d1(&self, t) -> ((V3, V3), (V3, V3))      // (ω, v₀), (ω̇, v̇₀)
+CompoundMotion::composed(&self) -> Option<occt_motion::Composed>
+CompoundMotion::speed_bound(&self, x: V3, tmax: f64) -> f64
+```
 
 ## Method
 
