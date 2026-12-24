@@ -119,6 +119,5 @@ Single-threaded, best of 5 runs, `N = 1024`, splitmix64 seed `0x5ABE4C0001` (`or
 - `ShapeAnalysis_FreeBounds(shape, toler, ...)` (non-shared constructor): requires `BRepBuilderAPI_Sewing` (`occt-sewing`, not a dependency); returns `Err(Error::NotImplemented)`. Shared-mode constructor and all static utilities (`connect_edges_to_wires`, `connect_wires_to_wires`, `split_wires`, `dispatch_wires`) are ported.
 - `ShapeAnalysis::IsOuterBound` for multi-wire faces (`nbw != 1`): requires `BRepTopAdaptor_FClass2d` (`occt-classify`, not a dependency); returns `Err(Error::NotImplemented)`.
 - `ShapeBuild_Edge::transform_pcurve` conic approximation branch: uses `geom2d_convert::curve_to_bspline_curve` (`QuasiAngular`) instead of `Geom2dConvert_ApproxCurve` (`occt-projapprox`, not a dependency).
-- `ShapeAnalysis_Wire::check_self_intersecting_edge`: calls `GInter::perform_domains(&ac, &domain, &ac, &domain, ...)` because `occt-int2d` does not yet expose single-curve self-intersection.
 - `occt-brepbuilder2`: implement `GcCurve` for `BRepAdaptorCurve` so `shape_analysis/edge.rs` can drop its `GeomAdaptorCurve` wrapper helper.
 - `occt-topo`: guard `brep::tool::curve` or document null-edge preconditions consistently across callers.

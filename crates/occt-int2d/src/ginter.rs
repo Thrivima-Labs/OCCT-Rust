@@ -435,6 +435,23 @@ impl GInter {
         }
     }
 
+    /// Perform(C, D, TolConf, Tol): the self-intersections of one curve on its domain `d`. A line or
+    /// a conic has none; any other curve goes to the polygon / polygon auto intersection.
+    pub fn perform_self(&mut self, c: &Geom2dAdaptorCurve, d: &Domain, tol_conf: f64, tol: f64) -> Result<()> {
+        self.base.reset_fields();
+        match c.get_type() {
+            CurveType::Ellipse | CurveType::Circle | CurveType::Parabola | CurveType::Hyperbola | CurveType::Line => {}
+            _ => {
+                let mut pp = IntPolyPoly::new();
+                pp.base.set_reversed_parameters(false);
+                pp.perform_self(&CurveTool(c), d, tol_conf, tol)?;
+                self.base.set_values(&pp.base);
+            }
+        }
+        self.base.done = true;
+        Ok(())
+    }
+
     /// Perform(C1, D1, C2, D2, TolConf, Tol)
     pub fn perform_domains(
         &mut self,
