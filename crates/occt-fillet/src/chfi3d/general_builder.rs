@@ -794,6 +794,8 @@ fn prepare_specs(
     let mut clf = SolidClassifier::new(input).map_err(|e| Error::Message(e.to_string()))?;
 
     let multi_edge = raw_specs.len() > 1;
+    // The orientation sign of `input`'s volume, integrated once on first use for all the specs.
+    let input_vol_sign: std::cell::OnceCell<f64> = std::cell::OnceCell::new();
     let mut seen_edges = IndexedMapOfShape::new();
     let mut prepared = Vec::with_capacity(raw_specs.len());
 
@@ -909,7 +911,7 @@ fn prepare_specs(
                 if cyl_ax.dot(&ue_v).abs() > 1.0 - 1e-4 {
                     // Exact parallel-axis Plane-Cylinder straight edge!
                     // Determine exact outward normals and face-interior tangents from topology.
-                    let s_vol = if shape_volume(input) >= 0.0 { 1.0 } else { -1.0 };
+                    let s_vol = *input_vol_sign.get_or_init(|| if shape_volume(input) >= 0.0 { 1.0 } else { -1.0 });
                     let mut fp_ori = Orientation::Forward;
                     let mut fc_ori = Orientation::Forward;
                     let mut fp_oriented_opt: Option<Shape> = None;
@@ -1021,7 +1023,7 @@ fn prepare_specs(
                         },
                     });
                 } else {
-                    prepare_rolling_ball_spec(input, edge, &f1, &f2, &bac, op, &mut prepared)?;
+                    prepare_rolling_ball_spec(input, &input_vol_sign, edge, &f1, &f2, &bac, op, &mut prepared)?;
                 }
             }
             (_, SurfaceType::Plane, SurfaceType::Plane) => {
@@ -1033,7 +1035,7 @@ fn prepare_specs(
                 if n1.crossed(&n2).magnitude() < 1e-5 && multi_edge {
                     continue;
                 }
-                prepare_rolling_ball_spec(input, edge, &f1, &f2, &bac, op, &mut prepared)?;
+                prepare_rolling_ball_spec(input, &input_vol_sign, edge, &f1, &f2, &bac, op, &mut prepared)?;
             }
             (CurveType::Circle, t1, t2)
                 if matches!(t1, SurfaceType::Plane | SurfaceType::Cylinder | SurfaceType::Cone)
@@ -1178,13 +1180,13 @@ fn prepare_specs(
                     });
                 } else {
                     // Non-coaxial circular intersection (e.g. oblique plane-cylinder) -> RollingBall!
-                    prepare_rolling_ball_spec(input, edge, &f1, &f2, &bac, op, &mut prepared)?;
+                    prepare_rolling_ball_spec(input, &input_vol_sign, edge, &f1, &f2, &bac, op, &mut prepared)?;
                 }
             }
             _ => {
                 // Free-form / curved intersection edge (Cylinder-Cylinder, Plane-BSpline,
                 // Cylinder-BSpline, Cone-BSpline, BSpline-BSpline, etc.) -> RollingBall!
-                prepare_rolling_ball_spec(input, edge, &f1, &f2, &bac, op, &mut prepared)?;
+                prepare_rolling_ball_spec(input, &input_vol_sign, edge, &f1, &f2, &bac, op, &mut prepared)?;
             }
         }
     }
@@ -1198,8 +1200,10 @@ fn prepare_specs(
 /// Prepare a free-form rolling-ball edge specification by classifying its concavity and outward
 /// normals on `F1` and `F2` directly from B-Rep topology & face orientations (works on any
 /// manifold solid, including free-form `BSplineSurface` / `Extrusion` faces without raycasting).
+#[allow(clippy::too_many_arguments)]
 fn prepare_rolling_ball_spec(
     input: &Shape,
+    input_vol_sign: &std::cell::OnceCell<f64>,
     edge: Edge,
     f1: &Face,
     f2: &Face,
@@ -1237,7 +1241,7 @@ fn prepare_rolling_ball_spec(
 
     // Extract exact accumulated orientations of f1 and f2 inside `input`, and orientation of
     // `edge` inside the oriented `f1`!
-    let s_vol = if shape_volume(input) >= 0.0 { 1.0 } else { -1.0 };
+    let s_vol = *input_vol_sign.get_or_init(|| if shape_volume(input) >= 0.0 { 1.0 } else { -1.0 });
     let mut f1_ori = Orientation::Forward;
     let mut f2_ori = Orientation::Forward;
     let mut f1_oriented_opt: Option<Shape> = None;
@@ -1423,6 +1427,7 @@ fn has_matching_circle_edge(solid: &Shape, center: &Pnt, z_dir: &Dir, radius: f6
 /// (e.g., an already-chamfered 45° adjacent edge in `chamfer/cube-all-edges-mitered`).
 fn oblique_convex_end_extension(
     current_solid: &Shape,
+    current_vol: f64,
     clf: &mut SolidClassifier,
     end_pnt: &Pnt,
     dir_out: &Vec3,
@@ -1433,7 +1438,7 @@ fn oblique_convex_end_extension(
     f1_fp: &FaceFingerprint,
     f2_fp: &FaceFingerprint,
 ) -> f64 {
-    let vol_sign = if shape_volume(current_solid) >= 0.0 { 1.0 } else { -1.0 };
+    let vol_sign = if current_vol >= 0.0 { 1.0 } else { -1.0 };
     let mut s_req = 0.0_f64;
     let mut ex_f = occt_topo::Explorer::find(current_solid, ShapeEnum::Face);
     while ex_f.more() {
@@ -2047,6 +2052,7 @@ fn safe_concave_embed(
 #[allow(clippy::too_many_arguments)]
 fn concave_planar_end_clip_plane(
     current_solid: &Shape,
+    current_vol: f64,
     clf: &mut SolidClassifier,
     all_prepared: &[PreparedSpec],
     self_idx: usize,
@@ -2113,7 +2119,7 @@ fn concave_planar_end_clip_plane(
     }
 
     // 2. Check for an oblique outward-splayed planar end face on `current_solid`.
-    let vol_sign = if shape_volume(current_solid) >= 0.0 { 1.0 } else { -1.0 };
+    let vol_sign = if current_vol >= 0.0 { 1.0 } else { -1.0 };
     let mut best: Option<(f64, Vec3)> = None;
     let mut ex_f = occt_topo::Explorer::find(current_solid, ShapeEnum::Face);
     while ex_f.more() {
@@ -2215,8 +2221,11 @@ fn clip_tool_by_halfspace(
 }
 
 /// Build the analytical tool solid (`Shape`) and its blend face(s) (`Vec<Shape>`) for a single step.
+/// `current_vol` is the signed volume of `current_solid` (the caller has it already; recomputing it for each
+/// end's orientation test cost a full volume integration each time).
 fn build_step_tool(
     current_solid: &Shape,
+    current_vol: f64,
     clf: &mut SolidClassifier,
     all_prepared: &[PreparedSpec],
     spec_idx: usize,
@@ -2380,6 +2389,7 @@ fn build_step_tool(
                 let e0 = safe_convex_end_extension(clf, p0, &ue_v.reversed(), &b_in, setback, *len)
                     .max(oblique_convex_end_extension(
                         current_solid,
+                        current_vol,
                         clf,
                         p0,
                         &ue_v.reversed(),
@@ -2393,6 +2403,7 @@ fn build_step_tool(
                 let e1 = safe_convex_end_extension(clf, p1, &ue_v, &b_in, setback, *len)
                     .max(oblique_convex_end_extension(
                         current_solid,
+                        current_vol,
                         clf,
                         p1,
                         &ue_v,
@@ -2407,6 +2418,7 @@ fn build_step_tool(
             } else if let OpParams::Fillet { r1: r_self, variable: false, .. } = &spec.op {
                 let c0 = concave_planar_end_clip_plane(
                     current_solid,
+                    current_vol,
                     clf,
                     all_prepared,
                     spec_idx,
@@ -2424,6 +2436,7 @@ fn build_step_tool(
                 );
                 let c1 = concave_planar_end_clip_plane(
                     current_solid,
+                    current_vol,
                     clf,
                     all_prepared,
                     spec_idx,
@@ -5025,8 +5038,14 @@ fn run_general_ops(
         }
     }
 
+    // The volume of `current`, when a step has just measured it as its result: the next step starts from the
+    // same solid, so it takes the number instead of integrating the volume again.
+    let mut current_vol: Option<f64> = None;
     for step in &steps {
-        let vol_before = shape_volume(&current);
+        let vol_before = match current_vol.take() {
+            Some(v) => v,
+            None => shape_volume(&current),
+        };
 
         // Fast direct topological B-Rep reconstruction for closed rolling-ball & free-form chamfer loops
         // (Cylinder-Cylinder saddle curves, Plane-BSpline / Plane-Extrusion curved walls).
@@ -5066,6 +5085,7 @@ fn run_general_ops(
                 for &sp_idx in spec_indices {
                     gen_tracks.push((prepared[sp_idx].orig_edge.as_shape().clone(), blends.clone()));
                 }
+                current_vol = Some(vol_after);
                 current = next;
                 continue;
             }
@@ -5107,6 +5127,7 @@ fn run_general_ops(
                                 blends.clone(),
                             ));
                         }
+                        current_vol = Some(vol_after);
                         current = next;
                         continue;
                     }
@@ -5130,6 +5151,7 @@ fn run_general_ops(
                     if vol_after.is_finite() && vol_after > vol_before + 1e-12 {
                         apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
                         gen_tracks.push((sp.orig_edge.as_shape().clone(), blends));
+                        current_vol = Some(vol_after);
                         current = next;
                         continue;
                     }
@@ -5208,6 +5230,7 @@ fn run_general_ops(
                     }
                     apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
                     gen_tracks.push((sp.orig_edge.as_shape().clone(), blends));
+                    current_vol = Some(vol_after);
                     current = next;
                     continue;
                 }
@@ -5271,7 +5294,7 @@ fn run_general_ops(
                 (t, blends, *is_convex)
             }
             ExecutionStep::Single(sp_idx) => {
-                let (t, bfs, ic) = build_step_tool(&current, &mut clf, &prepared, *sp_idx)?;
+                let (t, bfs, ic) = build_step_tool(&current, vol_before, &mut clf, &prepared, *sp_idx)?;
                 let blends = bfs.into_iter().map(|bf| (*sp_idx, bf)).collect();
                 (t, blends, ic)
             }
@@ -5366,6 +5389,7 @@ fn run_general_ops(
         for (sp_idx, faces) in resolved_blends {
             gen_tracks.push((prepared[sp_idx].orig_edge.as_shape().clone(), faces));
         }
+        current_vol = Some(vol_after);
         current = next;
     }
 
