@@ -67,6 +67,22 @@ Fallible upstream geometry/topology calls return `Result` (`src/error.rs`); Pave
 - `BOPDS_PaveBlock::Update(lpb, true)` clears `myExtPaves` so `ContainsParameter(0.5, 1e-7)` returns `false` on the parent block afterward.
 - `BOPTools_AlgoTools::DTolerance()` returns `1.0e-12`; `BOPTools_AlgoTools2D::IntermediatePoint` uses `PAR_T = 0.43213918`.
 
+## Section curves on existing edges
+
+`BOPAlgo_PaveFiller::IsExistingPaveBlock` (the BVH-tree overload of `_6.cxx`, used by `MakeBlocks` for each section
+pave block) is ported whole: the candidate ON/IN pave blocks come from the box of the first point; the last point
+counts on a candidate when it shares the vertex (2) or lies in its box (1); a common block gets the larger of the
+vertex tolerances, doubled when it is a common block with a face; an edge sharing both vertices but not a common
+block gets twice `min(0.001, 10 * TolCheck, ...)` when the projected middle point runs along the curve
+(`|cos| >= 0.9063`), and its distance counts twice; the middle point, then each end not on a shared vertex, must
+project within that tolerance (`ComputePE`), and the closest candidate wins. An earlier shortcut only accepted a
+block with the same two vertices whose middle was within the edge tolerance; on coaxial revolved pieces sharing a
+surface of revolution it matched section curves to unrelated edges and a Common came out at -2654 where OCCT gives
+0.0153 (`occt-bop` `wave2_missions::scale_cone_spun_10x` checks every pair of those pieces against
+inclusion-exclusion). With the whole function the pave filler's interferences, curves and section edges on those
+pieces are identical to OCCT's, including OCCT's own failure at scale 1 (a tangent corner where section curves end
+1e-4 from the shared vertex; the fuse acquires a self-intersection and loses its material in both kernels).
+
 ## OCCT undefined behaviour excluded from the goldens
 
 ASan (`-fsanitize=address -g -O1 -ffp-contract=off -fno-fast-math`, `ASAN_OPTIONS=detect_leaks=0`) ran cleanly on both `oracle/bopds_core.cpp` and `oracle/bopds_filler.cpp` with zero memory or UB findings. Calling `BOPDS_IteratorSI::Prepare` on a 2-argument `BOPDS_DS` triggers `Standard_ConstructionError: Bnd_Box is void` in OCCT 8.0.2 because solid boxes are not computed for multi-argument inputs; `bopds_core` tests `BOPDS_IteratorSI` on a single-solid `DS` as intended.

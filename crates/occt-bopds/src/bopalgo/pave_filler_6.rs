@@ -667,7 +667,7 @@ impl PaveFiller {
 
                     // Check existing ON/IN pave block
                     if let Some((pb_out, mut tol_new)) = self.is_existing_pave_block_tree(
-                        &pb, &ic, tol_r3d, &mpb_on_in, &pb_tree,
+                        &pb, &ic, tol_r3d, &mpb_on_in, &pb_tree, &mpb_common,
                     ) {
                         let in_f1 = self
                             .ds()
@@ -947,6 +947,11 @@ impl PaveFiller {
         None
     }
 
+    /// BOPAlgo_PaveFiller::IsExistingPaveBlock(thePB, theNC, theTolR3D, theMPBOnIn, thePBTree, theMPBCommon,
+    /// aPBOut, theTolNew): the existing ON/IN pave block closest to the section curve's pave block, its ends and
+    /// middle on that edge within the tolerances (a shared vertex counts as an end on it), with the extra
+    /// allowances OCCT gives common blocks and an edge sharing both vertices and running along the curve.
+    #[allow(clippy::too_many_arguments)]
     fn is_existing_pave_block_tree(
         &mut self,
         pb: &PaveBlockHandle,
@@ -954,66 +959,145 @@ impl PaveFiller {
         tol_r3d: f64,
         mpb_on_in: &IndexedPbSet,
         pb_tree: &BoxTree,
+        mpb_common: &HashSet<PaveBlockHandle>,
     ) -> Option<(PaveBlockHandle, f64)> {
         let (t1, t2) = pb.borrow().range();
         let (nv11, nv12) = pb.borrow().indices();
         let c3d_ref = ic.curve()?;
+        let vtol = |pf: &PaveFiller, nv: i32| -> f64 {
+            pf.ds().shape(nv).as_vertex().map(|v| bt::tolerance_vertex(&v)).unwrap_or(0.0)
+        };
+        // first point
         let p1 = c3d_ref.d0(t1).ok()?;
-        let p2 = c3d_ref.d0(t2).ok()?;
-        let tm = IntTools::intermediate_point(t1, t2);
-        let pm = c3d_ref.d0(tm).ok()?;
-
-        let tol_v11: f64 = self
-            .ds()
-            .shape(nv11)
-            .as_vertex()
-            .map(|v| bt::tolerance_vertex(&v))
-            .unwrap_or(0.0);
-        let _tol_v12: f64 = self
-            .ds()
-            .shape(nv12)
-            .as_vertex()
-            .map(|v| bt::tolerance_vertex(&v))
-            .unwrap_or(0.0);
+        let tol_v11 = vtol(self, nv11);
         let mut bx_p1 = BndBox::new();
         bx_p1.add_pnt(&p1);
         bx_p1.enlarge(tol_v11);
         let qbox = BvhBox3::from_bnd(&bx_p1)?;
-
         let mut selected = Vec::new();
         pb_tree.select_box(&qbox, &mut selected);
         if selected.is_empty() {
             return None;
         }
+        // intermediate point
+        let tm = IntTools::intermediate_point(t1, t2);
+        let d1m = c3d_ref.d1(tm).ok()?;
+        let pm = d1m.p;
+        let mut vtgt1 = d1m.d1;
+        let mut bx_pm = BndBox::new();
+        bx_pm.add_pnt(&pm);
+        // gp::Resolution() is DBL_MIN
+        let is_vtgt1_valid = vtgt1.square_magnitude() > f64::MIN_POSITIVE;
+        if is_vtgt1_valid {
+            vtgt1 = vtgt1.normalized().ok()?;
+        }
+        // last point
+        let p2 = c3d_ref.d0(t2).ok()?;
+        let tol_v12 = vtol(self, nv12);
+        let mut bx_p2 = BndBox::new();
+        bx_p2.add_pnt(&p2);
+        bx_p2.enlarge(tol_v12);
 
         let fuzz = self.options.fuzzy_value();
+        let tol_v1 = tol_v11.max(tol_v12) + fuzz;
         let tol_check = tol_r3d + fuzz;
-        let mut best: Option<(PaveBlockHandle, f64)> = None;
+        // limits for a "thin" face when iFlag1 = iFlag2 = 2 and the edge is no common block with a face
+        let max_tol_add = 0.001_f64.min(10.0 * tol_check);
+        let ic_is_line = matches!(ic.curve_type(), Ok(CurveType::Line));
 
+        let mut found: Option<(PaveBlockHandle, f64)> = None;
+        let mut tol_new = f64::MAX;
         for sel in selected {
-            let cand = mpb_on_in.get(sel as usize);
-            let (cv1, cv2) = cand.borrow().indices();
-            if !((cv1 == nv11 && cv2 == nv12) || (cv1 == nv12 && cv2 == nv11)) {
-                continue;
-            }
+            let cand = mpb_on_in.get(sel as usize).clone();
+            let (nv21, nv22) = cand.borrow().indices();
+            let tol_v2 = vtol(self, nv21).max(vtol(self, nv22)) + fuzz;
             let ne = cand.borrow().edge();
             if ne < 0 {
                 continue;
             }
-            let Some(e) = self.ds().shape(ne).as_edge() else {
+            let Some(sp) = self.ds().shape(ne).as_edge() else {
                 continue;
             };
-            let tol_e = bt::tolerance_edge(&e).max(tol_check);
-            if let Ok((0, _, dist)) = self.context.compute_pe(&pm, tol_e, &e) {
-                let _ = &p2;
-                match best {
-                    None => best = Some((cand.clone(), dist)),
-                    Some((_, bd)) if dist < bd => best = Some((cand.clone(), dist)),
-                    _ => {}
+            let box_sp = *self.ds().shape_info(ne).bnd_box();
+
+            let mut iflag1 = if nv11 == nv21 || nv11 == nv22 { 2 } else { 1 };
+            let mut iflag2 = if nv12 == nv21 || nv12 == nv22 {
+                2
+            } else if !box_sp.is_out(&bx_p2) {
+                1
+            } else {
+                0
+            };
+            if iflag2 == 0 {
+                continue;
+            }
+            let mut coeff = 1.0;
+            let mut dist_m1m2 = 0.0;
+            let mut pe_status = 1;
+            let mut real_tol = tol_check;
+            if self.ds().is_common_block(&cand) {
+                real_tol = real_tol.max(tol_v1.max(tol_v2));
+                if mpb_common.contains(&cand) {
+                    // an edge that is a common block with a face: more chance to coincide with the curve
+                    real_tol *= 2.0;
+                }
+            } else if iflag1 == 2 && iflag2 == 2 {
+                // skip when one edge is closed and the other not (such pairs also give 2 and 2)
+                let skip = (nv11 == nv12 && nv21 != nv22) || (nv11 != nv12 && nv21 == nv22);
+                if !skip && is_vtgt1_valid {
+                    let bac2 = occt_brepadaptor::BRepAdaptorCurve::new(&sp).ok()?;
+                    if !ic_is_line || bac2.get_type() != CurveType::Line {
+                        let tol_add = 2.0 * max_tol_add.min(real_tol.max(tol_v1.max(tol_v2)));
+                        let (st, tldp, dm) = self.context.compute_pe(&pm, tol_add, &sp).ok()?;
+                        pe_status = st;
+                        dist_m1m2 = dm;
+                        if pe_status == 0 {
+                            let d2 = bac2.d1(tldp).ok()?;
+                            if d2.d1.square_magnitude() > f64::MIN_POSITIVE {
+                                let cos = vtgt1.dot(&d2.d1.normalized().ok()?);
+                                if cos.abs() >= 0.9063 {
+                                    real_tol = tol_add;
+                                    coeff = 2.0;
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            let mut bx_tmp = bx_pm;
+            bx_tmp.enlarge(real_tol);
+            if box_sp.is_out(&bx_tmp) || pe_status < 0 {
+                continue;
+            }
+            let mut dist_to_sp = if pe_status == 0 {
+                dist_m1m2
+            } else {
+                let (st, _, d) = self.context.compute_pe(&pm, real_tol, &sp).ok()?;
+                if st < 0 {
+                    continue;
+                }
+                d
+            };
+            if iflag1 == 1 {
+                let (st, _, d) = self.context.compute_pe(&p1, real_tol, &sp).ok()?;
+                iflag1 = i32::from(st == 0);
+                if iflag1 != 0 && dist_to_sp < d {
+                    dist_to_sp = d;
+                }
+            }
+            if iflag2 == 1 {
+                let (st, _, d) = self.context.compute_pe(&p2, real_tol, &sp).ok()?;
+                iflag2 = i32::from(st == 0);
+                if iflag2 != 0 && dist_to_sp < d {
+                    dist_to_sp = d;
+                }
+            }
+            if iflag1 != 0 && iflag2 != 0 && dist_to_sp < tol_new {
+                tol_new = coeff * dist_to_sp;
+                found = Some((cand.clone(), tol_new));
+            }
         }
-        best
+        found
     }
 
     pub(crate) fn get_stick_vertices_indexed(
