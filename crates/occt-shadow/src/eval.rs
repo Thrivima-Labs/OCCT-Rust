@@ -8315,32 +8315,61 @@ fn eval_offset(
     vars: &HashMap<String, f64>,
     state: &mut EvalState,
 ) -> FeatureOutcome {
-    let distance = match param_expr(params, "distance", vars) {
+    let mut distance = match param_expr(params, "distance", vars) {
         Ok(d) => d,
         Err(e) => return FeatureOutcome::Err(e),
     };
-    let Some(key) = state.bodies.keys().next().cloned() else {
-        return FeatureOutcome::Err("offset has no target body".to_string());
-    };
-    let existing = state.bodies[&key].clone();
-    let srcs = state.body_face_sources(&key, false);
-    let mut off = MakeOffsetShape::new();
-    off.perform_by_join(
-        &existing,
-        distance,
-        1e-3,
-        OffsetMode::Skin,
-        false,
-        false,
-        JoinType::Intersection,
-        false,
-    );
-    if !off.is_done() {
-        return FeatureOutcome::Err("MakeOffsetShape failed".to_string());
+    if param_bool(params, "flip", false) {
+        distance = -distance;
     }
-    let res_shape = off.shape().clone();
-    let res_names = remap_face_names(fid, "offset.", &res_shape, &srcs);
-    state.set_body(key, res_shape, res_names);
+    if distance.abs() < 1e-9 {
+        return FeatureOutcome::Ok;
+    }
+    let join = match param_choice(params, "join", "arc") {
+        "intersection" | "sharp" => JoinType::Intersection,
+        _ => JoinType::Arc,
+    };
+    let body_refs = param_refs(params, "bodies");
+    let keys: Vec<String> = if body_refs.is_empty() {
+        match state.bodies.keys().next().cloned() {
+            Some(k) => vec![k],
+            None => return FeatureOutcome::Err("offset has no target body".to_string()),
+        }
+    } else {
+        let mut out = Vec::new();
+        for r in body_refs {
+            let id = r.strip_prefix("body:").unwrap_or(r);
+            let resolved = match state.resolve_body_id(id) {
+                Some(k) => k,
+                None => return FeatureOutcome::Err(format!("part `{id}` no longer exists")),
+            };
+            if !out.contains(&resolved) {
+                out.push(resolved);
+            }
+        }
+        out
+    };
+    for key in keys {
+        let existing = state.bodies[&key].clone();
+        let srcs = state.body_face_sources(&key, false);
+        let mut off = MakeOffsetShape::new();
+        off.perform_by_join(
+            &existing,
+            distance,
+            1e-4,
+            OffsetMode::Skin,
+            false,
+            false,
+            join,
+            false,
+        );
+        if !off.is_done() {
+            return FeatureOutcome::Skipped("MakeOffsetShape declined".to_string());
+        }
+        let res_shape = off.shape().clone();
+        let res_names = remap_face_names(fid, "offset.", &res_shape, &srcs);
+        state.set_body(key, res_shape, res_names);
+    }
     FeatureOutcome::Ok
 }
 
