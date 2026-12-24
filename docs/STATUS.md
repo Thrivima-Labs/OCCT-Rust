@@ -173,3 +173,13 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   ruled between two curves (each ruling where one plane touches both), which OCCT does not have (its
   `ThruSections` joins equal parameters). The relation is traced by pseudo-arclength continuation and the
   rails interpolated to `tol`; the oloid's quarter comes out with its area π r² to 1e-10.
+- inttools (bench/a3): where two faces are tangent (a bull-nose plunge beside the groove another left: the flat
+  end touching the floor at one point, the corner tori sharing a tube circle through it), the walk along their
+  intersection runs into a face edge short of the vertex the curve ends at, up to 0.04 away, and OCCT 8.0.2 then
+  splits the faces wrong: its Common of the two is 0 (590.04 is right). `snap_tangent_wline_endpoints`
+  (`face_face.rs`) also moves an end that stopped on an edge to that vertex, and fills the gap with points on
+  both surfaces spaced like the walk's last step, each checked within the snap tolerance (no snap if one is
+  not); it keeps the surfaces' own periods across a seam. Common and Cut come out valid and summing to the
+  block (`occt-bop/tests/tangent_tori.rs`). Not yet: the same touch off both faces' seams with the plunge at
+  exactly 180° gives a Common right in volume but with a self-intersecting wire (OCCT passes the check only by
+  raising the vertex tolerance to 2e-3).

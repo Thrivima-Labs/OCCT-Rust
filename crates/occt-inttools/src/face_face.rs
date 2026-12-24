@@ -2270,6 +2270,101 @@ fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
     Some([dx * inv, dy * inv, dz * inv])
 }
 
+/// What a snap needs to put points on both surfaces: the surfaces, their periods, and how far
+/// apart the two may be at a point still taken as on both.
+struct SnapGeom<'a> {
+    hs1: &'a GeomAdaptorSurface,
+    hs2: &'a GeomAdaptorSurface,
+    periods: [f64; 4],
+    surf_tol: f64,
+}
+
+impl SnapGeom<'_> {
+    /// Brings each parameter of `uv` within half a period of `near`.
+    fn unwrap(&self, uv: &mut [f64; 4], near: [f64; 4]) {
+        for k in 0..4 {
+            let per = self.periods[k];
+            if per > 0.0 {
+                uv[k] += per * ((near[k] - uv[k]) / per).round();
+            }
+        }
+    }
+
+    /// The point of S1 ∩ S2 nearest `q`: `q`'s feet on both surfaces, found from the parameters
+    /// `near` (so they come out unwrapped next to them), kept only if they lie within `surf_tol`.
+    /// The feet are not held to the faces' domains: a gap hugging a face edge may stray past it
+    /// by a hair.
+    fn on_both(&self, q: &Pnt, near: [f64; 4]) -> Result<Option<PntOn2S>> {
+        let Some((u1, v1, q1)) = surface_foot(self.hs1, q, near[0], near[1])? else {
+            return Ok(None);
+        };
+        let Some((u2, v2, q2)) = surface_foot(self.hs2, q, near[2], near[3])? else {
+            return Ok(None);
+        };
+        if q1.distance(&q2) > self.surf_tol {
+            return Ok(None);
+        }
+        Ok(Some(PntOn2S {
+            pt: Pnt::new(
+                0.5 * (q1.x() + q2.x()),
+                0.5 * (q1.y() + q2.y()),
+                0.5 * (q1.z() + q2.z()),
+            ),
+            u1,
+            v1,
+            u2,
+            v2,
+        }))
+    }
+}
+
+/// The foot of `q` on `hs` near the parameters `(u, v)`, by Gauss-Newton on |S(u, v) - q|²: the
+/// local projection a walk needs, where the global one would jump to another sheet or clamp to
+/// the face. `None` if it does not settle.
+fn surface_foot(
+    hs: &GeomAdaptorSurface,
+    q: &Pnt,
+    u: f64,
+    v: f64,
+) -> Result<Option<(f64, f64, Pnt)>> {
+    let (mut u, mut v) = (u, v);
+    // A few units in the last place of the point's coordinates.
+    let tol = 1.0e-13 * (1.0 + q.x().abs().max(q.y().abs()).max(q.z().abs()));
+    for _ in 0..32 {
+        let d1 = hs.d1(u, v)?;
+        let r = occt_gp::Vec3::from_points(&d1.p, q);
+        let (a, b, c) = (
+            d1.d1u.dot(&d1.d1u),
+            d1.d1u.dot(&d1.d1v),
+            d1.d1v.dot(&d1.d1v),
+        );
+        let det = a * c - b * b;
+        if det <= 1.0e-24 * (a * c) || a * c == 0.0 {
+            return Ok(None);
+        }
+        let (gu, gv) = (d1.d1u.dot(&r), d1.d1v.dot(&r));
+        let du = (c * gu - b * gv) / det;
+        let dv = (a * gv - b * gu) / det;
+        u += du;
+        v += dv;
+        // The step's length in space.
+        if (a * du * du + 2.0 * b * du * dv + c * dv * dv).sqrt() <= tol {
+            return Ok(Some((u, v, hs.value(u, v)?)));
+        }
+    }
+    Ok(None)
+}
+
+fn uv4(p: &PntOn2S) -> [f64; 4] {
+    [p.u1, p.v1, p.u2, p.v2]
+}
+
+/// Moves one end of `wl` to `p_star` (on S1 ∩ S2 at parameters `uv_star`): drops the walked points
+/// that overshoot it, and fills the gap between the last point kept and `p_star` with points on
+/// both surfaces spaced like the walk's own last step. The gap can be several hundred steps long
+/// where the walk gave up in a tangency zone, and one long chord there would leave the
+/// approximation a hole to bulge into. Returns `false`, leaving the line alone, when a gap point
+/// is not on both surfaces within `surf_tol`: then the end is not on the way to `p_star`.
 #[allow(clippy::too_many_arguments)]
 fn snap_wline_end_to_point(
     wl: &mut occt_intss::intpatch::wline::WLine,
@@ -2277,102 +2372,105 @@ fn snap_wline_end_to_point(
     cand_pt: &Pnt,
     p_ref: &Pnt,
     p_star: Pnt,
-    u1s: f64,
-    v1s: f64,
-    u2s: f64,
-    v2s: f64,
+    uv_star: [f64; 4],
+    geom: &SnapGeom,
     tol_arc: f64,
-) {
+) -> Result<bool> {
+    const MAX_FILL: usize = 512;
     let n = wl.nb_pnts();
     let dir_to_star = occt_gp::Vec3::from_points(p_ref, &p_star);
     let mag = dir_to_star.magnitude();
     if mag <= 1.0e-12 {
-        return;
+        return Ok(false);
     }
     let dir_u = dir_to_star.multiplied(1.0 / mag);
     let dist_cand = cand_pt.distance(&p_star);
     let max_trim = cmax(2.0 * dist_cand, 1.0e-3);
     let dup_tol = cmin(cmax(10.0 * tol_arc, 1.0e-5), 0.5 * dist_cand.max(1.0e-7));
 
-    // Adjust p_star's periodic UV to match the WLine's adjacent point.
-    let adj = if is_start { wl.point(1) } else { wl.point(n) };
-    let mut u1_adj = u1s;
-    let mut v1_adj = v1s;
-    let mut u2_adj = u2s;
-    let mut v2_adj = v2s;
-    let shift_per = |val: &mut f64, target: f64, per: f64| {
-        if per > 0.0 {
-            while target - *val > 0.5 * per {
-                *val += per;
-            }
-            while *val - target > 0.5 * per {
-                *val -= per;
-            }
+    // The walked points within reach of p_star that lie on or past it are dropped.
+    let overshoots = |k: i32| {
+        let pt = wl.point(k).value();
+        let dist = pt.distance(&p_star);
+        if dist > max_trim {
+            return false;
         }
+        occt_gp::Vec3::from_points(&p_star, pt).dot(&dir_u) >= -dup_tol || dist <= dup_tol
     };
-    shift_per(&mut u1_adj, adj.u1, wl.u1_period());
-    shift_per(&mut v1_adj, adj.v1, wl.v1_period());
-    shift_per(&mut u2_adj, adj.u2, wl.u2_period());
-    shift_per(&mut v2_adj, adj.v2, wl.v2_period());
+    let keep = if is_start {
+        let mut k = 1;
+        while k < n - 1 && overshoots(k) {
+            k += 1;
+        }
+        k
+    } else {
+        let mut k = n;
+        while k > 2 && overshoots(k) {
+            k -= 1;
+        }
+        k
+    };
+    let inward = if is_start { keep + 1 } else { keep - 1 };
+    let kept = *wl.point(keep);
+
+    // p_star's periodic parameters next to the WLine's end.
+    let mut uv = uv_star;
+    geom.unwrap(&mut uv, uv4(&kept));
     let p2s_star = PntOn2S {
         pt: p_star,
-        u1: u1_adj,
-        v1: v1_adj,
-        u2: u2_adj,
-        v2: v2_adj,
+        u1: uv[0],
+        v1: uv[1],
+        u2: uv[2],
+        v2: uv[3],
     };
 
-    let mut new_line = occt_intss::intsurf::line_on_2s::LineOn2S::new();
-    let delta_idx: i32;
-    let new_len: i32;
-    let keep_edge: i32;
-
-    if is_start {
-        let mut first_keep = 1;
-        while first_keep < n - 1 {
-            let pt = wl.point(first_keep).value();
-            let dist = pt.distance(&p_star);
-            if dist > max_trim {
-                break;
-            }
-            let proj = occt_gp::Vec3::from_points(&p_star, pt).dot(&dir_u);
-            if proj >= -dup_tol || dist <= dup_tol {
-                first_keep += 1;
-            } else {
-                break;
-            }
-        }
-        new_line.add(&p2s_star);
-        for k in first_keep..=n {
-            new_line.add(wl.point(k));
-        }
-        // Old index `k` moves to `k - first_keep + 2`.
-        delta_idx = 2 - first_keep;
-        keep_edge = first_keep;
-        new_len = new_line.nb_points();
+    // The gap from the kept end to p_star, walked in steps like the WLine's last one.
+    let gap = kept.value().distance(&p_star);
+    let step = kept.value().distance(wl.point(inward).value());
+    let nb_seg = if step > 1.0e-12 {
+        (gap / step).ceil() as usize
     } else {
-        let mut last_keep = n;
-        while last_keep > 2 {
-            let pt = wl.point(last_keep).value();
-            let dist = pt.distance(&p_star);
-            if dist > max_trim {
-                break;
-            }
-            let proj = occt_gp::Vec3::from_points(&p_star, pt).dot(&dir_u);
-            if proj >= -dup_tol || dist <= dup_tol {
-                last_keep -= 1;
-            } else {
-                break;
-            }
+        1
+    };
+    let nb_seg = nb_seg.clamp(1, MAX_FILL);
+    let mut fill: Vec<PntOn2S> = Vec::with_capacity(nb_seg.saturating_sub(1));
+    let mut near = uv4(&kept);
+    for i in 1..nb_seg {
+        let t = i as f64 / nb_seg as f64;
+        let q = Pnt::new(
+            kept.value().x() + t * (p_star.x() - kept.value().x()),
+            kept.value().y() + t * (p_star.y() - kept.value().y()),
+            kept.value().z() + t * (p_star.z() - kept.value().z()),
+        );
+        let Some(p) = geom.on_both(&q, near)? else {
+            return Ok(false);
+        };
+        near = uv4(&p);
+        fill.push(p);
+    }
+
+    let mut new_line = occt_intss::intsurf::line_on_2s::LineOn2S::new();
+    let delta_idx = if is_start {
+        new_line.add(&p2s_star);
+        for p in fill.iter().rev() {
+            new_line.add(p);
         }
-        for k in 1..=last_keep {
+        for k in keep..=n {
             new_line.add(wl.point(k));
         }
+        // Old index `k` moves to `k - keep + nb_seg + 1`.
+        nb_seg as i32 + 1 - keep
+    } else {
+        for k in 1..=keep {
+            new_line.add(wl.point(k));
+        }
+        for p in &fill {
+            new_line.add(p);
+        }
         new_line.add(&p2s_star);
-        delta_idx = 0;
-        keep_edge = last_keep;
-        new_len = new_line.nb_points();
-    }
+        0
+    };
+    let new_len = new_line.nb_points();
 
     wl.set_curve(new_line);
     let nb_vtx = wl.nb_vertex();
@@ -2380,20 +2478,21 @@ fn snap_wline_end_to_point(
         let vtx = wl.vertex_mut(vi);
         let old_p = vtx.parameter_on_line();
         let at_snapped_end = if is_start {
-            old_p <= (keep_edge as f64) + 0.5
+            old_p <= (keep as f64) + 0.5
         } else {
-            old_p >= (keep_edge as f64) - 0.5
+            old_p >= (keep as f64) - 0.5
         };
         if at_snapped_end {
             let target_p = if is_start { 1.0 } else { new_len as f64 };
             vtx.set_parameter(target_p);
             vtx.set_value(&p_star);
-            vtx.set_parameters(u1_adj, v1_adj, u2_adj, v2_adj);
+            vtx.set_parameters(uv[0], uv[1], uv[2], uv[3]);
         } else {
             let new_p = (old_p + delta_idx as f64).clamp(1.0, new_len as f64);
             vtx.set_parameter(new_p);
         }
     }
+    Ok(true)
 }
 
 /// When two smooth surfaces meet at an isolated tangency crossing (either in the interior, e.g.
@@ -2423,6 +2522,8 @@ fn snap_tangent_wline_endpoints(
         is_start: bool,
         pt: Pnt,
         chord: f64,
+        /// In both faces, not on an edge: only these meet at an interior crossing.
+        interior: bool,
     }
 
     const SIN_TANG_LIMIT: f64 = 0.05;
@@ -2444,11 +2545,12 @@ fn snap_tangent_wline_endpoints(
         }
         for &(is_start, p2s) in &[(true, p_first), (false, p_last)] {
             let (u1, v1, u2, v2) = p2s.parameters();
-            // Must be strictly in the interior of both faces (not terminating on a face edge).
-            if ctx.state_point_face(face1, &Pnt2d::new(u1, v1))? != State::In {
-                continue;
-            }
-            if ctx.state_point_face(face2, &Pnt2d::new(u2, v2))? != State::In {
+            // An end on a face's edge counts too, for the boundary vertex pass: where the two
+            // surfaces are tangent the walk can run into an edge short of the vertex the curve
+            // really ends at (two tori sharing a tube circle, each tangent to a plane there).
+            let st1 = ctx.state_point_face(face1, &Pnt2d::new(u1, v1))?;
+            let st2 = ctx.state_point_face(face2, &Pnt2d::new(u2, v2))?;
+            if !matches!(st1, State::In | State::On) || !matches!(st2, State::In | State::On) {
                 continue;
             }
             let (Some(n1), Some(n2)) = (
@@ -2465,6 +2567,7 @@ fn snap_tangent_wline_endpoints(
                 is_start,
                 pt: *p2s.value(),
                 chord,
+                interior: st1 == State::In && st2 == State::In,
             });
         }
     }
@@ -2472,6 +2575,26 @@ fn snap_tangent_wline_endpoints(
     if cands.is_empty() {
         return Ok(());
     }
+    let surf_periods = |hs: &GeomAdaptorSurface| -> [f64; 2] {
+        let u = if hs.is_u_periodic() {
+            hs.u_period().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let v = if hs.is_v_periodic() {
+            hs.v_period().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        [u, v]
+    };
+    let (per1, per2) = (surf_periods(hs1), surf_periods(hs2));
+    let geom = SnapGeom {
+        hs1,
+        hs2,
+        periods: [per1[0], per1[1], per2[0], per2[1]],
+        surf_tol: cmax(10.0 * tol_arc, 1.0e-5),
+    };
 
     // Connected components of nearby interior tangent endpoints.
     let max_gap = cmax(1.0e-2, 100.0 * tol_arc);
@@ -2480,7 +2603,7 @@ fn snap_tangent_wline_endpoints(
     let mut snapped = vec![false; m];
 
     for seed in 0..m {
-        if visited[seed] {
+        if visited[seed] || !cands[seed].interior {
             continue;
         }
         let mut cluster = vec![seed];
@@ -2490,7 +2613,7 @@ fn snap_tangent_wline_endpoints(
             let u = cluster[qi];
             qi += 1;
             for v in 0..m {
-                if visited[v] || cands[v].line_idx == cands[u].line_idx {
+                if visited[v] || !cands[v].interior || cands[v].line_idx == cands[u].line_idx {
                     continue;
                 }
                 let d = cands[u].pt.distance(&cands[v].pt);
@@ -2623,19 +2746,16 @@ fn snap_tangent_wline_endpoints(
             let PatchLine::W(wl) = &mut lines[cand.line_idx] else {
                 continue;
             };
-            snap_wline_end_to_point(
+            snapped[ci] = snap_wline_end_to_point(
                 wl,
                 cand.is_start,
                 &cand.pt,
                 &p_ref,
                 p_star,
-                u1s,
-                v1s,
-                u2s,
-                v2s,
+                [u1s, v1s, u2s, v2s],
+                &geom,
                 tol_arc,
-            );
-            snapped[ci] = true;
+            )?;
         }
     }
 
@@ -2660,26 +2780,13 @@ fn snap_tangent_wline_endpoints(
             if snapped[ci] {
                 continue;
             }
-            let lim = cmin(max_gap, 0.05 * cand.chord);
-            let p_ref = {
-                let PatchLine::W(wl) = &lines[cand.line_idx] else {
-                    continue;
-                };
-                let n = wl.nb_pnts();
-                let mut ref_idx = if cand.is_start { 2 } else { n - 1 };
-                let limit_idx = if cand.is_start {
-                    (n / 2).max(2)
-                } else {
-                    (n - n / 2).min(n - 1)
-                };
-                while ref_idx != limit_idx {
-                    if wl.point(ref_idx).value().distance(&cand.pt) >= 1.0e-3 {
-                        break;
-                    }
-                    ref_idx = if cand.is_start { ref_idx + 1 } else { ref_idx - 1 };
-                }
-                *wl.point(ref_idx).value()
+            // Not capped at max_gap like a cluster: the bridge to the vertex is checked point by
+            // point on both surfaces before the end moves.
+            let lim = 0.05 * cand.chord;
+            let PatchLine::W(wl) = &lines[cand.line_idx] else {
+                continue;
             };
+            let p_ref = wline_ref_point(wl, cand.is_start, &cand.pt);
             let approach = occt_gp::Vec3::from_points(&p_ref, &cand.pt);
             if approach.magnitude() <= 1.0e-12 {
                 continue;
@@ -2735,22 +2842,39 @@ fn snap_tangent_wline_endpoints(
 
             if let Some((_, p_star, u1s, v1s, u2s, v2s)) = best {
                 if let PatchLine::W(wl) = &mut lines[cand.line_idx] {
-                    snap_wline_end_to_point(
+                    snapped[ci] = snap_wline_end_to_point(
                         wl,
                         cand.is_start,
                         &cand.pt,
                         &p_ref,
                         p_star,
-                        u1s,
-                        v1s,
-                        u2s,
-                        v2s,
+                        [u1s, v1s, u2s, v2s],
+                        &geom,
                         tol_arc,
-                    );
+                    )?;
                 }
             }
         }
     }
 
     Ok(())
+}
+
+/// A point of `wl` some way back from its end `end` (the first or the last point), for the
+/// direction the walk came in by: 1e-3 back, or half way along a shorter line.
+fn wline_ref_point(wl: &occt_intss::intpatch::wline::WLine, is_start: bool, end: &Pnt) -> Pnt {
+    let n = wl.nb_pnts();
+    let mut ref_idx = if is_start { 2 } else { n - 1 };
+    let limit_idx = if is_start {
+        (n / 2).max(2)
+    } else {
+        (n - n / 2).min(n - 1)
+    };
+    while ref_idx != limit_idx {
+        if wl.point(ref_idx).value().distance(end) >= 1.0e-3 {
+            break;
+        }
+        ref_idx = if is_start { ref_idx + 1 } else { ref_idx - 1 };
+    }
+    *wl.point(ref_idx).value()
 }
