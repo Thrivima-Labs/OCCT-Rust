@@ -137,6 +137,21 @@ pub struct ChamferEdgeSpec {
     pub d2: f64,
     pub angle: f64,
     pub ref_face: Option<Face>,
+    /// Distances that vary along the edge, for a chamfer built by `MakeChamfer::add_variable`;
+    /// `None` for a constant chamfer (`method`, `d1`, `d2`, `angle`).
+    pub law: Option<ChamferLaw>,
+}
+
+/// How a chamfer's distances vary along its edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ChamferLaw {
+    /// Linearly with the edge's parameter, from the first value at the edge's start (its natural
+    /// first vertex) to the second at its end: `on_ref` on the reference face (the first face of
+    /// the edge when none is named), `on_other` on the other face.
+    Linear {
+        on_ref: (f64, f64),
+        on_other: (f64, f64),
+    },
 }
 
 /// History recorded by a fillet or chamfer build.
@@ -3565,6 +3580,9 @@ pub fn build_fillet(input: &Shape, specs: &[FilletEdgeSpec]) -> Result<(Shape, F
 pub fn build_chamfer(input: &Shape, specs: &[ChamferEdgeSpec]) -> Result<(Shape, FilletHistory)> {
     if specs.is_empty() {
         return Err(Error::NotDone("no edges added to MakeChamfer"));
+    }
+    if specs.iter().any(|sp| sp.law.is_some()) {
+        return crate::chfi3d::general_builder::build_general_variable_chamfer(input, specs);
     }
 
     // Helper: compute (d_on_face_a, d_on_face_b) for a chamfer spec on a box edge.

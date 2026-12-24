@@ -11,7 +11,7 @@ use occt_blend::chfids::{ChFiDSStripe, ChamfMethod, ChamfMode, ErrorStatus};
 use occt_topo::{top_exp, Edge, Face, IndexedDataMapOfShapeListOfShape, Shape, ShapeEnum};
 
 use crate::chfi3d::builder::ChFi3dBuilder;
-use crate::chfi3d::solid_builder::{build_chamfer, ChamferEdgeSpec};
+use crate::chfi3d::solid_builder::{build_chamfer, ChamferEdgeSpec, ChamferLaw};
 use crate::error::{Error, Result};
 
 /// Port of `ChFi3d_ChBuilder`.
@@ -49,6 +49,7 @@ impl ChFi3dChBuilder {
             d2: 0.0,
             angle: 0.0,
             ref_face: None,
+            law: None,
         });
         self.contour_set.push(false);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -62,6 +63,7 @@ impl ChFi3dChBuilder {
             d2: dis,
             angle: 0.0,
             ref_face: None,
+            law: None,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -75,6 +77,7 @@ impl ChFi3dChBuilder {
             d2: dis2,
             angle: 0.0,
             ref_face: Some(f),
+            law: None,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -88,6 +91,27 @@ impl ChFi3dChBuilder {
             d2: 0.0,
             angle,
             ref_face: Some(f),
+            law: None,
+        });
+        self.contour_set.push(true);
+        self.base.my_list_stripe.push(ChFiDSStripe::new());
+    }
+
+    /// A chamfer whose distances vary linearly along `e`: `on_f` on face `f` and `on_other` on the
+    /// edge's other face, each from its first value at the edge's start (its natural first vertex)
+    /// to its second at its end.
+    pub fn add_variable(&mut self, on_f: (f64, f64), on_other: (f64, f64), e: Edge, f: Face) {
+        self.specs.push(ChamferEdgeSpec {
+            edge: e,
+            method: ChamfMethod::TwoDist,
+            d1: on_f.0,
+            d2: on_other.0,
+            angle: 0.0,
+            ref_face: Some(f),
+            law: Some(ChamferLaw::Linear {
+                on_ref: on_f,
+                on_other,
+            }),
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -122,6 +146,7 @@ impl ChFi3dChBuilder {
         self.specs[ic - 1].d2 = 0.0;
         self.specs[ic - 1].angle = 0.0;
         self.specs[ic - 1].ref_face = None;
+        self.specs[ic - 1].law = None;
         self.contour_set[ic - 1] = false;
         self.base.my_done = false;
         self.base.my_r_shape = None;
@@ -141,6 +166,7 @@ impl ChFi3dChBuilder {
         self.specs[ic - 1].d2 = dis;
         self.specs[ic - 1].angle = 0.0;
         self.specs[ic - 1].ref_face = None;
+        self.specs[ic - 1].law = None;
         self.contour_set[ic - 1] = true;
         self.base.my_done = false;
         Ok(())
@@ -163,6 +189,7 @@ impl ChFi3dChBuilder {
         self.specs[ic - 1].d2 = dis2;
         self.specs[ic - 1].angle = 0.0;
         self.specs[ic - 1].ref_face = Some(f);
+        self.specs[ic - 1].law = None;
         self.contour_set[ic - 1] = true;
         self.base.my_done = false;
         Ok(())
@@ -187,6 +214,7 @@ impl ChFi3dChBuilder {
         self.specs[ic - 1].d2 = 0.0;
         self.specs[ic - 1].angle = angle;
         self.specs[ic - 1].ref_face = Some(f);
+        self.specs[ic - 1].law = None;
         self.contour_set[ic - 1] = true;
         self.base.my_done = false;
         Ok(())

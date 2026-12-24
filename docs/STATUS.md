@@ -159,3 +159,13 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   323 m, patch 0.03 mm, from an Onshape -> HOOPS Exchange STEP) got ~16 million U steps and never finished, in
   OCCT 7.9.3 and 8.0.2 alike; faces whose V range includes v = 0 mesh exactly as in OCCT. Thrivima's own OCCT
   build carries the same patch.
+- fillet (bench/a3): `MakeChamfer::add_variable(on_f, on_other, e, f)` is a chamfer whose two distances vary
+  linearly along the edge, which OCCT does not have (its chamfers are constant). It is built with straight
+  sections, exactly (a bilinear patch) on a straight edge between two planes and as a ruled B-spline between
+  its two rails (fitted to about 1e-9 relative) on an open circular edge between a plane and a coaxial
+  cylinder; any other edge is refused.
+- fillet (bench/a3): the exact axisymmetric chamfer (coaxial planes, cylinders, cones, spheres) builds a
+  chamfer whose distance reaches a face's far end within the confusion tolerance (a flat face to its centre, a
+  bore down its whole length, a distance-angle bevel onto a ball's pole) by removing that face from the
+  meridian; OCCT's ChFi3d refuses or fails such chamfers. Its distance-angle bevels are exact cones, where
+  OCCT's `AddDA` fits a B-spline.

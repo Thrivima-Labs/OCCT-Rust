@@ -54,9 +54,11 @@ use crate::chfi3d::rolling_ball::{
     apply_var_rad_planar_direct, apply_var_rad_plane_cyl_direct,
     apply_var_rad_plane_cyl_open_direct, build_rolling_ball_tool, build_var_rad_planar_tool,
     project_pnt_on_surface, sample_var_rad_plane_cyl_sections, skin_sections_to_tool_solid,
-    RollingBallSegment,
+    BlendSection, RollingBallSegment,
 };
-use crate::chfi3d::solid_builder::{ChamferEdgeSpec, FilletEdgeSpec, FilletHistory, RadiusLaw};
+use crate::chfi3d::solid_builder::{
+    ChamferEdgeSpec, ChamferLaw, FilletEdgeSpec, FilletHistory, RadiusLaw,
+};
 use crate::error::{Error, Result};
 
 const TOL: f64 = precision::confusion();
@@ -5145,8 +5147,18 @@ fn run_general_ops(
                 let direct_res = match &sp.geom {
                     PreparedGeom::PlanarPlanar { p0, p1, u_e, len, n1, n2, is_convex, .. } => {
                         apply_var_rad_planar_direct(
-                            &current, p0, p1, u_e, *len, n1, n2, *is_convex, *r1, *r2,
-                        )?
+                        &current,
+                        p0,
+                        p1,
+                        u_e,
+                        *len,
+                        n1,
+                        n2,
+                        *is_convex,
+                        *r1,
+                        *r2,
+                        BlendSection::Arc,
+                    )?
                         .map(|r| (r, *is_convex))
                     }
         PreparedGeom::AxisymmetricCircle {
@@ -5188,8 +5200,17 @@ fn run_general_ops(
                         let n_p_sign = if n1_rz.1 >= 0.0 { 1.0 } else { -1.0 };
                         let n_r_sign = if n2_rz.0 >= 0.0 { 1.0 } else { -1.0 };
                         apply_var_rad_plane_cyl_open_direct(
-                            &current, center, z_dir, *radius, n_p_sign, n_r_sign, *is_convex, *r1,
-                            *r2, law,
+                            &current,
+                            center,
+                            z_dir,
+                            *radius,
+                            n_p_sign,
+                            n_r_sign,
+                            *is_convex,
+                            *r1,
+                            *r2,
+                            law,
+                            BlendSection::Arc,
                         )?
                         .map(|r| (r, *is_convex))
                     }
@@ -5486,4 +5507,163 @@ pub(crate) fn build_general_chamfer(
         ));
     }
     run_general_ops(input, raw)
+}
+
+/// A chamfer whose distances vary linearly along its edge (`ChamferEdgeSpec::law`), built
+/// directly with straight sections: on a straight edge between two planes (the chamfer is the
+/// bilinear patch ruled by its sections) or on an open circular edge between a plane and a coaxial
+/// cylinder (ruled between its two rails, each ruling in its half plane). One such chamfer per
+/// build; any other edge is refused.
+pub(crate) fn build_general_variable_chamfer(
+    input: &Shape,
+    specs: &[ChamferEdgeSpec],
+) -> Result<(Shape, FilletHistory)> {
+    let [sp] = specs else {
+        return Err(Error::NotImplemented(
+            "a variable-distance chamfer is built one edge at a time, on its own",
+        ));
+    };
+    let Some(law) = sp.law else {
+        return Err(Error::Domain(
+            "variable-distance chamfer without a distance law",
+        ));
+    };
+    let ChamferLaw::Linear { on_ref, on_other } = law;
+    let ref_face_fp = sp.ref_face.as_ref().map(FaceFingerprint::from_face);
+    // The face a distance pair belongs to: `on_ref` to the reference face (or the edge's first
+    // face when none is named), `on_other` to the other.
+    let pair_for = |f1_fp: &FaceFingerprint, f2_fp: &FaceFingerprint| match &ref_face_fp {
+        Some(rf) if rf.matches(f2_fp) && !rf.matches(f1_fp) => (on_other, on_ref),
+        _ => (on_ref, on_other),
+    };
+
+    let raw = vec![(
+        sp.edge.clone(),
+        OpParams::Fillet {
+            r1: on_ref.0.max(on_other.0),
+            r2: on_ref.1.max(on_other.1),
+            variable: true,
+            law: RadiusLaw::Linear,
+        },
+    )];
+    let prepared = prepare_specs(input, raw)?;
+    let [psp] = prepared.as_slice() else {
+        return Err(Error::NotImplemented(
+            "variable-distance chamfer on this edge",
+        ));
+    };
+    let unwrapped = unwrap_single_solid(input.clone())?;
+    let (current, _) = bake_non_identity_locations(&unwrapped)?;
+    let vol_before = shape_volume(&current);
+
+    let refused = || {
+        Error::NotImplemented(
+            "a variable-distance chamfer is built on a straight edge between two planes or an \
+             open circular edge between a plane and a coaxial cylinder",
+        )
+    };
+    let (next, blends, _mod_pairs, is_convex) = match &psp.geom {
+        PreparedGeom::PlanarPlanar {
+            p0,
+            p1,
+            u_e,
+            len,
+            n1,
+            n2,
+            f1_fp,
+            f2_fp,
+            is_convex,
+            ..
+        } => {
+            let (on_1, on_2) = pair_for(f1_fp, f2_fp);
+            let (next, blends, mods) = apply_var_rad_planar_direct(
+                &current,
+                p0,
+                p1,
+                u_e,
+                *len,
+                n1,
+                n2,
+                *is_convex,
+                0.0,
+                0.0,
+                BlendSection::Line { on_1, on_2 },
+            )?
+            .ok_or_else(refused)?;
+            (next, blends, mods, *is_convex)
+        }
+        PreparedGeom::AxisymmetricCircle {
+            center,
+            z_dir,
+            radius,
+            is_full: false,
+            n1_rz,
+            n2_rz,
+            f1_type,
+            f2_type,
+            f1_fp,
+            f2_fp,
+            is_convex,
+            ..
+        } => {
+            let (on_1, on_2) = pair_for(f1_fp, f2_fp);
+            // The builder takes the plane's setbacks first and the cylinder's second.
+            let (n_plane, n_cyl, on_plane, on_cyl) = match (f1_type, f2_type) {
+                (SurfaceType::Plane, SurfaceType::Cylinder) => (n1_rz, n2_rz, on_1, on_2),
+                (SurfaceType::Cylinder, SurfaceType::Plane) => (n2_rz, n1_rz, on_2, on_1),
+                _ => return Err(refused()),
+            };
+            let n_p_sign = if n_plane.1 >= 0.0 { 1.0 } else { -1.0 };
+            let n_r_sign = if n_cyl.0 >= 0.0 { 1.0 } else { -1.0 };
+            let (next, blends, mods) = apply_var_rad_plane_cyl_open_direct(
+                &current,
+                center,
+                z_dir,
+                *radius,
+                n_p_sign,
+                n_r_sign,
+                *is_convex,
+                0.0,
+                0.0,
+                &RadiusLaw::Linear,
+                BlendSection::Line {
+                    on_1: on_plane,
+                    on_2: on_cyl,
+                },
+            )?
+            .ok_or_else(refused)?;
+            (next, blends, mods, *is_convex)
+        }
+        _ => return Err(refused()),
+    };
+
+    let vol_after = shape_volume(&next);
+    if !vol_after.is_finite() || vol_after <= 0.0 {
+        return Err(Error::NotDone(
+            "variable-distance chamfer produced a degenerate solid",
+        ));
+    }
+    if is_convex != (vol_after < vol_before) {
+        return Err(Error::NotDone(
+            "variable-distance chamfer did not remove (convex) or add (concave) material",
+        ));
+    }
+    let valid = match Analyzer::new(&next, true) {
+        Ok(a) => a.is_valid(&next).unwrap_or(false),
+        Err(occt_check::Error::NotImplemented(_)) => Analyzer::new(&next, false)
+            .ok()
+            .and_then(|a| a.is_valid(&next).ok())
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    if !valid {
+        return Err(Error::NotDone(
+            "variable-distance chamfer failed BRepCheck validity",
+        ));
+    }
+    let mut hist = FilletHistory::default();
+    for f in blends {
+        hist.record_generated(sp.edge.as_shape(), f);
+    }
+    Ok((next, hist))
 }
