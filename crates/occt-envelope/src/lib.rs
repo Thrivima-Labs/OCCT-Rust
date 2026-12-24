@@ -69,7 +69,7 @@ pub const FIT_TOLERANCE: f64 = 1e-10;
 /// Relative tolerance of the trimming curves of 3D envelope faces (their 3D curves and
 /// pcurves): looser than [`FIT_TOLERANCE`] because two sheets crossing at a small angle fix
 /// their crossing only to about the evaluation precision over the angle's sine.
-pub const EDGE_TOLERANCE: f64 = 1e-8;
+pub const EDGE_TOLERANCE: f64 = 1e-10;
 
 /// A prism tool: a polygon in a frame's plane, carried from `z0` to `z1` along the normal.
 #[derive(Clone, Debug)]
@@ -156,6 +156,8 @@ pub fn sweep_canal_report(
     let ratio = (raw.size / tool.r).max(1.0);
     let nt = ((96.0 * (t1 - t0).abs().max(0.5)) as usize).clamp(64, 1024);
     let ncap = ((8.0 + ratio.sqrt()) as usize).clamp(12, 64);
+    let m: usize = std::env::var("ENVELOPE_MESH").ok().and_then(|x| x.parse().ok()).unwrap_or(1);
+    let (nth, nt, ncap) = (nth * m, nt * m, ncap * m);
     let grids = [(nth, nt), (nth, ncap), (nth, nt), (nth, ncap)];
     assemble::solid_from_raw(&raw, &grids)
 }

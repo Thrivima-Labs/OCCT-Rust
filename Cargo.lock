@@ -292,8 +292,8 @@ dependencies = [
  "occt-geom",
  "occt-gp",
  "occt-gprop",
+ "occt-parallel",
  "occt-prim",
- "occt-sewing",
  "occt-topo",
 ]
 

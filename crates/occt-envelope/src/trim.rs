@@ -28,6 +28,11 @@ pub enum GKind {
     /// Glue `g`, by the fraction `t ∈ [0, 1]` along its first side (`g.a` of `g.pa`, in the
     /// side's own direction: v for U sides, u for V sides).
     Glue { g: usize },
+    /// A parameter line of `patch` (u = `at` for axis 0, v = `at` for axis 1), by the fraction
+    /// along it, that splits the patch's trimmed faces where it runs through them: so that no
+    /// face holds both pre-images of a crossing of its patch with itself (see
+    /// [`crate::assemble`]). Seen by its patch alone, once, and used both ways.
+    Iso { patch: usize, axis: usize, at: f64 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -97,6 +102,11 @@ impl<'a> Ctx<'a> {
         Ctx { shell, curves, g }
     }
 
+    /// Adds a splitting parameter line (see [`GKind::Iso`]).
+    pub fn add_iso(&mut self, patch: usize, axis: usize, at: f64) {
+        self.g.push(GCurve { kind: GKind::Iso { patch, axis, at }, len: 1.0, closed: false });
+    }
+
     /// The patch a local curve lies on.
     pub fn patch_of(&self, lc: LCurve) -> usize {
         match self.g[lc.g].kind {
@@ -113,6 +123,13 @@ impl<'a> Ctx<'a> {
                     gl.pa
                 } else {
                     gl.pb
+                }
+            }
+            GKind::Iso { patch, .. } => {
+                if lc.side == 0 {
+                    patch
+                } else {
+                    usize::MAX
                 }
             }
         }
@@ -133,6 +150,29 @@ impl<'a> Ctx<'a> {
                     let f = if gl.flip { 1.0 - s } else { s };
                     side_point(self.shell.patches[gl.pb].domain(), gl.b, f)
                 }
+            }
+            GKind::Iso { patch, axis, at } => {
+                let d = self.shell.patches[patch].domain();
+                if axis == 0 {
+                    [at, d[2] + s * (d[3] - d[2])]
+                } else {
+                    [d[0] + s * (d[1] - d[0]), at]
+                }
+            }
+        }
+    }
+
+    /// Both views' (u, v) at global parameter `s` (one evaluation of a crossing curve).
+    pub fn uv_both(&self, g: usize, s: f64) -> (P2, P2) {
+        match self.g[g].kind {
+            GKind::Pre { c } => {
+                let q = self.curves[c].eval(self.shell, s);
+                ([q[0], q[1]], [q[2], q[3]])
+            }
+            GKind::Glue { .. } => (self.uv(LCurve { g, side: 0 }, s), self.uv(LCurve { g, side: 1 }, s)),
+            GKind::Iso { .. } => {
+                let p = self.uv(LCurve { g, side: 0 }, s);
+                (p, p)
             }
         }
     }
@@ -209,7 +249,7 @@ pub fn trim_all(ctx: &Ctx) -> Result<Trimmed, String> {
         let c = &ctx.g[gi];
         let tol = match c.kind {
             GKind::Pre { .. } => 1e-8,
-            GKind::Glue { .. } => 1e-9,
+            GKind::Glue { .. } | GKind::Iso { .. } => 1e-9,
         };
         if c.closed {
             for x in cs.iter_mut() {
@@ -253,6 +293,39 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>]) -> Result<(), String> {
     let lcs = ctx.local(k);
     let pres: Vec<LCurve> = lcs.iter().copied().filter(|lc| matches!(ctx.g[lc.g].kind, GKind::Pre { .. })).collect();
     let glues: Vec<LCurve> = lcs.iter().copied().filter(|lc| matches!(ctx.g[lc.g].kind, GKind::Glue { .. })).collect();
+    let isos: Vec<LCurve> = lcs.iter().copied().filter(|lc| matches!(ctx.g[lc.g].kind, GKind::Iso { .. })).collect();
+    // a splitting line ends on the patch's sides, and is cut where a crossing curve ends on it
+    // (it is laid through the tips of crossings, where their pre-images meet)
+    for il in &isos {
+        let GKind::Iso { axis, at, .. } = ctx.g[il.g].kind else { unreachable!() };
+        for gl in &glues {
+            let a = norm2(ctx.uv(*gl, 0.0));
+            let b = norm2(ctx.uv(*gl, 1.0));
+            for end in [0.0, 1.0] {
+                let p = norm2(ctx.uv(*il, end));
+                let e = [b[0] - a[0], b[1] - a[1]];
+                let w = [p[0] - a[0], p[1] - a[1]];
+                let t = (w[0] * e[0] + w[1] * e[1]) / (e[0] * e[0] + e[1] * e[1]);
+                let dist = (w[0] - e[0] * t).hypot(w[1] - e[1] * t);
+                if dist <= 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&t) {
+                    cuts[gl.g].push(t.clamp(0.0, 1.0));
+                }
+            }
+        }
+        let n_at = if axis == 0 { (at - d[0]) / sc[0] } else { (at - d[2]) / sc[1] };
+        for lc in &pres {
+            let c = &ctx.g[lc.g];
+            if c.closed {
+                continue;
+            }
+            for s_end in [0.0, c.len] {
+                let p = norm2(ctx.uv(*lc, s_end));
+                if (p[axis] - n_at).abs() <= 1e-9 && (1e-9..=1.0 - 1e-9).contains(&p[1 - axis]) {
+                    cuts[il.g].push(p[1 - axis]);
+                }
+            }
+        }
+    }
     // crossing curves' ends on the sides cut the glues there
     let side_tol = 1e-9;
     for (i, lc) in pres.iter().enumerate() {
@@ -295,10 +368,14 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>]) -> Result<(), String> {
         }
     }
     // crossings among the pre-images: polylines of the traced points, refined by Newton
+    let pres: Vec<LCurve> = pres.iter().chain(isos.iter()).copied().collect();
     let polys: Vec<Vec<(f64, P2)>> = pres
         .iter()
         .map(|lc| {
-            let GKind::Pre { c } = ctx.g[lc.g].kind else { unreachable!() };
+            let GKind::Pre { c } = ctx.g[lc.g].kind else {
+                // a splitting line: straight in the parameter plane
+                return (0..=64).map(|j| j as f64 / 64.0).map(|f| (f, norm2(ctx.uv(*lc, f)))).collect();
+            };
             let t = &ctx.curves[c];
             let side = lc.side;
             let mut v: Vec<(f64, P2)> = t.q.iter().zip(&t.arc).map(|(q, &s)| (s, norm2([q[2 * side], q[2 * side + 1]]))).collect();
@@ -387,6 +464,9 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>]) -> Result<(), String> {
                     continue;
                 }
                 let wrap = |c: &GCurve, s: f64| if c.closed { s.rem_euclid(c.len) } else { s };
+                if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                    eprintln!("pre-image crossing on patch {k}: {:?}/{} at {sa:.6e} with {:?}/{} at {sb:.6e}, uv {:?}", gca.kind, la.side, gcb.kind, lb.side, ctx.uv(la, sa));
+                }
                 cuts[la.g].push(wrap(gca, sa));
                 cuts[lb.g].push(wrap(gcb, sb));
             }
@@ -416,6 +496,7 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>]) -> Result<Vec<DFace>, Stri
     for lc in &lcs {
         let c = &ctx.g[lc.g];
         let ks = &cuts[lc.g];
+        let is_iso = matches!(c.kind, GKind::Iso { .. });
         let mut bounds = Vec::new();
         if c.closed {
             if ks.is_empty() {
@@ -457,6 +538,7 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>]) -> Result<Vec<DFace>, Stri
                     (Some(sl), None) => (1, sl),
                     (None, Some(sr)) => (-1, sr),
                     (Some(sl), Some(sr)) if sl != sr => (2, sl),
+                    (Some(sl), Some(_)) if is_iso => (3, sl),
                     _ => (0, false),
                 });
             }
@@ -464,16 +546,31 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>]) -> Result<Vec<DFace>, Stri
                 continue;
             }
             if verdicts.iter().any(|v| v.0 != verdicts[0].0 || (v.0 != 0 && v.1 != verdicts[0].1)) {
+                if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                    eprintln!("piece of {:?} side {} from {a} to {b} (cuts {:?})", ctx.g[lc.g], lc.side, ks);
+                    for &f in &[0.0, 0.25, 0.5, 0.75, 1.0] {
+                        eprintln!("   f {f}: uv {:?}", ctx.uv(*lc, a + (b - a) * f));
+                    }
+                }
                 return Err(format!(
                     "a piece of a trimming curve on patch {k} classifies differently along its length ({verdicts:?})"
                 ));
             }
             match verdicts[0] {
+                (1 | -1, _) if is_iso => {
+                    return Err(format!("a splitting line on patch {k} runs along the trimmed boundary"));
+                }
                 (1, s) => kept_subs.push(Sub { lc: *lc, sa: a, sb: b, sense: s }),
                 (-1, s) => kept_subs.push(Sub { lc: *lc, sa: b, sb: a, sense: s }),
                 (2, _) => {
                     return Err(format!("the solid changes sides across a trimming curve on patch {k}"));
                 }
+                // a splitting line through a trimmed face: an edge between its two parts
+                (3, s) => {
+                    kept_subs.push(Sub { lc: *lc, sa: a, sb: b, sense: s });
+                    kept_subs.push(Sub { lc: *lc, sa: b, sb: a, sense: s });
+                }
+
                 _ => {}
             }
         }
@@ -652,4 +749,61 @@ pub fn debug_svg(ctx: &Ctx, k: usize, n: usize, zoom: bool) -> String {
     }
     s += "</svg>\n";
     s
+}
+
+/// Debugging: compares, on an n×n grid of every patch, the trimmed faces (even-odd over their
+/// loops) with the membership oracle, and reports the area where they disagree.
+pub fn debug_check_faces(ctx: &Ctx, tr: &Trimmed, n: usize) {
+    for k in 0..ctx.shell.patches.len() {
+        let p = &*ctx.shell.patches[k];
+        let d = p.domain();
+        let loops: Vec<Vec<P2>> = tr
+            .faces
+            .iter()
+            .filter(|f| f.patch == k)
+            .flat_map(|f| std::iter::once(&f.outer).chain(f.holes.iter()))
+            .map(|lp| {
+                let mut v = Vec::new();
+                for e in lp {
+                    for j in 0..64 {
+                        v.push(ctx.edge_uv(e, j as f64 / 64.0));
+                    }
+                }
+                v
+            })
+            .collect();
+        let (du, dv) = ((d[1] - d[0]) / n as f64, (d[3] - d[2]) / n as f64);
+        let eps = 1e-9 * ctx.shell.size;
+        let (mut extra, mut missing, mut shown) = (0.0, 0.0, 0);
+        for i in 0..n {
+            for j in 0..n {
+                let uv = [d[0] + (i as f64 + 0.5) * du, d[2] + (j as f64 + 0.5) * dv];
+                let mut inside = false;
+                for lp in &loops {
+                    for a in 0..lp.len() {
+                        let (p0, p1) = (lp[a], lp[(a + 1) % lp.len()]);
+                        if (p0[1] > uv[1]) != (p1[1] > uv[1]) && uv[0] < p0[0] + (uv[1] - p0[1]) / (p1[1] - p0[1]) * (p1[0] - p0[0]) {
+                            inside = !inside;
+                        }
+                    }
+                }
+                let k_ = kept(ctx, k, uv, eps).is_some();
+                if inside != k_ {
+                    let (pu, pv) = crate::patch::derivs(p, uv[0], uv[1]);
+                    let c = crate::motion::cross(pu, pv);
+                    let a = crate::motion::norm(c) * du * dv;
+                    if inside {
+                        extra += a;
+                    } else {
+                        missing += a;
+                    }
+                    if shown < 12 {
+                        eprintln!("   patch {k}: face says {inside}, oracle {k_} at {uv:?}");
+                        shown += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("check patch {k}: area in faces but not kept {extra:.3e}, kept but not in faces {missing:.3e}");
+    }
 }

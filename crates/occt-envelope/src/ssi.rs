@@ -535,8 +535,23 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
             eprintln!("seed {pa} {pb} {q0:?} -> {q:?} sin {sin:.3e}");
         }
         let c = march(&pair, q, mean)?;
-        // spend seeds along it (and in neighbouring cells), both ways round for a patch's own
-        for qq in &c.q {
+        // spend seeds along it (and in neighbouring cells), both ways round for a patch's own;
+        // along every chord between its points, which may be sparse where a degenerate end was
+        // placed by continuation
+        let mut along: Vec<[f64; 4]> = Vec::new();
+        let span = |x: &[f64; 4], y: &[f64; 4]| {
+            let (kx, ky) = (pkey(pa, pb, x), pkey(pa, pb, y));
+            (0..4).map(|k| (kx[k] - ky[k]).abs()).max().unwrap_or(0)
+        };
+        for w in c.q.windows(2) {
+            let n = span(&w[0], &w[1]).clamp(0, 10_000) as usize + 1;
+            for j in 0..n {
+                let f = j as f64 / n as f64;
+                along.push(std::array::from_fn(|k| w[0][k] + f * (w[1][k] - w[0][k])));
+            }
+        }
+        along.push(*c.q.last().unwrap());
+        for qq in &along {
             let mut keys = vec![pkey(pa, pb, qq)];
             if pa == pb {
                 keys.push(pkey(pa, pb, &[qq[2], qq[3], qq[0], qq[1]]));
@@ -547,6 +562,9 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
                     spent.insert((pa, pb, [k[0] + o[0], k[1] + o[1], k[2] + o[2], k[3] + o[3]]));
                 }
             }
+        }
+        if std::env::var("ENVELOPE_DEBUG").is_ok() {
+            eprintln!("   marched {} points from {:?} to {:?}; seed spent now: {}", c.q.len(), c.q[0], c.q.last().unwrap(), spent.contains(&(pa, pb, pkey(pa, pb, &q))));
         }
         curves.push(c);
     }
@@ -770,6 +788,29 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
                     pair.pa, pair.pb, x[0], x[1], x[2], cur, pts.len(), pair.tangent(&cur).map_or(0.0, |t| t.2)
                 ));
             };
+            // a self-crossing passing its swallowtail's tip: the two pre-images meet there and
+            // swap roles, after which the march would only retrace the same curve in space with
+            // the views exchanged. The pre-images' difference d runs through zero; a step that
+            // reverses d close to zero (relative to the step) has stepped over the tip.
+            if pair.pa == pair.pb {
+                let (s, d0) = (pair.scales(), [(cur[0] - cur[2]) / pair.scales()[0], (cur[1] - cur[3]) / pair.scales()[1]]);
+                let d1 = [(nq[0] - nq[2]) / s[0], (nq[1] - nq[3]) / s[1]];
+                let dd = [d1[0] - d0[0], d1[1] - d0[1]];
+                let l2 = dd[0] * dd[0] + dd[1] * dd[1];
+                if d0[0] * d1[0] + d0[1] * d1[1] < 0.0 && l2 > 0.0 {
+                    let w = (-(d0[0] * dd[0] + d0[1] * dd[1]) / l2).clamp(0.0, 1.0);
+                    let closest = (d0[0] + w * dd[0]).hypot(d0[1] + w * dd[1]);
+                    if closest < 0.5 * l2.sqrt() {
+                        if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                            eprintln!("stepped over a tip {}-{}: closest {closest:.2e} step {:.2e}", pair.pa, pair.pb, l2.sqrt());
+                        }
+                        let (_, snap) = fold_gap(pair.shell, pair.pa, &cur[..2], pair.pb, &cur[2..]);
+                        fix = Some(EndFix::Fold(snap));
+                        ended = true;
+                        break;
+                    }
+                }
+            }
             // a fold's end: the two pre-images close in on one point of the raw boundary, where
             // the crossing ends (a swallowtail's tip, or where an end pose's rim turns into the
             // envelope's crease); march in on shrinking steps and end on their common point
@@ -882,7 +923,7 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
         // the march ends a curve on every side)
         arc.push(arc.last().unwrap() + chord(q.last().unwrap(), &q[0]));
     }
-    let soft = q.iter().map(|p| soft_pts.contains(&p.map(f64::to_bits))).collect();
+    let soft: Vec<bool> = q.iter().map(|p| soft_pts.contains(&p.map(f64::to_bits))).collect();
     let m2 = spline_m2(&q, &arc, closed);
     Ok(Traced { pa: pair.pa, pb: pair.pb, q, arc, closed, soft, m2 })
 }
@@ -1107,11 +1148,15 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     }
     let q = place(0.0, e_hi);
     let (gap, snap) = fold_gap(pair.shell, pair.pa, &q[..2], pair.pb, &q[2..]);
+    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+        eprintln!("   end candidate: uncertainty {unc:.2e} gap {gap:.2e}");
+    }
+    // the continued curve must itself reach the locus: its two pre-images meet there
     if gap > 1e-6 {
         return Err(format!("a crossing's degenerate end does not close up ({gap:.1e})"));
     }
     tail.push((snap, true));
-    Ok((unc, (keep, tail)))
+    Ok((unc.max(gap), (keep, tail)))
 }
 
 fn exit_point(pair: &Pair, inq: &[f64; 4], outq: &[f64; 4], tol: f64) -> Option<[f64; 4]> {

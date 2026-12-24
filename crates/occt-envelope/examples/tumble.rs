@@ -24,6 +24,46 @@ fn main() {
     };
     let tool = CanalTool { spine: CircleSpine { centre: c, axis: [0.0, 0.0, 1.0], radius: 1.0 }, r };
     let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], ka).turn(q, u, kb);
+    if let Ok(n) = std::env::var("KEPT") {
+        // the kept area of every raw patch by midpoint integration on an n×n grid: what the
+        // trimmed faces' areas must add up to
+        let n: usize = n.parse().unwrap();
+        let shell = occt_envelope::canal::raw_shell(&tool, &m, d0.to_radians(), d1.to_radians()).unwrap();
+        let eps = 1e-9 * shell.size;
+        let mut total = 0.0;
+        for (k, p) in shell.patches.iter().enumerate() {
+            let d = p.domain();
+            let (du, dv) = ((d[1] - d[0]) / n as f64, (d[3] - d[2]) / n as f64);
+            let rows: Vec<(f64, usize)> = (0..n)
+                .map(|i| {
+                    let mut a = 0.0;
+                    let mut unclear = 0;
+                    for j in 0..n {
+                        let (u, v) = (d[0] + (i as f64 + 0.5) * du, d[2] + (j as f64 + 0.5) * dv);
+                        let (pu, pv) = occt_envelope::patch::derivs(&**p, u, v);
+                        let nn = [pu[1] * pv[2] - pu[2] * pv[1], pu[2] * pv[0] - pu[0] * pv[2], pu[0] * pv[1] - pu[1] * pv[0]];
+                        let jac = (nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]).sqrt();
+                        let x = p.eval(u, v);
+                        let nu = [nn[0] / jac, nn[1] / jac, nn[2] / jac];
+                        let plus = (shell.inside)([x[0] + eps * nu[0], x[1] + eps * nu[1], x[2] + eps * nu[2]]) < 0.0;
+                        let minus = (shell.inside)([x[0] - eps * nu[0], x[1] - eps * nu[1], x[2] - eps * nu[2]]) < 0.0;
+                        if plus != minus {
+                            a += jac * du * dv;
+                        } else if !plus {
+                            unclear += 1;
+                        }
+                    }
+                    (a, unclear)
+                })
+                .collect();
+            let a: f64 = rows.iter().map(|r| r.0).sum();
+            let unclear: usize = rows.iter().map(|r| r.1).sum();
+            println!("patch {k}: kept area {a:.6} ({unclear} samples outside on both sides)");
+            total += a;
+        }
+        println!("kept area total {total:.6}");
+        return;
+    }
     let t = std::time::Instant::now();
     match sweep_canal_report(&tool, &m, d0.to_radians(), d1.to_radians()) {
         Ok((s, rep)) => {
@@ -31,6 +71,19 @@ fn main() {
             let v = volume_properties(&s, false, false).unwrap().mass();
             let a = surface_properties(&s, false).unwrap().mass();
             println!("{name}: volume {v:.12} area {a:.12} in {:.2?} ({rep:?})", el);
+            if std::env::var("FACES").is_ok() {
+                let mut map = occt_topo::IndexedMapOfShape::new();
+                occt_topo::top_exp::map_shapes(&s, occt_topo::ShapeEnum::Face, &mut map);
+                for i in 1..=map.extent() {
+                    let f = map.find_key(i);
+                    let a = surface_properties(f, false).unwrap().mass();
+                    let v = volume_properties(f, false, false).unwrap().mass();
+                    println!("   face {i}: area {a:.9} volume part {v:.9}");
+                }
+            }
+            if std::env::var("EPS").is_err() {
+                return;
+            }
             let (ve, verr) = volume_properties_eps(&s, 1e-9, false, false).map(|(g, e)| (g.mass(), e)).unwrap_or((0.0, 0.0));
             let (ae, aerr) = surface_properties_eps(&s, 1e-9, false).map(|(g, e)| (g.mass(), e)).unwrap_or((0.0, 0.0));
             println!("   eps 1e-9: volume {ve:.12} (err {verr:.1e}) area {ae:.12} (err {aerr:.1e})");

@@ -50,6 +50,17 @@ pub fn derivs(p: &dyn Patch, u: f64, v: f64) -> (V3, V3) {
     (five(&fu, hu), five(&fv, hv))
 }
 
+/// Partial derivatives by plain central differences: cheaper, accurate to about 1e-10
+/// relative, enough for Newton's Jacobian (which sets only the convergence rate).
+pub fn derivs_fast(p: &dyn Patch, u: f64, v: f64) -> (V3, V3) {
+    let d = p.domain();
+    let hu = 1e-6 * (d[1] - d[0]);
+    let hv = 1e-6 * (d[3] - d[2]);
+    let a = sub(p.eval(u + hu, v), p.eval(u - hu, v));
+    let b = sub(p.eval(u, v + hv), p.eval(u, v - hv));
+    (scale(a, 0.5 / hu), scale(b, 0.5 / hv))
+}
+
 /// The unit normal `Pu × Pv` (zero where the patch is singular).
 pub fn normal(p: &dyn Patch, u: f64, v: f64) -> V3 {
     let (pu, pv) = derivs(p, u, v);
