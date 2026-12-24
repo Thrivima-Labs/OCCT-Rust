@@ -152,9 +152,13 @@ impl OffsetEngine {
         }
         self.select_shells();
         self.make_solid()?;
-        if !self.offset_shape.is_null() {
-            let _ = occt_brepbuilder::brep_lib::update_tolerances(&self.offset_shape, false);
+        if self.offset_shape.is_null() {
+            // every shell was dropped as open: OCCT's MakeOffset is done with an empty result
+            return Err(Error::NotDone(
+                "BRepOffset_MakeOffset: every shell of the offset is open",
+            ));
         }
+        let _ = occt_brepbuilder::brep_lib::update_tolerances(&self.offset_shape, false);
         Ok(self.offset_shape.clone())
     }
 

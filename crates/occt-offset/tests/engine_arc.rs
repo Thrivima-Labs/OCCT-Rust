@@ -278,3 +278,10 @@ fn rounded_puck_shrunk_past_its_rounds_complete_mode() {
         (3, 3, 2),
     );
 }
+
+#[test]
+fn rounded_puck_shrunk_by_exactly_its_rounds_is_not_done() {
+    // OCCT 8.0.2: MakeOffset not done (every shell open: the rounds shrink onto circles)
+    let r = OffsetEngine::new(&rounded_puck(), -2.0, 1e-7, true, JoinType::Arc, false).perform();
+    assert!(matches!(r, Err(occt_offset::Error::NotDone(_))), "{r:?}");
+}
