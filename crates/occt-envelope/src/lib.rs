@@ -194,9 +194,21 @@ pub fn sweep_prism_with(
     if op == Op::Fuse && !(lo == wlo && hi == whi) {
         return Err(EnvelopeError::Unsupported("a fuse of prisms of different heights".into()));
     }
+    let timing = std::env::var("ENVELOPE_DEBUG").is_ok();
+    let t = std::time::Instant::now();
     let b = planar::swept_region(&m, &tool.profile, t0, t1, Some((&work.region, op)))?;
+    if timing {
+        eprintln!("time: swept region {:.2?}", t.elapsed());
+    }
     let (faces, _) = brep::planar_faces(&b, &tool.frame, FIT_TOLERANCE * b.size)?;
-    brep::extrude(&faces, &tool.frame, wlo, whi)
+    if timing {
+        eprintln!("time: planar faces {:.2?}", t.elapsed());
+    }
+    let s = brep::extrude(&faces, &tool.frame, wlo, whi);
+    if timing {
+        eprintln!("time: extruded {:.2?}", t.elapsed());
+    }
+    s
 }
 
 /// The solid a canal tool (a torus: a ball swept round a circle) fills under any rigid motion

@@ -304,6 +304,71 @@ fn fail<T>(s: impl Into<String>) -> R<T> {
 
 /// Minimum over t ∈ [t0, t1] of `g(t)`, by sampling and golden-section refinement of the lowest
 /// local minima.
+/// Whether `min_t g(t) < 0` over `[t0, t1]`, for `g` with `|g'| ≤ lip`: as [`min_over_t`] with
+/// `n` samples, except that where `g` is positive the scan steps ahead as far as `g / lip` proves
+/// it stays positive (never less than the uniform step), and it stops at the first negative
+/// value. Where it steps uniformly it samples and refines the local minima as `min_over_t` does.
+pub(crate) fn dips_below_zero(g: &dyn Fn(f64) -> f64, t0: f64, t1: f64, n: usize, lip: f64) -> bool {
+    let h = (t1 - t0) / n as f64;
+    let mut ts: Vec<f64> = Vec::new();
+    let mut vals: Vec<f64> = Vec::new();
+    let mut t = t0;
+    loop {
+        let v = g(t);
+        if v < 0.0 {
+            return true;
+        }
+        ts.push(t);
+        vals.push(v);
+        if t >= t1 {
+            break;
+        }
+        // g ≥ v − lip·|Δt| > 0 for |Δt| < v / lip
+        let step = if lip > 0.0 { (0.9 * v / lip).max(h) } else { t1 - t0 };
+        t = (t + step).min(t1);
+    }
+    let m = ts.len() - 1;
+    let mut mins: Vec<(f64, usize)> = (0..=m)
+        .filter(|&k| (k == 0 || vals[k] <= vals[k - 1]) && (k == m || vals[k] <= vals[k + 1]))
+        .map(|k| (vals[k], k))
+        .collect();
+    mins.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let gr = 0.5 * (5f64.sqrt() - 1.0);
+    for &(_, k) in mins.iter().take(12) {
+        let mut a = ts[k.saturating_sub(1)];
+        let mut b = ts[(k + 1).min(m)];
+        let mut c = b - gr * (b - a);
+        let mut d = a + gr * (b - a);
+        let mut gc = g(c);
+        let mut gd = g(d);
+        for _ in 0..80 {
+            if gc < 0.0 || gd < 0.0 {
+                return true;
+            }
+            if gc < gd {
+                b = d;
+                d = c;
+                gd = gc;
+                c = b - gr * (b - a);
+                gc = g(c);
+            } else {
+                a = c;
+                c = d;
+                gc = gd;
+                d = a + gr * (b - a);
+                gd = g(d);
+            }
+            if (b - a).abs() <= 1e-15 * (t1 - t0).abs() {
+                break;
+            }
+        }
+        if gc < 0.0 || gd < 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn min_over_t(g: &dyn Fn(f64) -> f64, t0: f64, t1: f64, n: usize) -> f64 {
     let h = (t1 - t0) / n as f64;
     let vals: Vec<f64> = (0..=n).map(|k| g(if k == n { t1 } else { t0 + h * k as f64 })).collect();
@@ -730,14 +795,20 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
     }
 
     // classification
-    let swept_sd = |x: P2| min_over_t(&|t| polygon_sd(tool, m.inverse(t, x)), t0, t1, ctx.samples.min(20000));
-    let region_sd = |x: P2| -> f64 {
-        let s = swept_sd(x);
+    // only the sign is asked for: whether the point is in the swept set (the tool's signed
+    // distance dips below zero at some t; the pulled-back point moves no faster than the speed
+    // bound, and the signed distance is 1-Lipschitz in it), then in the result
+    let tmax = t0.abs().max(t1.abs());
+    let swept_in = |x: P2| {
+        let lip = m.motion.speed_bound(m.frame.to3(x), tmax);
+        dips_below_zero(&|t| polygon_sd(tool, m.inverse(t, x)), t0, t1, ctx.samples.min(20000), lip)
+    };
+    let region_in = |x: P2| -> bool {
         match work {
-            None => s,
-            Some((w, Op::Cut)) => w.sd(x).max(-s),
-            Some((w, Op::Common)) => w.sd(x).max(s),
-            Some((w, Op::Fuse)) => w.sd(x).min(s),
+            None => swept_in(x),
+            Some((w, Op::Cut)) => w.sd(x) < 0.0 && !swept_in(x),
+            Some((w, Op::Common)) => w.sd(x) < 0.0 && swept_in(x),
+            Some((w, Op::Fuse)) => w.sd(x) < 0.0 || swept_in(x),
         }
     };
     let eps = 2e-7 * size;
@@ -792,10 +863,10 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
                     continue;
                 }
                 let nl = sc2(perp(d), 1.0 / dl);
-                let left = region_sd(add2(p, sc2(nl, eps)));
-                let right = region_sd(sub2(p, sc2(nl, eps)));
+                let left = region_in(add2(p, sc2(nl, eps)));
+                let right = region_in(sub2(p, sc2(nl, eps)));
                 // keep with direction: +1 region on the left, -1 on the right, 0 not boundary
-                let v = match (left < 0.0, right < 0.0) {
+                let v = match (left, right) {
                     (true, false) => 1,
                     (false, true) => -1,
                     _ => 0,

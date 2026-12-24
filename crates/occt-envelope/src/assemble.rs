@@ -174,7 +174,10 @@ fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell]) -> Result<Vec<Option<Grap
                         eprintln!("  face {gi}: box {:?} edges {}", face_box(ctx, g), edges.join(" "));
                     }
                 }
-                return Err(EnvelopeError::Topology(format!("a face at a swallowtail's tip reaches out of its cell ({b:?}, {cell:?})")));
+                return Err(EnvelopeError::Topology(format!(
+                    "a face at a swallowtail's tip on patch {} reaches out of the cell that isolates the tip (its box {b:.4?}, the cell ±{:.3e} × ±{:.3e} round {:.4?})",
+                    tip.patch, cell.hu, cell.hv, tip.uv
+                )));
             }
             let mid = 0.5 * (b[2 * tip.axis] + b[2 * tip.axis + 1]);
             let sign = if mid > tip.uv[tip.axis] { 1.0 } else { -1.0 };

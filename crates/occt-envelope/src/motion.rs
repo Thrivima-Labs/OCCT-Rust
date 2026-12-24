@@ -85,6 +85,31 @@ impl CompoundMotion {
         self
     }
 
+    /// A bound, over every `t` with `|t| ≤ tmax`, on the speed of the body point that is at `x`
+    /// at that `t` (equally, on `|d/dt M(t)⁻¹x|`). Each turn moves the point at its rate times
+    /// its distance from the turn's line; going back from `x` through the steps, a turn keeps
+    /// that distance, the next line inward is at most the lines' distance farther, and a slide
+    /// moves the point by at most `|per_unit|·tmax`.
+    pub fn speed_bound(&self, x: V3, tmax: f64) -> f64 {
+        let mut reach = 0.0; // how far the intermediate point may be from x
+        let mut speed = 0.0;
+        for s in self.steps.iter().rev() {
+            match *s {
+                Step::Turn { origin, rate, .. } => {
+                    speed += rate.abs() * (norm(sub(x, origin)) + reach);
+                    // the point before this turn is as far from `origin` as after it, at most
+                    // |x − origin| + reach, so from x at most 2|x − origin| + reach
+                    reach += 2.0 * norm(sub(x, origin));
+                }
+                Step::Slide { per_unit } => {
+                    speed += norm(per_unit);
+                    reach += norm(per_unit) * tmax;
+                }
+            }
+        }
+        speed
+    }
+
     /// Where the body point `p` is at `t`.
     pub fn apply(&self, t: f64, p: V3) -> V3 {
         let mut x = p;
@@ -278,6 +303,27 @@ mod tests {
             }
             if !free {
                 assert_eq!(x, m.apply(t, p));
+            }
+        }
+    }
+
+    /// The speed bound holds for the pulled-back point of every world point and time.
+    #[test]
+    fn speed_bound_holds() {
+        let m = CompoundMotion::new()
+            .turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7)
+            .slide([0.1, -0.2, 0.3])
+            .turn([0.0, 0.5, 0.5], [0.94, 0.24, 0.24], -1.3)
+            .turn([-5.0, 1.0, 0.0], [0.0, 0.0, 1.0], 2.0);
+        let tmax = 3.0;
+        for i in 0..40 {
+            let x = [(i as f64 * 0.37).sin() * 6.0, (i as f64 * 0.91).cos() * 4.0, i as f64 * 0.1 - 2.0];
+            let bound = m.speed_bound(x, tmax);
+            for k in 0..=60 {
+                let t = -tmax + 2.0 * tmax * k as f64 / 60.0;
+                let p = m.inverse(t, x);
+                let v = norm(m.apply_d1(t, p).1);
+                assert!(v <= bound * (1.0 + 1e-12), "speed {v} over the bound {bound} at x {x:?}, t {t}");
             }
         }
     }
