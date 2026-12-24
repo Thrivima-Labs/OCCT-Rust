@@ -69,6 +69,15 @@ acceleration) and `inverse`, so any rigid motion given as placement plus velocit
   the 3D curve and both pcurves; each curve piece is one edge shared by its two faces (no sewing), its
   tolerance the measured distance between 3D curve and pcurves.
 
+Accuracy against independent results (`occt-gprop` volume/area with eps 1e-9 on the built solid):
+
+| Case | Volume | Reference | Area | Reference |
+|---|---|---|---|---|
+| tumbling-torus-half-turn | 12.237715488 | 12.2377154547 | 79.643992356 | 79.6439922584 |
+| tumbling-torus-thin | 0.696302794286 | 0.6963027967 | 46.714152938 | 46.71415297 |
+| tumbling-torus | 25.275072765 | 25.2750727 (other kernels) | 59.179608794 | |
+| tumbling-torus-full-turn | 23.673885816 | 23.673885 (other kernels) | 149.388180728 | 149.38818 |
+
 Bounds: surfaces within `FIT_TOLERANCE` = 1e-10 of the size, trimming curves within
 `EDGE_TOLERANCE` = 1e-10 of the size; `Report` returns the measured maxima (for the bench's tumbles:
 surface ≤ 8.5e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 3.3e-7).
@@ -108,6 +117,7 @@ second derivative, the sheets' closed-form derivatives, the conical-point layout
   also runs; the tip's continuation needs a better-conditioned end condition (or tracing in the
   blown-up wedge with exact derivatives).
 - Grazing self-crossings (`near-orthogonal`): two sheets tangent along a curve.
-- `full-turn`: harness/mass reads the STEP as 23.6804 while `occt-gprop` gives 23.67362 and other
-  kernels 23.67389; not settled.
+- `full-turn`: `occt-gprop` with eps 1e-9 gives V 23.673885816, A 149.388180728, agreeing with the
+  other kernels (23.673885, 149.38818); harness/mass reads our STEP as 23.6804 (its point inversion
+  struggles on a folded face), so the case stays "built".
 - Polyhedral tools under spatial motions (tumbling cube) need face/edge/vertex envelope sheets.
