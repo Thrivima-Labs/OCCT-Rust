@@ -10,6 +10,7 @@
 //! count that meets the tolerance at the check points meets it between them by a wide margin;
 //! the fits are asked for a tolerance a hundred times under what the result needs.
 
+use std::collections::HashMap;
 use std::fmt;
 
 /// The degree of every fit.
@@ -534,6 +535,20 @@ pub fn fit_surface_graded(
     let p = DEGREE;
     // a value that cannot be had fails its check
     let fin = |x: f64| if x.is_finite() { x } else { f64::INFINITY };
+    // the function's values by their exact arguments: refinement leaves most spans as they
+    // were, and their check points with them (the function may be costly: a Newton solve)
+    let cache: std::sync::RwLock<HashMap<(u64, u64), [f64; 3]>> = std::sync::RwLock::new(HashMap::new());
+    let f = |x: f64, y: f64| -> [f64; 3] {
+        let key = (x.to_bits(), y.to_bits());
+        if let Some(v) = cache.read().ok().and_then(|c| c.get(&key).copied()) {
+            return v;
+        }
+        let v = f(x, y);
+        if let Ok(mut c) = cache.write() {
+            c.insert(key, v);
+        }
+        v
+    };
     for _ in 0..40 {
         let (nu_spans, nv_spans) = (uk.len() - 1, vk.len() - 1);
         if nu_spans > MAX_SPANS || nv_spans > MAX_SPANS {

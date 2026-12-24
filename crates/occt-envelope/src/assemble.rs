@@ -168,6 +168,12 @@ fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell]) -> Result<Vec<Option<Grap
             }
             let b = face_box(ctx, f);
             if !cell.contains([b[0], b[2]], 1e-4) || !cell.contains([b[1], b[3]], 1e-4) {
+                if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                    for (gi, g) in tr.faces.iter().enumerate().filter(|(_, g)| g.patch == tip.patch) {
+                        let edges: Vec<String> = g.outer.iter().map(|e| format!("{:?}[{:.4},{:.4}]", ctx.g[e.g].kind, e.sa, e.sb)).collect();
+                        eprintln!("  face {gi}: box {:?} edges {}", face_box(ctx, g), edges.join(" "));
+                    }
+                }
                 return Err(EnvelopeError::Topology(format!("a face at a swallowtail's tip reaches out of its cell ({b:?}, {cell:?})")));
             }
             let mid = 0.5 * (b[2 * tip.axis] + b[2 * tip.axis + 1]);
@@ -426,9 +432,12 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report)
                     return Err(EnvelopeError::Topology(format!("a face at a swallowtail's tip leaves its chart ({b:?})")));
                 }
                 let gev = |s: f64, w: f64| g.eval(p, s, w).unwrap_or([f64::NAN; 3]);
-                let uk = graded_knots(b[0], b[1], 8, 0.0, 1e-9);
+                // the grading only starts the fit off: the checks split the spans next to the
+                // tip as deep as the tolerance needs (grading deeper from the start costs spans
+                // across the whole face for nothing)
+                let uk = graded_knots(b[0], b[1], 8, 0.0, 1e-4);
                 // (graded towards the box's side along the crossing, where the tip is)
-                let vk = graded_knots(b[2], b[3], 8, if b[2].abs() < b[3].abs() { b[2] } else { b[3] }, 1e-9);
+                let vk = graded_knots(b[2], b[3], 8, if b[2].abs() < b[3].abs() { b[2] } else { b[3] }, 1e-4);
                 let tf = std::time::Instant::now();
                 let fit = fit_surface_graded(&gev, uk, vk, tol).map_err(|e| EnvelopeError::Approximation(format!("a face at a swallowtail's tip: {}", e.0)))?;
                 if std::env::var("ENVELOPE_DEBUG").is_ok() {

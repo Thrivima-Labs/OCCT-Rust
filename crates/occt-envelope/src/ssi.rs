@@ -10,7 +10,7 @@
 //! (both parameter points the same point of the raw boundary) is no crossing. Two patches that
 //! meet tangentially along a curve cannot be traced with certainty and are refused.
 
-use crate::motion::{cross, dot, norm, scale, sub, unit, V3};
+use crate::motion::{add, cross, dot, norm, scale, sub, unit, V3};
 use crate::patch::{derivs, Glue, Mesh, RawShell, Side};
 use std::collections::HashMap;
 
@@ -103,6 +103,37 @@ impl Pair<'_> {
             }
         }
         total.sqrt()
+    }
+
+    /// How far in space the solution's two images move per unit change of the residual (the
+    /// larger of the two): what an error in `F_a − F_b` costs where it matters. Next to a
+    /// cuspidal edge or a swallowtail's tip the parameters are ill-determined along the
+    /// direction the patch's derivative nearly loses, while the point in space is not.
+    fn space_sensitivity(&self, q: &[f64; 4], w: [f64; 4]) -> f64 {
+        let s = self.scales();
+        let j = self.jac(q);
+        let jn: [V3; 4] = [scale(j[0], s[0]), scale(j[1], s[1]), scale(j[2], s[2]), scale(j[3], s[3])];
+        let (mut ta, mut tb) = (0.0, 0.0);
+        for e in 0..3 {
+            let mut m = [[0.0; 5]; 4];
+            for (i, mi) in m.iter_mut().enumerate().take(3) {
+                for k in 0..4 {
+                    mi[k] = jn[k][i];
+                }
+                mi[4] = if i == e { 1.0 } else { 0.0 };
+            }
+            m[3][..4].copy_from_slice(&w);
+            match solve4(m) {
+                Some(x) => {
+                    let va = add(scale(jn[0], x[0]), scale(jn[1], x[1]));
+                    let vb = add(scale(jn[2], x[2]), scale(jn[3], x[3]));
+                    ta += dot(va, va);
+                    tb += dot(vb, vb);
+                }
+                None => return f64::INFINITY,
+            }
+        }
+        ta.max(tb).sqrt()
     }
 
     /// Newton with three equations F_a − F_b = 0 and a fourth `row · (q − q0) = rhs` (in
@@ -1009,6 +1040,14 @@ fn glue_end(pair: &Pair, pts: &[[f64; 4]], end: &[f64; 4]) -> Result<(usize, Vec
     best.map(|b| b.1).ok_or(why)
 }
 
+/// How accurately (in space, of the size) a solution next to a degenerate end must be known to
+/// be a node of the continuation to the end.
+const NODE_ACCURACY: f64 = 2e-9;
+/// How far apart (in space, of the size) two orders of the continuation may put a degenerate
+/// end: within the edges' tolerance (the last few hundredths of the curve are continued, and
+/// their distance from the faces is measured as edge tolerance).
+const END_UNCERTAINTY: f64 = 1e-8;
+
 /// An end of a marched curve on a degenerate locus, placed once the whole curve is known.
 #[derive(Clone, Copy)]
 enum EndFix {
@@ -1117,9 +1156,15 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     let mut r = r_top;
     while let Some(q) = solve(r, seed).or_else(|| solve(r, seed_at(r))) {
         if std::env::var("ENVELOPE_DEBUG").is_ok() {
-            eprintln!("  node r {r:.3e} accuracy {:.2e} sin {:?} q {q:?}", pair.sensitivity(&q, w) * eta, pair.tangent(&q).map(|t| t.2));
+            eprintln!(
+                "  node r {r:.3e} accuracy {:.2e} in space {:.2e} sin {:?} q {q:?}",
+                pair.sensitivity(&q, w) * eta,
+                pair.space_sensitivity(&q, w) * eta / size,
+                pair.tangent(&q).map(|t| t.2)
+            );
         }
-        if pair.sensitivity(&q, w) * eta > 2e-9 {
+        // accurate where the point is: in space
+        if pair.space_sensitivity(&q, w) * eta > NODE_ACCURACY * size {
             break;
         }
         nodes.push((r, q));
@@ -1175,12 +1220,13 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     };
     let e_hi = poly(0.0, NODES + 1);
     let e_lo = poly(0.0, NODES);
-    let unc = (0..4).map(|k| ((e_hi[k] - e_lo[k]) / s[k]).abs()).fold(0.0, f64::max);
+    // how far apart in space the two orders put the end (on either patch)
+    let unc = norm(sub(pair.fa(&e_hi), pair.fa(&e_lo))).max(norm(sub(pair.fb(&e_hi), pair.fb(&e_lo)))) / size;
     if std::env::var("ENVELOPE_DEBUG").is_ok() {
         eprintln!("degenerate end: nodes {} lowest {:.3e} end {e_hi:?} uncertainty {unc:.2e}", nodes.len(), near.last().unwrap().0);
     }
-    if unc > 1e-6 {
-        return Err(format!("the degenerate end of a crossing is uncertain ({unc:.1e})"));
+    if unc > END_UNCERTAINTY {
+        return Err(format!("the degenerate end of a crossing is uncertain ({unc:.1e} of the size)"));
     }
     // keep the marched points beyond the top node, then the nodes, then the polynomial's
     let keep = run + pts.iter().position(|p| rho(p) < r_top).unwrap_or(pts.len()).max(1);
