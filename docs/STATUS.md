@@ -180,6 +180,16 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   wall's pcurves). It also thickens a closed shell into the solid between the shell and its offset (the larger
   the boundary, the smaller the cavity, checked by classification), where OCCT returns
   `ErrorInvalidNbShells`. `occt-offset/tests/thicken_simple.rs`.
+- offset (general engine, `engine/loops.rs`): the loops of a face cut by its sections are closed into faces
+  by `BOPAlgo_BuilderFace` in place of `BRepAlgo_Loop`'s wire walk and `BRepAlgo_FaceRestrictor`. A hole that
+  lies inside another hole of the same face is then left out of it, as OCCT's `TopOpeBRepBuild_WireToFace`
+  does (it goes to a face of its own, which no closed shell takes). Same faces as OCCT on every golden of
+  `occt-offset/tests/engine_arc.rs`.
+- offset (general engine, `engine/tool.rs`): `BRepOffset_Tool::Inter3D` does not glue a section in several
+  pieces on a pair of non-elementary surfaces into one edge (`AssembleEdge`); the pieces are kept. The
+  pcurves of a section are made by `BOPTools_AlgoTools2D::MakePCurveOnFace` in place of `ProjLib`.
+- offset (general engine): a run whose every shell is open (dropped by `SelectShells`) is `NotDone` where
+  OCCT reports done with an empty shape.
 - offset: `api::move_cavity_wall` moves the wall of a cavity (a bore through the solid, a ball- or ring-shaped
   pocket) bodily by a vector, its neighbours trimmed or extended to it and the space it left closed over, the
   wall breaking out through the solid's side if it goes that far. OCCT moves faces only along their normals

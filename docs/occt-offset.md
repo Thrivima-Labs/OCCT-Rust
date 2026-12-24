@@ -10,6 +10,30 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKOffset/{BRepOffset, BRepOffsetAPI}` cov
   - General planar polyhedra (including concave L-brackets with reflex edges) shift each face plane along its outward normal (using `bt::surface_transformed` to respect `TopLoc_Location`), recompute vertices via exact 3×3 linear solves of incident planes, orient wires consistently (`wire.ori * edge.ori`), attach 2D pcurves via `ShapeFixEdge`, sew via `Sewing`, and enforce outward orientation via signed volume.
   - Non-coplanar Boolean cutting for thick solids: for `offset < 0` closing faces are pushed outward by `max(|offset|, 1.0)` on the cavity; for `offset > 0` the outer shell keeps closing faces flush and the inner subtraction tool pushes closing faces outward by `max(|offset|, 1.0)`.
   - General fallback routes remaining shapes through `Offset::from_face`, `Inter3d` (`occt-inttools::FaceFace`), and `Sewing`.
+- **The general engine (`src/engine/`, `engine::OffsetEngine`)**: the classic path of
+  `BRepOffset_MakeOffset::MakeOffsetShape` with the arc join, ported step by step and not by shape:
+  `MakeOffsetFaces` (`BRepOffset_Offset` per face, tangent neighbours sharing edges), `BuildOffsetByArc`
+  (tubes along convex edges by `BRepOffset_Offset::Init(path, …)` on `GeomFill_Pipe`'s particular case 4,
+  spheres at vertices, free-edge images for sheets), `Intersection3D` (`BRepOffset_Inter3d::CompletInt` in
+  the complete mode, `ConnexIntByArc` otherwise; `engine/inter3d.rs`, `engine/tool.rs::inter3d` =
+  `BRepOffset_Tool::Inter3D` with `OrientSection`, `CheckIntersFF`, `PerformPlanes`), `Intersection2D`
+  (`BRepOffset_Inter2d::Compute` + `FuseVertices`, `engine/inter2d.rs`), `MakeLoops`/`BuildFaces`
+  (`BRepAlgo_Loop::CutEdge`, `engine/loops.rs`), `MakeMissingWalls` (thickening: planar walls through
+  `FindSurface`, the arc wall where the free edge's offset is a point), `MakeShells` (`occt-sewing`'s
+  `Quilt`), `SelectShells` (`Deboucle3D`) and `MakeSolid`. Faces whose offset turns inside out (a fillet
+  or round smaller than the distance) drop out in the complete mode and their neighbours meet, as in OCCT.
+  `OffsetEngine::new(shape, offset, tol, inter, join, thickening).perform()`. Not yet: the intersection
+  join (`BuildOffsetByInter`), walls between coaxial circles or by `ThruSections`, per-face offsets,
+  `MakeThickSolid`'s closing faces (`BuildOnContext`). Checked against OCCT 8.0.2 on the same inputs in
+  `tests/engine_arc.rs` (volume and area to 1e-9, F/E/V, validity).
+- **Routing in `MakeOffset::make_offset_shape`**: thickening goes to the engine first (none of the analytic
+  builders joins a sheet's faces or builds its walls). Solids keep the analytic builders that apply, and
+  go to the engine when none does, before the last fallback (face offsets sewn). The engine's result is
+  taken only when it is a valid solid of positive volume. Measured both ways (release, 30 runs each, a
+  loaded machine): rounded puck shrunk by 1, builders 0.58 ms, engine 0.08 ms; shrunk by 3, 0.23 / 0.57 ms;
+  filleted post grown by 1, 1.15 / 0.74 ms; by 3, 0.96 / 1.23 ms; filleted blind bore grown by 3,
+  0.96 / 1.46 ms; the creased bracket thickened (builders decline), engine 0.34–0.43 ms. Results are equal
+  to 1e-15 where both answer.
 - **`BRepOffsetAPI_MakeOffset` (`src/api/make_offset.rs`, exported as `MakeWireOffset`)**:
   - OCCT delegates 2D wire offsetting to `BRepFill_OffsetWire` (`MAT2d` / `Bisector`), which is currently deferred in `occt-brepfill`.
   - `occt-offset` implements an exact analytic 2D wire offset engine for closed planar contours of `Line` and `Circle` edges in arbitrary planes, handling CW and CCW winding, inward and outward offsets, `Arc` / `Intersection` / `Tangent` join types, exact line-line / line-circle / circle-circle intersections, iterative collapsed-edge pruning, and full-collapse detection.
@@ -38,6 +62,8 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKOffset/{BRepOffset, BRepOffsetAPI}` cov
 | `BRepOffset_Inter3d.cxx` | `crates/occt-offset/src/inter3d.rs` |
 | `BRepOffset_MakeLoops.cxx` | `crates/occt-offset/src/make_loops.rs` |
 | `BRepOffset_MakeOffset.cxx`, `BRepOffset_MakeOffset_1.cxx` | `crates/occt-offset/src/make_offset.rs` |
+| `BRepOffset_MakeOffset.cxx` (classic path, arc join), `BRepOffset_Inter3d.cxx` (`CompletInt`, `FaceInter`, `ConnexIntByArc`), `BRepOffset_Inter2d.cxx` (`Compute`, `FuseVertices`), `BRepOffset_Tool.cxx` (`Inter3D`, `OrientSection`, `CheckIntersFF`, `PipeInter`), `BRepAlgo_Loop.cxx` (`CutEdge`) | `crates/occt-offset/src/engine/` |
+| `GeomFill_Pipe.cxx` (particular case 4: the tube between two curves at a constant distance from a path) | `crates/occt-geomfill/src/pipe.rs` |
 | `BRepOffsetAPI_MakeOffsetShape.cxx` | `crates/occt-offset/src/api/make_offset_shape.rs` |
 | `BRepOffsetAPI_MakeThickSolid.cxx` | `crates/occt-offset/src/api/make_thick_solid.rs` |
 | `BRepOffsetAPI_MakeOffset.cxx` (analytic Line/Circle contours) | `crates/occt-offset/src/api/make_offset.rs` |
@@ -119,5 +145,10 @@ Single-threaded, best of 5 (`oracle/offset_bench.cpp` at `-O2` vs `crates/occt-o
 
 - **Deferred APIs** (returning `Err(Error::NotImplemented)`): `BRepOffsetAPI_DraftAngle`, `BRepOffsetAPI_MakeDraft`, `BRepOffsetAPI_MiddlePath`. `BRepOffsetAPI_MakePipe`, `MakePipeShell`, and `ThruSections` already live in `occt-brepfill`.
 - **`BRepOffsetAPI_MakeOffset` general curves / open wires**: arbitrary B-spline/ellipse contours and complex multi-domain open-wire offsets await `BRepFill_OffsetWire` (`MAT2d` / `Bisector`).
-- **General curved-surface `MakeOffset` with `Arc` rolling-ball intersection**: arbitrary freeform BSpline/mixed-concavity 3D offsets beyond the analytic/polyhedron paths currently fall back to `Offset::from_face` + `Inter3d` + `Sewing` rather than the full `BRepOffset_MakeOffset_1.cxx` loop-splitting pipeline.
+- **General engine, still missing**: the intersection join (`BuildOffsetByInter`, `ConnexIntByInt`,
+  `ExtentFace`, `IntersectEdges`), the planar splitting mode of `BRepOffset_MakeOffset_1.cxx`, walls between
+  coaxial circles and by `ThruSections` (cups and flanges thickened past their bends), `BuildOnContext`
+  (shells with closing faces), per-face offsets. An offset cone face carried past its apex (a ball-tipped
+  cone shrunk past its tip) comes out as OCCT's: an open two-face shell, not a solid; cutting the face at
+  the apex is the next step (OCCT 8.0.2 fails the same way).
 - **Follow-up**: `occt-offset` is not yet wired into root `docs/STATUS.md` or `oracle/Makefile` (owned by the coordinator).

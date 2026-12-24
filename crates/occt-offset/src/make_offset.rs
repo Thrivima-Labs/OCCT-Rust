@@ -210,6 +210,12 @@ impl MakeOffset {
             return;
         }
 
+        // Thickening a sheet is the general engine's: none of the analytic builders below joins
+        // the moved faces of a sheet or builds its walls.
+        if self.thickening && self.try_general_engine() {
+            return;
+        }
+
         // Fast path: single face offset.
         if self.shape_in.shape_type() == ShapeEnum::Face {
             if let Ok(face) = Face::try_from(self.shape_in.clone()) {
@@ -503,6 +509,9 @@ impl MakeOffset {
                         return;
                     }
                 }
+                if self.try_general_engine() {
+                    return;
+                }
                 self.error = OffsetError::UnknownError;
                 return;
             }
@@ -519,6 +528,9 @@ impl MakeOffset {
                     self.done = true;
                     return;
                 }
+            }
+            if self.try_general_engine() {
+                return;
             }
             self.error = OffsetError::UnknownError;
             return;
@@ -545,7 +557,13 @@ impl MakeOffset {
             }
         }
 
-        // General fallback: offset each face + Inter3d + Sew.
+        // The general engine (BRepOffset_MakeOffset's classic path), where no analytic builder
+        // above applies.
+        if self.try_general_engine() {
+            return;
+        }
+
+        // Last fallback: offset each face + Inter3d + Sew.
         // For solid inputs, enforce closed-manifold + valid positive-volume checks so
         // unsolvable cases cleanly decline (`is_done() == false`) instead of emitting an
         // invalid open shell.
@@ -599,6 +617,45 @@ impl MakeOffset {
         } else {
             self.error = OffsetError::UnknownError;
         }
+    }
+
+    /// The shape offset by the general engine (`engine::OffsetEngine`, the classic path of
+    /// `BRepOffset_MakeOffset`), taken when it is a valid solid of positive volume (a valid shape
+    /// when the input holds no solid). The engine has the arc join only, and one offset for all
+    /// faces.
+    fn try_general_engine(&mut self) -> bool {
+        if !matches!(self.join, JoinType::Arc) || !self.face_offset.is_empty() {
+            return false;
+        }
+        let mut eng = crate::engine::OffsetEngine::new(
+            &self.shape_in,
+            self.offset,
+            self.tol,
+            self.inter,
+            self.join,
+            self.thickening,
+        );
+        let Ok(res) = eng.perform() else { return false };
+        let res = if res.shape_type() == ShapeEnum::Solid {
+            shell_builders::ensure_positive_solid(res)
+        } else {
+            res
+        };
+        let wants_solid =
+            self.thickening || Explorer::find(&self.shape_in, ShapeEnum::Solid).more();
+        let ok = if wants_solid {
+            res.shape_type() == ShapeEnum::Solid
+                && shell_builders::is_valid_positive_solid(&res, self.tol)
+        } else {
+            occt_check::Analyzer::new(&res, true)
+                .and_then(|a| a.is_valid(&res))
+                .unwrap_or(false)
+        };
+        if ok {
+            self.offset_shape = res;
+            self.done = true;
+        }
+        ok
     }
 
     pub fn make_thick_solid(&mut self) {

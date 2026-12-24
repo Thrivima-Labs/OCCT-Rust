@@ -285,3 +285,34 @@ fn rounded_puck_shrunk_by_exactly_its_rounds_is_not_done() {
     let r = OffsetEngine::new(&rounded_puck(), -2.0, 1e-7, true, JoinType::Arc, false).perform();
     assert!(matches!(r, Err(occt_offset::Error::NotDone(_))), "{r:?}");
 }
+
+#[test]
+fn make_offset_thickens_through_the_engine() {
+    // BRepOffset_MakeOffset(Skin, Inter = false, Arc, Thickening): the analytic builders decline a
+    // creased sheet, and MakeOffset goes to the general engine (OCCT 8.0.2's numbers as above)
+    for (d, volume, area, fev) in [
+        (
+            -1.0,
+            166.28318530717962,
+            390.137_166_941_154_1,
+            (13, 25, 14),
+        ),
+        (1.0, 152.0, 358.0, (10, 20, 12)),
+    ] {
+        let mut m = occt_offset::MakeOffset::new();
+        m.initialize(
+            &bracket(90.0),
+            d,
+            1e-7,
+            occt_offset::OffsetMode::Skin,
+            false,
+            false,
+            JoinType::Arc,
+            true,
+            false,
+        );
+        m.make_offset_shape();
+        assert!(m.is_done(), "thickening by {d}");
+        check("MakeOffset thickening", m.shape(), volume, area, fev);
+    }
+}

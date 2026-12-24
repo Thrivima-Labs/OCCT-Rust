@@ -242,7 +242,7 @@ pub(crate) fn is_valid_positive_solid(shape: &Shape, tol: f64) -> bool {
         .unwrap_or(false)
 }
 
-fn ensure_positive_solid(shape: Shape) -> Shape {
+pub(crate) fn ensure_positive_solid(shape: Shape) -> Shape {
     if let Ok(gp) = brep_gprop::volume_properties(&shape, false, false) {
         if gp.mass() < 0.0 {
             return reversed_clone(&shape);
