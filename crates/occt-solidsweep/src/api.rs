@@ -6,6 +6,7 @@ use crate::profile::{fit_profile, steady_solid};
 use crate::shadow::{angular_frame, build_shadow};
 use crate::tool::Tool;
 use crate::v3::*;
+use occt_motion::RigidMotion;
 use occt_topo::Shape;
 use std::f64::consts::PI;
 
@@ -569,4 +570,66 @@ fn loops_close(shape: &Shape) -> bool {
         fx.next();
     }
     true
+}
+
+/// The solid `tool` fills under any rigid motion from `t0` to `t1` (see `occt_motion`).
+///
+/// A motion that is steady ([`RigidMotion::steady`]: a slide, a turn or a screw, at some rate
+/// and offset) takes the steady routes of [`sweep_solid`]. Any other is swept by the general
+/// route: the envelope of the characteristic curves of every instant, fitted within `1e-7` of the
+/// tool's size and certified by its volume against `vol(tool) + ∫ F dt` (the flux of the leading
+/// side). It is refused when some point is passed through twice or the envelope folds, when the
+/// characteristic curves change their arrangement during the motion, or when a face slides
+/// within itself at some instant.
+pub fn sweep_solid_general(
+    tool: &Shape,
+    motion: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<Shape> {
+    check_range(t0, t1)?;
+    if let Some(f) = motion.steady() {
+        let (a, b) = f.range(t0, t1);
+        return sweep_solid(tool, &Motion::from(f.motion), a, b);
+    }
+    let tool = &crate::tool::healed(tool)?;
+    let tl = Tool::new(tool)?;
+    let tool_volume = occt_gprop::volume_properties_eps(tool, 1e-10, false, false)
+        .map_err(|e| SweepError::BadTool(format!("volume: {e}")))?
+        .0
+        .mass()
+        .abs();
+    crate::general::general_solid(&tl, motion, t0, t1, tool_volume)
+}
+
+/// `workpiece` with everything `tool` passes through under any rigid motion removed: the steady
+/// routes of [`sweep_cut`] for a steady motion, otherwise the Boolean cut of
+/// [`sweep_solid_general`]'s solid.
+pub fn sweep_cut_general(
+    workpiece: &Shape,
+    tool: &Shape,
+    motion: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<Shape> {
+    check_range(t0, t1)?;
+    if let Some(f) = motion.steady() {
+        let (a, b) = f.range(t0, t1);
+        return sweep_cut(workpiece, tool, &Motion::from(f.motion), a, b);
+    }
+    let swept = sweep_solid_general(tool, motion, t0, t1)?;
+    let mut op = occt_bop::Cut::new(workpiece.clone(), swept);
+    op.build();
+    if !op.is_done() {
+        return Err(SweepError::Construction(
+            "the Boolean cut of the swept solid failed".into(),
+        ));
+    }
+    let out = op.shape().clone();
+    if !loops_close(&out) {
+        return Err(SweepError::Construction(
+            "the Boolean cut of the swept solid left a face whose boundary does not close".into(),
+        ));
+    }
+    Ok(out)
 }

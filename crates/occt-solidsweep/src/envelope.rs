@@ -41,16 +41,16 @@ use occt_topo::{
 use std::sync::Arc as Rc;
 
 /// One piece of a characteristic curve inside its face's parameter domain.
-struct Piece {
-    face: usize,
-    curve: usize,
-    sa: f64,
-    sb: f64,
+pub(crate) struct Piece {
+    pub face: usize,
+    pub curve: usize,
+    pub sa: f64,
+    pub sb: f64,
     /// Added to the curve's (unwrapped) parameters to bring this piece into the face's domain.
-    shift: V2,
+    pub shift: V2,
     /// Where each end lies on a tool edge (edge, parameter, point); `None` for the start and end
     /// of a closed curve that crosses no seam.
-    ends: [Option<(usize, f64, V3)>; 2],
+    pub ends: [Option<(usize, f64, V3)>; 2],
 }
 
 /// Vertices on the tool's edges, shared by the edges' pieces and the curves ending there.
@@ -105,7 +105,7 @@ fn edge_vertices(e: &Edge) -> Vec<Vertex> {
 }
 
 /// Split the characteristic curves at the seams of their faces.
-fn pieces(tl: &Tool, fr: &Frame, curves: &[ContactCurve]) -> Result<Vec<Piece>> {
+pub(crate) fn pieces(tl: &Tool, fr: &Frame, curves: &[ContactCurve]) -> Result<Vec<Piece>> {
     let mut out = Vec::new();
     for (ci, c) in curves.iter().enumerate() {
         let f = &tl.faces[c.face];
@@ -281,7 +281,7 @@ fn seam_point(tl: &Tool, fi: usize, p: V3) -> Option<(usize, f64, V3)> {
 
 /// Whether a piece of a characteristic curve runs along an edge of its face: such a curve is
 /// already an edge, and is carried along as a wall when it parts a trailing from a leading face.
-fn on_an_edge(tl: &Tool, fr: &Frame, curves: &[ContactCurve], pc: &Piece) -> bool {
+pub(crate) fn on_an_edge(tl: &Tool, fr: &Frame, curves: &[ContactCurve], pc: &Piece) -> bool {
     let c = &curves[pc.curve];
     let f = &tl.faces[pc.face];
     let span = c.span();

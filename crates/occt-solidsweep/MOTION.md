@@ -94,5 +94,24 @@ every case in the current bench.
 2. Membership: closed-form per-tool tests where they exist; otherwise the B-rep classifier with a
    search in `t`, trusted only when certified by `speed_bound`; the exact orbit test is the fast path
    whenever the motion is steady.
-3. `sweep_solid_general(tool, &dyn RigidMotion, t0, t1)` is public now: it takes `steady()` first
-   and refuses anything else with a reason until the general route lands.
+3. `sweep_solid_general(tool, &dyn RigidMotion, t0, t1)` is public now. It takes `steady()` first
+   and sends every other motion to the general route.
+
+## The general route as built (round 4, `src/general.rs`)
+
+The route is built in this crate. A shared core with a5 can be factored out at integration.
+- **Sheets.** At each instant the body twist is a screw. Its characteristic curves are traced by
+  `contact.rs`, then chained across seams and poles (a seam lying on the curve at that instant is
+  a part of its chain).
+- **Sources.** Open chains, closed chains cut in two halves, and the silhouette ranges of sharp
+  edges. They are matched across `t` by end keys; a change of arrangement is refused.
+- **Fit.** A tensor-product cubic in (arc length, `t`), with the error measured along the envelope
+  normal, bisected and doubled until it is within 1e-7 × size.
+- **Certificates.** The volume against the sheets' flux, which counts a region passed twice
+  twice, as the sewn shell's volume does, so it checks the fit and orientations only. Also: no
+  sheet turns over, and carried interior tool points must classify inside the result. That last
+  check refuses a sweep passing over its own earlier part.
+- **Still to do:** the certified point grid (classifier plus a `speed_bound`-stepped search in
+  `t`, with a certified bound for `PathMotion`); saddles under a time-varying twist; faces sliding
+  in themselves at an instant; trimming self-crossing sheets (folds, loops). Those last three are
+  where a5's SSI and trim pipeline fits.

@@ -819,6 +819,7 @@ dependencies = [
  "occt-geom",
  "occt-gp",
  "occt-gprop",
+ "occt-motion",
  "occt-offset",
  "occt-prim",
  "occt-sewing",

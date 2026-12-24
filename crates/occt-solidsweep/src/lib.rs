@@ -131,16 +131,72 @@
 //!   case is refused, never returned).
 //! - A gap equal to the motion's length across a piece of a sheet.
 //! - Stopped turns whose axis passes through the tool.
-//! - General paths (not one-parameter subgroups; see `MOTION.md` for the proposed trait).
+//! - General motions the general route does not sweep yet (see below).
 //! - Cuts whose Boolean leaves a face that does not close, or keeps a point the tool passes
 //!   through.
 //!
+//! ## General motions (`general`)
+//!
+//! [`sweep_solid_general`]`(tool, &dyn RigidMotion, t0, t1)` and [`sweep_cut_general`] take any
+//! motion of the shared [`RigidMotion`] trait (crate `occt-motion`: [`Composed`] steady steps,
+//! [`PathMotion`] along a curve with a fixed or curve-following orientation, and [`Motion`]
+//! itself).
+//! A motion whose `steady()` form exists goes to the steady routes above. Any other motion goes to
+//! the general route:
+//!
+//! 1. At each instant the body twist `(ω, v)` is that of a screw. The characteristic curves of that
+//!    screw are traced exactly, as above, at that instant. They are joined into chains across the
+//!    face's seams and poles. A seam that is itself a characteristic curve at that instant is a part
+//!    of its chain, solved exactly beside the seam.
+//! 2. *Sheets* are the chains, split where needed:
+//!    - open chains as they are;
+//!    - closed chains in two halves, cut where they reach furthest along their top principal axis;
+//!    - the silhouette ranges of sharp edges, where the two faces' `g` signs differ.
+//!
+//!    They are matched across instants by their end keys (edge, vertex or cut). A change of
+//!    arrangement is refused.
+//! 3. Each sheet is sampled by exact arc length and interpolated as a tensor-product cubic: rows in
+//!    arc length, then columns in `t` through the node instants. The arc-length table follows the
+//!    traced curve's vertices, so it is well conditioned however short a span is. The error is
+//!    measured along the envelope normal, at the odd samples of node rows and at every sample of the
+//!    midpoint rows. Intervals are bisected and samples doubled until every sheet is within
+//!    `1e-7 × size`.
+//! 4. The caps (the tool's trailing part at `t0` and its leading part at `t1`) and the sheets are
+//!    sewn. The result is returned only when all of these hold:
+//!    - the volume equals `vol(tool) + ∫ F dt` to `1e-6`, where `F` is the flux of the sheets'
+//!      sections, by Gauss–Legendre and Simpson;
+//!    - no sheet turns over: the sheet's normal against the envelope normal keeps its sign;
+//!    - the point classifier finds every carried interior point of the tool inside the result. This
+//!      check catches a motion that passes over its own earlier part, which the volume identity
+//!      cannot see.
+//!
+//! Closed forms (`tests/general_motion.rs`):
+//!
+//! | sweep | volume | area |
+//! |---|---:|---:|
+//! | ball turned half a turn while slid (tube round a trochoid) | 4.3e-9 | 5.2e-10 |
+//! | ball carried along a cubic Bézier, frame following it (tube) | 3.7e-8 | 1.7e-8 |
+//!
+//! A ball whose path comes back over itself is refused, as it must be. Times: 0.6–1.3 s for these;
+//! on brep-bench, ball-turned-while-slid takes 0.9–1.4 s and the bull-nose mill along a spline (cut)
+//! 1.8–3.3 s.
+//!
+//! Refused by the general route for now (each with its reason):
+//! - characteristic curves crossing inside a face (saddles: the ring standing across a spline);
+//! - faces sliding within themselves at some instant (the flat end of an upright mill carried along a
+//!   curve);
+//! - envelopes that fold back through themselves (a path bending tighter than the tool), detected
+//!   and not trimmed;
+//! - changes of arrangement during the motion.
+//!
+//! The certified point grid is not built yet: the classifier plus a search in `t` stepped by
+//! `RigidMotion::speed_bound` (certified for [`Composed`]). `PathMotion` still needs a certified
+//! speed bound before it can be used.
+//!
 //! ## Next
 //!
-//! *General motions*: a `RigidMotion` trait shared with `occt-envelope`, with these steady routes
-//! as fast paths behind `steady()`. The proposal is in `MOTION.md`, and nothing is built until it
-//! is matched with that crate. *Many slides of one upright tool* (CAM): a height-field lower
-//! envelope, now in another worktree's scope.
+//! *Many slides of one upright tool* (CAM): a height-field lower envelope, now in another
+//! worktree's scope.
 //!
 //! ## Accuracy and speed (release build, closed forms in `tests/closed_forms.rs`)
 //!
@@ -174,6 +230,8 @@
 //! - [`sweep_within`]`(workpiece, tool, motion, t0, t1)`: a solid equal to the sweep inside the
 //!   workpiece (the through route when it applies, else the envelope, else the layered sweep).
 //! - [`sweep_cut`]`(workpiece, tool, motion, t0, t1)`: the workpiece less the sweep.
+//! - [`sweep_solid_general`] and [`sweep_cut_general`]: the same for any [`RigidMotion`], with
+//!   the steady routes behind `steady()` and the general route otherwise.
 //!
 //! [`Motion`] is plain data: `Slide { direction }`, `Turn { axis }`, `Screw { axis, lead }`;
 //! `t` is the slide's fraction of `direction`, or the angle in radians for turns and screws.
@@ -182,6 +240,7 @@ mod api;
 mod contact;
 mod envelope;
 pub mod error;
+mod general;
 mod layered;
 pub mod motion;
 mod occlusion;
@@ -192,7 +251,10 @@ mod sheetcurve;
 mod tool;
 mod v3;
 
-pub use api::{sweep_cut, sweep_solid, sweep_within};
+pub use api::{sweep_cut, sweep_cut_general, sweep_solid, sweep_solid_general, sweep_within};
 pub use error::{Result, SweepError};
 pub use motion::Motion;
+pub use occt_motion::{
+    Composed, PathMotion, PathOrientation, Pose, RigidMotion, Steady, SteadyForm, Twist,
+};
 pub use profile::FIT_TOL;

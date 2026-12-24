@@ -718,12 +718,19 @@ fn join_across_seams(f: &FaceGeom, scale: f64, stops: &[V2], polys: &mut Vec<(Ve
                     }
                 }
             }
-            for j in 0..polys.len() {
+            // either end of `i` may be the one on the seam: run `i` both ways
+            for (j, rev_i) in (0..polys.len()).flat_map(|j| [(j, false), (j, true)]) {
                 if i == j || polys[j].1 {
                     continue;
                 }
+                if rev_i {
+                    polys[i].0.reverse();
+                }
                 let end_i = *polys[i].0.last().unwrap();
                 if is_stop(end_i) {
+                    if rev_i {
+                        polys[i].0.reverse();
+                    }
                     continue;
                 }
                 for rev in [false, true] {
@@ -748,6 +755,9 @@ fn join_across_seams(f: &FaceGeom, scale: f64, stops: &[V2], polys: &mut Vec<(Ve
                         changed = true;
                         break 'outer;
                     }
+                }
+                if rev_i {
+                    polys[i].0.reverse();
                 }
             }
         }

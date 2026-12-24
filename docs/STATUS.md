@@ -106,8 +106,31 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   against the reference two other kernels agree on. brep-bench: torus slid past its hole, annular sector screwed
   into itself (both new case files), ring pushed in past its fold, ball on a leaning stem swung partway and the
   three tight-helix balls now pass (0.1–3.5 s).
-- **General motions:** a `RigidMotion` trait proposal (`crates/occt-solidsweep/MOTION.md`) keeps these steady
-  routes as fast paths behind `steady()` and shares a core with `occt-envelope`. It is not built yet.
+- **Secret-set gaps (round 4):** thin tori (a curve ending at a saddle node one grid cell from the
+  boundary is no boundary crossing) and fat tori (the layered wall's pcurve is refined adaptively onto its
+  trimming curve) slid past their holes. The cases this crate touches were run at secret seeds 1, 7, 13, 42
+  and 99: every set passes, except one set each of box-slid-any-way (seed 1, outside this crate) and
+  drum-pushed-aslant (seeds 1 and 7, a Boolean sliver at 6e-6° off edge-on, refused, not wrong).
+- **General motions (round 4):** the new crate `occt-motion` holds the shared `RigidMotion` trait. It
+  covers pose, twist, twist_d1, steady, point_d1/d2, inverse_point and speed_bound, with `Pose`, `Twist`,
+  `Steady`, `Composed` (steady steps, exact twist composition, certified speed bound) and `PathMotion`
+  (along a curve, `Fixed` or `Follow { up }`, as Thrivima's motion_sweep path mode). This crate's
+  `Motion` implements it. `sweep_solid_general` and `sweep_cut_general` send steady motions to the routes
+  above. Every other motion takes the general route:
+  - the instantaneous screw's characteristic curves are traced at each instant;
+  - they are chained across seams and poles into sheets, matched by end keys;
+  - each sheet is interpolated in arc length and time within 1e-7 × size, with the error measured along
+    the envelope normal;
+  - caps and sheets are sewn, certified by volume against the sheets' flux (1e-6), by a check that no
+    sheet turns over, and by carried tool points that the classifier must find inside (this catches a
+    path passing over itself).
+
+  Closed forms: ball turned while slid (tube round a trochoid) 4.3e-9 by volume and 5.2e-10 by area; ball
+  carried along a Bézier, frame following (tube) 3.7e-8 and 1.7e-8. brep-bench: ball-turned-while-slid and
+  bull-nose-carried-along-a-spline now pass (rv 4e-9 and 1e-10). Ring-carried-along-a-spline (saddles)
+  and bull-nose-along-a-looping-spline (a flat end sliding in itself, and a fold) are refused with
+  reasons. Also fixed in the tracer: two polylines whose starts meet across a seam are now joined, so a
+  curve no longer runs past the seam and back.
 
 ## Open follow-ups across crates
 
