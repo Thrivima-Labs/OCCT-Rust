@@ -31,8 +31,14 @@ pub fn set_threads(n: usize) {
 }
 
 /// How many threads the kernel may use: the value given to [`set_threads`], else [`THREADS_VAR`], else every core.
+///
+/// Always 1 in WebAssembly for the browser (`wasm32-unknown-unknown`): `std` has neither threads nor a clock there, and a
+/// loop on several threads needs both.
 pub fn threads() -> usize {
     static DEFAULT: OnceLock<usize> = OnceLock::new();
+    if cfg!(all(target_family = "wasm", target_os = "unknown")) {
+        return 1;
+    }
     match THREADS.load(SeqCst) {
         0 => *DEFAULT.get_or_init(|| {
             std::env::var(THREADS_VAR)
