@@ -795,6 +795,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "occt-solidsweep"
+version = "0.1.0"
+dependencies = [
+ "occt-approx",
+ "occt-bnd",
+ "occt-bop",
+ "occt-brepbuilder",
+ "occt-brepbuilder2",
+ "occt-classify",
+ "occt-geom",
+ "occt-gp",
+ "occt-gprop",
+ "occt-prim",
+ "occt-sewing",
+ "occt-topo",
+]
+
+[[package]]
 name = "occt-testkit"
 version = "0.1.0"
 dependencies = [

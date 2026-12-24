@@ -1,0 +1,661 @@
+//! The tool's shadow along the motion's orbits: `D = π(tool)`, a planar region in orbit
+//! coordinates, found exactly.
+//!
+//! The boundary of `D` lies on the projections of the tool's edges and of its characteristic
+//! curves (folds of the projection). Every candidate curve can be evaluated to machine precision.
+//! The candidates are put into a planar arrangement (all crossings solved by Newton on the exact
+//! curves), and each arc of the arrangement is kept when `D` lies on exactly one side of it, which
+//! is decided by asking whether the orbit through a point just off the arc meets the tool (the
+//! equation `π(S(u, v)) = q` solved on the tool's faces). The kept arcs are chained into loops with
+//! `D` on their left.
+//!
+//! A window (a rectangle in orbit coordinates) may clip `D`: everything outside it is never needed
+//! (orbits outside the window never meet the workpiece), and the clip keeps the projection away
+//! from regions where it does not matter.
+
+use crate::contact::{boundary_roots, trace_face, ContactCurve, Root};
+use crate::error::{Result, SweepError};
+use crate::motion::Frame;
+use crate::tool::Tool;
+use crate::v3::*;
+use std::f64::consts::PI;
+
+/// A curve whose shadow may bound `D`.
+#[derive(Clone, Debug)]
+pub(crate) enum Cand {
+    /// A tool edge over `[t0, t1]`.
+    Edge { edge: usize, t0: f64, t1: f64 },
+    /// A characteristic curve over `[s0, s1]` of its parameter.
+    Contact { curve: usize, s0: f64, s1: f64 },
+    /// A straight side of the window.
+    Line { a: V2, b: V2 },
+}
+
+impl Cand {
+    pub fn range(&self) -> (f64, f64) {
+        match *self {
+            Cand::Edge { t0, t1, .. } => (t0, t1),
+            Cand::Contact { s0, s1, .. } => (s0, s1),
+            Cand::Line { .. } => (0.0, 1.0),
+        }
+    }
+}
+
+/// A piece of a candidate, `s` running from `s0` to `s1` (either order).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Arc {
+    pub cand: usize,
+    pub s0: f64,
+    pub s1: f64,
+    pub v0: usize,
+    pub v1: usize,
+}
+
+/// The shadow: loops of arcs with `D` on the left; outer loops counter-clockwise.
+pub(crate) struct Shadow<'a> {
+    pub tool: &'a Tool,
+    pub fr: Frame,
+    pub sref: f64,
+    pub curves: Vec<ContactCurve>,
+    pub cands: Vec<Cand>,
+    pub verts: Vec<V2>,
+    pub loops: Vec<Vec<Arc>>,
+    pub window: [f64; 4],
+    seeds: Vec<Vec<(V2, V2)>>,
+}
+
+impl<'a> Shadow<'a> {
+    /// The 2D point of candidate `c` at `s`.
+    pub fn eval(&self, c: usize, s: f64) -> V2 {
+        match &self.cands[c] {
+            Cand::Edge { edge, .. } => self.fr.project(self.tool.edges[*edge].point(s), self.sref).0,
+            Cand::Contact { curve, .. } => {
+                let cc = &self.curves[*curve];
+                let f = &self.tool.faces[cc.face];
+                let uv = cc.eval(f, &self.fr, s);
+                self.fr.project(f.point(uv[0], uv[1]), self.sref).0
+            }
+            Cand::Line { a, b } => lerp2(*a, *b, s),
+        }
+    }
+
+    /// The 3D point of the tool a candidate's point comes from (None for window lines).
+    pub fn eval3(&self, c: usize, s: f64) -> Option<V3> {
+        match &self.cands[c] {
+            Cand::Edge { edge, .. } => Some(self.tool.edges[*edge].point(s)),
+            Cand::Contact { curve, .. } => {
+                let cc = &self.curves[*curve];
+                let f = &self.tool.faces[cc.face];
+                let uv = cc.eval(f, &self.fr, s);
+                Some(f.point(uv[0], uv[1]))
+            }
+            Cand::Line { .. } => None,
+        }
+    }
+
+    fn in_window(&self, q: V2) -> bool {
+        q[0] >= self.window[0] && q[0] <= self.window[1] && q[1] >= self.window[2] && q[1] <= self.window[3]
+    }
+
+    /// Whether the orbit through `q` meets the tool.
+    pub fn covered(&self, q: V2) -> bool {
+        let tol = 1e-10 * self.tool.scale;
+        // nearest seeds overall
+        let mut best: Vec<(f64, usize, usize)> = Vec::new();
+        for (fi, ss) in self.seeds.iter().enumerate() {
+            let mut local: Vec<(f64, usize)> = ss.iter().enumerate().map(|(k, (_, p))| (dist2(*p, q), k)).collect();
+            local.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for &(d, k) in local.iter().take(3) {
+                best.push((d, fi, k));
+            }
+        }
+        best.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for &(_, fi, k) in best.iter().take(12) {
+            let f = &self.tool.faces[fi];
+            let mut uv = self.seeds[fi][k].0;
+            let [u0, u1, v0, v1] = f.ub;
+            let mut mu = 1e-3;
+            let mut r = {
+                let p = f.point(uv[0], uv[1]);
+                sub2(self.fr.project(p, self.sref).0, q)
+            };
+            for _ in 0..120 {
+                if norm2(r) < tol {
+                    break;
+                }
+                let (p, su, sv) = f.d1(uv[0], uv[1]);
+                let dq = self.fr.dproject(p);
+                let j = [[dot(dq[0], su), dot(dq[0], sv)], [dot(dq[1], su), dot(dq[1], sv)]];
+                // (JᵀJ + μ diag) Δ = −Jᵀ r
+                let a11 = j[0][0] * j[0][0] + j[1][0] * j[1][0];
+                let a12 = j[0][0] * j[0][1] + j[1][0] * j[1][1];
+                let a22 = j[0][1] * j[0][1] + j[1][1] * j[1][1];
+                let g1 = j[0][0] * r[0] + j[1][0] * r[1];
+                let g2 = j[0][1] * r[0] + j[1][1] * r[1];
+                let mut improved = false;
+                for _ in 0..12 {
+                    let b11 = a11 * (1.0 + mu) + 1e-300;
+                    let b22 = a22 * (1.0 + mu) + 1e-300;
+                    let det = b11 * b22 - a12 * a12;
+                    if det.abs() < 1e-300 {
+                        mu *= 10.0;
+                        continue;
+                    }
+                    let du = -(b22 * g1 - a12 * g2) / det;
+                    let dv = -(b11 * g2 - a12 * g1) / det;
+                    let mut nuv = [uv[0] + du, uv[1] + dv];
+                    if f.uper.is_none() {
+                        nuv[0] = nuv[0].clamp(u0, u1);
+                    }
+                    if f.vper.is_none() {
+                        nuv[1] = nuv[1].clamp(v0, v1);
+                    }
+                    let p = f.point(nuv[0], nuv[1]);
+                    let nr = sub2(self.fr.project(p, self.sref).0, q);
+                    if norm2(nr).is_finite() && norm2(nr) < norm2(r) {
+                        uv = nuv;
+                        r = nr;
+                        mu = (mu * 0.2).max(1e-12);
+                        improved = true;
+                        break;
+                    }
+                    mu *= 8.0;
+                }
+                if !improved {
+                    break;
+                }
+            }
+            if norm2(r) < tol && f.inside(uv[0], uv[1]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn inside(&self, q: V2) -> bool {
+        self.in_window(q) && self.covered(q)
+    }
+
+    /// Area of `D` (∮ x dy over the loops).
+    pub fn area(&self) -> f64 {
+        let mut a = 0.0;
+        for lp in &self.loops {
+            a += loop_area(self, lp);
+        }
+        a
+    }
+}
+
+fn loop_area(sh: &Shadow, lp: &[Arc]) -> f64 {
+    let mut a = 0.0;
+    for arc in lp {
+        let n = 64;
+        let mut prev = sh.eval(arc.cand, arc.s0);
+        for k in 1..=n {
+            let s = arc.s0 + (arc.s1 - arc.s0) * k as f64 / n as f64;
+            let p = sh.eval(arc.cand, s);
+            a += 0.5 * cross2(prev, p);
+            prev = p;
+        }
+    }
+    a
+}
+
+/// Sample candidate `c` into a polyline (parameters and points).
+fn sample(sh: &Shadow, c: usize, tol: f64, hmax: f64) -> Vec<(f64, V2)> {
+    let (a, b) = sh.cands[c].range();
+    let n0 = match sh.cands[c] {
+        Cand::Line { .. } => 1,
+        Cand::Edge { .. } => 64,
+        Cand::Contact { s0, s1, .. } => ((s1 - s0).abs().ceil() as usize).max(8),
+    };
+    let mut pts: Vec<(f64, V2)> = (0..=n0)
+        .map(|k| {
+            let s = a + (b - a) * k as f64 / n0 as f64;
+            (s, sh.eval(c, s))
+        })
+        .collect();
+    if matches!(sh.cands[c], Cand::Line { .. }) {
+        return pts;
+    }
+    for _ in 0..12 {
+        let mut out = Vec::with_capacity(pts.len() * 2);
+        let mut changed = false;
+        for w in pts.windows(2) {
+            out.push(w[0]);
+            let sm = 0.5 * (w[0].0 + w[1].0);
+            let pm = sh.eval(c, sm);
+            let mid = lerp2(w[0].1, w[1].1, 0.5);
+            if dist2(pm, mid) > tol || dist2(w[0].1, w[1].1) > hmax {
+                out.push((sm, pm));
+                changed = true;
+            }
+        }
+        out.push(*pts.last().unwrap());
+        pts = out;
+        if !changed {
+            break;
+        }
+    }
+    pts
+}
+
+/// Solve `A(s) = B(t)` near `(s, t)`.
+fn refine_crossing(sh: &Shadow, ca: usize, cb: usize, mut s: f64, mut t: f64, ra: (f64, f64), rb: (f64, f64)) -> Option<(f64, f64, V2)> {
+    let ha = 1e-7 * (ra.1 - ra.0).abs().max(1e-12);
+    let hb = 1e-7 * (rb.1 - rb.0).abs().max(1e-12);
+    let (alo, ahi) = (ra.0.min(ra.1), ra.0.max(ra.1));
+    let (blo, bhi) = (rb.0.min(rb.1), rb.0.max(rb.1));
+    for _ in 0..40 {
+        let pa = sh.eval(ca, s);
+        let pb = sh.eval(cb, t);
+        let r = sub2(pa, pb);
+        if norm2(r) < 1e-14 * sh.tool.scale {
+            return Some((s, t, pa));
+        }
+        let sa = (s + ha).min(ahi);
+        let sa0 = (s - ha).max(alo);
+        let da = mul2(sub2(sh.eval(ca, sa), sh.eval(ca, sa0)), 1.0 / (sa - sa0));
+        let tb = (t + hb).min(bhi);
+        let tb0 = (t - hb).max(blo);
+        let db = mul2(sub2(sh.eval(cb, tb), sh.eval(cb, tb0)), 1.0 / (tb - tb0));
+        // da ds - db dt = -r
+        let det = cross2(da, mul2(db, -1.0));
+        if det.abs() < 1e-300 {
+            return None;
+        }
+        let ds = cross2(mul2(r, -1.0), mul2(db, -1.0)) / det;
+        let dt = cross2(da, mul2(r, -1.0)) / det;
+        s = (s + ds).clamp(alo, ahi);
+        t = (t + dt).clamp(blo, bhi);
+    }
+    let pa = sh.eval(ca, s);
+    if dist2(pa, sh.eval(cb, t)) < 1e-11 * sh.tool.scale {
+        Some((s, t, pa))
+    } else {
+        None
+    }
+}
+
+fn seg_cross(p1: V2, p2: V2, q1: V2, q2: V2) -> Option<(f64, f64)> {
+    let r = sub2(p2, p1);
+    let s = sub2(q2, q1);
+    let den = cross2(r, s);
+    if den.abs() < 1e-300 {
+        return None;
+    }
+    let qp = sub2(q1, p1);
+    let t = cross2(qp, s) / den;
+    let u = cross2(qp, r) / den;
+    let e = 1e-9;
+    if (-e..=1.0 + e).contains(&t) && (-e..=1.0 + e).contains(&u) {
+        Some((t, u))
+    } else {
+        None
+    }
+}
+
+/// The reference angle and extent of the tool about an axial frame's axis.
+pub(crate) fn angular_frame(tool: &Tool, fr: &Frame) -> Result<f64> {
+    if !fr.is_axial() {
+        return Ok(0.0);
+    }
+    let pts = tool.samples(12);
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    let mut rmin = f64::INFINITY;
+    for p in &pts {
+        let (q, s) = fr.project(*p, 0.0);
+        rmin = rmin.min(q[0]);
+        cx += s.cos();
+        cy += s.sin();
+    }
+    if rmin < 1e-6 * tool.scale {
+        return Err(SweepError::Envelope(
+            "the tool reaches the motion's axis, where the orbits shrink to points".into(),
+        ));
+    }
+    let mean = cy.atan2(cx);
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for p in &pts {
+        let (_, s) = fr.project(*p, mean);
+        lo = lo.min(s);
+        hi = hi.max(s);
+    }
+    if hi - lo > 2.0 * PI - 0.2 {
+        return Err(SweepError::Envelope("the tool wraps round the motion's axis".into()));
+    }
+    Ok(0.5 * (lo + hi))
+}
+
+/// Build the shadow of `tool` under the motion with orbit frame `fr`, clipped to `window`
+/// (`[q0min, q0max, q1min, q1max]`).
+pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> Result<Shadow<'a>> {
+    let sref = angular_frame(tool, &fr)?;
+    let mut sh = Shadow {
+        tool,
+        fr,
+        sref,
+        curves: Vec::new(),
+        cands: Vec::new(),
+        verts: Vec::new(),
+        loops: Vec::new(),
+        window,
+        seeds: Vec::new(),
+    };
+    // Characteristic curves and the boundary roots they end on.
+    let mut edge_splits: Vec<Vec<f64>> = vec![Vec::new(); tool.edges.len()];
+    for fi in 0..tool.faces.len() {
+        let roots: Vec<Root> = boundary_roots(tool, &fr, fi);
+        for r in &roots {
+            edge_splits[r.edge].push(r.t);
+        }
+        sh.curves.extend(trace_face(tool, &fr, fi, &roots));
+    }
+    // Seeds for the orbit test.
+    for f in &tool.faces {
+        let [u0, u1, v0, v1] = f.ub;
+        let n = 24;
+        let mut ss = Vec::new();
+        for i in 0..=n {
+            for j in 0..=n {
+                let u = u0 + (u1 - u0) * i as f64 / n as f64;
+                let v = v0 + (v1 - v0) * j as f64 / n as f64;
+                if f.inside(u, v) {
+                    let p = f.point(u, v);
+                    if p[0].is_finite() {
+                        ss.push(([u, v], fr.project(p, sref).0));
+                    }
+                }
+            }
+        }
+        sh.seeds.push(ss);
+    }
+    // Candidates.
+    for (ei, e) in tool.edges.iter().enumerate() {
+        if e.degenerate || e.smooth {
+            continue;
+        }
+        let mut ts = vec![e.t0, e.t1];
+        ts.extend(edge_splits[ei].iter().copied());
+        ts.sort_by(|a, b| a.total_cmp(b));
+        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12 * (e.t1 - e.t0).abs().max(1.0));
+        for w in ts.windows(2) {
+            sh.cands.push(Cand::Edge { edge: ei, t0: w[0], t1: w[1] });
+        }
+    }
+    for (ci, c) in sh.curves.iter().enumerate() {
+        sh.cands.push(Cand::Contact { curve: ci, s0: 0.0, s1: c.span() });
+    }
+    let [x0, x1, y0, y1] = window;
+    for (a, b) in [([x0, y0], [x1, y0]), ([x1, y0], [x1, y1]), ([x1, y1], [x0, y1]), ([x0, y1], [x0, y0])] {
+        sh.cands.push(Cand::Line { a, b });
+    }
+    arrange(&mut sh)?;
+    Ok(sh)
+}
+
+fn arrange(sh: &mut Shadow) -> Result<()> {
+    let scale = sh.tool.scale;
+    let tol_v = 1e-8 * scale;
+    // Polylines.
+    let polys: Vec<Vec<(f64, V2)>> = (0..sh.cands.len()).map(|c| sample(sh, c, 1e-4 * scale, 0.02 * scale)).collect();
+    // Split parameters per candidate: ends plus crossings.
+    let mut splits: Vec<Vec<f64>> = sh.cands.iter().map(|c| {
+        let (a, b) = c.range();
+        vec![a, b]
+    }).collect();
+    // Segment index with a uniform grid.
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut bb = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+    for (c, p) in polys.iter().enumerate() {
+        for k in 0..p.len() - 1 {
+            segs.push((c, k));
+            for q in [p[k].1, p[k + 1].1] {
+                bb[0] = bb[0].min(q[0]);
+                bb[1] = bb[1].max(q[0]);
+                bb[2] = bb[2].min(q[1]);
+                bb[3] = bb[3].max(q[1]);
+            }
+        }
+    }
+    let ng = 128usize;
+    let cw = ((bb[1] - bb[0]) / ng as f64).max(1e-12);
+    let ch = ((bb[3] - bb[2]) / ng as f64).max(1e-12);
+    let cell = |q: V2| -> (usize, usize) {
+        (
+            (((q[0] - bb[0]) / cw) as isize).clamp(0, ng as isize - 1) as usize,
+            (((q[1] - bb[2]) / ch) as isize).clamp(0, ng as isize - 1) as usize,
+        )
+    };
+    let mut grid: Vec<Vec<usize>> = vec![Vec::new(); ng * ng];
+    for (si, &(c, k)) in segs.iter().enumerate() {
+        let (a, b) = (polys[c][k].1, polys[c][k + 1].1);
+        let (i0, j0) = cell([a[0].min(b[0]), a[1].min(b[1])]);
+        let (i1, j1) = cell([a[0].max(b[0]), a[1].max(b[1])]);
+        for i in i0..=i1 {
+            for j in j0..=j1 {
+                grid[i * ng + j].push(si);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut crossings: Vec<(usize, f64, usize, f64)> = Vec::new();
+    for g in &grid {
+        for x in 0..g.len() {
+            for y in x + 1..g.len() {
+                let (sa, sb) = (g[x].min(g[y]), g[x].max(g[y]));
+                if !seen.insert((sa, sb)) {
+                    continue;
+                }
+                let (ca, ka) = segs[sa];
+                let (cb, kb) = segs[sb];
+                if ca == cb && (ka as isize - kb as isize).abs() <= 1 {
+                    continue;
+                }
+                let (pa0, pa1) = (polys[ca][ka], polys[ca][ka + 1]);
+                let (pb0, pb1) = (polys[cb][kb], polys[cb][kb + 1]);
+                if let Some((u, w)) = seg_cross(pa0.1, pa1.1, pb0.1, pb1.1) {
+                    let s = pa0.0 + (pa1.0 - pa0.0) * u.clamp(0.0, 1.0);
+                    let t = pb0.0 + (pb1.0 - pb0.0) * w.clamp(0.0, 1.0);
+                    crossings.push((ca, s, cb, t));
+                }
+            }
+        }
+    }
+    let mut points: Vec<V2> = Vec::new();
+    for (ca, s, cb, t) in crossings {
+        let ra = sh.cands[ca].range();
+        let rb = sh.cands[cb].range();
+        if let Some((s2, t2, p)) = refine_crossing(sh, ca, cb, s, t, ra, rb) {
+            splits[ca].push(s2);
+            splits[cb].push(t2);
+            points.push(p);
+        }
+    }
+    // Incidences: an end of one candidate lying on another (T-junctions, and candidates that run
+    // along one another, such as the two halves of a circle seen edge-on) splits it there.
+    for c in 0..sh.cands.len() {
+        let (a, b) = sh.cands[c].range();
+        points.push(sh.eval(c, a));
+        points.push(sh.eval(c, b));
+    }
+    let near = 1e-6 * scale;
+    for c in 0..sh.cands.len() {
+        let poly = &polys[c];
+        for &p in &points {
+            // nearest polyline segment
+            let mut best = (f64::INFINITY, 0usize, 0.0f64);
+            for k in 0..poly.len() - 1 {
+                let (q0, q1) = (poly[k].1, poly[k + 1].1);
+                let d = sub2(q1, q0);
+                let l2 = dot2(d, d);
+                let w = if l2 > 0.0 { (dot2(sub2(p, q0), d) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                let dd = dist2(p, lerp2(q0, q1, w));
+                if dd < best.0 {
+                    best = (dd, k, w);
+                }
+            }
+            if best.0 > near + 2e-4 * scale {
+                continue;
+            }
+            let (k, w) = (best.1, best.2);
+            let (sa, sb) = (poly[k].0, poly[k + 1].0);
+            let mut s = sa + (sb - sa) * w;
+            // refine: minimize |eval(s) - p| over the segment (and its neighbours)
+            let lo = poly[k.saturating_sub(1)].0;
+            let hi = poly[(k + 2).min(poly.len() - 1)].0;
+            let (lo, hi) = (lo.min(hi), lo.max(hi));
+            let h = 1e-7 * (hi - lo).abs().max(1e-300);
+            for _ in 0..30 {
+                let q = sh.eval(c, s);
+                let d = mul2(sub2(sh.eval(c, (s + h).min(hi)), sh.eval(c, (s - h).max(lo))), 1.0 / (2.0 * h));
+                let den = dot2(d, d);
+                if den <= 0.0 {
+                    break;
+                }
+                let step = dot2(sub2(q, p), d) / den;
+                s = (s - step).clamp(lo, hi);
+                if step.abs() < 1e-15 * (hi - lo).abs() {
+                    break;
+                }
+            }
+            if dist2(sh.eval(c, s), p) < tol_v {
+                splits[c].push(s);
+            }
+        }
+    }
+    // Arcs and vertices.
+    let mut verts: Vec<V2> = Vec::new();
+    let mut vid = |q: V2, verts: &mut Vec<V2>| -> usize {
+        for (i, v) in verts.iter().enumerate() {
+            if dist2(*v, q) < tol_v {
+                return i;
+            }
+        }
+        verts.push(q);
+        verts.len() - 1
+    };
+    let mut arcs: Vec<Arc> = Vec::new();
+    for c in 0..sh.cands.len() {
+        let (a, b) = sh.cands[c].range();
+        let sgn = if b >= a { 1.0 } else { -1.0 };
+        let sp = &mut splits[c];
+        sp.sort_by(|x, y| (sgn * x).total_cmp(&(sgn * y)));
+        let span = (b - a).abs();
+        sp.dedup_by(|x, y| (*x - *y).abs() < 1e-11 * span.max(1e-300));
+        for w in sp.windows(2) {
+            let (p0, p1) = (sh.eval(c, w[0]), sh.eval(c, w[1]));
+            let v0 = vid(p0, &mut verts);
+            let v1 = vid(p1, &mut verts);
+            if v0 == v1 && dist2(sh.eval(c, 0.5 * (w[0] + w[1])), p0) < tol_v {
+                continue;
+            }
+            arcs.push(Arc { cand: c, s0: w[0], s1: w[1], v0, v1 });
+        }
+    }
+    sh.verts = verts;
+    // Keep the arcs with D on exactly one side, oriented with D on the left.
+    let delta = 2e-6 * scale;
+    let mut kept: Vec<Arc> = Vec::new();
+    for arc in arcs {
+        let sm = 0.5 * (arc.s0 + arc.s1);
+        let h = 1e-6 * (arc.s1 - arc.s0);
+        let pm = sh.eval(arc.cand, sm);
+        let tg = sub2(sh.eval(arc.cand, sm + h), sh.eval(arc.cand, sm - h));
+        let l = norm2(tg);
+        if !(l > 0.0) {
+            continue;
+        }
+        let nl = [-tg[1] / l, tg[0] / l];
+        let left = sh.inside(add2(pm, mul2(nl, delta)));
+        let right = sh.inside(sub2(pm, mul2(nl, delta)));
+        if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+            eprintln!("  arc {:?} {}..{} at {:?}: left {} right {} (window {})", sh.cands[arc.cand], arc.s0, arc.s1, pm, left, right, sh.in_window(pm));
+        }
+        if left != right {
+            kept.push(if left { arc } else { Arc { cand: arc.cand, s0: arc.s1, s1: arc.s0, v0: arc.v1, v1: arc.v0 } });
+        }
+    }
+    if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+        eprintln!("shadow: {} candidates, {} contact curves, {} kept arcs", sh.cands.len(), sh.curves.len(), kept.len());
+        for (i, c) in sh.curves.iter().enumerate() {
+            eprintln!("  curve {i}: face {} closed {} n {} ends {:?}", c.face, c.closed, c.uv.len(), c.ends.iter().map(|e| e.map(|r| r.edge)).collect::<Vec<_>>());
+        }
+        for a in &kept {
+            eprintln!("  kept {:?} {:?} -> {:?}", sh.cands[a.cand], sh.verts[a.v0], sh.verts[a.v1]);
+        }
+    }
+    // Remove duplicates (a window side lying on an edge, two candidates on one curve).
+    let mut uniq: Vec<Arc> = Vec::new();
+    for a in kept {
+        let dup = uniq.iter().any(|b| {
+            b.v0 == a.v0 && b.v1 == a.v1 && dist2(sh.eval(a.cand, 0.5 * (a.s0 + a.s1)), sh.eval(b.cand, 0.5 * (b.s0 + b.s1))) < 1e-7 * scale
+        });
+        if !dup {
+            uniq.push(a);
+        }
+    }
+    // Chain.
+    let tangent_out = |sh: &Shadow, a: &Arc| {
+        let h = 1e-4 * (a.s1 - a.s0);
+        let p = sh.eval(a.cand, a.s0);
+        let q = sh.eval(a.cand, a.s0 + h);
+        sub2(q, p)
+    };
+    let tangent_in = |sh: &Shadow, a: &Arc| {
+        let h = 1e-4 * (a.s1 - a.s0);
+        let p = sh.eval(a.cand, a.s1);
+        let q = sh.eval(a.cand, a.s1 - h);
+        sub2(p, q)
+    };
+    let mut used = vec![false; uniq.len()];
+    let mut loops = Vec::new();
+    for start in 0..uniq.len() {
+        if used[start] {
+            continue;
+        }
+        let mut lp = vec![uniq[start]];
+        used[start] = true;
+        let mut cur = uniq[start];
+        let mut guard = 0;
+        while cur.v1 != lp[0].v0 {
+            guard += 1;
+            if guard > uniq.len() + 2 {
+                return Err(SweepError::Construction("the shadow's boundary does not close".into()));
+            }
+            let din = tangent_in(sh, &cur);
+            let back = [-din[0], -din[1]];
+            let mut best: Option<(f64, usize)> = None;
+            for (k, a) in uniq.iter().enumerate() {
+                if used[k] || a.v0 != cur.v1 {
+                    continue;
+                }
+                let dout = tangent_out(sh, a);
+                let mut ang = cross2(back, dout).atan2(dot2(back, dout));
+                if ang <= 0.0 {
+                    ang += 2.0 * PI;
+                }
+                if best.is_none_or(|(b, _)| ang > b) {
+                    best = Some((ang, k));
+                }
+            }
+            let Some((_, k)) = best else {
+                return Err(SweepError::Construction(format!(
+                    "the shadow's boundary breaks off at ({:.6}, {:.6})",
+                    sh.verts[cur.v1][0], sh.verts[cur.v1][1]
+                )));
+            };
+            used[k] = true;
+            cur = uniq[k];
+            lp.push(cur);
+        }
+        loops.push(lp);
+    }
+    if loops.is_empty() {
+        return Err(SweepError::Envelope("the tool's shadow is empty inside the region that matters".into()));
+    }
+    sh.loops = loops;
+    Ok(())
+}

@@ -1,0 +1,162 @@
+//! Swept solids with closed forms.
+
+use occt_gp::{Ax1, Ax2, Dir, Pnt, Vec3};
+use occt_gprop::{surface_properties_eps, volume_properties_eps};
+use occt_prim::api::{MakeBox, MakeOneAxis};
+use occt_solidsweep::{sweep_cut, sweep_solid, Motion};
+use occt_topo::Shape;
+use std::f64::consts::PI;
+
+// Adaptive integration: the fixed-order rule loses ~1e-3 on faces bounded by intersection
+// B-splines, far above what these tests measure.
+fn vol(s: &Shape) -> f64 {
+    volume_properties_eps(s, 1e-10, false, false).unwrap().0.mass()
+}
+fn area(s: &Shape) -> f64 {
+    surface_properties_eps(s, 1e-10, false).unwrap().0.mass()
+}
+fn closed(s: &Shape) -> bool {
+    let mut ex = occt_topo::top_exp::Explorer::find(s, occt_topo::ShapeEnum::Shell);
+    let mut n = 0;
+    while ex.more() {
+        if !occt_topo::brep::tool::is_closed(ex.current()) {
+            return false;
+        }
+        n += 1;
+        ex.next();
+    }
+    n > 0
+}
+fn rel(a: f64, b: f64) -> f64 {
+    (a - b).abs() / b.abs()
+}
+
+#[test]
+fn ball_turned_whole_is_a_torus() {
+    let (big, r) = (5.0, 1.5);
+    let ball = MakeOneAxis::sphere_center(Pnt::new(big, 0.0, 0.7), r).solid().unwrap().into_shape();
+    let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let t = std::time::Instant::now();
+    let s = sweep_solid(&ball, &Motion::turn(axis), 0.0, 2.0 * PI).unwrap();
+    eprintln!("torus sweep {:?}", t.elapsed());
+    let v = vol(&s);
+    let a = area(&s);
+    let ve = 2.0 * PI * PI * big * r * r;
+    let ae = 4.0 * PI * PI * big * r;
+    eprintln!("torus: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})", rel(v, ve), rel(a, ae));
+    assert!(rel(v, ve) < 1e-8 && rel(a, ae) < 1e-8);
+    assert!(closed(&s));
+}
+
+#[test]
+fn drum_turned_whole_about_a_parallel_axis_is_a_ring() {
+    let (big, rho, h) = (4.0, 1.0, 2.0);
+    let drum = MakeOneAxis::cylinder_axes(Ax2::from_pnt_dir(Pnt::new(0.0, big, -1.0), Dir::DZ), rho, h)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let s = sweep_solid(&drum, &Motion::turn(axis), -1.0, -1.0 + 2.0 * PI).unwrap();
+    let ve = PI * ((big + rho).powi(2) - (big - rho).powi(2)) * h;
+    let v = vol(&s);
+    eprintln!("ring: volume {v} vs {ve} ({:.2e})", rel(v, ve));
+    assert!(rel(v, ve) < 1e-8);
+}
+
+#[test]
+fn ball_pushed_aslant_through_a_plate_bores_an_oblique_cylinder() {
+    let r = 1.2;
+    let plate = MakeBox::from_corners(&Pnt::new(-10.0, -10.0, 0.0), &Pnt::new(10.0, 10.0, 3.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let ball = MakeOneAxis::sphere_center(Pnt::new(-1.0, -0.5, -3.0), r).solid().unwrap().into_shape();
+    let d = Vec3::new(2.0, 1.0, 9.0);
+    let cut = sweep_cut(&plate, &ball, &Motion::slide(d), 0.0, 1.0).unwrap();
+    let cosg = 9.0 / (4.0f64 + 1.0 + 81.0).sqrt();
+    let ve = 20.0 * 20.0 * 3.0 - PI * r * r * 3.0 / cosg;
+    let v = vol(&cut);
+    eprintln!("plate: volume {v} vs {ve} ({:.2e})", rel(v, ve));
+    assert!(rel(v, ve) < 1e-9);
+    assert!(closed(&cut));
+}
+
+#[test]
+fn ball_screwed_through_a_rod_cuts_a_uniform_helical_groove() {
+    for height in [0.5, 5.0] {
+        screw_groove(height);
+    }
+}
+
+/// `max` over the circle where the cylinder of radius `r` meets the ball (centre `(c, 0, 0)`,
+/// radius `rho`) of `±z − kθ`: the extent along the orbit coordinate `w = z − kθ` of the
+/// screw's shadow at radius `r`, found independently of the crate (golden section on a dense
+/// bracket).
+fn ball_shadow_w(r: f64, c: f64, rho: f64, k: f64, sign: f64) -> f64 {
+    // z² = ρ² − r² − c² + 2rc cos θ ≥ 0
+    let cmax = ((r * r + c * c - rho * rho) / (2.0 * r * c)).clamp(-1.0, 1.0).acos();
+    let f = |th: f64| {
+        let z2 = (rho * rho - r * r - c * c + 2.0 * r * c * th.cos()).max(0.0);
+        sign * z2.sqrt() - k * th
+    };
+    let g = |th: f64| sign * f(th);
+    let n = 2000;
+    let mut best = (f64::NEG_INFINITY, 0.0);
+    for i in 0..=n {
+        let th = -cmax + 2.0 * cmax * i as f64 / n as f64;
+        if g(th) > best.0 {
+            best = (g(th), th);
+        }
+    }
+    let h = 2.0 * cmax / n as f64;
+    let (mut lo, mut hi) = ((best.1 - h).max(-cmax), (best.1 + h).min(cmax));
+    let gr = (5f64.sqrt() - 1.0) / 2.0;
+    for _ in 0..200 {
+        let m1 = hi - gr * (hi - lo);
+        let m2 = lo + gr * (hi - lo);
+        if g(m1) < g(m2) {
+            lo = m1;
+        } else {
+            hi = m2;
+        }
+    }
+    f(0.5 * (lo + hi))
+}
+
+/// `∫ r dA` over the screw's shadow of the ball: Gauss–Legendre in `φ` with `r = c + ρ sin φ`,
+/// which smooths the square-root ends.
+fn ball_shadow_moment(c: f64, rho: f64, k: f64) -> f64 {
+    let n = 400;
+    let mut m = 0.0;
+    // composite midpoint-Simpson on φ ∈ (−π/2, π/2)
+    for i in 0..n {
+        for (x, wt) in [(-0.774_596_669_241_483_4, 5.0 / 9.0), (0.0, 8.0 / 9.0), (0.774_596_669_241_483_4, 5.0 / 9.0)] {
+            let a = -PI / 2.0 + PI * i as f64 / n as f64;
+            let b = a + PI / n as f64;
+            let phi = 0.5 * (a + b) + 0.5 * (b - a) * x;
+            let r = c + rho * phi.sin();
+            let ext = ball_shadow_w(r, c, rho, k, 1.0) - ball_shadow_w(r, c, rho, k, -1.0);
+            m += wt * 0.5 * (b - a) * r * ext * rho * phi.cos();
+        }
+    }
+    m
+}
+
+fn screw_groove(height: f64) {
+    // A screw-invariant groove loses the same area in every plane across the axis:
+    // removed = H · (2π / lead) · ∫ r dA over the shadow in (r, w = z − kθ).
+    let (big, rho, lead) = (4.0, 0.8, 3.0);
+    let rod = MakeOneAxis::cylinder(big + rho + 0.5, height).solid().unwrap().into_shape();
+    let ball = MakeOneAxis::sphere_center(Pnt::new(big, 0.0, 0.0), rho).solid().unwrap().into_shape();
+    let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let t0 = -2.0 * PI * (rho + 0.3) / lead;
+    let t1 = 2.0 * PI * (height + rho + 0.3) / lead;
+    let t = std::time::Instant::now();
+    let cut = sweep_cut(&rod, &ball, &Motion::screw(axis, lead), t0, t1).unwrap();
+    eprintln!("screw cut (H {height}) {:?}", t.elapsed());
+    let removed = PI * (big + rho + 0.5).powi(2) * height - vol(&cut);
+    let expect = height * 2.0 * PI / lead * ball_shadow_moment(big, rho, lead / (2.0 * PI));
+    eprintln!("groove: removed {removed} vs {expect} ({:.2e})", rel(removed, expect));
+    assert!(rel(removed, expect) < 1e-8);
+    assert!(closed(&cut));
+}
