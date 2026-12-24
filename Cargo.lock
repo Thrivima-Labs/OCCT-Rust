@@ -695,6 +695,7 @@ dependencies = [
  "occt-mesh",
  "occt-offset",
  "occt-prim",
+ "occt-sewing",
  "occt-shapediff",
  "occt-shapeupgrade",
  "occt-topo",

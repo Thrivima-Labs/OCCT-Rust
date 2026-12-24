@@ -26,7 +26,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CONCURRENT_REBUILDS: usize = 2;
+const MAX_CONCURRENT_REBUILDS: usize = 4;
+#[cfg(test)]
 const MAX_TOTAL_WORKERS: usize = MAX_CONCURRENT_REBUILDS * 2;
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_WORKER_TIMEOUT_MS: u64 = 2_000;
@@ -36,6 +37,14 @@ const MAX_RECENT: usize = 50;
 const SLOT_IN_FLIGHT: u8 = 0;
 const SLOT_LEAKED: u8 = 1;
 const SLOT_DONE: u8 = 2;
+
+fn configured_max_concurrent() -> usize {
+    std::env::var("OCCT_SHADOW_MAX_CONCURRENT")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(MAX_CONCURRENT_REBUILDS)
+}
 
 fn configured_timeout() -> Duration {
     let ms = std::env::var("OCCT_SHADOW_TIMEOUT_MS")
@@ -74,6 +83,8 @@ struct ServerState {
     stats: Mutex<Stats>,
     log_file: Option<Mutex<PathBuf>>,
     concurrency: Mutex<Concurrency>,
+    max_concurrent: usize,
+    max_total_workers: usize,
     timeout: Duration,
     worker_cache: Arc<WorkerCache>,
 }
@@ -90,10 +101,13 @@ impl ServerState {
         } else {
             None
         };
+        let max_concurrent = configured_max_concurrent();
         Ok(Self {
             stats: Mutex::new(Stats::default()),
             log_file,
             concurrency: Mutex::new(Concurrency::default()),
+            max_concurrent,
+            max_total_workers: max_concurrent.saturating_mul(2),
             timeout,
             worker_cache: Arc::new(WorkerCache::from_env()),
         })
@@ -149,6 +163,7 @@ impl ServerState {
             "worker_cache_bytes": cache.total_bytes(),
             "in_flight": in_flight,
             "leaked_threads": leaked_threads,
+            "max_concurrent": self.max_concurrent,
             "timeout_ms": self.timeout.as_millis() as u64,
         })
     }
@@ -185,6 +200,7 @@ impl ServerState {
             "worker_cache_bytes": cache.total_bytes(),
             "in_flight": in_flight,
             "leaked_threads": leaked_threads,
+            "max_concurrent": self.max_concurrent,
             "timeout_ms": self.timeout.as_millis() as u64,
             "recent": s.recent,
         })
@@ -272,7 +288,8 @@ impl Drop for WorkerSlotGuard {
 
 fn try_acquire(state: &Arc<ServerState>) -> Option<RequestSlotGuard> {
     let mut c = state.concurrency.lock().unwrap_or_else(|p| p.into_inner());
-    if c.in_flight >= MAX_CONCURRENT_REBUILDS || c.in_flight + c.leaked_threads >= MAX_TOTAL_WORKERS
+    if c.in_flight >= state.max_concurrent
+        || c.in_flight + c.leaked_threads >= state.max_total_workers
     {
         return None;
     }
@@ -1204,8 +1221,9 @@ pub fn serve(addr: &str, log_dir: Option<&Path>) -> std::io::Result<()> {
 pub fn serve_listener(listener: TcpListener, log_dir: Option<&Path>) -> std::io::Result<()> {
     let state = Arc::new(ServerState::new(log_dir.map(Path::to_path_buf))?);
     eprintln!(
-        "occt-shadow listening on {} (max_concurrent={MAX_CONCURRENT_REBUILDS}, timeout_ms={})",
+        "occt-shadow listening on {} (max_concurrent={}, timeout_ms={})",
         listener.local_addr()?,
+        state.max_concurrent,
         state.timeout.as_millis()
     );
     for incoming in listener.incoming() {

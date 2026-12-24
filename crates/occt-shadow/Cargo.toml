@@ -29,6 +29,7 @@ occt-io = { path = "../occt-io" }
 occt-mesh = { path = "../occt-mesh" }
 occt-offset = { path = "../occt-offset" }
 occt-prim = { path = "../occt-prim" }
+occt-sewing = { path = "../occt-sewing" }
 occt-shapediff = { path = "../occt-shapediff" }
 occt-shapeupgrade = { path = "../occt-shapeupgrade" }
 occt-topo = { path = "../occt-topo" }

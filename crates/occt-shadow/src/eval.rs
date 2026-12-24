@@ -27,15 +27,15 @@ use crate::sketch::{
     extract_planar_circle, len3, norm3, offset_planar_wire, scale3, sub3, PlaneFrame, SketchData,
 };
 use occt_bnd::{brep_bnd_lib, BndBox};
-use occt_bop::{Common, Cut, Fuse};
+use occt_bop::{Common, Cut, Defeaturing, Fuse};
 use occt_brepbuilder::{MakeEdge, MakeFace};
 use occt_brepfill::api::{MakePipe, MakePipeShell, ThruSections};
 use occt_brepfill::{TransitionMode, TrihedronKind};
 use occt_classify::brep_class3d::SolidClassifier;
 use occt_geom::{BSplineCurve, Curve, GeomCurve, HCurve, Surface};
 use occt_geomfill::law::{LawFunc, LawLinear};
-use occt_gp::{Ax1, Ax3, Circ, Dir, Pnt, Trsf, Vec3};
-use occt_offset::{JoinType, MakeOffsetShape, MakeThickSolid, OffsetMode};
+use occt_gp::{Ax1, Ax3, Circ, Dir, Pln, Pnt, Trsf, Vec3};
+use occt_offset::{DraftAngle, JoinType, MakeOffset, MakeOffsetShape, MakeThickSolid, OffsetMode};
 use occt_prim::api::MakeOneAxis;
 use occt_prim::prism::MakePrism;
 use occt_prim::MakeRevol;
@@ -1277,6 +1277,9 @@ struct EvalState {
     /// (e.g. unsupported `import`/`frame`/`derived`), used solely to cascade downstream
     /// references to those features into `Skipped` without masking genuine missing-body errors.
     skipped_features: HashSet<String>,
+    /// Optional per-feature metadata published into `features_status[fid]["data"]`
+    /// (e.g. `canvas` -> `{ "frame": { "origin", "x", "y", "n" } }`).
+    feature_data: HashMap<String, Value>,
     /// Variables defined with explicit angle units (`deg`/`rad`).
     angle_vars: HashSet<String>,
 }
@@ -1301,6 +1304,7 @@ impl EvalState {
             feature_adds: HashMap::new(),
             feature_bodies: HashMap::new(),
             skipped_features: HashSet::new(),
+            feature_data: HashMap::new(),
             angle_vars,
         }
     }
@@ -2304,6 +2308,12 @@ fn is_supported_feature_kind(kind: &str) -> bool {
             | "sketch3d"
             | "composite_curve"
             | "helix"
+            | "canvas"
+            | "remove_parts"
+            | "draft"
+            | "delete_face"
+            | "offset_face"
+            | "thicken"
     )
 }
 
@@ -2439,13 +2449,14 @@ fn eval_studio_for_worker_inner(
 
         match step_res {
             Ok(FeatureOutcome::Ok) => {
-                features_status.insert(
-                    fid,
-                    json!({
-                        "status": "ok",
-                        "ms": fms,
-                    }),
-                );
+                let mut status_obj = json!({
+                    "status": "ok",
+                    "ms": fms,
+                });
+                if let Some(data) = state.feature_data.remove(&fid) {
+                    status_obj["data"] = data;
+                }
+                features_status.insert(fid, status_obj);
             }
             Ok(FeatureOutcome::Err(msg)) => {
                 return WorkerStudioResult::ineligible(
@@ -2667,6 +2678,14 @@ fn param_refs<'a>(params: &'a serde_json::Map<String, Value>, key: &str) -> Vec<
         .unwrap_or_default()
 }
 
+fn param_text<'a>(params: &'a serde_json::Map<String, Value>, key: &str) -> &'a str {
+    params
+        .get(key)
+        .and_then(|p| p.get("v"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
 fn param_i64(params: &serde_json::Map<String, Value>, key: &str, default: i64) -> i64 {
     params
         .get(key)
@@ -2709,6 +2728,12 @@ fn eval_feature(
         "sketch3d" => eval_sketch3d(fid, params, state),
         "composite_curve" => eval_composite_curve(fid, params, state),
         "helix" => eval_helix(fid, params, vars, state),
+        "canvas" => eval_canvas(fid, params, vars, state),
+        "remove_parts" => eval_remove_parts(params, state),
+        "draft" => eval_draft(fid, params, vars, state),
+        "delete_face" => eval_delete_face(fid, params, state),
+        "offset_face" => eval_offset_face(fid, params, vars, state),
+        "thicken" => eval_thicken(fid, params, vars, state),
         other => FeatureOutcome::Skipped(format!("unsupported feature kind `{other}`")),
     }
 }
@@ -8319,6 +8344,701 @@ fn eval_offset(
     FeatureOutcome::Ok
 }
 
+// ---------------------------------------------------------------- canvas, remove_parts, draft, direct-edit, thicken
+
+fn eval_canvas(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    if param_text(params, "image").trim().is_empty() {
+        return FeatureOutcome::Err(
+            "no image: upload one (Insert image) or give `image` an uploaded file's hash"
+                .to_string(),
+        );
+    }
+    let width = if params.contains_key("width") {
+        match param_expr(params, "width", vars) {
+            Ok(w) => w,
+            Err(e) => return FeatureOutcome::Err(e),
+        }
+    } else {
+        100.0
+    };
+    if !width.is_finite() || width <= 0.0 {
+        return FeatureOutcome::Err(format!("the width must be more than 0 (it is {width} mm)"));
+    }
+    let opacity = if params.contains_key("opacity") {
+        match param_expr(params, "opacity", vars) {
+            Ok(o) => o,
+            Err(e) => return FeatureOutcome::Err(e),
+        }
+    } else {
+        0.5
+    };
+    if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+        return FeatureOutcome::Err(format!("opacity goes from 0 to 1 (it is {opacity})"));
+    }
+
+    let plane = param_refs(params, "plane")
+        .first()
+        .copied()
+        .unwrap_or("plane:top");
+    let mut frame = match state.resolve_plane_frame(plane) {
+        Ok(f) => f,
+        Err(e) => {
+            if state.ref_references_skipped(plane) {
+                return FeatureOutcome::Skipped(format!(
+                    "canvas plane `{plane}` depends on skipped feature"
+                ));
+            }
+            return FeatureOutcome::Err(format!("the canvas plane: {e}"));
+        }
+    };
+    // Match gc-features/src/regen/media.rs: project world origin onto the plane
+    // for face or feature plane refs so the image doesn't shift when a face outline changes.
+    if plane.starts_with("face:") || plane.starts_with("feature:") {
+        frame.origin = scale3(frame.n, dot3(frame.origin, frame.n));
+    }
+
+    state.feature_data.insert(
+        fid.to_string(),
+        json!({
+            "frame": {
+                "origin": frame.origin,
+                "x": frame.x,
+                "y": frame.y,
+                "n": frame.n,
+            }
+        }),
+    );
+    FeatureOutcome::Ok
+}
+
+fn eval_remove_parts(
+    params: &serde_json::Map<String, Value>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let body_refs = param_refs(params, "bodies");
+    if body_refs.is_empty() {
+        return FeatureOutcome::Err("remove_parts missing `bodies`".to_string());
+    }
+    let mut ids: Vec<&str> = Vec::with_capacity(body_refs.len());
+    for r in body_refs {
+        let id = if let Some(b) = r.strip_prefix("body:") {
+            b
+        } else if !r.contains(':') {
+            r
+        } else {
+            return FeatureOutcome::Err(format!("`{r}` is not a part"));
+        };
+        if id.is_empty() {
+            return FeatureOutcome::Err(format!("`{r}` is not a part"));
+        }
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+
+    let mut missing: Vec<String> = Vec::new();
+    let mut any_skipped = false;
+    for id in &ids {
+        if !state.bodies.contains_key(*id) {
+            if state.id_references_skipped(id) {
+                any_skipped = true;
+            }
+            missing.push(format!("`{id}`"));
+        }
+    }
+    if !missing.is_empty() {
+        if any_skipped {
+            return FeatureOutcome::Skipped(format!(
+                "remove_parts references skipped part(s): {}",
+                missing.join(", ")
+            ));
+        }
+        return match missing.len() {
+            1 => FeatureOutcome::Err(format!("part {} does not exist here", missing[0])),
+            _ => FeatureOutcome::Err(format!(
+                "parts {} do not exist here",
+                missing.join(", ")
+            )),
+        };
+    }
+
+    for id in ids {
+        state.remove_body(id);
+    }
+    FeatureOutcome::Ok
+}
+
+/// Remap surviving/modified face names using owned `Vec<Shape>` history from `occt-offset`
+/// operators (`DraftAngle`, `MakeOffset`), falling back to `fallback_srcs` geometric matching.
+fn remap_face_names_with_owned_history<FM, FD>(
+    fid: &str,
+    gen_tag: &str,
+    res_shape: &Shape,
+    orig_faces_and_names: &[(Face, String)],
+    modified_fn: FM,
+    deleted_fn: FD,
+    fallback_srcs: &[(String, FaceGeom, bool)],
+) -> Vec<String>
+where
+    FM: Fn(&Shape) -> Vec<Shape>,
+    FD: Fn(&Shape) -> bool,
+{
+    let mut fm = IndexedMapOfShape::new();
+    top_exp::map_shapes(res_shape, ShapeEnum::Face, &mut fm);
+    let n = fm.extent();
+    let res_faces: Vec<Face> = (1..=n)
+        .map(|i| Face::from_shape_unchecked(fm.find_key(i).clone()))
+        .collect();
+    let mut assigned: Vec<Option<String>> = vec![None; n];
+
+    for (orig_face, orig_name) in orig_faces_and_names {
+        let base = orig_name.split('#').next().unwrap_or(orig_name);
+        let mods = modified_fn(orig_face.as_shape());
+        if !mods.is_empty() {
+            for mf in &mods {
+                let idx = fm.find_index(mf);
+                if idx > 0 && assigned[idx - 1].is_none() {
+                    assigned[idx - 1] = Some(base.to_string());
+                }
+            }
+        } else if !deleted_fn(orig_face.as_shape()) {
+            let idx = fm.find_index(orig_face.as_shape());
+            if idx > 0 && assigned[idx - 1].is_none() {
+                assigned[idx - 1] = Some(base.to_string());
+            }
+        }
+    }
+
+    let mut centroids: Vec<[f64; 3]> = Vec::with_capacity(n);
+    let mut names: Vec<String> = Vec::with_capacity(n);
+    for (idx, face) in res_faces.iter().enumerate() {
+        let g = extract_face_geom(face);
+        centroids.push(g.centroid);
+        if let Some(nm) = assigned[idx].take() {
+            names.push(nm);
+        } else {
+            let mut best: Option<(f64, &str)> = None;
+            for (sname, sg, allow_flip) in fallback_srcs {
+                if let Some(sc) = face_match_score(sg, &g, *allow_flip) {
+                    if best.is_none_or(|(bs, _)| sc > bs) {
+                        best = Some((sc, sname.as_str()));
+                    }
+                }
+            }
+            if let Some((_, matched)) = best {
+                let base = matched.split('#').next().unwrap_or(matched);
+                names.push(base.to_string());
+            } else {
+                names.push(format!("{fid}.{gen_tag}{idx}"));
+            }
+        }
+    }
+    dedupe_names(&centroids, &mut names);
+    names
+}
+
+fn eval_draft(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let angle_deg = if params.contains_key("angle") {
+        match param_angle_deg(params, "angle", vars, &state.angle_vars) {
+            Ok(a) => a,
+            Err(e) => return FeatureOutcome::Err(e),
+        }
+    } else {
+        3.0
+    };
+    let angle_rad = angle_deg.to_radians();
+    if !angle_rad.is_finite()
+        || angle_rad.abs() <= 1e-9
+        || angle_rad.abs() >= std::f64::consts::FRAC_PI_2
+    {
+        return FeatureOutcome::Err("draft angle must be between 0 and 90 degrees".to_string());
+    }
+
+    let Some(neutral_ref) = param_refs(params, "neutral").first().copied() else {
+        return FeatureOutcome::Err("draft needs a neutral plane".to_string());
+    };
+    let fr = match state.resolve_plane_frame(neutral_ref) {
+        Ok(f) => f,
+        Err(e) => {
+            if state.ref_references_skipped(neutral_ref) {
+                return FeatureOutcome::Skipped(format!(
+                    "draft neutral plane `{neutral_ref}` depends on skipped feature"
+                ));
+            }
+            return FeatureOutcome::Err(e);
+        }
+    };
+
+    let face_refs = param_refs(params, "faces");
+    if face_refs.is_empty() {
+        return FeatureOutcome::Err("draft needs the faces to tilt".to_string());
+    }
+    let mut by_body: BTreeMap<String, Vec<Face>> = BTreeMap::new();
+    for r in face_refs {
+        let Some(entry) = state.find_face(r) else {
+            if state.ref_references_skipped(r) {
+                return FeatureOutcome::Skipped(format!(
+                    "draft face `{r}` depends on skipped feature"
+                ));
+            }
+            return FeatureOutcome::Err(format!("face `{r}` no longer exists"));
+        };
+        let list = by_body.entry(entry.body_id.clone()).or_default();
+        if !list
+            .iter()
+            .any(|f| f.as_shape().is_same(entry.face.as_shape()))
+        {
+            list.push(entry.face.clone());
+        }
+    }
+
+    let origin = Pnt::new(fr.origin[0], fr.origin[1], fr.origin[2]);
+    let pull_dir = match Dir::new(fr.n[0], fr.n[1], fr.n[2]) {
+        Ok(d) => d,
+        Err(e) => return FeatureOutcome::Err(format!("draft pull direction invalid: {e:?}")),
+    };
+    let neutral_pln = match Dir::new(fr.x[0], fr.x[1], fr.x[2])
+        .and_then(|xd| Ax3::new(origin, pull_dir, xd))
+    {
+        Ok(ax3) => Pln::new(ax3),
+        Err(_) => Pln::from_pnt_dir(origin, pull_dir),
+    };
+
+    for (bid, faces) in by_body {
+        let existing = state.bodies[&bid].clone();
+        let old_names = state.body_face_names.get(&bid).cloned().unwrap_or_default();
+        let orig_pairs = shape_faces_and_names(&existing, &old_names, &bid);
+        let srcs = state.body_face_sources(&bid, false);
+
+        let mut d = DraftAngle::new(&existing);
+        for face in &faces {
+            d.add(face, pull_dir, angle_rad, neutral_pln, true);
+            if !d.add_done() {
+                return FeatureOutcome::Skipped(format!(
+                    "DraftAngle::add declined face on body `{bid}` ({:?})",
+                    d.status()
+                ));
+            }
+        }
+        d.build();
+        if !d.is_done() {
+            return FeatureOutcome::Skipped(format!(
+                "DraftAngle::build declined on body `{bid}` ({:?})",
+                d.status()
+            ));
+        }
+        let Ok(res_shape) = d.shape() else {
+            return FeatureOutcome::Skipped(format!("DraftAngle::shape failed on body `{bid}`"));
+        };
+        if face_count(&res_shape) == 0 || !shape_is_valid_brep(&res_shape) {
+            return FeatureOutcome::Skipped(format!(
+                "DraftAngle produced invalid shape on body `{bid}`"
+            ));
+        }
+
+        let res_names = remap_face_names_with_owned_history(
+            fid,
+            "draft.",
+            &res_shape,
+            &orig_pairs,
+            |s| d.modified(s),
+            |_| false,
+            &srcs,
+        );
+        state.set_body(bid, res_shape, res_names);
+    }
+
+    FeatureOutcome::Ok
+}
+
+fn eval_delete_face(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let mode = param_choice(params, "mode", "heal");
+    match mode {
+        "heal" => {}
+        "cap" | "open" => {
+            return FeatureOutcome::Skipped(format!(
+                "delete_face mode `{mode}` delegated to C++ fallback"
+            ));
+        }
+        other => return FeatureOutcome::Err(format!("unknown mode `{other}` (heal, cap or open)")),
+    }
+    let partial = param_bool(params, "partial", false);
+
+    let face_refs = param_refs(params, "faces");
+    if face_refs.is_empty() {
+        return FeatureOutcome::Err("delete_face missing `faces`".to_string());
+    }
+    let mut by_body: BTreeMap<String, Vec<Face>> = BTreeMap::new();
+    for r in face_refs {
+        let Some(entry) = state.find_face(r) else {
+            if state.ref_references_skipped(r) {
+                return FeatureOutcome::Skipped(format!(
+                    "delete_face `{r}` depends on skipped feature"
+                ));
+            }
+            return FeatureOutcome::Err(format!("face `{r}` no longer exists"));
+        };
+        let list = by_body.entry(entry.body_id.clone()).or_default();
+        if !list
+            .iter()
+            .any(|f| f.as_shape().is_same(entry.face.as_shape()))
+        {
+            list.push(entry.face.clone());
+        }
+    }
+
+    for (bid, faces) in by_body {
+        let existing = state.bodies[&bid].clone();
+        let old_names = state.body_face_names.get(&bid).cloned().unwrap_or_default();
+        let orig_pairs = shape_faces_and_names(&existing, &old_names, &bid);
+        let srcs = state.body_face_sources(&bid, false);
+
+        let mut def = Defeaturing::new();
+        def.set_shape(existing);
+        def.add_faces_to_remove(faces.into_iter().map(|f| f.into_shape()));
+        def.track_history(true);
+        def.build();
+        if !def.is_done() || def.has_errors() || face_count(def.shape()) == 0 {
+            return FeatureOutcome::Skipped(format!(
+                "Defeaturing declined on body `{bid}` (partial={partial})"
+            ));
+        }
+        let res_shape = def.shape().clone();
+        if !shape_is_valid_brep(&res_shape) {
+            return FeatureOutcome::Skipped(format!(
+                "Defeaturing produced invalid shape on body `{bid}`"
+            ));
+        }
+
+        let res_names = remap_face_names_with_bop_history(
+            fid,
+            "heal.",
+            &res_shape,
+            &orig_pairs,
+            |s| def.modified(s),
+            |s| def.is_deleted(s),
+            &srcs,
+        );
+        state.set_body(bid, res_shape, res_names);
+    }
+
+    FeatureOutcome::Ok
+}
+
+fn eval_offset_face(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let mut dist = if params.contains_key("distance") {
+        match param_expr(params, "distance", vars) {
+            Ok(d) => d,
+            Err(e) => return FeatureOutcome::Err(e),
+        }
+    } else {
+        1.0
+    };
+    if param_bool(params, "flip", false) {
+        dist = -dist;
+    }
+    if dist.abs() < 1e-9 {
+        return FeatureOutcome::Ok;
+    }
+
+    let face_refs = param_refs(params, "faces");
+    if face_refs.is_empty() {
+        return FeatureOutcome::Err("offset_face missing `faces`".to_string());
+    }
+    let mut by_body: BTreeMap<String, Vec<Face>> = BTreeMap::new();
+    for r in face_refs {
+        let Some(entry) = state.find_face(r) else {
+            if state.ref_references_skipped(r) {
+                return FeatureOutcome::Skipped(format!(
+                    "offset_face `{r}` depends on skipped feature"
+                ));
+            }
+            return FeatureOutcome::Err(format!("face `{r}` no longer exists"));
+        };
+        let list = by_body.entry(entry.body_id.clone()).or_default();
+        if !list
+            .iter()
+            .any(|f| f.as_shape().is_same(entry.face.as_shape()))
+        {
+            list.push(entry.face.clone());
+        }
+    }
+
+    for (bid, faces) in by_body {
+        let existing = state.bodies[&bid].clone();
+        let old_names = state.body_face_names.get(&bid).cloned().unwrap_or_default();
+        let orig_pairs = shape_faces_and_names(&existing, &old_names, &bid);
+        let mut srcs = state.body_face_sources(&bid, false);
+
+        // Add displaced face descriptors for selected faces so moved planar/cylindrical
+        // faces keep their persistent topological names after offset.
+        for (sname, sg, _) in srcs.clone() {
+            let is_moved = faces
+                .iter()
+                .any(|f| f.as_shape().is_same(sg.face.as_shape()));
+            if !is_moved {
+                continue;
+            }
+            match sg.surf {
+                SurfKind::Plane { origin, normal } => {
+                    let shift = scale3(normal, dist);
+                    let mut moved = sg.clone();
+                    moved.centroid = add3(sg.centroid, shift);
+                    moved.surf = SurfKind::Plane {
+                        origin: add3(origin, shift),
+                        normal,
+                    };
+                    moved.bbox = sg.bbox.map(|b| {
+                        [
+                            b[0] + shift[0],
+                            b[1] + shift[1],
+                            b[2] + shift[2],
+                            b[3] + shift[0],
+                            b[4] + shift[1],
+                            b[5] + shift[2],
+                        ]
+                    });
+                    srcs.push((sname, moved, false));
+                }
+                SurfKind::Cylinder {
+                    origin,
+                    dir,
+                    radius,
+                } => {
+                    for cand_r in [radius + dist, radius - dist] {
+                        if cand_r > 1e-6 {
+                            let mut moved = sg.clone();
+                            moved.surf = SurfKind::Cylinder {
+                                origin,
+                                dir,
+                                radius: cand_r,
+                            };
+                            moved.bbox = sg.bbox.map(|b| {
+                                let pad = dist.abs();
+                                [
+                                    b[0] - pad,
+                                    b[1] - pad,
+                                    b[2] - pad,
+                                    b[3] + pad,
+                                    b[4] + pad,
+                                    b[5] + pad,
+                                ]
+                            });
+                            srcs.push((sname.clone(), moved, false));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut maker = MakeOffset::new();
+        maker.initialize(
+            &existing,
+            0.0,
+            1e-7,
+            OffsetMode::Skin,
+            false,
+            false,
+            JoinType::Intersection,
+            false,
+            false,
+        );
+        for face in &faces {
+            maker.set_offset_on_face(face, dist);
+        }
+        maker.make_offset_shape();
+        if !maker.is_done() {
+            return FeatureOutcome::Skipped(format!(
+                "MakeOffset per-face offset declined on body `{bid}` ({:?})",
+                maker.error()
+            ));
+        }
+        let res_shape = ensure_positive_solid(maker.shape().clone());
+        if face_count(&res_shape) == 0 || !shape_is_valid_brep(&res_shape) {
+            return FeatureOutcome::Skipped(format!(
+                "MakeOffset per-face offset produced invalid shape on body `{bid}`"
+            ));
+        }
+
+        let res_names = remap_face_names_with_owned_history(
+            fid,
+            "offset.",
+            &res_shape,
+            &orig_pairs,
+            |s| {
+                let m = maker.modified(s);
+                if !m.is_empty() {
+                    m
+                } else {
+                    maker.generated(s)
+                }
+            },
+            |s| maker.is_deleted(s),
+            &srcs,
+        );
+        state.set_body(bid, res_shape, res_names);
+    }
+
+    FeatureOutcome::Ok
+}
+
+fn eval_thicken(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let thickness = if params.contains_key("thickness") {
+        match param_expr(params, "thickness", vars) {
+            Ok(t) => t,
+            Err(e) => return FeatureOutcome::Err(e),
+        }
+    } else {
+        2.0
+    };
+    if !thickness.is_finite() || thickness.abs() <= 1e-9 {
+        return FeatureOutcome::Err("thicken thickness must be non-zero".to_string());
+    }
+
+    let face_refs = param_refs(params, "faces");
+    if face_refs.is_empty() {
+        return FeatureOutcome::Err("thicken missing `faces`".to_string());
+    }
+    let mut faces: Vec<Face> = Vec::with_capacity(face_refs.len());
+    for r in face_refs {
+        let Some(entry) = state.find_face(r) else {
+            if state.ref_references_skipped(r) {
+                return FeatureOutcome::Skipped(format!(
+                    "thicken face `{r}` depends on skipped feature"
+                ));
+            }
+            return FeatureOutcome::Err(format!("face `{r}` no longer exists"));
+        };
+        if !faces
+            .iter()
+            .any(|f| f.as_shape().is_same(entry.face.as_shape()))
+        {
+            faces.push(entry.face.clone());
+        }
+    }
+
+    let shell_shape = if faces.len() == 1 {
+        faces[0].as_shape().clone()
+    } else {
+        let mut sew = occt_sewing::Sewing::new(1e-6, true, true, true, false);
+        for f in &faces {
+            if sew.add(f.as_shape()).is_err() {
+                return FeatureOutcome::Skipped("thicken Sewing::add failed".to_string());
+            }
+        }
+        if sew.perform().is_err() {
+            return FeatureOutcome::Skipped("thicken Sewing::perform failed".to_string());
+        }
+        sew.sewed_shape().clone()
+    };
+
+    // Match gc-occt/cpp/ops.cpp::op_thicken: try MakeThickSolidBySimple on the face/shell first.
+    let mut ts = MakeThickSolid::new();
+    ts.make_thick_solid_by_simple(&shell_shape, thickness);
+    let solid = if ts.is_done() {
+        let cand = ensure_positive_solid(ts.shape().clone());
+        let vol = occt_gprop::volume_properties(&cand, false, false)
+            .ok()
+            .map(|p| p.mass())
+            .unwrap_or(0.0);
+        if face_count(&cand) > 0 && vol > 1e-9 && shape_is_valid_brep(&cand) {
+            Some(cand)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Exact analytic prism fallback for single planar face or coplanar planar faces.
+    let solid = solid.or_else(|| {
+        let geoms: Vec<FaceGeom> = faces.iter().map(extract_face_geom).collect();
+        let first_plane = match geoms.first().map(|g| &g.surf) {
+            Some(SurfKind::Plane { origin, normal }) => Some((*origin, *normal)),
+            _ => None,
+        }?;
+        let (o0, n0) = first_plane;
+        let all_coplanar = geoms.iter().all(|g| match g.surf {
+            SurfKind::Plane { origin, normal } => {
+                dot3(normal, n0) > 1.0 - 1e-4 && dot3(sub3(origin, o0), n0).abs() < 1e-3
+            }
+            _ => false,
+        });
+        if !all_coplanar {
+            return None;
+        }
+        let vec = Vec3::new(n0[0] * thickness, n0[1] * thickness, n0[2] * thickness);
+        let mut prisms: Vec<Shape> = Vec::with_capacity(faces.len());
+        for f in &faces {
+            let mp = MakePrism::new(f.as_shape(), &vec, true, true).ok()?;
+            prisms.push(ensure_positive_solid(mp.shape));
+        }
+        let combined = if prisms.len() == 1 {
+            prisms.pop().unwrap()
+        } else {
+            let f = Fuse::batch(prisms);
+            if !f.is_done() || f.has_errors() {
+                return None;
+            }
+            ensure_positive_solid(f.shape().clone())
+        };
+        let vol = occt_gprop::volume_properties(&combined, false, false)
+            .ok()
+            .map(|p| p.mass())
+            .unwrap_or(0.0);
+        if face_count(&combined) > 0 && vol > 1e-9 && shape_is_valid_brep(&combined) {
+            Some(combined)
+        } else {
+            None
+        }
+    });
+
+    let Some(solid) = solid else {
+        return FeatureOutcome::Skipped(
+            "thicken could not build a valid solid natively; falling back to C++".to_string(),
+        );
+    };
+
+    let fnames: Vec<String> = (0..face_count(&solid))
+        .map(|i| format!("{fid}.thicken.{i}"))
+        .collect();
+    let op = param_choice(params, "operation", "new");
+    let mut scope_ids: Vec<String> = Vec::new();
+    for r in param_refs(params, "merge_scope") {
+        for id in state.resolve_body_ids(r) {
+            if !scope_ids.contains(&id) {
+                scope_ids.push(id);
+            }
+        }
+    }
+    apply_body_op(fid, op, solid, fnames, &scope_ids, state)
+}
+
 fn eval_unify(fid: &str, state: &mut EvalState) -> FeatureOutcome {
     if state.bodies.is_empty() {
         return FeatureOutcome::Skipped("unify has no target body".to_string());
@@ -12030,5 +12750,348 @@ mod tests {
         assert_eq!(s1.features[1].outcome.label(), "skipped", "sk_imp should cascade to skipped");
         assert_eq!(s1.features[2].outcome.label(), "skipped", "h_imp should cascade to skipped");
         assert_eq!(s2.features[1].outcome.label(), "err", "h_err must remain genuine err");
+    }
+
+    #[test]
+    fn native_canvas_remove_parts_draft_delete_offset_and_thicken() {
+        // Helper: 20x20x10 box sketch + extrude on plane:top ([0,20]x[0,20]x[0,10]).
+        let base_box_features = || {
+            json!({
+                "sk1": {
+                    "id": "sk1", "name": "Sketch 1", "order": "a1", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:top"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "p1", "x": 0.0, "y": 0.0},
+                                {"id": "p2", "x": 20.0, "y": 0.0},
+                                {"id": "p3", "x": 20.0, "y": 20.0},
+                                {"id": "p4", "x": 0.0, "y": 20.0}
+                            ],
+                            "entities": [
+                                {"id": "e1", "type": "line", "p1": "p1", "p2": "p2"},
+                                {"id": "e2", "type": "line", "p1": "p2", "p2": "p3"},
+                                {"id": "e3", "type": "line", "p1": "p3", "p2": "p4"},
+                                {"id": "e4", "type": "line", "p1": "p4", "p2": "p1"}
+                            ]
+                        }}
+                    }
+                },
+                "ex1": {
+                    "id": "ex1", "name": "Box 1", "order": "a2", "kind": "extrude",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk1:e1+e2+e3+e4"]},
+                        "depth": {"t": "expr", "v": "10 mm"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }
+            })
+        };
+
+        // 1. `canvas` on both a principal plane and a model face (verifying origin projection
+        //    and `features_status[fid].data.frame` via worker response).
+        {
+            let mut feats = base_box_features().as_object().unwrap().clone();
+            feats.insert(
+                "cv_top".to_string(),
+                json!({
+                    "id": "cv_top", "name": "Top Canvas", "order": "a3", "kind": "canvas",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:top"]},
+                        "image": {"t": "text", "v": "sha256:abc123"},
+                        "width": {"t": "expr", "v": "100 mm"},
+                        "opacity": {"t": "expr", "v": "0.6"}
+                    }
+                }),
+            );
+            feats.insert(
+                "cv_face".to_string(),
+                json!({
+                    "id": "cv_face", "name": "Face Canvas", "order": "a4", "kind": "canvas",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["face:ex1.end"]},
+                        "image": {"t": "text", "v": "sha256:def456"},
+                        "width": {"t": "expr", "v": "50 mm"},
+                        "opacity": {"t": "expr", "v": "0.8"}
+                    }
+                }),
+            );
+            let studio = json!({ "type": "part_studio", "features": feats });
+            let resp = crate::worker::build_worker_response(&studio, "draft");
+            assert_eq!(resp["eligible"], true, "canvas worker resp={resp}");
+            let top_fr = &resp["result"]["features"]["cv_top"]["data"]["frame"];
+            assert_eq!(top_fr["origin"], json!([0.0, 0.0, 0.0]));
+            assert_eq!(top_fr["n"], json!([0.0, 0.0, 1.0]));
+            // Face ex1.end has centroid (10,10,10) and normal (0,0,1); projected world origin is (0,0,10).
+            let face_fr = &resp["result"]["features"]["cv_face"]["data"]["frame"];
+            let orig = face_fr["origin"].as_array().unwrap();
+            assert!(orig[0].as_f64().unwrap().abs() < 1e-6, "orig={orig:?}");
+            assert!(orig[1].as_f64().unwrap().abs() < 1e-6, "orig={orig:?}");
+            assert!((orig[2].as_f64().unwrap() - 10.0).abs() < 1e-6, "orig={orig:?}");
+            assert_eq!(face_fr["n"], json!([0.0, 0.0, 1.0]));
+
+            // Invalid canvas (empty image) must fail cleanly.
+            let bad_studio = json!({
+                "type": "part_studio",
+                "features": {
+                    "cv_bad": {
+                        "id": "cv_bad", "name": "Bad Canvas", "order": "a1", "kind": "canvas",
+                        "params": {
+                            "image": {"t": "text", "v": ""},
+                            "width": {"t": "expr", "v": "50 mm"},
+                            "opacity": {"t": "expr", "v": "0.5"}
+                        }
+                    }
+                }
+            });
+            let w_bad = eval_studio_for_worker(&bad_studio);
+            assert!(!w_bad.eligible);
+        }
+
+        // 2. `remove_parts` drops one of two bodies while preserving the remaining body & faces.
+        {
+            let mut feats = base_box_features().as_object().unwrap().clone();
+            feats.insert(
+                "sk2".to_string(),
+                json!({
+                    "id": "sk2", "name": "Sketch 2", "order": "a3", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["plane:top"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "q1", "x": 30.0, "y": 0.0},
+                                {"id": "q2", "x": 40.0, "y": 0.0},
+                                {"id": "q3", "x": 40.0, "y": 10.0},
+                                {"id": "q4", "x": 30.0, "y": 10.0}
+                            ],
+                            "entities": [
+                                {"id": "f1", "type": "line", "p1": "q1", "p2": "q2"},
+                                {"id": "f2", "type": "line", "p1": "q2", "p2": "q3"},
+                                {"id": "f3", "type": "line", "p1": "q3", "p2": "q4"},
+                                {"id": "f4", "type": "line", "p1": "q4", "p2": "q1"}
+                            ]
+                        }}
+                    }
+                }),
+            );
+            feats.insert(
+                "ex2".to_string(),
+                json!({
+                    "id": "ex2", "name": "Box 2", "order": "a4", "kind": "extrude",
+                    "params": {
+                        "profiles": {"t": "refs", "v": ["region:sk2:f1+f2+f3+f4"]},
+                        "depth": {"t": "expr", "v": "5 mm"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }),
+            );
+            feats.insert(
+                "rm1".to_string(),
+                json!({
+                    "id": "rm1", "name": "Remove Box 1", "order": "a5", "kind": "remove_parts",
+                    "params": {
+                        "bodies": {"t": "refs", "v": ["body:ex1"]}
+                    }
+                }),
+            );
+            let studio = json!({ "type": "part_studio", "features": feats });
+            let w = eval_studio_for_worker(&studio);
+            assert!(w.eligible, "remove_parts failed: {:?}", w.fallback_reason);
+            assert_eq!(w.bodies.len(), 1);
+            assert_eq!(w.bodies[0].id, "ex2");
+            assert!(w.bodies[0].face_names.iter().any(|n| n == "ex2.end"));
+            let vol = occt_gprop::volume_properties(&w.bodies[0].shape, false, false)
+                .unwrap()
+                .mass();
+            assert!((vol - 500.0).abs() < 1e-3, "vol={vol}");
+        }
+
+        // 3. `draft` tapering all 4 vertical sides of a 20x20x10 box by 5 deg about plane:top (Z=0).
+        {
+            let mut feats = base_box_features().as_object().unwrap().clone();
+            feats.insert(
+                "dr1".to_string(),
+                json!({
+                    "id": "dr1", "name": "Draft 1", "order": "a3", "kind": "draft",
+                    "params": {
+                        "faces": {"t": "refs", "v": [
+                            "face:ex1.side.e1",
+                            "face:ex1.side.e2",
+                            "face:ex1.side.e3",
+                            "face:ex1.side.e4"
+                        ]},
+                        "neutral": {"t": "refs", "v": ["plane:top"]},
+                        "angle": {"t": "expr", "v": "5 deg"}
+                    }
+                }),
+            );
+            let studio = json!({ "type": "part_studio", "features": feats });
+            let w = eval_studio_for_worker(&studio);
+            assert!(w.eligible, "draft failed: {:?}", w.fallback_reason);
+            assert_eq!(w.bodies.len(), 1);
+            let vol = occt_gprop::volume_properties(&w.bodies[0].shape, false, false)
+                .unwrap()
+                .mass();
+            // Frustum with base a=20, top b = 20 - 2*10*tan(5°), height h=10:
+            // V = h/3 * (a^2 + a*b + b^2).
+            let a = 20.0_f64;
+            let b = a - 2.0 * 10.0 * 5.0_f64.to_radians().tan();
+            let expected = 10.0 / 3.0 * (a * a + a * b + b * b);
+            assert!(
+                (vol - expected).abs() / expected < 1e-4,
+                "draft vol={vol:.4}, expected={expected:.4}"
+            );
+            // Surviving and drafted face names stay tracked.
+            assert!(
+                w.bodies[0].face_names.iter().any(|n| n == "ex1.side.e1"),
+                "face_names={:?}",
+                w.bodies[0].face_names
+            );
+        }
+
+        // 4. `delete_face` (heal) removes a through-hole bore from the 20x20x10 box, restoring V=4000.
+        {
+            let mut feats = base_box_features().as_object().unwrap().clone();
+            feats.insert(
+                "sk_h".to_string(),
+                json!({
+                    "id": "sk_h", "name": "Hole Sketch", "order": "a3", "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": ["face:ex1.end"]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [{"id": "c1", "x": 10.0, "y": 10.0}],
+                            "entities": []
+                        }}
+                    }
+                }),
+            );
+            feats.insert(
+                "h1".to_string(),
+                json!({
+                    "id": "h1", "name": "Hole 1", "order": "a4", "kind": "hole",
+                    "params": {
+                        "points": {"t": "refs", "v": ["spoint:sk_h:c1"]},
+                        "type": {"t": "choice", "v": "drilled"},
+                        "diameter": {"t": "expr", "v": "6 mm"},
+                        "end": {"t": "choice", "v": "through_all"}
+                    }
+                }),
+            );
+            // Discover the bore face name from the drilled box first.
+            let drilled_studio = json!({ "type": "part_studio", "features": feats.clone() });
+            let w_drilled = eval_studio_for_worker(&drilled_studio);
+            assert!(w_drilled.eligible, "drilled box failed: {:?}", w_drilled.fallback_reason);
+            let bore_name = w_drilled.bodies[0]
+                .face_names
+                .iter()
+                .find(|n| n.starts_with("h1."))
+                .cloned()
+                .expect("expected hole bore face");
+
+            feats.insert(
+                "df1".to_string(),
+                json!({
+                    "id": "df1", "name": "Delete Hole", "order": "a5", "kind": "delete_face",
+                    "params": {
+                        "faces": {"t": "refs", "v": [format!("face:{bore_name}")]},
+                        "mode": {"t": "choice", "v": "heal"}
+                    }
+                }),
+            );
+            let healed_studio = json!({ "type": "part_studio", "features": feats.clone() });
+            let w_healed = eval_studio_for_worker(&healed_studio);
+            assert!(
+                w_healed.eligible,
+                "delete_face heal failed: {:?}",
+                w_healed.fallback_reason
+            );
+            let vol = occt_gprop::volume_properties(&w_healed.bodies[0].shape, false, false)
+                .unwrap()
+                .mass();
+            assert!((vol - 4000.0).abs() < 1e-2, "healed vol={vol:.4}, expected 4000.0");
+
+            // `cap` mode must cleanly skip to C++ fallback (not error).
+            feats.get_mut("df1").unwrap()["params"]["mode"] = json!({"t": "choice", "v": "cap"});
+            let cap_studio = json!({ "type": "part_studio", "features": feats });
+            let w_cap = eval_studio_for_worker(&cap_studio);
+            assert!(!w_cap.eligible);
+            assert!(
+                w_cap
+                    .fallback_reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("skipped"),
+                "cap reason={:?}",
+                w_cap.fallback_reason
+            );
+        }
+
+        // 5. `offset_face` pushes top face `ex1.end` up by +5 mm (20x20x15 -> V=6000) and
+        //    preserves `ex1.end` face name.
+        {
+            let mut feats = base_box_features().as_object().unwrap().clone();
+            feats.insert(
+                "of1".to_string(),
+                json!({
+                    "id": "of1", "name": "Offset Top", "order": "a3", "kind": "offset_face",
+                    "params": {
+                        "faces": {"t": "refs", "v": ["face:ex1.end"]},
+                        "distance": {"t": "expr", "v": "5 mm"},
+                        "flip": {"t": "bool", "v": false}
+                    }
+                }),
+            );
+            let studio = json!({ "type": "part_studio", "features": feats });
+            let w = eval_studio_for_worker(&studio);
+            assert!(w.eligible, "offset_face failed: {:?}", w.fallback_reason);
+            let vol = occt_gprop::volume_properties(&w.bodies[0].shape, false, false)
+                .unwrap()
+                .mass();
+            assert!((vol - 6000.0).abs() < 1e-2, "offset_face vol={vol:.4}, expected 6000.0");
+            assert!(
+                w.bodies[0].face_names.iter().any(|n| n == "ex1.end"),
+                "moved face name not preserved: {:?}",
+                w.bodies[0].face_names
+            );
+        }
+
+        // 6. `thicken` thickens `face:ex1.end` by +3 mm as a `"new"` body (20x20x3 -> V=1200)
+        //    and with `"add"` merges into `body:ex1` (20x20x13 -> V=5200).
+        {
+            let mut feats = base_box_features().as_object().unwrap().clone();
+            feats.insert(
+                "th1".to_string(),
+                json!({
+                    "id": "th1", "name": "Thicken New", "order": "a3", "kind": "thicken",
+                    "params": {
+                        "faces": {"t": "refs", "v": ["face:ex1.end"]},
+                        "thickness": {"t": "expr", "v": "3 mm"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }),
+            );
+            let studio_new = json!({ "type": "part_studio", "features": feats.clone() });
+            let w_new = eval_studio_for_worker(&studio_new);
+            assert!(w_new.eligible, "thicken new failed: {:?}", w_new.fallback_reason);
+            assert_eq!(w_new.bodies.len(), 2);
+            let th_body = w_new.bodies.iter().find(|b| b.id == "th1").unwrap();
+            let v_th = occt_gprop::volume_properties(&th_body.shape, false, false)
+                .unwrap()
+                .mass();
+            assert!((v_th - 1200.0).abs() < 1e-2, "thicken new vol={v_th:.4}, expected 1200.0");
+
+            feats.get_mut("th1").unwrap()["params"]["operation"] =
+                json!({"t": "choice", "v": "add"});
+            feats.get_mut("th1").unwrap()["params"]["merge_scope"] =
+                json!({"t": "refs", "v": ["body:ex1"]});
+            let studio_add = json!({ "type": "part_studio", "features": feats });
+            let w_add = eval_studio_for_worker(&studio_add);
+            assert!(w_add.eligible, "thicken add failed: {:?}", w_add.fallback_reason);
+            assert_eq!(w_add.bodies.len(), 1);
+            let v_add = occt_gprop::volume_properties(&w_add.bodies[0].shape, false, false)
+                .unwrap()
+                .mass();
+            assert!((v_add - 5200.0).abs() < 1e-2, "thicken add vol={v_add:.4}, expected 5200.0");
+        }
     }
 }
