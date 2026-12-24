@@ -149,7 +149,15 @@ pub fn sweep_cut(
             "the Boolean cut of the swept solid failed".into(),
         ));
     }
-    Ok(op.shape().clone())
+    let out = op.shape().clone();
+    if !loops_close(&out) {
+        return Err(SweepError::Construction(
+            "the Boolean cut of the swept solid left a face whose boundary does not close (a \
+             part of the sweep thinner than the Boolean tolerance?)"
+                .into(),
+        ));
+    }
+    Ok(out)
 }
 
 /// A solid that agrees with the swept solid everywhere inside `workpiece` (it may differ outside
@@ -417,4 +425,44 @@ fn through(workpiece: &Shape, tl: &Tool, fr: &Frame, t0: f64, t1: f64) -> Result
     }
     let _ = cons::<&str>;
     steady_solid(&fr, &prof, sa, sb)
+}
+
+/// Whether every wire of every face closes: each edge's end (as the wire runs) meets some edge's
+/// start, to `1e-6 ×` the shape's size, as a STEP `EDGE_LOOP` must.
+fn loops_close(shape: &Shape) -> bool {
+    use occt_topo::top_exp::{first_vertex, last_vertex, Explorer};
+    use occt_topo::{brep::tool as bt, Edge, ShapeEnum};
+    let mut b = occt_bnd::BndBox::default();
+    if occt_bnd::brep_bnd_lib::add(shape, &mut b, false).is_err() || b.is_void() {
+        return true;
+    }
+    let size = b.square_extent().sqrt();
+    let tol = 1e-6 * size;
+    let mut fx = Explorer::find(shape, ShapeEnum::Face);
+    while fx.more() {
+        let mut wx = Explorer::find(fx.current(), ShapeEnum::Wire);
+        while wx.more() {
+            let mut ends: Vec<(V3, V3)> = Vec::new();
+            let mut ex = Explorer::find(wx.current(), ShapeEnum::Edge);
+            while ex.more() {
+                let e = Edge::from_shape_unchecked(ex.current().clone());
+                if !bt::degenerated(&e) {
+                    let (va, vz) = (first_vertex(&e, true), last_vertex(&e, true));
+                    if va.as_shape().is_null() || vz.as_shape().is_null() {
+                        return false;
+                    }
+                    ends.push((from_pnt(&bt::pnt(&va)), from_pnt(&bt::pnt(&vz))));
+                }
+                ex.next();
+            }
+            for (_, z) in &ends {
+                if !ends.iter().any(|(a, _)| norm(sub(*a, *z)) <= tol) {
+                    return false;
+                }
+            }
+            wx.next();
+        }
+        fx.next();
+    }
+    true
 }

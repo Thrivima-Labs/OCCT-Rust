@@ -71,14 +71,14 @@ pub(crate) struct Shadow<'a> {
     exact: std::cell::RefCell<Option<Exact>>,
 }
 
-/// The exact test of whether an orbit meets the tool: the orbit (a line, or a circle or helix
-/// through its degree-9 B-spline interpolant, 1e-13 off the exact curve) intersected with every
-/// face, and for a closed orbit that meets no face one of its points classified.
+/// The exact test of whether an orbit meets the tool: the orbit (a line, or the circle or the
+/// turn of helix in the shadow's branch, through its degree-9 B-spline interpolant, 1e-13 off the
+/// exact curve) met with every face, each hit checked on the face itself, and for a circle that
+/// meets no face one of its points classified.
 struct Exact {
     ints: Vec<CurvesFaceIntersector>,
     cls: SolidClassifier,
-    /// The tool's extent along the frame's axis (axial frames), and its bounding radius.
-    axial: (f64, f64),
+    /// The tool's bounding radius about the origin.
     radius: f64,
 }
 
@@ -242,13 +242,6 @@ impl<'a> Shadow<'a> {
                 ints.push(CurvesFaceIntersector::new(&f.face, true).ok()?);
             }
             let cls = SolidClassifier::new(&self.tool.shape).ok()?;
-            let axial = match self.fr {
-                Frame::Axial { o, a, .. } => {
-                    let (lo, hi) = self.tool.extent_along(a);
-                    (lo - dot(o, a), hi - dot(o, a))
-                }
-                Frame::Linear { .. } => (0.0, 0.0),
-            };
             let mut radius: f64 = 0.0;
             for l in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
                 let (lo, hi) = self.tool.extent_along(l);
@@ -257,71 +250,72 @@ impl<'a> Shadow<'a> {
             *slot = Some(Exact {
                 ints,
                 cls,
-                axial,
                 radius: radius.sqrt(),
             });
         }
         let ex = slot.as_mut()?;
         let scale = self.tool.scale;
-        let meets =
-            |ex: &mut Exact, hit: &mut dyn FnMut(&mut CurvesFaceIntersector) -> Option<()>| {
-                for it in &mut ex.ints {
-                    hit(it)?;
-                    if !it.is_done() {
-                        return None;
+        // A hit counts where the path's point and the face's point agree: an intersector working
+        // on a polyhedron can report a path that passes a hair off a face as meeting it.
+        let faces = &self.tool.faces;
+        let meets = |ex: &mut Exact,
+                     hit: &mut dyn FnMut(&mut CurvesFaceIntersector) -> Option<()>,
+                     at: &dyn Fn(f64) -> V3| {
+            for (fi, it) in ex.ints.iter_mut().enumerate() {
+                hit(it)?;
+                if !it.is_done() {
+                    return None;
+                }
+                for i in 1..=it.nb_pnt() {
+                    if !matches!(it.state(i), State::In | State::On) {
+                        continue;
                     }
-                    if (1..=it.nb_pnt()).any(|i| matches!(it.state(i), State::In | State::On)) {
+                    let on = faces[fi].point(it.u_parameter(i), it.v_parameter(i));
+                    if norm(sub(on, at(it.w_parameter(i)))) <= 1e-9 * scale {
                         return Some(true);
                     }
                 }
-                Some(false)
-            };
+            }
+            Some(false)
+        };
         let line = |ex: &mut Exact, p: V3, dir: V3| -> Option<bool> {
             let reach = 2.0 * (norm(p) + ex.radius) + scale;
             let lin = Lin::new(Ax1::new(pnt(p), Dir::new(dir[0], dir[1], dir[2]).ok()?));
-            meets(ex, &mut |it| it.perform(&lin, -reach, reach).ok())
+            meets(ex, &mut |it| it.perform(&lin, -reach, reach).ok(), &|w| {
+                add(p, mul(dir, w))
+            })
         };
-        let x = self.fr.lift(q, 0.0);
         match self.fr {
-            Frame::Linear { d, .. } => line(ex, x, unit(d)),
-            Frame::Axial { o, a, k, .. } => {
-                let p = sub(x, o);
-                let h = dot(p, a);
-                let pp = sub(p, mul(a, h));
-                let r = norm(pp);
+            Frame::Linear { d, .. } => {
+                let x = self.fr.lift(q, 0.0);
+                line(ex, x, unit(d))
+            }
+            Frame::Axial { o, e1, e2, a, k } => {
                 let classify = |ex: &mut Exact, y: V3| -> Option<bool> {
                     ex.cls.perform(&pnt(y), 1e-9 * scale).ok()?;
                     Some(ex.cls.state() == State::In)
                 };
-                if r <= 1e-12 * scale {
+                if q[0] <= 1e-12 * scale {
                     // on the axis: a turn holds the point, a screw slides it along the axis
+                    let x = self.fr.lift(q, self.sref);
                     if k != 0.0 && line(ex, x, a)? {
                         return Some(true);
                     }
                     return classify(ex, x);
                 }
-                let e = mul(pp, 1.0 / r);
-                let fdir = cross(a, e);
-                // the stretch of the orbit level with the tool: a whole turn, or the screw's
-                // angles between the tool's lowest and highest points
-                let (pa, pb) = if k == 0.0 {
-                    (0.0, 2.0 * PI)
-                } else {
-                    let (zl, zh) = ex.axial;
-                    let pad = 1e-6 * scale;
-                    let (u, v) = ((zl - pad - h) / k, (zh + pad - h) / k);
-                    (u.min(v), u.max(v))
-                };
-                let n = (((pb - pa) / std::f64::consts::FRAC_PI_2).ceil() as usize).max(1);
-                for i in 0..n {
-                    let a0 = pa + (pb - pa) * i as f64 / n as f64;
-                    let a1 = pa + (pb - pa) * (i + 1) as f64 / n as f64;
+                // the shadow's branch of the orbit: angles within half a turn of the reference
+                // (a whole circle for a turn; for a screw, the one turn of the helix that the
+                // projection's branch holds)
+                let (pa, pb) = (self.sref - PI, self.sref + PI);
+                for i in 0..4 {
+                    let a0 = pa + (pb - pa) * i as f64 / 4.0;
+                    let a1 = pa + (pb - pa) * (i + 1) as f64 / 4.0;
                     let trig = crate::profile::trig_bspline(a0, a1);
                     let poles = (0..trig.cos.len())
                         .map(|j| {
                             pnt(add(
-                                add(o, mul(a, h + k * trig.phi[j])),
-                                add(mul(e, r * trig.cos[j]), mul(fdir, r * trig.sin[j])),
+                                add(o, mul(a, q[1] + k * trig.phi[j])),
+                                add(mul(e1, q[0] * trig.cos[j]), mul(e2, q[0] * trig.sin[j])),
                             ))
                         })
                         .collect();
@@ -331,13 +325,17 @@ impl<'a> Shadow<'a> {
                     let (lo, hi) = (c.first_parameter(), c.last_parameter());
                     let hc: HCurve = std::sync::Arc::new(Curve::BSpline(c));
                     let ad = GeomAdaptorCurve::new(&hc).ok()?;
-                    if meets(ex, &mut |it| it.perform_curve(&ad, lo, hi).ok())? {
+                    let at = |w: f64| match hc.d0(w) {
+                        Ok(q) => from_pnt(&q),
+                        Err(_) => [f64::NAN; 3],
+                    };
+                    if meets(ex, &mut |it| it.perform_curve(&ad, lo, hi).ok(), &at)? {
                         return Some(true);
                     }
                 }
                 if k == 0.0 {
                     // a whole circle that meets no face is wholly inside the tool or outside it
-                    classify(ex, x)
+                    classify(ex, self.fr.lift(q, self.sref))
                 } else {
                     Some(false)
                 }
@@ -572,6 +570,38 @@ pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> R
             s1: c.span(),
         });
     }
+    // Candidates whose shadows coincide point for point (the two rims of a drum along a slide)
+    // are one: keeping both would only split each at every point of the other.
+    let mut keep = vec![true; sh.cands.len()];
+    for i in 0..sh.cands.len() {
+        if !keep[i] {
+            continue;
+        }
+        let (ai, bi) = sh.cands[i].range();
+        let pi: Vec<V2> = (0..=8)
+            .map(|k| sh.eval(i, ai + (bi - ai) * k as f64 / 8.0))
+            .collect();
+        for (j, kj) in keep.iter_mut().enumerate().skip(i + 1) {
+            if !*kj {
+                continue;
+            }
+            let (aj, bj) = sh.cands[j].range();
+            let pj: Vec<V2> = (0..=8)
+                .map(|k| sh.eval(j, aj + (bj - aj) * k as f64 / 8.0))
+                .collect();
+            let near = |p: &V2, q: &V2| dist2(*p, *q) <= 1e-10 * tool.scale;
+            if pi.iter().zip(&pj).all(|(p, q)| near(p, q))
+                || pi.iter().zip(pj.iter().rev()).all(|(p, q)| near(p, q))
+            {
+                *kj = false;
+            }
+        }
+    }
+    let mut k = 0;
+    sh.cands.retain(|_| {
+        k += 1;
+        keep[k - 1]
+    });
     let [x0, x1, y0, y1] = window;
     for (a, b) in [
         ([x0, y0], [x1, y0]),
@@ -909,7 +939,9 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
     let on_arc = |b: &Arc, p: V2| -> bool {
         let (lo, hi) = (b.s0.min(b.s1), b.s0.max(b.s1));
         let poly = &polys[b.cand];
-        let mut best = f64::INFINITY;
+        // the nearest polyline segment (the polylines sag up to their sampling tolerance), then
+        // the nearest point of the exact curve around it
+        let mut best = (f64::INFINITY, lo, hi);
         for k in 0..poly.len() - 1 {
             let (q0, q1) = (poly[k], poly[k + 1]);
             if q0.0.max(q1.0) < lo || q0.0.min(q1.0) > hi {
@@ -922,9 +954,27 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
             } else {
                 0.0
             };
-            best = best.min(dist2(p, lerp2(q0.1, q1.1, w)));
+            let dd = dist2(p, lerp2(q0.1, q1.1, w));
+            if dd < best.0 {
+                best = (dd, q0.0.min(q1.0).max(lo), q0.0.max(q1.0).min(hi));
+            }
         }
-        best < 1e-7 * scale
+        if best.0 > 1e-3 * scale {
+            return false;
+        }
+        let w = (best.2 - best.1).abs();
+        let (mut a, mut c) = ((best.1 - w).max(lo), (best.2 + w).min(hi));
+        let g = 0.5 * (5f64.sqrt() - 1.0);
+        let d = |t: f64| dist2(p, sh.eval(b.cand, t));
+        for _ in 0..80 {
+            let (x, y) = (c - g * (c - a), a + g * (c - a));
+            if d(x) < d(y) {
+                c = y;
+            } else {
+                a = x;
+            }
+        }
+        d(0.5 * (a + c)) < 1e-7 * scale
     };
     let mut uniq: Vec<Arc> = Vec::new();
     for a in kept {

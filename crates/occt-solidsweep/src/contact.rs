@@ -217,6 +217,11 @@ pub(crate) fn contact_edge(tool: &Tool, fr: &Frame, ei: usize) -> bool {
     if e.degenerate || e.sides.is_empty() {
         return false;
     }
+    // beside faces that all slide within themselves (a drill's body along its slide) the edge
+    // runs along the motion, and its shadow is that of the faces' other edges
+    if e.sides.iter().all(|(fi, _)| inert(tool, fr, *fi)) {
+        return false;
+    }
     e.sides.iter().all(|(fi, pc)| {
         let f = &tool.faces[*fi];
         (0..=8).all(|k| {
