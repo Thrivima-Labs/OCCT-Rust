@@ -95,8 +95,12 @@ impl MakeFillet {
         self.my_builder.add_variable(r1, r2, e.clone());
     }
 
-    /// Add an edge with linearly varying radius from `R1` to `R2` by normalized parameter `u ∈ [0, 1]`,
-    /// matching OCCT's `Add(TColgp_Array1OfPnt2d, E)` with endpoints `[(0, R1), (1, R2)]`.
+    /// Add an edge with linearly varying radius from `R1` to `R2` by normalized parameter `u ∈ [0, 1]`.
+    ///
+    /// Not OCCT's `Add(TColgp_Array1OfPnt2d, E)` with `[(0, R1), (1, R2)]`: that builds a `Law_Interpol`
+    /// through the points and its surface differs (on a 10 mm cube edge with r = 1 + z/10, OCCT 8.0.2
+    /// gives volume 994.9484; this, the circles square to the edge of a radius linear in z, gives
+    /// 994.9926, the closed form). See `set_variable_section` for the envelope of the same balls.
     pub fn add_variable_linear(&mut self, r1: f64, r2: f64, e: &Edge) {
         self.my_builder.add_variable_linear(r1, r2, e.clone());
     }
