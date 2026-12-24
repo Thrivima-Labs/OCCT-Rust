@@ -229,8 +229,9 @@ pub fn orient_section(e: &Edge, f1: &Face, f2: &Face) -> Result<(Orientation, Or
     Ok((o1, o2))
 }
 
+/// `IsInf` of `BRepOffset_Tool.cxx`: close to `TheInfini` (1e7, the size `EnLargeFace` gives).
 fn is_inf(v: f64) -> bool {
-    v > 2.0e100 * 0.9
+    v > super::extent::THE_INFINI * 0.9
 }
 
 /// `UpdateVertexTolerances` of `BRepOffset_Tool.cxx`: the vertices of `face` take the distance to the

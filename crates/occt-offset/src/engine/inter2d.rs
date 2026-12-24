@@ -360,3 +360,87 @@ pub fn fuse_vertices(
     }
     Ok(true)
 }
+
+/// An error of `occt_extrema`, as the engine reports it.
+pub(super) fn extrema(e: occt_extrema::Error) -> crate::error::Error {
+    crate::error::Error::Other(format!("extrema: {e}"))
+}
+
+/// `Store(Edge, LV, Tol, IsToUpdate=false, AsDes2d, DMVV)`, for the intersection join
+/// (`engine::inter2d_join`).
+pub(super) fn store_vertices(
+    e: &Edge,
+    lv: &[Shape],
+    tol: f64,
+    as_des: &mut AsDes,
+    dmvv: &mut VertexChains,
+) -> Result<()> {
+    store_edge(e, lv, tol, as_des, dmvv)
+}
+
+/// `Store(Edge, LV, Tol, IsToUpdate=true, AsDes2d, DMVV)`: as `store_vertices`, the vertices also
+/// put on the edge at their projections (those farther than their tolerances are left out).
+pub(super) fn store_vertices_on_edge(
+    e: &Edge,
+    lv: &[Shape],
+    tol: f64,
+    as_des: &mut AsDes,
+    dmvv: &mut VertexChains,
+) -> Result<()> {
+    let bb = Builder;
+    for v in lv {
+        bb.update_vertex_tol(&Vertex::from_shape_unchecked(v.clone()), tol)?;
+    }
+    let lv_ex: Vec<Shape> = as_des.descendant(e.as_shape()).to_vec();
+    let (c, t1, t2) = bt::curve_transformed(e)?;
+    let c = c.ok_or(crate::error::Error::Construction(
+        "BRepOffset_Inter2d Store: edge without 3D curve",
+    ))?;
+    let tol_e = bt::tolerance_edge(e);
+    let mut seen = HashSet::new();
+    for vs in lv {
+        if !seen.insert(ShapeKey(vs.clone())) {
+            continue;
+        }
+        let v = Vertex::from_shape_unchecked(vs.clone());
+        let p = bt::pnt(&v);
+        let tolv = bt::tolerance_vertex(&v);
+        let mut lvc = Vec::new();
+        let mut found_same = false;
+        for vex in &lv_ex {
+            if vs.is_same(vex) {
+                found_same = true;
+                break;
+            }
+            let vx = Vertex::from_shape_unchecked(vex.clone());
+            if p.is_equal(&bt::pnt(&vx), tolv + bt::tolerance_vertex(&vx)) {
+                lvc.push(vex.clone());
+            }
+        }
+        if found_same {
+            continue;
+        }
+        // get parameter of the vertex on the edge
+        let proj =
+            occt_extrema::ProjectPointOnCurve::with_range(&p, &c, t1, t2).map_err(extrema)?;
+        if proj.nb_points() == 0 {
+            continue;
+        }
+        if proj.lower_distance().map_err(extrema)? > tolv + tol_e {
+            continue;
+        }
+        let t = proj.lower_distance_parameter().map_err(extrema)?;
+        let vi = Vertex::from_shape_unchecked(vs.oriented(Orientation::Internal));
+        bb.update_vertex_on_edge(&vi, t, e, tolv)?;
+        if !lvc.is_empty() {
+            for vc in &lvc {
+                dmvv.push(vc, vs.clone());
+            }
+            for vc in lvc {
+                dmvv.push(vs, vc);
+            }
+        }
+        as_des.add(e.as_shape(), vs);
+    }
+    Ok(())
+}

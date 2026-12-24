@@ -196,8 +196,47 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   apex, the generatrices crossing it end there, as OCCT builds a face that had a degenerated edge; a face
   whose other edges cross the apex is refused. The degenerated edge is not shared with tangent neighbours.
   Exact to 1e-15 against the closed form: `occt-offset/tests/engine_arc.rs`.
+- offset (general engine, intersection join, `engine/inter_join.rs`, `inter2d_join.rs`, `extent.rs`): `TrimEdges`
+  builds neither `anEdgesOrigins` nor `theETrimEInf` (used only by the planar splitting mode, not ported);
+  `ContextIntByInt` and the caps' history are skipped (the engine has no caps); `EnlargeGeometry` keeps only the
+  arguments of its ported branches, so the degenerate-iso flags given to `MakeFace` are false; `MapVertexEdges`
+  walks vertices in insertion order where OCCT walks a hash order (each vertex's result is independent);
+  `Inter3D` is `tool::inter3d` (no reference faces, the `AssembleEdge` departure above); where OCCT would read
+  through a null pointer (`RefEdgeInter` with several vertices left and no reference vertex, an empty
+  `Analyse::Descendants`, an extended edge without vertices re-bounded) occt-rs returns a construction error or
+  skips the step. `tool::is_inf` compares with OCCT's `THE_INFINI` (it compared with 1.8e100, so it was never
+  true). Same as OCCT on every golden of `occt-offset/tests/engine_inter.rs`.
 - offset (general engine): a run whose every shell is open (dropped by `SelectShells`) is `NotDone` where
   OCCT reports done with an empty shape.
+- offset (general engine, `engine/loops.rs`, `drop_enclosing_areas`): two loops of one sense on a face, one
+  inside the other (a moved floor's own boundary circle and the circle where the moved wall cuts it), make two
+  faces one over the other in `BOPAlgo_BuilderFace`. `TopOpeBRepBuild_WireToFace` (class forced, the loops in
+  the order `BRepAlgo_Loop` walks them) puts the inner loop, when it comes after the outer one, in the outer
+  loop's area and takes out the outer loop; so the face around another is left out when its boundary holds an
+  earlier edge, and both stay otherwise, as in OCCT. This is OCCT's behaviour, kept, not a departure; it is
+  listed with the BuilderFace departure above because it is how that departure is brought back to OCCT's
+  faces. Same as OCCT on the three cups of `occt-offset/tests/engine_walls.rs`.
+- offset (general engine, `MakeMissingWalls`, `merged_wall`): an edge of a thickened sheet's free boundary
+  whose face's offset turned inside out (`BRepOffset_Reversed`: a bend thickened past its radius) gets no wall
+  of its own; it and the edges on either side of it, whose offsets Inter3d cut where they meet, get one planar
+  wall. OCCT builds the edge's wall to the inside-out face's edge, a wire that crosses itself, and leaves the
+  shell open (497.705…, invalid, for the bent flange thickened by 3); occt-rs gives the closed form
+  8(59 + π), 9 faces, valid. A closed contour is started on an edge that has a wall so that no such run is cut
+  by its start. `occt-offset/tests/engine_walls.rs`.
+- offset (`MakeOffset`, thickening): when the engine with the faces joined to their neighbours only (Inter =
+  false) gives no valid solid, it is run again in its complete intersection mode (Inter = true), which cuts
+  every pair of offset faces. OCCT returns the first result: two shells, not a solid, for a cup thickened past
+  its bend. `occt-offset/tests/engine_walls.rs`.
+- offset (`BRepOffset_Offset`, `Offset::init_collapsed`; engine `make_offset_faces`, `wall_to_point`): a face
+  whose offset surface shrinks to nothing (`BRepOffset_Degenerated`: a sphere moved to its center, a torus's
+  tube to its center circle, a cylinder to its axis) gets no face. OCCT builds one on a `Geom_OffsetSurface` of
+  the degenerate surface, leaves it out, and keeps its edges, which are no curves to build on: an open shell
+  for a hemisphere thickened to its center, not done for a rounded puck shrunk by its rounds. Here each edge's
+  image is what the move makes of it (a point, as a degenerated edge, or an edge on the collapse curve with the
+  edge's parametrization), coincident images are one shape, such faces are made before the others so that
+  their neighbours share those edges, and a free-boundary edge collapsing to a point gets the planar wall
+  through it and the point. Exact against the closed forms (half ball, the cylinder of the puck, a half rod):
+  `occt-offset/tests/engine_collapse.rs`.
 - offset: `api::move_cavity_wall` moves the wall of a cavity (a bore through the solid, a ball- or ring-shaped
   pocket) bodily by a vector, its neighbours trimmed or extended to it and the space it left closed over, the
   wall breaking out through the solid's side if it goes that far. OCCT moves faces only along their normals

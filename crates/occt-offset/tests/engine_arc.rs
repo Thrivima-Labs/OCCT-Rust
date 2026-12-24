@@ -280,13 +280,6 @@ fn rounded_puck_shrunk_past_its_rounds_complete_mode() {
 }
 
 #[test]
-fn rounded_puck_shrunk_by_exactly_its_rounds_is_not_done() {
-    // OCCT 8.0.2: MakeOffset not done (every shell open: the rounds shrink onto circles)
-    let r = OffsetEngine::new(&rounded_puck(), -2.0, 1e-7, true, JoinType::Arc, false).perform();
-    assert!(matches!(r, Err(occt_offset::Error::NotDone(_))), "{r:?}");
-}
-
-#[test]
 fn make_offset_thickens_through_the_engine() {
     // BRepOffset_MakeOffset(Skin, Inter = false, Arc, Thickening): the analytic builders decline a
     // creased sheet, and MakeOffset goes to the general engine (OCCT 8.0.2's numbers as above)

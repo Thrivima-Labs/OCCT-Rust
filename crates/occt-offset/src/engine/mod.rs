@@ -11,8 +11,11 @@
 //!
 //! Licensed under LGPL-2.1-only WITH OCCT-exception-1.0.
 
+pub mod extent;
 pub mod inter2d;
+pub mod inter2d_join;
 pub mod inter3d;
+pub mod inter_join;
 pub mod loops;
 pub mod tool;
 
@@ -98,11 +101,25 @@ impl OffsetEngine {
         if self.offset.abs() <= precision::confusion() {
             return Err(Error::Other("BRepOffset_NullOffset".into()));
         }
-        if self.join != JoinType::Arc {
-            return Err(Error::NotImplemented(
-                "BRepOffset_MakeOffset::BuildOffsetByInter",
-            ));
-        }
+        let is_planar = match self.join {
+            JoinType::Arc => false,
+            JoinType::Intersection => {
+                let planar = inter_join::is_planar(&self.shape)?;
+                if self.inter {
+                    return Err(Error::NotImplemented(if planar {
+                        "BRepOffset_MakeOffset::BuildSplitsOfExtendedFaces"
+                    } else {
+                        "BRepOffset_Tool::CorrectOrientation"
+                    }));
+                }
+                planar
+            }
+            JoinType::Tangent => {
+                return Err(Error::NotImplemented(
+                    "BRepOffset_MakeOffset: GeomAbs_Tangent",
+                ));
+            }
+        };
         // BuildFaceComp: no caps, the faces themselves
         self.face_comp = self.shape.clone();
         let side = if self.offset < 0.0 {
@@ -130,7 +147,11 @@ impl OffsetEngine {
                 return Err(Error::Other("BRepOffset_MixedConnectivity".into()));
             }
         }
-        self.build_offset_by_arc()?;
+        if self.join == JoinType::Arc {
+            self.build_offset_by_arc()?;
+        } else {
+            self.build_offset_by_inter(is_planar)?;
+        }
 
         let mut inter = Inter3dEngine::new(side, self.tol);
         self.intersection_3d(&mut inter)?;
@@ -171,7 +192,17 @@ impl OffsetEngine {
     fn make_offset_faces(&self, map_sf: &mut HashMap<ShapeKey, Offset>) -> Result<()> {
         let offset_outside = self.offset > 0.0;
         let mut shape_tgt: CreatedMap = CreatedMap::new();
-        for fs in sort_faces(&self.face_comp) {
+        // the faces whose offsets collapse onto a point or a curve come first, so that the faces
+        // around them take the edges they collapse to (Offset::init_collapsed); the order is
+        // OCCT's otherwise
+        let (collapsing, rest): (Vec<Shape>, Vec<Shape>) =
+            sort_faces(&self.face_comp).into_iter().partition(|fs| {
+                crate::offset::collapses(
+                    &Face::from_shape_unchecked(fs.clone()),
+                    self.face_offset_of(fs),
+                )
+            });
+        for fs in collapsing.into_iter().chain(rest) {
             let f = Face::from_shape_unchecked(fs.clone());
             let cur = self.face_offset_of(&fs);
             let of =
@@ -391,16 +422,39 @@ impl OffsetEngine {
         let (contours, map_ef) = fill_contours(&self.face_comp, &self.analyse);
         let bb = Builder;
         for (start_vertex, contour) in contours {
+            let (start_vertex, contour) =
+                self.start_contour_on_a_wall(start_vertex, contour, &map_ef);
             let mut start_edge: Option<Edge> = None;
             let mut first_step = true;
             let mut prev_edge: Option<Edge> = None;
             let mut prev_vertex = start_vertex.clone();
-            for an_edge_s in &contour {
+            let mut skip_until = 0;
+            for (idx, an_edge_s) in contour.iter().enumerate() {
+                if idx < skip_until {
+                    continue;
+                }
                 let an_edge = Edge::from_shape_unchecked(an_edge_s.clone());
                 let face_of_edge = map_ef
                     .get(&ShapeKey(an_edge_s.clone()))
                     .cloned()
                     .unwrap_or_default();
+                // edges whose faces' offsets vanished: one wall with the edges around them
+                if let Some(last) = self.collapsed_run_end(&contour, idx, &map_ef) {
+                    let (pe, pv) = self.merged_wall(
+                        &contour[idx..=last],
+                        &face_of_edge,
+                        &prev_vertex,
+                        &start_vertex,
+                        first_step,
+                        prev_edge.as_ref(),
+                        &mut start_edge,
+                    )?;
+                    prev_edge = Some(pe);
+                    prev_vertex = pv;
+                    first_step = false;
+                    skip_until = last + 1;
+                    continue;
+                }
                 if !self.init_offset_edge.has_image(an_edge_s) {
                     continue;
                 }
@@ -414,6 +468,28 @@ impl OffsetEngine {
                     continue;
                 };
                 let mut oe = Edge::from_shape_unchecked(oe_s);
+                if bt::degenerated(&oe) {
+                    // the edge's face collapsed to a point (init_collapsed): the wall is the
+                    // plane through the edge and that point
+                    let (pv, _) = top_exp::vertices(&oe, false);
+                    let (pe, pvx) = self.wall_to_point(
+                        &an_edge,
+                        &pv,
+                        &face_of_edge,
+                        &prev_vertex,
+                        &start_vertex,
+                        contour.len() == 1,
+                        first_step,
+                        prev_edge.as_ref(),
+                        &mut start_edge,
+                    )?;
+                    if let Some(pe) = pe {
+                        prev_edge = Some(pe);
+                    }
+                    prev_vertex = pvx;
+                    first_step = false;
+                    continue;
+                }
                 let (mut v4, mut v3) = top_exp::vertices(&oe, false);
                 let (mut v1, mut v2) = top_exp::vertices(&an_edge, false);
                 let (c, _, _af, _al) = bt::curve(&an_edge);
@@ -474,7 +550,12 @@ impl OffsetEngine {
                 }
                 build_curves3d(w.as_shape(), self.tol, Continuity::C1, 14, 0)?;
                 w.as_shape().set_closed(true);
-                let new_face = self.wall_face(&an_edge, &oe, &w)?;
+                let an_fwd =
+                    Edge::from_shape_unchecked(an_edge.as_shape().oriented(Orientation::Forward));
+                let par_v1 = bt::parameter(&v1, &an_fwd)?;
+                let par_v2 = bt::parameter(&v2, &an_fwd)?;
+                let new_face =
+                    self.wall_face(&an_edge, &oe, &w, &e3, &e4, to_reverse, par_v1, par_v2)?;
                 let an_or = orientation_of_edge_in_face(&an_edge, &face_of_edge);
                 let or_in_new = orientation_of_edge_in_face(&an_edge, new_face.as_shape());
                 let new_face = if or_in_new != tool::reverse_ori(an_or) {
@@ -485,50 +566,14 @@ impl OffsetEngine {
                 self.walls.push(new_face.as_shape().clone());
 
                 if arc_on_v2 {
-                    let arc_s = self.init_offset_edge.image(v2.as_shape())[0].clone();
-                    let arc = Edge::from_shape_unchecked(arc_s);
-                    let (mut arc_v1, mut arc_v2) = top_exp::vertices(&arc, false);
-                    let mut arc_reverse = false;
-                    if !arc_v1.is_same(v3.as_shape()) {
-                        std::mem::swap(&mut arc_v1, &mut arc_v2);
-                        arc_reverse = true;
-                    }
-                    let _ = arc_v1;
-                    let mut ea1 = e3.as_shape().reversed();
-                    if to_reverse {
-                        ea1.reverse();
-                    }
-                    let ea2 = if v2.is_same(start_vertex.as_shape()) {
-                        start_edge
-                            .clone()
-                            .ok_or(Error::Construction("MakeMissingWalls: no start edge"))?
-                    } else {
-                        make_edge_vv(&v2, &arc_v2)?
-                    };
-                    let mut arc_o = arc.as_shape().oriented(if arc_reverse {
-                        Orientation::Reversed
-                    } else {
-                        Orientation::Forward
-                    });
-                    if ea1.orientation() == Orientation::Reversed {
-                        arc_o.reverse();
-                    }
-                    let ea2 = ea2
-                        .as_shape()
-                        .oriented(tool::reverse_ori(ea1.orientation()));
-                    let aw = bb.make_wire();
-                    bb.add(aw.as_shape(), &ea1)?;
-                    bb.add(aw.as_shape(), &arc_o)?;
-                    bb.add(aw.as_shape(), &ea2)?;
-                    build_curves3d(aw.as_shape(), self.tol, Continuity::C1, 14, 0)?;
-                    aw.as_shape().set_closed(true);
-                    let (_, af) = occt_brepbuilder2::find_surface::make_face_wire(&aw, true)?;
-                    let af = af.ok_or(Error::Construction("MakeMissingWalls: arc face"))?;
-                    occt_brepbuilder::tools::update(af.as_shape());
-                    self.walls.push(af.as_shape().clone());
-                    prev_edge = Some(Edge::from_shape_unchecked(
-                        ea2.oriented(Orientation::Forward),
-                    ));
+                    prev_edge = Some(self.arc_wall(
+                        &v2,
+                        &v3,
+                        &e3,
+                        to_reverse,
+                        &start_vertex,
+                        start_edge.as_ref(),
+                    )?);
                     prev_vertex = v2.clone();
                 } else {
                     prev_edge = Some(e3);
@@ -540,16 +585,600 @@ impl OffsetEngine {
         Ok(())
     }
 
-    /// The face of one wall of `MakeMissingWalls`: a plane through the wire, or the cylinder of two
-    /// coaxial circles of one radius.
-    fn wall_face(&self, an_edge: &Edge, oe: &Edge, w: &Wire) -> Result<Face> {
+    /// The offset of a free-boundary edge of the sheet, after the loops (`MakeMissingWalls`).
+    fn offset_edge_of(&self, an_edge_s: &Shape) -> Option<Edge> {
+        if !self.init_offset_edge.has_image(an_edge_s) {
+            return None;
+        }
+        let mut loe = Vec::new();
+        self.init_offset_edge.last_image(an_edge_s, &mut loe);
+        let mut loe2 = Vec::new();
+        self.image_offset.last_image(loe.last()?, &mut loe2);
+        loe2.last().map(|e| Edge::from_shape_unchecked(e.clone()))
+    }
+
+    /// Departure: an edge of the free boundary whose face's offset vanished (a bend thickened
+    /// past its radius: `BRepOffset_Reversed`) has no offset, and OCCT's `MakeMissingWalls` skips
+    /// it, leaving the shell open there. Such edges are given one wall with the edges on either
+    /// side of them; for that, a closed contour is started on an edge that has an offset and
+    /// follows one that has one, so that no such run is cut by the contour's start. Contours with
+    /// every edge offset are left as they are.
+    fn start_contour_on_a_wall(
+        &self,
+        start_vertex: Vertex,
+        contour: Vec<Shape>,
+        map_ef: &HashMap<ShapeKey, Shape>,
+    ) -> (Vertex, Vec<Shape>) {
+        let n = contour.len();
+        let has: Vec<bool> = contour
+            .iter()
+            .map(|e| self.wall_offset_of(e, map_ef).is_some() || is_point_edge(e))
+            .collect();
+        if has.iter().all(|h| *h) {
+            return (start_vertex, contour);
+        }
+        // the vertex each edge starts from, walking the contour
+        let mut starts = Vec::with_capacity(n);
+        let mut cur = start_vertex.clone();
+        for es in &contour {
+            starts.push(cur.clone());
+            let (a, b) = top_exp::vertices(&Edge::from_shape_unchecked(es.clone()), false);
+            cur = if a.is_same(cur.as_shape()) { b } else { a };
+        }
+        if !cur.is_same(start_vertex.as_shape()) {
+            return (start_vertex, contour);
+        }
+        match (0..n).find(|&r| has[r] && has[(r + n - 1) % n]) {
+            Some(r) if r > 0 => {
+                let mut c = contour[r..].to_vec();
+                c.extend_from_slice(&contour[..r]);
+                (starts[r].clone(), c)
+            }
+            _ => (start_vertex, contour),
+        }
+    }
+
+    /// When the edge at `idx` has an offset and the next ones have none, the index of the first
+    /// edge after them that has one: the run `idx..=last` gets a single wall.
+    fn collapsed_run_end(
+        &self,
+        contour: &[Shape],
+        idx: usize,
+        map_ef: &HashMap<ShapeKey, Shape>,
+    ) -> Option<usize> {
+        self.wall_offset_of(&contour[idx], map_ef)?;
+        let next = contour.get(idx + 1)?;
+        if self.wall_offset_of(next, map_ef).is_some() || is_point_edge(next) {
+            return None;
+        }
+        (idx + 2..contour.len()).find(|&k| self.wall_offset_of(&contour[k], map_ef).is_some())
+    }
+
+    /// The offset of a free-boundary edge when its face has an offset face (not one that the
+    /// offset turned inside out or shrank to nothing, `BRepOffset_Reversed`/`Degenerated`): the
+    /// edges such a face leaves are no boundary of the thickened sheet.
+    fn wall_offset_of(&self, es: &Shape, map_ef: &HashMap<ShapeKey, Shape>) -> Option<Edge> {
+        let f = map_ef.get(&ShapeKey(es.clone()))?;
+        if !self.init_offset_face.has_image(f) {
+            return None;
+        }
+        self.offset_edge_of(es)
+    }
+
+    /// One wall over a run of free-boundary edges whose middle edges have no offset: the run,
+    /// the side from its last vertex to its offset, the offsets of the run's two end edges
+    /// (meeting where Inter3d cut them), and the side back to the run's first vertex. The wall
+    /// is planar or not built.
+    #[allow(clippy::too_many_arguments)]
+    fn merged_wall(
+        &mut self,
+        run: &[Shape],
+        face_of_edge: &Shape,
+        prev_vertex: &Vertex,
+        start_vertex: &Vertex,
+        first_step: bool,
+        prev_edge: Option<&Edge>,
+        start_edge: &mut Option<Edge>,
+    ) -> Result<(Edge, Vertex)> {
+        let bb = Builder;
+        let not_done = || Error::NotImplemented("MakeMissingWalls: wall over a collapsed face");
+        // the run walked from prev_vertex
+        let mut walk = Vec::with_capacity(run.len());
+        let mut cur = prev_vertex.clone();
+        for es in run {
+            let e = Edge::from_shape_unchecked(es.clone());
+            let (a, b) = top_exp::vertices(&e, false);
+            let (from, to) = if a.is_same(cur.as_shape()) {
+                (a, b)
+            } else if b.is_same(cur.as_shape()) {
+                (b, a)
+            } else {
+                return Err(not_done());
+            };
+            walk.push((e, from, to.clone()));
+            cur = to;
+        }
+        let ends = |k: usize| -> Result<(Edge, Vertex, Vertex)> {
+            let (e, from, _) = &walk[k];
+            let oe = self.offset_edge_of(&run[k]).ok_or_else(not_done)?;
+            let (v1, _) = top_exp::vertices(e, false);
+            let (mut v4, mut v3) = top_exp::vertices(&oe, false);
+            if !v1.is_same(from.as_shape()) {
+                std::mem::swap(&mut v3, &mut v4);
+            }
+            Ok((oe, v4, v3))
+        };
+        let last = run.len() - 1;
+        let (oe_first, v4_first, v3_first) = ends(0)?;
+        let (oe_last, v4_last, v3_last) = ends(last)?;
+        if !v3_first.is_same(v4_last.as_shape()) {
+            return Err(not_done());
+        }
+        let v1 = walk[0].1.clone();
+        let v2 = walk[last].2.clone();
+        let e4 = if first_step {
+            let e = make_edge_vv(&v1, &v4_first)?;
+            *start_edge = Some(e.clone());
+            e
+        } else {
+            prev_edge
+                .cloned()
+                .ok_or(Error::Construction("MakeMissingWalls: no previous edge"))?
+        };
+        let arc_on_v2 =
+            self.join == JoinType::Arc && self.init_offset_edge.has_image(v2.as_shape());
+        let e3 = if v2.is_same(start_vertex.as_shape()) && !arc_on_v2 {
+            start_edge
+                .clone()
+                .ok_or(Error::Construction("MakeMissingWalls: no start edge"))?
+        } else {
+            make_edge_vv(&v2, &v3_last)?
+        };
+        // each edge oriented to run from `from`
+        let along = |e: &Edge, from: &Vertex| -> Shape {
+            let (a, _) = top_exp::vertices(e, false);
+            e.as_shape().oriented(if a.is_same(from.as_shape()) {
+                Orientation::Forward
+            } else {
+                Orientation::Reversed
+            })
+        };
+        let w = bb.make_wire();
+        for (e, from, _) in &walk {
+            bb.add(w.as_shape(), &along(e, from))?;
+        }
+        bb.add(w.as_shape(), &along(&e3, &v2))?;
+        bb.add(w.as_shape(), &along(&oe_last, &v3_last))?;
+        bb.add(w.as_shape(), &along(&oe_first, &v3_first))?;
+        bb.add(w.as_shape(), &along(&e4, &v4_first))?;
+        build_curves3d(w.as_shape(), self.tol, Continuity::C1, 14, 0)?;
+        w.as_shape().set_closed(true);
+        let an_edge = &walk[0].0;
+        let new_face = self.wall_face_by_plane(an_edge, &w)?;
+        let an_or = orientation_of_edge_in_face(an_edge, face_of_edge);
+        let or_in_new = orientation_of_edge_in_face(an_edge, new_face.as_shape());
+        let new_face = if or_in_new != tool::reverse_ori(an_or) {
+            new_face.reversed()
+        } else {
+            new_face
+        };
+        self.walls.push(new_face.as_shape().clone());
+        let to_reverse = !top_exp::vertices(&walk[last].0, false)
+            .0
+            .is_same(walk[last].1.as_shape());
+        if arc_on_v2 {
+            let pe = self.arc_wall(
+                &v2,
+                &v3_last,
+                &e3,
+                to_reverse,
+                start_vertex,
+                start_edge.as_ref(),
+            )?;
+            return Ok((pe, v2));
+        }
+        Ok((e3, v2))
+    }
+
+    /// The wall of `MakeMissingWalls` between a free-boundary edge and the point its face
+    /// collapsed to (`Offset::init_collapsed`): the plane through the edge and the point, bounded
+    /// by the edge alone when it closes on itself and is the whole free boundary (a disk), else by
+    /// the edge and its two ends' segments to the point. Departure: OCCT builds this wall between
+    /// the edge and the degenerate edge of an offset surface of radius 0, a shell it leaves open.
+    #[allow(clippy::too_many_arguments)]
+    fn wall_to_point(
+        &mut self,
+        an_edge: &Edge,
+        point: &Vertex,
+        face_of_edge: &Shape,
+        prev_vertex: &Vertex,
+        start_vertex: &Vertex,
+        alone: bool,
+        first_step: bool,
+        prev_edge: Option<&Edge>,
+        start_edge: &mut Option<Edge>,
+    ) -> Result<(Option<Edge>, Vertex)> {
+        let bb = Builder;
+        let (mut v1, mut v2) = top_exp::vertices(an_edge, false);
+        if !v1.is_same(prev_vertex.as_shape()) {
+            std::mem::swap(&mut v1, &mut v2);
+        }
+        let along = |e: &Edge, from: &Vertex| -> Shape {
+            let (a, _) = top_exp::vertices(e, false);
+            e.as_shape().oriented(if a.is_same(from.as_shape()) {
+                Orientation::Forward
+            } else {
+                Orientation::Reversed
+            })
+        };
+        let w = bb.make_wire();
+        let mut e3 = None;
+        if v1.is_same(v2.as_shape()) && alone {
+            bb.add(
+                w.as_shape(),
+                &an_edge.as_shape().oriented(Orientation::Forward),
+            )?;
+        } else {
+            let e4 = if first_step {
+                let e = make_edge_vv(&v1, point)?;
+                *start_edge = Some(e.clone());
+                e
+            } else {
+                prev_edge
+                    .cloned()
+                    .ok_or(Error::Construction("MakeMissingWalls: no previous edge"))?
+            };
+            let e3e = if v2.is_same(start_vertex.as_shape()) {
+                start_edge
+                    .clone()
+                    .ok_or(Error::Construction("MakeMissingWalls: no start edge"))?
+            } else {
+                make_edge_vv(&v2, point)?
+            };
+            let (a, _) = top_exp::vertices(an_edge, false);
+            bb.add(
+                w.as_shape(),
+                &an_edge.as_shape().oriented(if a.is_same(v1.as_shape()) {
+                    Orientation::Forward
+                } else {
+                    Orientation::Reversed
+                }),
+            )?;
+            bb.add(w.as_shape(), &along(&e3e, &v2))?;
+            bb.add(w.as_shape(), &along(&e4, point))?;
+            e3 = Some(e3e);
+        }
+        build_curves3d(w.as_shape(), self.tol, Continuity::C1, 14, 0)?;
+        w.as_shape().set_closed(true);
+        let new_face = self.wall_face_by_plane(an_edge, &w)?;
+        let an_or = orientation_of_edge_in_face(an_edge, face_of_edge);
+        let or_in_new = orientation_of_edge_in_face(an_edge, new_face.as_shape());
+        let new_face = if or_in_new != tool::reverse_ori(an_or) {
+            new_face.reversed()
+        } else {
+            new_face
+        };
+        self.walls.push(new_face.as_shape().clone());
+        Ok((e3, v2))
+    }
+
+    /// The face of `MakeMissingWalls` on the arc that the arc join puts at the vertex `v2` of the
+    /// free boundary, after the wall ending in `e3`; returns the edge the next wall starts on.
+    #[allow(clippy::too_many_arguments)]
+    fn arc_wall(
+        &mut self,
+        v2: &Vertex,
+        v3: &Vertex,
+        e3: &Edge,
+        to_reverse: bool,
+        start_vertex: &Vertex,
+        start_edge: Option<&Edge>,
+    ) -> Result<Edge> {
+        let bb = Builder;
+        let arc_s = self.init_offset_edge.image(v2.as_shape())[0].clone();
+        let arc = Edge::from_shape_unchecked(arc_s);
+        let (mut arc_v1, mut arc_v2) = top_exp::vertices(&arc, false);
+        let mut arc_reverse = false;
+        if !arc_v1.is_same(v3.as_shape()) {
+            std::mem::swap(&mut arc_v1, &mut arc_v2);
+            arc_reverse = true;
+        }
+        let _ = arc_v1;
+        let mut ea1 = e3.as_shape().reversed();
+        if to_reverse {
+            ea1.reverse();
+        }
+        let ea2 = if v2.is_same(start_vertex.as_shape()) {
+            start_edge
+                .cloned()
+                .ok_or(Error::Construction("MakeMissingWalls: no start edge"))?
+        } else {
+            make_edge_vv(v2, &arc_v2)?
+        };
+        let mut arc_o = arc.as_shape().oriented(if arc_reverse {
+            Orientation::Reversed
+        } else {
+            Orientation::Forward
+        });
+        if ea1.orientation() == Orientation::Reversed {
+            arc_o.reverse();
+        }
+        let ea2 = ea2
+            .as_shape()
+            .oriented(tool::reverse_ori(ea1.orientation()));
+        let aw = bb.make_wire();
+        bb.add(aw.as_shape(), &ea1)?;
+        bb.add(aw.as_shape(), &arc_o)?;
+        bb.add(aw.as_shape(), &ea2)?;
+        build_curves3d(aw.as_shape(), self.tol, Continuity::C1, 14, 0)?;
+        aw.as_shape().set_closed(true);
+        let (_, af) = occt_brepbuilder2::find_surface::make_face_wire(&aw, true)?;
+        let af = af.ok_or(Error::Construction("MakeMissingWalls: arc face"))?;
+        occt_brepbuilder::tools::update(af.as_shape());
+        self.walls.push(af.as_shape().clone());
+        Ok(Edge::from_shape_unchecked(
+            ea2.oriented(Orientation::Forward),
+        ))
+    }
+
+    /// The face of one wall of `MakeMissingWalls`: between two coaxial circles the cylinder, the
+    /// plane (an annulus) or the cone through them; otherwise a plane through the wire.
+    #[allow(clippy::too_many_arguments)]
+    fn wall_face(
+        &self,
+        an_edge: &Edge,
+        oe: &Edge,
+        w: &Wire,
+        e3: &Edge,
+        e4: &Edge,
+        to_reverse: bool,
+        par_v1: f64,
+        par_v2: f64,
+    ) -> Result<Face> {
         let ba = BRepAdaptorCurve::new(an_edge)?;
         let bo = BRepAdaptorCurve::new(oe)?;
+        let (fpar, lpar) = (ba.first_parameter(), ba.last_parameter());
+        let pon_e = ba.d0(fpar)?;
+        let pon_oe = bo.d0(fpar)?;
+        let offset_dir = occt_gp::Vec3::from_points(&pon_e, &pon_oe);
+        let offset_val = self.offset.abs();
         if ba.get_type() == CurveType::Circle && bo.get_type() == CurveType::Circle {
-            return Err(Error::NotImplemented(
-                "MakeMissingWalls: wall between two circles",
-            ));
+            let circ = ba.circle()?;
+            let circ_oe = bo.circle()?;
+            let axis_line = occt_gp::Lin::new(*circ.axis());
+            let mut axis_dir = *circ.axis().direction();
+            if circ
+                .axis()
+                .is_parallel(circ_oe.axis(), precision::confusion())
+                && axis_line.contains(circ_oe.location(), precision::confusion())
+            {
+                let surf: occt_geom::HSurface =
+                    if (circ.radius() - circ_oe.radius()).abs() <= precision::confusion() {
+                        // a cylinder
+                        std::sync::Arc::new(occt_geom::Surface::Cylinder(
+                            occt_geom::CylindricalSurface::new(
+                                occt_gp::Ax3::from_ax2(circ.position()),
+                                circ.radius(),
+                            )?,
+                        ))
+                    } else if circ.location().distance(circ_oe.location()) <= precision::confusion()
+                    {
+                        // a plane: the annulus between the circles, when the edge is a whole circle
+                        if ba.d0(lpar)?.distance(&pon_e) > precision::p_confusion() {
+                            return self.wall_face_by_plane(an_edge, w);
+                        }
+                        let (e1, e2) = if circ.radius() > circ_oe.radius() {
+                            (an_edge.clone(), oe.clone())
+                        } else {
+                            (oe.clone(), an_edge.clone())
+                        };
+                        let bb = Builder;
+                        let pl: occt_geom::HSurface = std::sync::Arc::new(
+                            occt_geom::Surface::Plane(occt_geom::Plane::new(occt_gp::Ax3::new(
+                                *circ.location(),
+                                axis_dir,
+                                *circ.position().x_direction(),
+                            )?)),
+                        );
+                        let mut wires = Vec::new();
+                        for (i, e) in [e1, e2].into_iter().enumerate() {
+                            let mut wire = bb.make_wire();
+                            bb.add(wire.as_shape(), e.as_shape())?;
+                            let f = bb.make_face(Some(pl.clone()), precision::confusion());
+                            bb.add(f.as_shape(), wire.as_shape())?;
+                            let is_hole =
+                                occt_inttools::FClass2d::new(&f, precision::confusion())?.is_hole();
+                            // the outer circle bounds, the inner one is the hole
+                            if (is_hole && i == 0) || (!is_hole && i == 1) {
+                                wire = bb.make_wire();
+                                bb.add(wire.as_shape(), &e.as_shape().reversed())?;
+                            }
+                            wires.push(wire);
+                        }
+                        let nf = bb.make_face(Some(pl), precision::confusion());
+                        for wire in &wires {
+                            bb.add(nf.as_shape(), wire.as_shape())?;
+                        }
+                        return Ok(nf);
+                    } else {
+                        // a cone through the two circles, its axis the edge's circle's
+                        let d = occt_gp::Vec3::from_points(circ.location(), circ_oe.location());
+                        let mut ax3 = occt_gp::Ax3::from_ax2(circ.position());
+                        if d.dot(&occt_gp::Vec3::from_dir(&axis_dir)) < 0.0 {
+                            ax3.z_reverse();
+                            axis_dir = axis_dir.reversed();
+                        }
+                        let s = d.magnitude();
+                        let gen = (s * s + (circ_oe.radius() - circ.radius()).powi(2)).sqrt();
+                        let ang = ((circ_oe.radius() - circ.radius()) / gen).asin();
+                        std::sync::Arc::new(occt_geom::Surface::Cone(
+                            occt_geom::ConicalSurface::new(ax3, ang, circ.radius())?,
+                        ))
+                    };
+                // the edge at v = 0, its offset at v = ±offset, the sides along the generatrices
+                let bb = Builder;
+                let loc = occt_topo::Location::identity_loc();
+                let tol = precision::confusion();
+                let line = |p: occt_gp::Pnt2d, d: occt_gp::Dir2d| -> occt_geom::geom2d::HCurve2d {
+                    std::sync::Arc::new(occt_geom::geom2d::Curve2d::Line(
+                        occt_geom::geom2d::Line2d::new(occt_gp::gp2d::Ax2d::new(p, d)),
+                    ))
+                };
+                let dx = occt_gp::Dir2d::new(1.0, 0.0)?;
+                let coeff = if offset_dir.dot(&occt_gp::Vec3::from_dir(&axis_dir)) > 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let dv = occt_gp::Dir2d::new(0.0, coeff)?;
+                bb.update_edge_pcurve(
+                    an_edge,
+                    Some(line(occt_gp::Pnt2d::new(0.0, 0.0), dx)),
+                    Some(&surf),
+                    &loc,
+                    tol,
+                )?;
+                bb.update_edge_pcurve(
+                    oe,
+                    Some(line(occt_gp::Pnt2d::new(0.0, offset_val * coeff), dx)),
+                    Some(&surf),
+                    &loc,
+                    tol,
+                )?;
+                let l2 = line(occt_gp::Pnt2d::new(par_v2, 0.0), dv);
+                let l2b = line(occt_gp::Pnt2d::new(par_v1, 0.0), dv);
+                let mut wire = w.clone();
+                if e3.is_same(e4.as_shape()) {
+                    if coeff > 0.0 {
+                        bb.update_edge_pcurves(e3, Some(l2), Some(l2b), Some(&surf), &loc, tol)?;
+                    } else {
+                        bb.update_edge_pcurves(e3, Some(l2b), Some(l2), Some(&surf), &loc, tol)?;
+                    }
+                    let nw = bb.make_wire();
+                    bb.add(
+                        nw.as_shape(),
+                        &an_edge.as_shape().oriented(Orientation::Reversed),
+                    )?;
+                    bb.add(nw.as_shape(), e4.as_shape())?;
+                    bb.add(nw.as_shape(), &oe.as_shape().oriented(Orientation::Forward))?;
+                    bb.add(nw.as_shape(), e3.as_shape())?;
+                    nw.as_shape().set_closed(true);
+                    wire = nw;
+                } else {
+                    for (e, l) in [(e3, l2), (e4, l2b)] {
+                        bb.same_parameter(e, false)?;
+                        bb.same_range(e, false)?;
+                        bb.update_edge_pcurve(e, Some(l), Some(&surf), &loc, tol)?;
+                        bb.range_on_surface(e, Some(&surf), &loc, 0.0, offset_val)?;
+                    }
+                }
+                let _ = to_reverse;
+                let mf = occt_brepbuilder::MakeFace::surface_wire(&surf, &wire, true)?;
+                let nf = mf.face_result()?.clone();
+                if (fpar - bo.first_parameter()).abs() > precision::confusion()
+                    || (lpar - bo.last_parameter()).abs() > precision::confusion()
+                {
+                    return Err(Error::NotImplemented(
+                        "MakeMissingWalls: a circle wall whose edge and offset are parametrized apart",
+                    ));
+                }
+                occt_brepbuilder2::brep_lib::same_parameter_shape(nf.as_shape(), tol, false)?;
+                occt_brepbuilder::tools::update(nf.as_shape());
+                return Ok(nf);
+            }
         }
+        match self.wall_face_by_plane(an_edge, w) {
+            Err(Error::NotImplemented(_)) => {
+                self.thru_sections_wall(an_edge, oe, w, e3, e4, to_reverse, fpar, lpar, &bo)
+            }
+            r => r,
+        }
+    }
+
+    /// The wall of `MakeMissingWalls` on no plane: the ruled surface between the edge and its offset
+    /// (`GeomFill_Generator`, "extrusion by thrusections"), the edge on its first v-iso, the offset
+    /// on its last, the sides on its end u-isos.
+    #[allow(clippy::too_many_arguments)]
+    fn thru_sections_wall(
+        &self,
+        an_edge: &Edge,
+        oe: &Edge,
+        w: &Wire,
+        e3: &Edge,
+        e4: &Edge,
+        to_reverse: bool,
+        fpar: f64,
+        lpar: f64,
+        bo: &BRepAdaptorCurve,
+    ) -> Result<Face> {
+        use occt_geom::geom2d::{Curve2d, HCurve2d, Line2d};
+        use occt_geom::{GeomSurface, Surface};
+        use occt_gp::gp2d::Ax2d;
+        use occt_gp::{Dir2d, Pnt2d};
+        let bb = Builder;
+        let tol = precision::confusion();
+        let loc = occt_topo::Location::identity_loc();
+        let not_ported = || Error::NotImplemented("MakeMissingWalls: thrusections wall");
+        let trimmed = |e: &Edge| -> Result<occt_geom::HCurve> {
+            let (c, l, f, la) = bt::curve(e);
+            let c = c.ok_or_else(not_ported)?;
+            let c = if l.is_identity() {
+                c
+            } else {
+                std::sync::Arc::new(c.transformed(l.transformation())?)
+            };
+            Ok(std::sync::Arc::new(occt_geom::Curve::Trimmed(
+                occt_geom::TrimmedCurve::new(c, f, la, true, true)?,
+            )))
+        };
+        let mut gen = occt_geomfill::profiler::GeomFillGenerator::new();
+        gen.add_curve(&trimmed(an_edge)?)?;
+        gen.add_curve(&trimmed(oe)?)?;
+        gen.perform(precision::p_confusion())?;
+        let surf = gen.into_surface().ok_or_else(not_ported)?;
+        let surf: occt_geom::HSurface = std::sync::Arc::new(Surface::BSpline(surf));
+        let (uf, ul, vf, vl) = surf.bounds();
+        let line = |p: Pnt2d, d: Dir2d| -> HCurve2d {
+            std::sync::Arc::new(Curve2d::Line(Line2d::new(Ax2d::new(p, d))))
+        };
+        let dx = Dir2d::new(1.0, 0.0)?;
+        let dy = Dir2d::new(0.0, 1.0)?;
+        let edge_line = line(Pnt2d::new(0.0, vf), dx);
+        let oe_line = line(Pnt2d::new(0.0, vl), dx);
+        bb.update_edge_pcurve(an_edge, Some(edge_line.clone()), Some(&surf), &loc, tol)?;
+        bb.update_edge_pcurve(oe, Some(oe_line.clone()), Some(&surf), &loc, tol)?;
+        let (u_on_v1, u_on_v2) = if to_reverse { (ul, uf) } else { (uf, ul) };
+        let l2 = line(Pnt2d::new(u_on_v2, 0.0), dy);
+        let l2b = line(Pnt2d::new(u_on_v1, 0.0), dy);
+        let iso = |u: f64| -> Result<occt_geom::HCurve> { Ok(std::sync::Arc::new(surf.u_iso(u)?)) };
+        if e3.is_same(e4.as_shape()) {
+            bb.update_edge_pcurves(e3, Some(l2), Some(l2b), Some(&surf), &loc, tol)?;
+            bb.update_edge_curve(e3, Some(iso(uf)?), &loc, tol)?;
+            bb.range(e3, vf, vl, false)?;
+        } else {
+            for (e, l, u) in [(e3, l2, u_on_v2), (e4, l2b, u_on_v1)] {
+                bb.same_parameter(e, false)?;
+                bb.same_range(e, false)?;
+                bb.update_edge_pcurve(e, Some(l), Some(&surf), &loc, tol)?;
+                bb.range_on_surface(e, Some(&surf), &loc, vf, vl)?;
+                bb.update_edge_curve(e, Some(iso(u)?), &loc, tol)?;
+                bb.range(e, vf, vl, true)?;
+            }
+        }
+        let nf = occt_brepbuilder::MakeFace::surface_wire(&surf, w, true)?
+            .face_result()?
+            .clone();
+        if (fpar - bo.first_parameter()).abs() > tol || (lpar - bo.last_parameter()).abs() > tol {
+            return Err(not_ported());
+        }
+        occt_brepbuilder2::brep_lib::same_parameter_shape(nf.as_shape(), tol, false)?;
+        occt_brepbuilder::tools::update(nf.as_shape());
+        Ok(nf)
+    }
+
+    /// The plane of a wall (`BRepLib_FindSurface`, planes only); a wall on no plane is a
+    /// `ThruSections` surface, not ported.
+    fn wall_face_by_plane(&self, an_edge: &Edge, w: &Wire) -> Result<Face> {
         let tol_e = bt::tolerance_edge(an_edge);
         let fs =
             occt_brepbuilder2::find_surface::FindSurface::new(w.as_shape(), tol_e, true, false)?;
@@ -703,6 +1332,18 @@ fn sort_faces(s: &Shape) -> Vec<Shape> {
 }
 
 /// `BRepLib_MakeEdge(V1, V2)`.
+/// An edge whose two ends are one point (skipped by `MakeMissingWalls`).
+fn is_point_edge(es: &Shape) -> bool {
+    let e = Edge::from_shape_unchecked(es.clone());
+    let (v1, v2) = top_exp::vertices(&e, false);
+    if v1.is_null() || v2.is_null() {
+        return false;
+    }
+    let (c, _, _, _) = bt::curve(&e);
+    c.is_some_and(|c| !c.is_closed() && !c.is_periodic())
+        && bt::pnt(&v1).square_distance(&bt::pnt(&v2)) < precision::square_confusion()
+}
+
 fn make_edge_vv(v1: &Vertex, v2: &Vertex) -> Result<Edge> {
     Ok(occt_brepbuilder::MakeEdge::from_vertices(v1, v2)?
         .edge()?

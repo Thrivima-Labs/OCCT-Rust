@@ -177,9 +177,85 @@ fn faces_from_edges(face: &Face, edges: &[Shape]) -> Vec<Shape> {
         return Vec::new();
     }
     let ori = face.orientation();
-    bf.areas()
+    let areas: Vec<Shape> = bf.areas().iter().map(drop_nested_holes).collect();
+    drop_enclosing_areas(areas, edges)
+        .into_iter()
+        .map(|a| a.oriented(ori))
+        .collect()
+}
+
+/// A point of the first edge of `wire`, in the parameters of `face`.
+fn point_of_wire(wire: &Shape, face: &Face) -> Option<occt_gp::Pnt2d> {
+    use occt_geom::geom2d::GeomCurve2d;
+    let es = super::inter3d::explore(wire, ShapeEnum::Edge)
+        .into_iter()
+        .next()?;
+    let e = Edge::from_shape_unchecked(es);
+    let (pc, a, b, _) = bt::curve_on_surface(&e, face);
+    pc?.value(0.5 * (a + b)).ok()
+}
+
+/// Two loops of one sense, one inside the other, make in `BOPAlgo_BuilderFace` two faces, one
+/// over the other. `TopOpeBRepBuild_WireToFace` (class forced, the loops in the order
+/// `BRepAlgo_Loop` walks them: from the first edge given) puts the inner loop, when it comes
+/// after the outer one, in the outer loop's area and takes out every loop of that area lying
+/// OUT of it: the outer loop goes, the area is the inner one's. So the face around another face
+/// is left out when its boundary was walked first; walked after, both stay, as in OCCT.
+fn drop_enclosing_areas(areas: Vec<Shape>, edges: &[Shape]) -> Vec<Shape> {
+    if areas.len() < 2 {
+        return areas;
+    }
+    let first_edge = |w: &Shape| -> usize {
+        super::inter3d::explore(w, ShapeEnum::Edge)
+            .iter()
+            .filter_map(|e| edges.iter().position(|x| x.is_same(e)))
+            .min()
+            .unwrap_or(usize::MAX)
+    };
+    let outers: Vec<Option<(Shape, usize)>> = areas
         .iter()
-        .map(|a| drop_nested_holes(a).oriented(ori))
+        .map(|a| {
+            let f = Face::from_shape_unchecked(a.clone());
+            occt_brepbuilder::tools::outer_wire(&f)
+                .ok()
+                .map(|w| (w.as_shape().clone(), first_edge(w.as_shape())))
+        })
+        .collect();
+    let state_in = |pt: &occt_gp::Pnt2d, a: &Shape| -> Option<occt_topo::State> {
+        let f = Face::from_shape_unchecked(a.oriented(Orientation::Forward));
+        let cls = occt_inttools::FClass2d::new(&f, precision::confusion()).ok()?;
+        cls.perform(pt).ok()
+    };
+    let mut dropped = vec![false; areas.len()];
+    for i in 0..areas.len() {
+        let Some((wi, ki)) = &outers[i] else { continue };
+        for j in 0..areas.len() {
+            if i == j {
+                continue;
+            }
+            let Some((wj, kj)) = &outers[j] else { continue };
+            if kj <= ki {
+                continue;
+            }
+            // area j's boundary inside area i, and area i's boundary outside area j
+            let fj = Face::from_shape_unchecked(areas[j].clone());
+            let fi = Face::from_shape_unchecked(areas[i].clone());
+            let (Some(pj), Some(pi)) = (point_of_wire(wj, &fj), point_of_wire(wi, &fi)) else {
+                continue;
+            };
+            if state_in(&pj, &areas[i]) == Some(occt_topo::State::In)
+                && state_in(&pi, &areas[j]) == Some(occt_topo::State::Out)
+            {
+                dropped[i] = true;
+                break;
+            }
+        }
+    }
+    areas
+        .into_iter()
+        .zip(dropped)
+        .filter(|(_, d)| !d)
+        .map(|(a, _)| a)
         .collect()
 }
 

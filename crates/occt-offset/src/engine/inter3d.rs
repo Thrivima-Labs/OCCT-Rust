@@ -94,6 +94,23 @@ impl Inter3dEngine {
         self.set_done(f1, f2);
     }
 
+    /// `SetDone`, for the intersection join (`engine::inter_join`).
+    pub(super) fn mark_done(&mut self, f1: &Shape, f2: &Shape) {
+        self.set_done(f1, f2);
+    }
+
+    /// `Store`, for the intersection join (`engine::inter_join`).
+    pub(super) fn store_sections(
+        &mut self,
+        as_des: &mut AsDes,
+        f1: &Shape,
+        f2: &Shape,
+        l1: &[Shape],
+        l2: &[Shape],
+    ) {
+        self.store(as_des, f1, f2, l1, l2);
+    }
+
     /// `CompletInt`: intersects every pair of offset faces whose bounding boxes meet.
     pub fn complet_int(
         &mut self,

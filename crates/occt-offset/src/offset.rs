@@ -178,6 +178,14 @@ impl Offset {
 
         let (mut the_surf, status) = brep_offset::surface(&s, my_offset, false)?;
         self.my_status = status;
+        if status == OffsetStatus::Degenerated {
+            let s_world = if l.is_identity() || is_transformed {
+                s.clone()
+            } else {
+                Arc::new(s.transformed(l.transformation())?)
+            };
+            return self.init_collapsed(face, &s_world, created);
+        }
 
         // processing offsets of faces with possible degenerated edges
         let (mut vmin_degen, mut vmax_degen) = (false, false);
@@ -1122,7 +1130,212 @@ impl Offset {
 
     /// `BRepOffset_Offset::Generated(Shape)`: the edge of the offset face made from an edge (or,
     /// for a tube, from a vertex) of the initial shape; null if there is none.
+    /// Deliberate departure: a face whose offset surface shrinks to nothing (a sphere moved to its
+    /// center, a torus's tube to its center circle, a cylinder to its axis:
+    /// `BRepOffset_Degenerated`). OCCT builds a face on a `Geom_OffsetSurface` of the degenerate
+    /// surface, which `BRepOffset_MakeOffset` then leaves out but whose edges it keeps, and those
+    /// edges are no curves the walls and the neighbouring faces can be built on. Here no face is
+    /// built: each edge's image is what the move makes of it, a point (a degenerated edge at that
+    /// point) or an edge on the collapse curve (a parallel of the torus on its center circle, a
+    /// generatrix of the cylinder on its axis), with the parametrization of the edge, and edges
+    /// or vertices with the same image share one image, so that the faces on either side of the
+    /// collapsed face meet there.
+    fn init_collapsed(&mut self, face: &Face, s: &HSurface, created: &CreatedMap) -> Result<()> {
+        let bb = Builder;
+        let not_ported = || {
+            Error::NotImplemented("BRepOffset_Offset: a face collapsing onto a curve of this kind")
+        };
+        // where the move takes a point of the face
+        let collapse = |p: &Pnt| -> Result<Pnt> {
+            match s.as_ref() {
+                Surface::Sphere(sp) => Ok(*sp.position().location()),
+                Surface::Torus(t) => {
+                    let ax = t.position();
+                    let o = *ax.location();
+                    let z = Vec3::from_dir(ax.direction());
+                    let mut r = Vec3::from_points(&o, p);
+                    r = r.subtracted(&z.multiplied(r.dot(&z)));
+                    if r.magnitude() <= precision::confusion() {
+                        return Err(not_ported());
+                    }
+                    Ok(o.translated(&r.normalized()?.multiplied(t.major_radius())))
+                }
+                Surface::Cylinder(c) => {
+                    let ax = c.position();
+                    let o = *ax.location();
+                    let z = Vec3::from_dir(ax.direction());
+                    Ok(o.translated(&z.multiplied(Vec3::from_points(&o, p).dot(&z))))
+                }
+                _ => Err(not_ported()),
+            }
+        };
+        let tol = precision::confusion();
+        let mut images: HashMap<ShapeKey, Shape> = HashMap::new();
+        // image vertices known so far, to share coincident ones
+        let mut known: Vec<(Pnt, Shape)> = Vec::new();
+        let image_vertex = |v: &Vertex,
+                            images: &mut HashMap<ShapeKey, Shape>,
+                            known: &mut Vec<(Pnt, Shape)>|
+         -> Result<Shape> {
+            let k = ShapeKey(v.as_shape().clone());
+            if let Some(iv) = images.get(&k) {
+                return Ok(iv.clone());
+            }
+            let iv = if let Some(c) = created.get(&k) {
+                c.clone()
+            } else {
+                let q = collapse(&bt::pnt(v))?;
+                let tv = bt::tolerance_vertex(v).max(tol);
+                match known.iter().find(|(p, _)| p.distance(&q) <= tv) {
+                    Some((_, x)) => x.clone(),
+                    None => bb.make_vertex(&q, tv).as_shape().clone(),
+                }
+            };
+            let ivv = Vertex::from_shape_unchecked(iv.clone());
+            known.push((bt::pnt(&ivv), iv.oriented(Orientation::Forward)));
+            images.insert(k, iv.oriented(Orientation::Forward));
+            Ok(iv.oriented(Orientation::Forward))
+        };
+        // the images the neighbours already made come first
+        for es in explore_shapes(face.as_shape(), ShapeEnum::Edge) {
+            if let Some(c) = created.get(&ShapeKey(es.clone())) {
+                for vs in explore_shapes(c, ShapeEnum::Vertex) {
+                    let v = Vertex::from_shape_unchecked(vs.clone());
+                    known.push((bt::pnt(&v), vs.oriented(Orientation::Forward)));
+                }
+            }
+        }
+        // the images built here, to share: (first vertex, last vertex, middle point, edge)
+        let mut built: Vec<(Shape, Shape, Pnt, Shape)> = Vec::new();
+        for es in explore_shapes(
+            &face.as_shape().oriented(Orientation::Forward),
+            ShapeEnum::Edge,
+        ) {
+            let ek = ShapeKey(es.clone());
+            if images.contains_key(&ek) {
+                continue;
+            }
+            let e = Edge::from_shape_unchecked(es.clone());
+            let ef = Edge::from_shape_unchecked(es.oriented(Orientation::Forward));
+            let (vf, vl) = top_exp::vertices(&ef, false);
+            let ivf = image_vertex(&vf, &mut images, &mut known)?;
+            let ivl = image_vertex(&vl, &mut images, &mut known)?;
+            if let Some(c) = created.get(&ek) {
+                // a neighbour's image of this edge: shared with the edges of this face that
+                // collapse onto the same curve
+                let cf = Edge::from_shape_unchecked(c.oriented(Orientation::Forward));
+                let (cv1, cv2) = top_exp::vertices(&cf, false);
+                if let (Some(cc), cloc, a, b) = bt::curve(&cf) {
+                    let mut m = cc.value(0.5 * (a + b))?;
+                    if !cloc.is_identity() {
+                        m = m.transformed(cloc.transformation());
+                    }
+                    let (cv1, cv2) = (cv1.as_shape().clone(), cv2.as_shape().clone());
+                    built.push((cv1, cv2, m, cf.as_shape().clone()));
+                }
+                images.insert(ek, c.clone());
+                continue;
+            }
+            let (c3d, loc, f, l) = bt::curve(&ef);
+            let img: Shape = match c3d {
+                None => {
+                    // a degenerated edge: a point, and so its image
+                    let oe = bb.make_edge_empty();
+                    bb.add(oe.as_shape(), &ivf.oriented(Orientation::Forward))?;
+                    bb.add(oe.as_shape(), &ivl.oriented(Orientation::Reversed))?;
+                    bb.degenerated(&oe, true)?;
+                    oe.as_shape().clone()
+                }
+                Some(c) => {
+                    let c: HCurve = if loc.is_identity() {
+                        c
+                    } else {
+                        Arc::new(c.transformed(loc.transformation())?)
+                    };
+                    let ts: Vec<f64> = (0..=4).map(|i| f + (l - f) * i as f64 / 4.0).collect();
+                    let qs: Vec<Pnt> = ts
+                        .iter()
+                        .map(|t| c.value(*t).map_err(Error::from).and_then(|p| collapse(&p)))
+                        .collect::<Result<_>>()?;
+                    let te = bt::tolerance_edge(&e).max(tol);
+                    if qs.iter().all(|q| q.distance(&qs[0]) <= te) {
+                        let oe = bb.make_edge_empty();
+                        bb.add(oe.as_shape(), &ivf.oriented(Orientation::Forward))?;
+                        bb.add(oe.as_shape(), &ivl.oriented(Orientation::Reversed))?;
+                        bb.degenerated(&oe, true)?;
+                        oe.as_shape().clone()
+                    } else {
+                        // the collapse curve, parametrized as the edge
+                        let ic: HCurve = match (s.as_ref(), c.as_ref()) {
+                            (Surface::Torus(t), Curve::Circle(ci)) => {
+                                let ax = t.position();
+                                let pos = ci.position();
+                                if !pos.axis().is_coaxial(ax.axis(), precision::angular(), te) {
+                                    return Err(not_ported());
+                                }
+                                let a2 = occt_gp::Ax2::new(
+                                    *ax.location(),
+                                    *pos.direction(),
+                                    *pos.x_direction(),
+                                )?;
+                                Arc::new(Curve::Circle(occt_geom::Circle::new(
+                                    a2,
+                                    t.major_radius(),
+                                )?))
+                            }
+                            (Surface::Cylinder(_), Curve::Line(li)) => {
+                                let p0 = collapse(li.position().location())?;
+                                Arc::new(Curve::Line(occt_geom::Line::new(Ax1::new(
+                                    p0,
+                                    *li.position().direction(),
+                                ))))
+                            }
+                            _ => return Err(not_ported()),
+                        };
+                        for (t, q) in ts.iter().zip(&qs) {
+                            if ic.value(*t)?.distance(q) > te {
+                                return Err(not_ported());
+                            }
+                        }
+                        let mid = ic.value(0.5 * (f + l))?;
+                        if let Some((_, _, _, x)) = built.iter().find(|(a, b, m, _)| {
+                            a.is_same(&ivf) && b.is_same(&ivl) && m.distance(&mid) <= te
+                        }) {
+                            x.clone()
+                        } else {
+                            let oe = occt_brepbuilder::MakeEdge::curve_vertices_params(
+                                &ic,
+                                &Vertex::from_shape_unchecked(ivf.clone()),
+                                &Vertex::from_shape_unchecked(ivl.clone()),
+                                f,
+                                l,
+                            )?
+                            .edge()?
+                            .as_shape()
+                            .clone();
+                            built.push((ivf.clone(), ivl.clone(), mid, oe.clone()));
+                            oe
+                        }
+                    }
+                }
+            };
+            images.insert(ek, img.oriented(e.orientation()));
+        }
+        self.my_shape = face.as_shape().clone();
+        self.my_face = Face::default();
+        self.cut_images = Some(images);
+        Ok(())
+    }
+
     pub fn generated(&self, shape: &Shape) -> Shape {
+        if self.my_face.as_shape().is_null() {
+            // a face whose offset collapsed (init_collapsed): its edges' and vertices' images
+            return self
+                .cut_images
+                .as_ref()
+                .and_then(|m| m.get(&ShapeKey(shape.clone())).cloned())
+                .unwrap_or_default();
+        }
         if let Some(m) = &self.cut_images {
             if shape.shape_type() == ShapeEnum::Edge {
                 let img = m.get(&ShapeKey(shape.clone())).cloned().unwrap_or_default();
@@ -1414,4 +1627,46 @@ fn compute_curve3d(
         }
     }
     Ok(())
+}
+
+/// Whether the offset of `face` by `offset` shrinks its surface to nothing
+/// (`BRepOffset_Degenerated`: a sphere to its center, a torus's tube to its center circle, a
+/// cylinder to its axis), the case `Offset::init_collapsed` builds.
+pub(crate) fn collapses(face: &Face, offset: f64) -> bool {
+    let (Some(s0), _) = bt::surface(face) else {
+        return false;
+    };
+    let s: HSurface = match s0.as_ref() {
+        Surface::RectangularTrimmed(rt) => rt.basis_surface().clone(),
+        _ => s0.clone(),
+    };
+    if !matches!(
+        s.as_ref(),
+        Surface::Sphere(_) | Surface::Torus(_) | Surface::Cylinder(_)
+    ) {
+        return false;
+    }
+    let d = if face.orientation() == Orientation::Reversed {
+        -offset
+    } else {
+        offset
+    };
+    matches!(
+        brep_offset::surface(&s, d, false),
+        Ok((_, OffsetStatus::Degenerated))
+    )
+}
+
+/// The distinct subshapes of `s` of type `t`, in exploration order.
+fn explore_shapes(s: &Shape, t: ShapeEnum) -> Vec<Shape> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut ex = Explorer::find(s, t);
+    while ex.more() {
+        if seen.insert(ShapeKey(ex.current().clone())) {
+            out.push(ex.current().clone());
+        }
+        ex.next();
+    }
+    out
 }

@@ -624,18 +624,41 @@ impl MakeOffset {
     /// when the input holds no solid). The engine has the arc join only, and one offset for all
     /// faces.
     fn try_general_engine(&mut self) -> bool {
-        if !matches!(self.join, JoinType::Arc) || !self.face_offset.is_empty() {
+        if !matches!(self.join, JoinType::Arc | JoinType::Intersection)
+            || !self.face_offset.is_empty()
+        {
             return false;
         }
+        // Thickening with the faces joined only to their neighbours leaves offsets that cross
+        // other, non-adjacent offsets (a bend thickened past its radius) uncut: then the engine is
+        // run again in its complete intersection mode, which cuts every pair of offset faces.
+        let modes: &[bool] = if self.thickening && !self.inter {
+            &[false, true]
+        } else {
+            &[self.inter]
+        };
+        for &inter in modes {
+            if let Some(res) = self.run_general_engine(inter) {
+                self.offset_shape = res;
+                self.done = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The general engine's result in the given intersection mode, when it is what MakeOffset
+    /// returns: a valid solid for a solid or a thickened sheet, a valid shape otherwise.
+    fn run_general_engine(&self, inter: bool) -> Option<Shape> {
         let mut eng = crate::engine::OffsetEngine::new(
             &self.shape_in,
             self.offset,
             self.tol,
-            self.inter,
+            inter,
             self.join,
             self.thickening,
         );
-        let Ok(res) = eng.perform() else { return false };
+        let res = eng.perform().ok()?;
         let res = if res.shape_type() == ShapeEnum::Solid {
             shell_builders::ensure_positive_solid(res)
         } else {
@@ -651,11 +674,7 @@ impl MakeOffset {
                 .and_then(|a| a.is_valid(&res))
                 .unwrap_or(false)
         };
-        if ok {
-            self.offset_shape = res;
-            self.done = true;
-        }
-        ok
+        ok.then_some(res)
     }
 
     pub fn make_thick_solid(&mut self) {
