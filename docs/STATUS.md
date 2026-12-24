@@ -204,6 +204,19 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   is no vertex substitution (`myVerVerMap`) to replay. `ToContext`'s map, which OCCT walks in hash order, is
   walked in insertion order; its entries are independent. Same faces as OCCT on every golden of
   `occt-offset/tests/engine_caps.rs`.
+- brepfill (new operations, no OCCT counterpart): `DevelopableLoft` builds the convex hull of two planar convex
+  sections, each point joined to the points of the other section that share a supporting plane. `ThruSections`
+  (edge to edge) stays OCCT's and unchanged. Each section is first normalised: collinear lines and co-circular
+  arcs are merged, and the caps are rebuilt from the new edges. `LoftWithGuides` uses Coons patches (two sections)
+  or Gordon surfaces (more than two), not `GeomFill_Coons`. Rational sections and guides are approximated as
+  polynomial B-splines within the tolerance, and guides are reparametrized piecewise-affinely (C0). Both are proved
+  against closed forms in `occt-brepfill/tests/{developable_loft,loft_with_guides}.rs`.
+- offset (new operation, no OCCT counterpart): `minkowski_sum` is the exact sum of convex solids bounded by planes,
+  cylinder patches and sphere patches, built from the Gauss-map overlay. It is proved against closed forms in
+  `occt-offset/tests/minkowski.rs`.
+- prim (new primitive, no OCCT counterpart): `MakeEllipsoid` is OCCT's `BRepBuilderAPI_GTransform` of a sphere, so
+  it is exact and has OCCT's topology. It is checked against the volume, inertia and Carlson-integral area in
+  `occt-prim/tests/ellipsoid.rs`.
 - offset (general engine, intersection join, `engine/inter_join.rs`, `inter2d_join.rs`, `extent.rs`): `TrimEdges`
   builds neither `anEdgesOrigins` nor `theETrimEInf` (used only by the planar splitting mode, not ported);
   `ContextIntByInt` and the caps' history are skipped (the engine has no caps); `EnlargeGeometry` keeps only the

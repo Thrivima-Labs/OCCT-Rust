@@ -72,6 +72,19 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKOffset/{BRepOffset, BRepOffsetAPI}` cov
   Speed (release, single runs on a loaded machine; bench seconds): cups thickened past their bends
   0.005–0.007 s, the bent flange past its bend 0.006 s, the half ball 0.007 s (whole runner case, STEP write
   included), the puck shrunk by its rounds 0.003 s.
+- **Minkowski sum (`src/minkowski*`, beyond OCCT):** `minkowski_sum(a, b)` handles two convex solids whose faces
+  are planes, circular-cylinder patches and great-circle-bounded sphere patches.
+  - Each boundary feature is a core (a point, segment or polygon) grown by a ball. The sum comes from the overlay
+    of the two Gauss maps, built as a half-edge arrangement of great-circle arcs on the sphere: each overlay
+    vertex, arc or region gives a planar face, a cylinder (or sharp edge) or a sphere patch (or sharp vertex) of
+    radius r_a + r_b.
+  - The construction uses direct topology with exact lines and circles. Coplanar and cosurface neighbours come
+    out as one face.
+  - Refused, with a reason: non-convex inputs, other surface types, curved sharp edges, corners without one core
+    point, and a cylinder whose whole circle of normals no arc of the other body crosses (it would need a seam;
+    `NotImplemented`).
+  - Tests in `tests/minkowski.rs` use Steiner's formula, the zonotope volume and area, and an independent convex
+    hull. The two rounded boxes of brep-bench give 30 planes, 60 cylinders and 32 spheres in 14 ms.
 - **`BRepOffsetAPI_MakeOffset` (`src/api/make_offset.rs`, exported as `MakeWireOffset`)**:
   - OCCT delegates 2D wire offsetting to `BRepFill_OffsetWire` (`MAT2d` / `Bisector`), which is currently deferred in `occt-brepfill`.
   - `occt-offset` implements an exact analytic 2D wire offset engine for closed planar contours of `Line` and `Circle` edges in arbitrary planes, handling CW and CCW winding, inward and outward offsets, `Arc` / `Intersection` / `Tangent` join types, exact line-line / line-circle / circle-circle intersections, iterative collapsed-edge pruning, and full-collapse detection.

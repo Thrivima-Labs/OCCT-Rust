@@ -23,6 +23,42 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKBool/BRepFill` (sweeps & lofts) and `Mo
 | `ShapeUpgrade_RemoveLocations.cxx`, `GeomConvert_ApproxCurve.cxx`, `BRepLProp::Continuity`, `GcCurve` adapter | `src/helpers.rs` |
 | Deferred stubs | `src/deferred.rs` |
 
+## Beyond OCCT: developable loft and loft along guides
+
+- **`api::DevelopableLoft`** (`src/developable.rs`) joins the points of two planar convex sections, or a section
+  and a point, that share a supporting plane. The result is their convex hull: the sheet-metal transition, where a
+  corner meets a side in a flat triangle, a corner meets an arc in a cone, and parallel sides meet in a trapezoid.
+  Supporting planes are labelled by the angle of the first section's outward normal, and each line, corner or arc
+  owns an interval of that angle. Merging the two sections' breakpoints gives one face per interval: planes, Geom
+  cones or cylinders, or rational ruled B-splines of degree (2,1), with exact pcurves and shared edges. Lines and
+  circles in non-parallel planes work when each section lies strictly on one side of the other's plane.
+  - Refused with reasons: more than two sections, arc facing arc in non-parallel planes (a general developable),
+    other curve types, and non-convex, non-planar or crossing sections.
+  - A B-spline piece wider than 90° gets one face per rational span, because GProp applies one Gauss rule across
+    a double knot.
+  - OCCT's `ThruSections` on the same sections pairs edges instead (square–octagon 32845.714…, 14 faces;
+    square–round 33872.379…, 7 faces). The port gives the same numbers, now a golden in
+    `tests/developable_loft.rs`. That file also checks the hull against closed forms, quadrature, brute-force
+    hulls and polygon sandwich bounds. Each loft takes 15–285 µs, against 2.8–13 ms for the ported ruled
+    `ThruSections`.
+- **`api::LoftWithGuides`** (`src/guided_loft.rs`, `src/api/loft_with_guides.rs`) lofts closed section wires (a
+  point at either end) along guide curves that pass through corresponding section vertices.
+  - With two sections, each face is the bilinear Coons patch between two guides and the section sides; with
+    straight sides that is exactly the ruled surface.
+  - With more than two sections, each face is the Gordon surface L_sections + L_guides − T, the cardinal
+    functions of degree min(3, m−1) summed pole by pole after degree elevation and knot insertion.
+  - Guides are split and remapped affinely to meet the sections at common parameters. This leaves C0 knots
+    where needed, and the geometry is unchanged.
+  - Rational curves are first approximated by polynomial B-splines within the tolerance (`GeomConvert_ApproxCurve`,
+    as ThruSections' EdgeToBSpline does).
+  - OCCT's `GeomFill_Coons` blends poles with Hermite weights and does not reproduce a ruled surface, so it is not
+    used. On single-span boundaries the faces equal OCCT's `StretchStyle` fills; the goldens are in
+    `tests/loft_with_guides.rs`.
+  - The two brep-bench solids, the slab pinched on four guides and the square spire, match their closed forms to
+    2e-16, as do a box, a frustum, twisted prisms and analytic Gordon surfaces (1e-14). Each loft takes about
+    0.3 ms.
+  - Plain (non-adaptive) GProp is off by about 2e-3 on faces with an interior C0 knot; use the `*_eps` variants.
+
 ## Not ported / deferred
 
 - `BRepFill_AdvancedEvolved`, `BRepFill_Draft`, `BRepFill_TrimShellCorner`, `BRepFill_Filling`, `BRepFill_Evolved`, `BRepFill_OffsetWire` (BOP-dependent / secondary classes): stubbed in `src/deferred.rs` returning `Err(Error::NotImplemented(...))`.
