@@ -171,6 +171,32 @@ impl ContactCurve {
         let p0 = lerp2(a, b, w);
         solve_along(f, fr, p0, m, 0.5 * len).unwrap_or(p0)
     }
+
+    /// The parameter of the curve's point `uv`, near the parameter `hint`: the inverse of
+    /// [`ContactCurve::eval`], which moves off the chord only across it, so the point's foot on
+    /// the chord is its parameter within the span. The span whose chord is nearest wins (of
+    /// those equally near, the one nearest `hint`).
+    pub fn param_of(&self, uv: V2, hint: f64) -> f64 {
+        let n = self.span() as usize;
+        let mut best = (f64::INFINITY, f64::INFINITY, hint);
+        for i in 0..n {
+            let a = self.vertex(i);
+            let c = sub2(self.vertex(i + 1), a);
+            let cc = dot2(c, c);
+            if cc.is_nan() || cc <= 0.0 {
+                continue;
+            }
+            let w = dot2(sub2(uv, a), c) / cc;
+            let wc = w.clamp(0.0, 1.0);
+            // off the span, by how far along the chord it is out
+            let d = dist2(uv, add2(a, mul2(c, wc))) + (w - wc).abs() * cc.sqrt();
+            let far = (i as f64 + wc - hint).abs();
+            if d < best.0 || (d == best.0 && far < best.1) {
+                best = (d, far, i as f64 + wc);
+            }
+        }
+        best.2
+    }
 }
 
 fn bisect_line(f: &FaceGeom, fr: &Frame, a: V2, b: V2, ga: f64) -> V2 {

@@ -102,9 +102,10 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   tool points. Screws whose axis passes through the tool use global helical coordinates (an exact slide).
   Closed forms: ring slid in its plane past its hole 2.0e-8 (volume) and 2.5e-8 (area); tube slid past its bore
   7.6e-10; ring pushed past its fold (cut, against two kernels) 2.2e-9; ball on the screw axis (capsule) 9.6e-8.
-  brep-bench: torus slid past its hole, annular sector screwed into itself (both new case files) and ring pushed in
-  past its fold now pass. Ball on a leaning stem swung partway and the three tight-helix balls are refused with
-  reasons (open sewn shell; sliver arcs at a vertex).
+  Ball screwed round a tight helix 1.0e-8 (upright) and 1.9e-9 (tilted), stem swung partway (cut) 8.1e-9, both
+  against the reference two other kernels agree on. brep-bench: torus slid past its hole, annular sector screwed
+  into itself (both new case files), ring pushed in past its fold, ball on a leaning stem swung partway and the
+  three tight-helix balls now pass (0.1–3.5 s).
 - **General motions:** a `RigidMotion` trait proposal (`crates/occt-solidsweep/MOTION.md`) keeps these steady
   routes as fast paths behind `steady()` and shares a core with `occt-envelope`. It is not built yet.
 

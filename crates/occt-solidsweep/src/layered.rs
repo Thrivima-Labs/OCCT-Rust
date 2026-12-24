@@ -40,7 +40,7 @@ use crate::envelope::{motion_trsf, sew_solid, split_tool};
 use crate::error::{cons, Result, SweepError};
 use crate::motion::Frame;
 use crate::orbits::{groups, Hit, Orbits};
-use crate::shadow::{Arc, Cand, Shadow};
+use crate::shadow::{Arc, Cand, Shadow, VERTEX_TOL};
 use crate::sheetcurve::SheetCurve;
 use crate::tool::{FaceGeom, Tool};
 use crate::v3::*;
@@ -671,10 +671,12 @@ fn moved(fr: &Frame, t: f64, p: V3) -> V3 {
 /// for a face's sheet its length (a sheet may run into a fold of its face at an end of the arc,
 /// where it moves like `√τ` in the arc's parameter). Its pcurve on the wall is solved point by
 /// point: the base's parameter of the point on the same path, and the span along the path.
+#[allow(clippy::too_many_arguments)]
 fn wall(
     sh: &Shadow,
     curves: &[ContactCurve],
     arc: &Arc,
+    seed_tau: f64,
     w: &WallPiece,
     t_lo: f64,
     t_hi: f64,
@@ -701,13 +703,7 @@ fn wall(
     let f_b = fit(&ev_base, None, a, b, tol, 8, None)?;
     // the other curve, with the arc's parameter of each sample
     let sc = match other.0 {
-        Sheet::Face { face, uv } => Some(SheetCurve::trace(
-            sh,
-            arc,
-            face,
-            uv,
-            0.5 * (arc.s0 + arc.s1),
-        )?),
+        Sheet::Face { face, uv } => Some(SheetCurve::trace(sh, arc, face, uv, seed_tau)?),
         Sheet::Contour { .. } => None,
     };
     let taus_seen = std::cell::RefCell::new(Vec::<(f64, f64)>::new());
@@ -1120,7 +1116,7 @@ pub(crate) fn layered_solid(
     let tol = 1e-7 * scale;
     let sh = crate::shadow::build_arrangement(tl, *fr, window)?;
     let sref = sh.sref;
-    let mut ob = Orbits::new(tl, *fr, sref)?;
+    let mut ob = Orbits::new(tl, *fr, sref)?.with_contours(&sh.curves);
     let len = t1 - t0;
     // 1. the orbit test and the plan, arc by arc
     let mut plans = Vec::with_capacity(sh.all_arcs.len());
@@ -1303,8 +1299,22 @@ pub(crate) fn layered_solid(
                     sh.cands[arc.cand], arc.s0, arc.s1, w.lo, w.hi
                 );
             }
-            if let Some(f) = wall(&sh, curves, arc, w, w.lo.t, w.hi.t, tol)? {
-                faces.push(f);
+            // An arc whose two ends are one point of the shadow (a contour's loop from a point
+            // where it crosses itself) has its wall's two sides on one path; where they overlap
+            // they are one edge between the wall and itself. Two walls, over the arc's halves,
+            // make that edge one the sewing joins between two faces.
+            let mid = 0.5 * (arc.s0 + arc.s1);
+            let looped = dist2(sh.eval(arc.cand, arc.s0), sh.eval(arc.cand, arc.s1))
+                <= VERTEX_TOL * sh.tool.scale;
+            let halves = if looped {
+                vec![Arc { s1: mid, ..*arc }, Arc { s0: mid, ..*arc }]
+            } else {
+                vec![*arc]
+            };
+            for half in &halves {
+                if let Some(f) = wall(&sh, curves, half, mid, w, w.lo.t, w.hi.t, tol)? {
+                    faces.push(f);
+                }
             }
         }
     }

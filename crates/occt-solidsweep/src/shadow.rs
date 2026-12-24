@@ -251,7 +251,11 @@ impl<'a> Shadow<'a> {
         if let Frame::Helical { .. } = self.fr {
             let mut slot = self.orb.borrow_mut();
             if slot.is_none() {
-                *slot = Some(crate::orbits::Orbits::new(self.tool, self.fr, self.sref).ok()?);
+                *slot = Some(
+                    crate::orbits::Orbits::new(self.tool, self.fr, self.sref)
+                        .ok()?
+                        .with_contours(&self.curves),
+                );
             }
             let ob = slot.as_mut()?;
             // a path that grazes the tool touches it
@@ -877,42 +881,15 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
             refined.push((ca, s2, cb, t2, p));
         }
     }
-    // Two crossings of the same two shadows that touch (tangent, or crossing twice so close that
-    // the sliver between them is thinner than the vertex tolerance) are one touching point: the
-    // sliver is not resolvable, and its arcs would be walls of no width.
+    // Shadows that touch tangentially (or cross twice so close that the sliver between is thinner
+    // than the vertex tolerance) leave numerical crossings scattered along their stretch of
+    // contact; the sliver is not resolvable, and its arcs would be walls of no width.
     if sh.full {
-        let mut gone = vec![false; refined.len()];
-        let mut merged: Vec<(usize, f64, usize, f64, V2)> = Vec::new();
-        for i in 0..refined.len() {
-            for j in i + 1..refined.len() {
-                if gone[i] || gone[j] {
-                    continue;
-                }
-                let (a, b) = (refined[i], refined[j]);
-                let same = (a.0, a.2) == (b.0, b.2);
-                let swapped = (a.0, a.2) == (b.2, b.0);
-                if !(same || swapped) || dist2(a.4, b.4) > 1e-6 * scale {
-                    continue;
-                }
-                let (bs, bt) = if same { (b.1, b.3) } else { (b.3, b.1) };
-                // the sliver's width: the gap between the two shadows along it
-                let thin = (1..8).all(|k| {
-                    let w = k as f64 / 8.0;
-                    let pa = sh.eval(a.0, a.1 + w * (bs - a.1));
-                    let pb = sh.eval(a.2, a.3 + w * (bt - a.3));
-                    dist2(pa, pb) <= tol_v
-                });
-                if thin {
-                    gone[i] = true;
-                    gone[j] = true;
-                    let (sm, tm) = (0.5 * (a.1 + bs), 0.5 * (a.3 + bt));
-                    merged.push((a.0, sm, a.2, tm, sh.eval(a.0, sm)));
-                }
-            }
-        }
-        // likewise a crossing next to an end of either candidate where the two shadows touch
-        // (an edge ending on a contour seen tangentially): the end is the junction, and the
-        // incidences below split the other candidate there
+        // Two shadows of curvature about 1/scale stay within tol_v of one another along at most
+        // this stretch about a point where they touch; a numerical crossing of a tangential touch
+        // lands anywhere on it (Newton on a double root is accurate to the root of the precision),
+        // so slivers are looked for that far, and the thinness test decides.
+        let reach_v = (8.0 * tol_v * scale).sqrt();
         let dist_to = |c: usize, t: f64, p: V2, reach: f64| -> f64 {
             let (r0, r1) = sh.cands[c].range();
             let (rl, rh) = (r0.min(r1), r0.max(r1));
@@ -929,15 +906,16 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
             }
             d(0.5 * (lo + hi))
         };
+        // A crossing next to an end of either candidate where the two shadows touch between (an
+        // edge ending on a contour seen tangentially): the end is the junction, and the
+        // incidences below split the other candidate there.
+        let mut gone = vec![false; refined.len()];
         for (i, r) in refined.iter().enumerate() {
-            if gone[i] {
-                continue;
-            }
             for (c, s0, other, t0) in [(r.0, r.1, r.2, r.3), (r.2, r.3, r.0, r.1)] {
                 let (e0, e1) = sh.cands[c].range();
                 for e in [e0, e1] {
                     let pe = sh.eval(c, e);
-                    if e == s0 || dist2(pe, r.4) > 1e-6 * scale {
+                    if e == s0 || dist2(pe, r.4) > reach_v {
                         continue;
                     }
                     // a reach in the other's parameter wide enough to cover the stretch
@@ -953,13 +931,67 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
                 }
             }
         }
-        refined = refined
-            .into_iter()
-            .zip(gone)
-            .filter(|(_, g)| !g)
-            .map(|(r, _)| r)
-            .chain(merged)
-            .collect();
+        // The rest: crossings of the same two shadows joined by thin slivers are one touching
+        // point, the middle one of the cluster.
+        let mut cluster: Vec<usize> = (0..refined.len()).collect();
+        fn root(c: &mut [usize], mut i: usize) -> usize {
+            while c[i] != i {
+                c[i] = c[c[i]];
+                i = c[i];
+            }
+            i
+        }
+        for i in 0..refined.len() {
+            for j in i + 1..refined.len() {
+                if gone[i] || gone[j] {
+                    continue;
+                }
+                let (a, b) = (refined[i], refined[j]);
+                let same = (a.0, a.2) == (b.0, b.2);
+                let swapped = (a.0, a.2) == (b.2, b.0);
+                if !(same || swapped) || dist2(a.4, b.4) > reach_v {
+                    continue;
+                }
+                let (bs, bt) = if same { (b.1, b.3) } else { (b.3, b.1) };
+                // the sliver's width: the gap between the two shadows along it
+                let thin = (1..8).all(|k| {
+                    let w = k as f64 / 8.0;
+                    let pa = sh.eval(a.0, a.1 + w * (bs - a.1));
+                    let pb = sh.eval(a.2, a.3 + w * (bt - a.3));
+                    dist2(pa, pb) <= tol_v
+                });
+                if thin {
+                    let (ri, rj) = (root(&mut cluster, i), root(&mut cluster, j));
+                    cluster[ri] = rj;
+                }
+            }
+        }
+        let mut members: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        for (i, &g) in gone.iter().enumerate() {
+            if !g {
+                let r = root(&mut cluster, i);
+                members.entry(r).or_default().push(i);
+            }
+        }
+        let mut keep = Vec::new();
+        for (_, mut m) in members {
+            let c0 = refined[m[0]].0;
+            m.sort_by(|&x, &y| {
+                let px = if refined[x].0 == c0 {
+                    refined[x].1
+                } else {
+                    refined[x].3
+                };
+                let py = if refined[y].0 == c0 {
+                    refined[y].1
+                } else {
+                    refined[y].3
+                };
+                px.total_cmp(&py)
+            });
+            keep.push(refined[m[m.len() / 2]]);
+        }
+        refined = keep;
     }
     for (ca, s2, cb, t2, p) in refined {
         splits[ca].push(s2);

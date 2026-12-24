@@ -10,7 +10,7 @@
 //! A path that grazes the tool (a tangency, a crossing through a vertex) does not alternate and is
 //! reported as degenerate, so that the caller can step off it.
 
-use crate::contact::contact_gn;
+use crate::contact::{contact_gn, ContactCurve};
 use crate::error::{cons, Result, SweepError};
 use crate::motion::Frame;
 use crate::profile::trig_bspline;
@@ -42,6 +42,8 @@ pub(crate) struct Orbits<'a> {
     /// the length along a line (slides).
     lo: f64,
     hi: f64,
+    /// The tool's contours, by face: their vertices' face parameters and shadows.
+    contours: Vec<(usize, Vec<V2>, Vec<V2>)>,
 }
 
 impl<'a> Orbits<'a> {
@@ -71,7 +73,26 @@ impl<'a> Orbits<'a> {
             ints,
             lo,
             hi,
+            contours: Vec::new(),
         })
+    }
+
+    /// With the tool's contours, so that paths passing close beside one are met reliably there.
+    pub fn with_contours(mut self, curves: &[ContactCurve]) -> Self {
+        self.contours = curves
+            .iter()
+            .map(|cc| {
+                let f = &self.tl.faces[cc.face];
+                let n = cc.span() as usize;
+                let uv: Vec<V2> = (0..=n).map(|i| cc.vertex(i)).collect();
+                let q = uv
+                    .iter()
+                    .map(|p| self.fr.project(f.point(p[0], p[1]), self.sref).0)
+                    .collect();
+                (cc.face, uv, q)
+            })
+            .collect();
+        self
     }
 
     /// Every crossing of the path through `q` with the tool, in order of `s`; `None` when the
@@ -139,6 +160,38 @@ impl<'a> Orbits<'a> {
                 }
             }
         }
+        // A path passing close beside a contour crosses its face twice close together, where
+        // sampled intersection can miss the pair: it is solved from the contour's nearest point
+        // (every run of the contour's shadow within reach of `q`).
+        let reach = 0.01 * scale;
+        for (face, uv, qs) in &self.contours {
+            let mut best: Option<(f64, V2)> = None;
+            let flush = |best: &mut Option<(f64, V2)>, raw: &mut Vec<Hit>| {
+                if let Some((_, uv_c)) = best.take() {
+                    if let Some(pair) = self.fold_pair(*face, uv_c, q) {
+                        raw.extend(pair);
+                    }
+                }
+            };
+            for i in 0..qs.len().saturating_sub(1) {
+                let d = sub2(qs[i + 1], qs[i]);
+                let l2 = dot2(d, d);
+                let w = if l2 > 0.0 {
+                    (dot2(sub2(q, qs[i]), d) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dist = dist2(q, lerp2(qs[i], qs[i + 1], w));
+                if dist <= reach {
+                    if best.is_none_or(|b| dist < b.0) {
+                        best = Some((dist, lerp2(uv[i], uv[i + 1], w)));
+                    }
+                } else {
+                    flush(&mut best, &mut raw);
+                }
+            }
+            flush(&mut best, &mut raw);
+        }
         // the orbit parameter of each crossing, from its point
         for h in &mut raw {
             h.s = fr.project(h.p, self.sref).1;
@@ -173,6 +226,91 @@ impl<'a> Orbits<'a> {
         Err(SweepError::Envelope(
             "a path of the motion grazes the tool wherever it is probed".into(),
         ))
+    }
+
+    /// The two crossings of the path through `q` with face `face` next to the point `uv_c` of
+    /// one of its contours (where the path is tangent to the face), when the path passes on the
+    /// face's side of the contour: exact solutions of `π(S(u, v)) = q`, both on the face.
+    ///
+    /// They lie `O(√d)` apart along the path for a path `d` off the contour, so an intersector
+    /// that samples the path can miss them; they are found from the contour's point, a step
+    /// either way along the direction the projection folds over.
+    pub fn fold_pair(&self, face: usize, uv_c: V2, q: V2) -> Option<[Hit; 2]> {
+        let f = &self.tl.faces[face];
+        let fr = &self.fr;
+        let scale = self.tl.scale;
+        let jac = |uv: V2| {
+            let (p, su, sv) = f.d1(uv[0], uv[1]);
+            let dq = fr.dproject(p);
+            (
+                p,
+                [
+                    [dot(dq[0], su), dot(dq[0], sv)],
+                    [dot(dq[1], su), dot(dq[1], sv)],
+                ],
+            )
+        };
+        // the fold direction: the near-null direction of the projection's Jacobian
+        let (_, j) = jac(uv_c);
+        let (a, b, c) = (
+            j[0][0] * j[0][0] + j[1][0] * j[1][0],
+            j[0][0] * j[0][1] + j[1][0] * j[1][1],
+            j[0][1] * j[0][1] + j[1][1] * j[1][1],
+        );
+        let lmin = 0.5 * (a + c) - (0.25 * (a - c) * (a - c) + b * b).sqrt();
+        let k = if b.abs() > 1e-300 {
+            [b, lmin - a]
+        } else if a <= c {
+            [1.0, 0.0]
+        } else {
+            [0.0, 1.0]
+        };
+        let kn = norm2(k);
+        if kn.is_nan() || kn <= 0.0 {
+            return None;
+        }
+        let k = mul2(k, 1.0 / kn);
+        let newton = |mut uv: V2| -> Option<V2> {
+            for _ in 0..40 {
+                let (p, j) = jac(uv);
+                let r = sub2(fr.project(p, self.sref).0, q);
+                if norm2(r) <= 1e-13 * scale {
+                    return Some(uv);
+                }
+                let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+                if det.is_nan() || det == 0.0 {
+                    return None;
+                }
+                uv = [
+                    uv[0] - (j[1][1] * r[0] - j[0][1] * r[1]) / det,
+                    uv[1] - (j[0][0] * r[1] - j[1][0] * r[0]) / det,
+                ];
+            }
+            None
+        };
+        let span = ((f.ub[1] - f.ub[0]).abs() + (f.ub[3] - f.ub[2]).abs()).max(1e-300);
+        let mut eps = 0.05 * span;
+        for _ in 0..16 {
+            let sols: Vec<V2> = [1.0, -1.0]
+                .iter()
+                .filter_map(|&sg| newton(add2(uv_c, mul2(k, sg * eps))))
+                .filter(|uv| dist2(*uv, uv_c) <= 4.0 * eps)
+                .collect();
+            if sols.len() == 2 && dist2(sols[0], sols[1]) > 1e-9 * span {
+                let hit = |uv: V2| -> Option<Hit> {
+                    if !f.inside(uv[0], uv[1]) {
+                        return None;
+                    }
+                    let p = f.point(uv[0], uv[1]);
+                    let s = fr.project(p, self.sref).1;
+                    Some(Hit { face, uv, s, p })
+                };
+                let (h0, h1) = (hit(sols[0])?, hit(sols[1])?);
+                return Some(if h0.s <= h1.s { [h0, h1] } else { [h1, h0] });
+            }
+            eps *= 0.25;
+        }
+        None
     }
 }
 

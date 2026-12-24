@@ -541,3 +541,92 @@ fn ring_pushed_in_past_its_fold() {
     assert!(rel(vs, 2.0 * (2048.0 - vc)) < 1e-6);
     assert!(closed(&s));
 }
+
+/// A ball screwed two turns round an axis through it (a helix tighter than the ball): every path
+/// is a helix meeting the ball in several intervals that the screw merges, swept layered in
+/// global helical coordinates. Against the reference both other kernels agree on.
+///
+/// Upright, the ball's outline passes exactly through the seam's ends, where outline and seam
+/// touch tangentially in the shadow (numerical crossings scatter along the touch); tilted, the
+/// outline crosses itself, so a wall runs over a loop whose two ends are one point.
+#[test]
+fn ball_screwed_round_a_tight_helix() {
+    let reference = 253.449373663;
+    let cases = [
+        ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+        (
+            (2.0 / 3.0, -2.0 / 3.0, 1.0 / 3.0),
+            (1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0),
+        ),
+    ];
+    for (u, w) in cases {
+        let ball = MakeOneAxis::sphere_center(Pnt::new(1.5 * u.0, 1.5 * u.1, 1.5 * u.2), 2.0)
+            .solid()
+            .unwrap()
+            .into_shape();
+        let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(w.0, w.1, w.2).unwrap());
+        let t = std::time::Instant::now();
+        let s = sweep_solid(&ball, &Motion::screw(axis, 3.0), 0.0, 4.0 * PI).unwrap();
+        let v = vol(&s);
+        eprintln!(
+            "tight helix {w:?}: {:?}, volume {v} vs {reference} ({:.2e})",
+            t.elapsed(),
+            rel(v, reference)
+        );
+        assert!(rel(v, reference) < 1e-7);
+        assert!(closed(&s));
+    }
+}
+
+/// A ball on a leaning stem swung partway through a ring sector: paths beside the stem's outline
+/// meet it twice within a hair, next to the ball, and that pair decides where the ball's leading
+/// sheet stops being the sweep's boundary. Against the reference both other kernels agree on.
+#[test]
+fn ball_on_a_leaning_stem_swung_partway() {
+    let lean = 20f64.to_radians();
+    let center = Pnt::new(10.0, 0.0, 0.0);
+    let ball = MakeOneAxis::sphere_center(center, 0.8)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let stem = MakeOneAxis::cylinder_axes(
+        Ax2::from_pnt_dir(center, Dir::new(0.0, lean.sin(), lean.cos()).unwrap()),
+        0.4,
+        3.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let mut fuse = occt_bop::Fuse::new(ball, stem);
+    fuse.build();
+    let tool = fuse.shape().clone();
+    let base = Ax2::from_pnt_dir(Pnt::new(0.0, 0.0, -1.0), Dir::DZ);
+    let sector = |r: f64| {
+        MakeOneAxis::cylinder_axes_angle(base, r, 2.0, 60f64.to_radians())
+            .unwrap()
+            .solid()
+            .unwrap()
+            .into_shape()
+    };
+    let mut ring = occt_bop::Cut::new(sector(12.0), sector(8.0));
+    ring.build();
+    let block = ring.shape().clone();
+    let z = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::DZ);
+    let t = std::time::Instant::now();
+    let c = sweep_cut(
+        &block,
+        &tool,
+        &Motion::turn(z),
+        (-140f64).to_radians(),
+        30f64.to_radians(),
+    )
+    .unwrap();
+    let v = vol(&c);
+    let reference = 71.03324855515;
+    eprintln!(
+        "stem: {:?}, cut {v} vs {reference} ({:.2e})",
+        t.elapsed(),
+        rel(v, reference)
+    );
+    assert!(rel(v, reference) < 1e-7);
+}

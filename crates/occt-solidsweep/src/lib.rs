@@ -70,19 +70,26 @@
 //!    - The *full arrangement* of every edge's and characteristic curve's shadow (smooth edges and
 //!      seams too; cusps of contours split exactly where the contour's tangent runs along the
 //!      path; shadows that touch tangentially, or cross twice within a sliver thinner than the
-//!      vertex tolerance, meet at one point) is probed on both sides of every arc by exact path
-//!      intersection (`orbits`). The crossings are matched across the arc (dynamic programming:
-//!      matched, or a consecutive pair folding in), and the groups compared.
+//!      vertex tolerance, meet at one point, however far along the touch Newton's crossings
+//!      scatter) is probed on both sides of every arc by exact path intersection (`orbits`; a
+//!      path passing a hair beside a contour crosses its face twice a hair apart, which sampled
+//!      intersection misses, so that pair is solved from the contour's nearest point). The
+//!      crossings are matched across the arc (dynamic programming: matched, or a consecutive
+//!      pair folding in), and the groups compared.
 //!    - A crossing that is a group start (end) on one side only is *cast*: the curve where its
-//!      face meets the paths over the arc, followed by pseudo-arclength continuation in
-//!      `(u, v, τ)` (`sheetcurve`), which stays regular where the sheet folds into its neighbour
-//!      at a vertex, and ends exactly on a fold point, or on the contour's own point at a cusp.
+//!      face meets the paths over the arc, followed by pseudo-arclength continuation
+//!      (`sheetcurve`) with the arc's point unknown in its own smooth terms (an edge's parameter,
+//!      or a contour's point on its face with `n̂·V = 0` as an equation, never the contour's
+//!      polyline parameter), which stays regular where the sheet folds into its neighbour at a
+//!      vertex, and ends exactly on a fold point, or on the contour's own point at a cusp.
 //!      The trailing (leading) pieces are split along the casts and kept at `t0` (`t1`) where
 //!      three steep interior probes find a group start (end).
 //!    - Over each arc the two sides' sets differ by spans, each a *wall*: the exact orbit surface
 //!      over one bounding curve (a contour when there is one), trimmed by the other, whose pcurve
 //!      is solved point by point (the base point on the same path, and the span), fitted in the
-//!      other curve's own length.
+//!      other curve's own length. A wall over a loop (an arc whose ends are one point, where a
+//!      contour crosses itself) is built in two halves, so the stretch where its two sides share
+//!      a path is an edge between two faces.
 //!    - Certified twice: the B-rep volume against the flux `Σ ±∫ (s + t + C) n·V dA` of the kept
 //!      sheets (Green's theorem on their pcurves, panels per knot span), to 1e-6; and a 17 × 17
 //!      grid of exact paths whose crossings with the result must be the exact groups. A gap equal
@@ -107,23 +114,21 @@
 //!   arcs, and circles seen almost edge-on.
 //! - Whole turns of any tool.
 //! - Stopped or free slides, turns and screws of tools that every orbit meets in one interval.
-//! - Stopped or free slides and screws whose paths meet the tool several times, layered:
+//! - Stopped or free slides, turns and screws whose paths meet the tool several times, layered:
 //!   - a ring slid in its own plane past its hole;
 //!   - a ring pushed in past its fold (cusped outline);
 //!   - a tube slid across past its bore;
-//!   - an annular sector screwed into itself (faces sliding within themselves become walls).
-//! - Screws whose axis passes through the tool (helical coordinates), such as a ball on the
-//!   axis.
+//!   - an annular sector screwed into itself (faces sliding within themselves become walls);
+//!   - a ball on a leaning stem swung partway (a concave seam beside the outlines).
+//! - Screws whose axis passes through the tool (helical coordinates): a ball on the axis, balls
+//!   screwed round helices tighter than themselves, upright or tilted.
 //!
 //! The through test compares exact extents of tool and workpiece along the slide, so a tool of
 //! any size relative to the workpiece is handled.
 //!
 //! Refused with a reason ([`SweepError`]):
-//! - Layered sweeps whose arrangement has features this construction does not resolve:
-//!   - a concave seam crossing an outline under a turn (a ball on a leaning stem swung partway:
-//!     its sewn shell does not close);
-//!   - shadows touching at a vertex along several curves at once (tight helices about an axis
-//!     through the ball: sliver arcs too short to build).
+//! - Layered sweeps whose sewn shell does not close, or whose certificates disagree (every such
+//!   case is refused, never returned).
 //! - A gap equal to the motion's length across a piece of a sheet.
 //! - Stopped turns whose axis passes through the tool.
 //! - General paths (not one-parameter subgroups; see `MOTION.md` for the proposed trait).
@@ -155,11 +160,13 @@
 //! | tube slid across past its bore (layered, flat ends as walls) | 7.6e-10 |
 //! | ring pushed in past its fold, cut (against two kernels, 2e-9 apart) | 2.2e-9 |
 //! | ball on a screw's axis (helical coordinates; capsule) | 9.6e-8 |
+//! | ball screwed round a tight helix, upright and tilted (against two kernels) | 1.0e-8, 1.9e-9 |
+//! | ball on a leaning stem swung partway, cut (against two kernels) | 8.1e-9 |
 //!
 //! Sweep times measured in the tests: capsule 34 ms, rounded block (26 faces) 0.11 s, ring in its
 //! plane (layered, 14 faces) 0.1 s, tube 0.09 s, ball on a screw's axis 0.17 s; on brep-bench,
-//! cuts take 0.03–1 s (two beads slid through a rod 0.05 s; the ring past its fold 0.5 s, the
-//! annular sector screwed into itself 1.8 s) and the coil spring (a sweep of a sweep) 2.5 s.
+//! cuts take 0.03–1 s (two beads slid through a rod 0.05 s; the ring past its fold 0.4 s, the
+//! annular sector screwed into itself 1.9 s, the stem swung partway 2.1 s; tight helices 3.3 s) and the coil spring (a sweep of a sweep) 2.5 s.
 //!
 //! ## API
 //!
