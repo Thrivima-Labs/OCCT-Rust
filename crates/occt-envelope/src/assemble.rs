@@ -474,7 +474,10 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report)
         let hi = if i + 1 < cs.len() { cs[i + 1] } else { cs[0] + c.len };
         Ok((i, cs[i], hi))
     };
-    let mut pool = VertexPool { pts: Vec::new(), tol: 1e-6 * size };
+    // ends that are one vertex meet to the curves' accuracy (the widest merge measured on the
+    // bench's tumbles is 2e-11 of the size); a coarser pool would fold a short piece between
+    // two near cuts into one vertex
+    let mut pool = VertexPool { pts: Vec::new(), tol: 1e-8 * size };
     let mut edges: HashMap<(usize, usize), EdgeRec> = HashMap::new();
     let mut faces: Vec<(Face, HSurface, bool)> = Vec::new();
     for (fi, df) in tr.faces.iter().enumerate() {
@@ -543,7 +546,17 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report)
                     let v1 = pool.get(c3.eval(0.0));
                     let v2 = if tr.curves[e.g].closed && tr.cuts[e.g].len() <= 1 { v1.clone() } else { pool.get(c3.eval(1.0)) };
                     let curve = bspline_curve(&c3)?;
-                    let edge = MakeEdge::curve_vertices_params(&curve, &v1, &v2, 0.0, 1.0)
+                    let made = MakeEdge::curve_vertices_params(&curve, &v1, &v2, 0.0, 1.0);
+                    if made.as_ref().map_or(true, |m| m.edge().is_err()) && std::env::var("ENVELOPE_DEBUG").is_ok() {
+                        eprintln!(
+                            "edge not made: curve {:?} piece {lo}..{hi} from {:?} to {:?}, same vertex {}",
+                            tr.curves[e.g],
+                            c3.eval(0.0),
+                            c3.eval(1.0),
+                            v1.is_same(&v2)
+                        );
+                    }
+                    let edge = made
                         .map_err(kernel("edge"))?
                         .edge()
                         .map_err(kernel("edge"))?
@@ -651,6 +664,10 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report)
             let t = vtol.entry(id).or_insert(0.0);
             *t = t.max(etol_e);
         }
+    }
+    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+        let worst = pool.pts.iter().map(|x| x.2).fold(0.0, f64::max);
+        eprintln!("vertices: {}, widest merge {worst:.2e} ({:.2e} of the size)", pool.pts.len(), worst / size);
     }
     for (_, v, spread) in &pool.pts {
         let t = vtol.get(&v.as_shape().tshape_addr()).copied().unwrap_or(1e-7).max(1.5 * spread).max(1e-7);

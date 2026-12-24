@@ -24,6 +24,10 @@ fn main() {
         "rev" => ([3.0, 0.0, 2.0], 0.22, lean(45.0, 20.0, 0.7071), 0.7, 1.0, -100.0, 100.0),
         _ => panic!("unknown"),
     };
+    // TUBE=factor, SPAN=factor: the tube radius and the motion's range scaled (a sweep round the
+    // public numbers)
+    let f = |k: &str| std::env::var(k).ok().and_then(|x| x.parse::<f64>().ok()).unwrap_or(1.0);
+    let (r, d0, d1) = (r * f("TUBE"), d0 * f("SPAN"), d1 * f("SPAN"));
     let tool = CanalTool { spine: CircleSpine { centre: c, axis: [0.0, 0.0, 1.0], radius: 1.0 }, r };
     let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], ka).turn(q, u, kb);
     if let Ok(spec) = std::env::var("POINTS") {

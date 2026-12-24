@@ -583,20 +583,28 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                     continue;
                 }
                 let nl = [-tn[1] / l, tn[0] / l];
-                let left = [p[0] + delta * nl[0] * sc[0], p[1] + delta * nl[1] * sc[1]];
-                let right = [p[0] - delta * nl[0] * sc[0], p[1] - delta * nl[1] * sc[1]];
-                let kl = kept(ctx, k, left, eps);
-                let kr = kept(ctx, k, right, eps);
-                verdicts.push(match (kl, kr) {
-                    (Some(sl), None) => (1, sl),
-                    (None, Some(sr)) => (-1, sr),
-                    (Some(sl), Some(sr)) if sl != sr => (2, sl),
-                    (Some(sl), Some(_)) if is_iso => (3, sl),
-                    _ => (0, false),
-                });
+                let verdict = |delta: f64| {
+                    let left = [p[0] + delta * nl[0] * sc[0], p[1] + delta * nl[1] * sc[1]];
+                    let right = [p[0] - delta * nl[0] * sc[0], p[1] - delta * nl[1] * sc[1]];
+                    match (kept(ctx, k, left, eps), kept(ctx, k, right, eps)) {
+                        (Some(sl), None) => (1, sl),
+                        (None, Some(sr)) => (-1, sr),
+                        (Some(sl), Some(sr)) if sl != sr => (2, sl),
+                        (Some(sl), Some(_)) if is_iso => (3, sl),
+                        _ => (0, false),
+                    }
+                };
+                // a verdict that changes with the step is ill-conditioned there (next to a
+                // degenerate end the other sheet is within the normal step of the in-plane
+                // one): such a sample is left out, and the others decide
+                let v = verdict(delta);
+                if v != verdict(4.0 * delta) {
+                    continue;
+                }
+                verdicts.push(v);
             }
             if verdicts.is_empty() {
-                continue;
+                return Err(format!("a piece of a trimming curve on patch {k} cannot be classified anywhere along its length"));
             }
             if verdicts.iter().any(|v| v.0 != verdicts[0].0 || (v.0 != 0 && v.1 != verdicts[0].1)) {
                 if std::env::var("ENVELOPE_DEBUG").is_ok() {
