@@ -171,3 +171,6 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
 - offset: `MakeThickSolid::make_closed_hollow_by_join` hollows a solid with no opening (the solid less its inner
   parallel body, a closed cavity). OCCT has no such operation: its `MakeThickSolid` with no closing faces returns
   the offset shape alone, and occt-rs keeps that. `occt-offset/tests/closed_hollow.rs`.
+- offset: `MakeThickSolid::make_thick_solid_by_simple_both_sides` thickens a sheet to both sides at once (the
+  sheet moved by `-below` without walls, then thickened by `above + below` with the simple algorithm). OCCT's
+  thickening goes to one side only. `occt-offset/tests/thicken_simple.rs`.

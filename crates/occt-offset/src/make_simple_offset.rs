@@ -196,10 +196,9 @@ impl MakeSimpleOffset {
     fn build_missing_walls(&mut self) -> bool {
         let bb = Builder;
         let new_faces = bb.make_compound();
-        let Ok(fb) = FreeBounds::from_shape_toler(&self.input_shape, -1.0, false, false) else {
-            self.error = SimpleOffsetStatus::ErrorWallFaceComputation;
-            return false;
-        };
+        // ShapeAnalysis_FreeBounds aFB(myInputShape): the shared-edge constructor with its defaults
+        // (splitclosed = false, splitopen = true, checkinternaledges = false), not the sewing one.
+        let fb = FreeBounds::from_shape_shared(&self.input_shape, false, true, false);
         let free_wires = fb.get_closed_wires();
 
         let mut exp_cw = Explorer::find(free_wires.as_shape(), ShapeEnum::Wire);

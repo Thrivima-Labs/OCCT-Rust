@@ -152,6 +152,41 @@ impl MakeThickSolid {
         self.done = true;
     }
 
+    /// A sheet (face or open shell) thickened by `below` against its normals and `above` along them (neither
+    /// negative, not both 0), by the simple algorithm: the faces moved by their own offset surfaces, walls ruled
+    /// between the boundaries. Not in OCCT, which thickens to one side only (see docs/STATUS.md, "Deliberate
+    /// departures"): the sheet is first moved by `-below` (`BRepOffset_MakeSimpleOffset` without walls), and
+    /// that is thickened by `above + below` as `make_thick_solid_by_simple` does. The solid is oriented to
+    /// enclose a positive volume.
+    pub fn make_thick_solid_by_simple_both_sides(&mut self, s: &Shape, below: f64, above: f64) {
+        self.done = false;
+        self.shape = Shape::default();
+        self.last_used_algo = OffsetAlgoKind::Simple;
+        if below < 0.0 || above < 0.0 || below + above <= precision::confusion() {
+            return;
+        }
+        let base = if below > 0.0 {
+            let mut moved = MakeSimpleOffset::new();
+            moved.initialize(s, -below);
+            moved.perform();
+            if !moved.is_done() {
+                return;
+            }
+            moved.get_result_shape().clone()
+        } else {
+            s.clone()
+        };
+        self.simple_offset_shape.initialize(&base, above + below);
+        self.simple_offset_shape.perform();
+        if !self.simple_offset_shape.is_done() {
+            return;
+        }
+        let solid = self.simple_offset_shape.get_result_shape().clone();
+        let Ok(vp) = occt_gprop::volume_properties(&solid, false, false) else { return };
+        self.shape = if vp.mass() < 0.0 { solid.reversed() } else { solid };
+        self.done = true;
+    }
+
     pub fn make_offset(&self) -> &MakeOffset {
         &self.offset_shape
     }
