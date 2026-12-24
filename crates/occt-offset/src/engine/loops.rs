@@ -16,6 +16,7 @@ use occt_gp::precision;
 use occt_topo::brep::tool as bt;
 use occt_topo::{top_exp, Builder, Edge, Face, Orientation, Shape, ShapeEnum, Vertex};
 
+use crate::analyse::Analyse;
 use crate::error::Result;
 use crate::shape_maps::{AsDes, Image};
 
@@ -471,4 +472,97 @@ impl MakeLoopsEngine {
         }
         Ok(())
     }
+
+    /// `BRepOffset_MakeLoops::BuildOnContext`: each cap (`MakeThickSolid`'s closing face) is
+    /// rebuilt on its own edges that bound faces of the shape, kept as they are, and on the trace
+    /// of the offset faces (`ContextIntByArc`), cut where the offset faces were cut. Going inwards
+    /// the loops are walked on the reversed cap. The edges joining two caps only are cut at their
+    /// vertices.
+    pub fn build_on_context(
+        &mut self,
+        lcontext: &[Shape],
+        analyse: &Analyse,
+        as_des: &AsDes,
+        image: &mut Image,
+        in_side: bool,
+    ) -> Result<()> {
+        let mut map_extent: HashSet<ShapeKey> = HashSet::new();
+        for fs in lcontext {
+            let loop_face =
+                Face::from_shape_unchecked(if in_side { fs.reversed() } else { fs.clone() });
+            let mut mbound: HashSet<ShapeKey> = HashSet::new();
+            let mut all: Vec<Shape> = Vec::new();
+            // the edges of the cap, not modified by definition
+            for ce in super::inter3d::explore(&fs.oriented(Orientation::Forward), ShapeEnum::Edge) {
+                mbound.insert(ShapeKey(ce.clone()));
+                if analyse.has_ancestor(&ce) {
+                    all.push(if in_side { ce } else { ce.reversed() });
+                }
+            }
+            // the trace of the offsets, and the edges joining caps
+            let le: Vec<Shape> = as_des.descendant(fs).to_vec();
+            let mut added: Vec<(Shape, Vec<Shape>)> = Vec::new();
+            for es in &le {
+                if image.has_image(es) {
+                    // E was already cut in another face: its pieces, oriented as E
+                    for piece in image.image(es) {
+                        let mut ce = piece.oriented(es.orientation());
+                        if map_extent.contains(&ShapeKey(es.clone())) {
+                            all.push(ce);
+                            continue;
+                        }
+                        if !mbound.contains(&ShapeKey(es.clone())) {
+                            ce = ce.reversed();
+                        }
+                        all.push(if in_side { ce } else { ce.reversed() });
+                    }
+                } else {
+                    let between = is_between_corks(es, as_des, lcontext);
+                    if between && as_des.has_descendant(es) {
+                        // a connection between two caps
+                        map_extent.insert(ShapeKey(es.clone()));
+                        let lv: Vec<Shape> = as_des
+                            .descendant(es)
+                            .iter()
+                            .map(|v| if in_side { v.reversed() } else { v.clone() })
+                            .collect();
+                        let cut =
+                            cut_edge(&Edge::from_shape_unchecked(es.clone()), &lv, &loop_face)?;
+                        all.extend(cut.iter().cloned());
+                        added.push((es.clone(), cut));
+                    } else if between {
+                        all.push(if in_side { es.clone() } else { es.reversed() });
+                    } else {
+                        all.push(if in_side { es.reversed() } else { es.clone() });
+                    }
+                }
+            }
+            let nf = faces_from_edges(&loop_face, &all);
+            image.bind_list(fs, &nf)?;
+            let used = edges_in(&nf);
+            for (e, cut) in added {
+                let kept: Vec<Shape> = cut
+                    .into_iter()
+                    .filter(|c| used.contains(&ShapeKey(c.clone())))
+                    .collect();
+                if image.has_image(&e) {
+                    image.add_list(&e, &kept)?;
+                } else {
+                    image.bind_list(&e, &kept)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `IsBetweenCorks` of `BRepOffset_MakeLoops.cxx`: every face `e` was stored on is a cap.
+fn is_between_corks(e: &Shape, as_des: &AsDes, lcontext: &[Shape]) -> bool {
+    if !as_des.has_ascendant(e) {
+        return true;
+    }
+    as_des
+        .ascendant(e)
+        .iter()
+        .all(|s| lcontext.iter().any(|c| c.is_same(s)))
 }

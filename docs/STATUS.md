@@ -195,7 +195,15 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   opposes the face's; the edges lying wholly past it (parallels only) shrink to one degenerated edge at the
   apex, the generatrices crossing it end there, as OCCT builds a face that had a degenerated edge; a face
   whose other edges cross the apex is refused. The degenerated edge is not shared with tangent neighbours.
-  Exact to 1e-15 against the closed form: `occt-offset/tests/engine_arc.rs`.
+  Exact to 1e-15 against the closed form: `occt-offset/tests/engine_arc.rs`. This also lets `MakeThickSolid`
+  shell a ball-tipped cone open past its tip. OCCT 8.0.2 fails there with `BRepOffset_UnknownError`: its open
+  offset shell (the cone's top circle moved onto the other nappe) is dropped by `SelectShells`, and no offset
+  face is left. Checked in `occt-offset/tests/engine_caps.rs`, exact to 1e-15 against the closed form.
+- offset (general engine, `engine/loops.rs`, caps): `BRepOffset_MakeLoops::BuildOnContext` closes the loops of
+  each closing face with `BOPAlgo_BuilderFace`, as `Build`/`BuildFaces` do, in place of `BRepAlgo_Loop`, so there
+  is no vertex substitution (`myVerVerMap`) to replay. `ToContext`'s map, which OCCT walks in hash order, is
+  walked in insertion order; its entries are independent. Same faces as OCCT on every golden of
+  `occt-offset/tests/engine_caps.rs`.
 - offset (general engine, intersection join, `engine/inter_join.rs`, `inter2d_join.rs`, `extent.rs`): `TrimEdges`
   builds neither `anEdgesOrigins` nor `theETrimEInf` (used only by the planar splitting mode, not ported);
   `ContextIntByInt` and the caps' history are skipped (the engine has no caps); `EnlargeGeometry` keeps only the
