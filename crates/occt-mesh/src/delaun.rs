@@ -1178,7 +1178,7 @@ impl Delaun {
         while poly_it + 1 < poly_len {
             let cur_info = polygon[poly_it];
             let cur_eid = cur_info.unsigned_abs() as usize;
-            let cur_edge = *self.mesh_data.get_link(cur_eid);
+            let mut cur_edge = *self.mesh_data.get_link(cur_eid);
             if cur_edge.movability() != DegreeOfFreedom::Frontier {
                 poly_it += 1;
                 continue;
@@ -1189,6 +1189,7 @@ impl Delaun {
                 Pnt2d::from_xy(*self.mesh_data.get_node(cur_nodes[1]).coord()),
             ];
 
+            let mut revisit = false;
             let mut next_it = poly_it + 1;
             while next_it < poly_len {
                 let next_info = polygon[next_it];
@@ -1316,7 +1317,7 @@ impl Delaun {
                 }
 
                 if is_add_replacing_edge {
-                    self.create_and_replace_polygon_link(
+                    let new_eid = self.create_and_replace_polygon_link(
                         cur_nodes,
                         cur_pnts,
                         poly_it,
@@ -1324,6 +1325,10 @@ impl Delaun {
                         polygon,
                         poly_boxes,
                     );
+                    // The following links must be checked against the replacing link, as OCCT does
+                    // (`aCurEdge = &GetEdge(aCurEdgeId)`). Testing them against the old link finds the
+                    // same touch again and again: a polygon pinched to a cusp then never shrinks.
+                    cur_edge = *self.mesh_data.get_link(new_eid.unsigned_abs() as usize);
                 }
 
                 let rem_from = if is_remove_from_first { poly_it } else { poly_it + 1 };
@@ -1333,15 +1338,15 @@ impl Delaun {
                 }
                 poly_len = polygon.len();
                 if is_remove_from_first {
+                    revisit = true;
                     break;
                 }
                 next_it = poly_it + 1;
             }
-            if poly_it + 1 < poly_len {
-                // Only advance if we didn't remove from first; wait, preserve OCCT's exact loop step:
+            // OCCT steps back (`--aPolyIt; break;`) after removing the current link, so the link that
+            // took its place is checked at the same index.
+            if !revisit {
                 poly_it += 1;
-            } else {
-                break;
             }
         }
 
