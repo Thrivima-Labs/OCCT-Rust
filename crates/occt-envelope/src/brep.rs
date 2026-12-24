@@ -39,7 +39,7 @@ pub struct FitReport {
 }
 
 /// The face of a planar region in its frame's plane, with its fits' report.
-pub fn planar_face(b: &Boundary, frame: &Frame, tol: f64) -> Result<(Face, FitReport), EnvelopeError> {
+pub fn planar_faces(b: &Boundary, frame: &Frame, tol: f64) -> Result<(Vec<Face>, FitReport), EnvelopeError> {
     let mut report = FitReport::default();
     let n = frame.normal;
     let mut wires: Vec<(Wire, f64, Vec<P2>)> = Vec::new();
@@ -92,25 +92,31 @@ pub fn planar_face(b: &Boundary, frame: &Frame, tol: f64) -> Result<(Face, FitRe
         Ax3::new(pnt(frame.origin), dir(n)?, dir(frame.ex)?).map_err(kernel("plane axes"))?,
     )));
     let outers: Vec<usize> = (0..wires.len()).filter(|&i| wires[i].1 > 0.0).collect();
-    if outers.len() != 1 {
-        return Err(EnvelopeError::Topology(format!(
-            "the region has {} outer boundaries; one face per region is built",
-            outers.len()
-        )));
+    if outers.is_empty() {
+        return Err(EnvelopeError::Topology("the region has no outer boundary".into()));
     }
-    let o = outers[0];
-    let mut mf = MakeFace::surface_wire(&plane, &wires[o].0, true).map_err(kernel("face"))?;
-    for (i, (w, a, poly)) in wires.iter().enumerate() {
-        if i == o {
+    // each hole belongs to the smallest outer boundary round it (the boundary's loops do not
+    // cross, so the outers round a point are nested)
+    let mut holes: Vec<Vec<usize>> = vec![Vec::new(); outers.len()];
+    for (i, (_, a, poly)) in wires.iter().enumerate() {
+        if *a >= 0.0 {
             continue;
         }
-        if *a >= 0.0 || !inside(&wires[o].2, poly[0]) {
-            return Err(EnvelopeError::Topology("a hole lies outside the region's boundary".into()));
-        }
-        mf.add(w).map_err(kernel("hole"))?;
+        let owner = (0..outers.len())
+            .filter(|&k| inside(&wires[outers[k]].2, poly[0]))
+            .min_by(|&x, &y| wires[outers[x]].1.total_cmp(&wires[outers[y]].1))
+            .ok_or_else(|| EnvelopeError::Topology("a hole lies outside every outer boundary".into()))?;
+        holes[owner].push(i);
     }
-    let face = mf.face_result().map_err(kernel("face"))?.clone();
-    Ok((face, report))
+    let mut faces = Vec::new();
+    for (k, &o) in outers.iter().enumerate() {
+        let mut mf = MakeFace::surface_wire(&plane, &wires[o].0, true).map_err(kernel("face"))?;
+        for &h in &holes[k] {
+            mf.add(&wires[h].0).map_err(kernel("hole"))?;
+        }
+        faces.push(mf.face_result().map_err(kernel("face"))?.clone());
+    }
+    Ok((faces, report))
 }
 
 fn inside(poly: &[P2], x: P2) -> bool {
@@ -125,8 +131,23 @@ fn inside(poly: &[P2], x: P2) -> bool {
     c
 }
 
-/// The solid of a planar face carried from `z0` to `z1` along its frame's normal.
-pub fn extrude(face: &Face, frame: &Frame, z0: f64, z1: f64) -> Result<Shape, EnvelopeError> {
+/// The solid of planar faces carried from `z0` to `z1` along their frame's normal: one solid,
+/// or a compound of the solids when the region is in pieces.
+pub fn extrude(faces: &[Face], frame: &Frame, z0: f64, z1: f64) -> Result<Shape, EnvelopeError> {
+    let solids = faces.iter().map(|f| extrude_one(f, frame, z0, z1)).collect::<Result<Vec<_>, _>>()?;
+    if solids.len() == 1 {
+        return Ok(solids.into_iter().next().unwrap());
+    }
+    let bld = Builder;
+    let c = bld.make_compound();
+    let cs = c.as_shape().clone();
+    for s in &solids {
+        bld.add(&cs, s).map_err(kernel("compound"))?;
+    }
+    Ok(cs)
+}
+
+fn extrude_one(face: &Face, frame: &Frame, z0: f64, z1: f64) -> Result<Shape, EnvelopeError> {
     let n = frame.normal;
     let moved = if z0 != 0.0 {
         let mut t = occt_gp::Trsf::new();

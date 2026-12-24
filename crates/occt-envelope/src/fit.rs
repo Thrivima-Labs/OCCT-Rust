@@ -265,7 +265,7 @@ pub fn fit_curve_capped<const D: usize>(
         }
         // split the failing spans and their neighbours (a span's neighbours stay within a
         // factor of two of it, which keeps the collocation well conditioned)
-        let mut split = vec![std::env::var("ENVELOPE_UNIFORM").is_ok(); spans];
+        let mut split = vec![false; spans];
         for k in 0..spans {
             if errs[k] > tol {
                 for j in k.saturating_sub(1)..(k + 2).min(spans) {

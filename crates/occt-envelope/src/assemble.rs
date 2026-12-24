@@ -10,7 +10,7 @@
 
 use crate::brep::{bspline_curve, pnt};
 use crate::fit::{fit_curve_capped, fit_surface, CurveFit, SurfaceFit};
-use crate::motion::{cross, norm, scale, sub, V3};
+use crate::motion::{norm, sub, V3};
 use crate::patch::RawShell;
 use crate::ssi::{trace_all, Traced};
 use crate::trim::{trim_all, Ctx, DEdge, LCurve, Trimmed};
@@ -143,6 +143,9 @@ fn split_lines(shell: &RawShell, curves: &[Traced]) -> Vec<(usize, usize, f64)> 
                 }
                 break;
             }
+            if axis == 1 && std::env::var("ENVELOPE_DEBUG").is_ok() {
+                eprintln!("no splitting line for self-crossing on patch {} from {:?} to {:?} (tip {:?})", c.pa, c.q[0], c.q.last().unwrap(), tip.is_some());
+            }
         }
     }
     out
@@ -194,12 +197,6 @@ pub fn solid_from_raw(shell: &RawShell, grids: &[(usize, usize)]) -> Result<(Sha
                 }
             }
             let nsoft = c.soft.iter().filter(|x| **x).count();
-            if worst.0 > 1e-6 {
-                for (j, q) in c.q.iter().enumerate() {
-                    let r = norm(sub(shell.patches[c.pa].eval(q[0], q[1]), shell.patches[c.pb].eval(q[2], q[3])));
-                    eprintln!("   pt {j} s {:.6e} soft {} res {r:.2e} q {q:?}", c.arc[j], c.soft[j]);
-                }
-            }
             eprintln!("curve {i}: worst residual {:.2e} at s {:.4e} of {:.4e}; {nsoft} soft points", worst.0, worst.1, c.length());
         }
     }
@@ -314,27 +311,6 @@ fn build(ctx: &Ctx, tr: &Trimmed, report: &mut Report) -> Result<Shape, Envelope
             let ev = |u: f64, v: f64| p.eval(u, v);
             let fit = fit_surface(&ev, (d[0], d[1]), (d[2], d[3]), tol, (8, 8)).map_err(approx)?;
             report.max_surface_error = report.max_surface_error.max(fit.error);
-            if std::env::var("ENVELOPE_CHECK").is_ok() {
-                // the whole patch's area, exact and fitted, and the worst distance on a dense grid
-                let n = 600;
-                let (du, dv) = ((d[1] - d[0]) / n as f64, (d[3] - d[2]) / n as f64);
-                let (mut ae, mut af, mut worst) = (0.0, 0.0, 0.0f64);
-                for i in 0..n {
-                    for j in 0..n {
-                        let (u, v) = (d[0] + (i as f64 + 0.5) * du, d[2] + (j as f64 + 0.5) * dv);
-                        let (h, g) = (1e-6 * (d[1] - d[0]), 1e-6 * (d[3] - d[2]));
-                        let area = |e: &dyn Fn(f64, f64) -> V3| {
-                            let pu = scale(sub(e(u + h, v), e(u - h, v)), 0.5 / h);
-                            let pv = scale(sub(e(u, v + g), e(u, v - g)), 0.5 / g);
-                            norm(cross(pu, pv)) * du * dv
-                        };
-                        ae += area(&ev);
-                        af += area(&|a, b| fit.eval(a, b));
-                        worst = worst.max(norm(sub(ev(u, v), fit.eval(u, v))));
-                    }
-                }
-                eprintln!("surface {k}: {}x{} spans, exact area {ae:.9} fitted {af:.9}, worst distance {worst:.2e}", fit.uknots.len() - 1, fit.vknots.len() - 1);
-            }
             fits[fi] = Some(fit);
         }
     }
@@ -396,22 +372,6 @@ fn build(ctx: &Ctx, tr: &Trimmed, report: &mut Report) -> Result<Shape, Envelope
                             tf.elapsed(),
                             jf.as_ref().map(|c| (c.knots.len() - 1, c.error, c.knots.windows(2).map(|w| w[1] - w[0]).fold(f64::INFINITY, f64::min) / (hi - lo)))
                         );
-                    }
-                    if std::env::var("ENVELOPE_CHECK").is_ok() {
-                        if let Ok(c) = &jf {
-                            let mut worst: (f64, f64) = (0.0, 0.0);
-                            for k in 0..c.knots.len() - 1 {
-                                for j in 0..40 {
-                                    let w = c.knots[k] + (c.knots[k + 1] - c.knots[k]) * (j as f64 + 0.5) / 40.0;
-                                    let (x, y) = (c.eval(w), joint(w));
-                                    let e = (0..7).map(|i| (x[i] - y[i]).powi(2)).sum::<f64>().sqrt();
-                                    if e > worst.0 {
-                                        worst = (e, w);
-                                    }
-                                }
-                            }
-                            eprintln!("   dense check: worst {:.2e} at {:.6} (fit says {:.2e})", worst.0, worst.1, c.error);
-                        }
                     }
                     let jf = jf.map_err(|er| {
                         if std::env::var("ENVELOPE_DEBUG").is_ok() {

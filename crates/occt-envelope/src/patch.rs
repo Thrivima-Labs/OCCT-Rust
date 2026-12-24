@@ -13,6 +13,18 @@ use crate::motion::{cross, norm, scale, sub, V3};
 pub trait Patch: Sync + Send {
     fn eval(&self, u: f64, v: f64) -> V3;
     fn domain(&self) -> [f64; 4];
+    /// A unit normal (either sense) where the patch knows it exactly, also where its
+    /// parametrisation is singular: an offset sheet's normal is its spine surface's, defined on
+    /// the sheet's cuspidal edges too, where `Pu × Pv` vanishes.
+    fn normal_line(&self, _u: f64, _v: f64) -> Option<V3> {
+        None
+    }
+    /// The partial derivatives `(Pu, Pv)` where the patch has them in closed form. Finite
+    /// differences lose accuracy where a patch bends sharply, as an offset sheet does next to
+    /// its cuspidal edges, and Newton then converges only linearly.
+    fn derivs(&self, _u: f64, _v: f64) -> Option<(V3, V3)> {
+        None
+    }
 }
 
 /// A side of a patch's rectangle.
@@ -37,6 +49,9 @@ pub struct Glue {
 
 /// Partial derivatives by central differences (fourth order).
 pub fn derivs(p: &dyn Patch, u: f64, v: f64) -> (V3, V3) {
+    if let Some(d) = p.derivs(u, v) {
+        return d;
+    }
     let d = p.domain();
     let hu = 1e-4 * (d[1] - d[0]);
     let hv = 1e-4 * (d[3] - d[2]);
@@ -48,17 +63,6 @@ pub fn derivs(p: &dyn Patch, u: f64, v: f64) -> (V3, V3) {
         scale([a[0] + b[0], a[1] + b[1], a[2] + b[2]], 1.0 / (12.0 * h))
     };
     (five(&fu, hu), five(&fv, hv))
-}
-
-/// Partial derivatives by plain central differences: cheaper, accurate to about 1e-10
-/// relative, enough for Newton's Jacobian (which sets only the convergence rate).
-pub fn derivs_fast(p: &dyn Patch, u: f64, v: f64) -> (V3, V3) {
-    let d = p.domain();
-    let hu = 1e-6 * (d[1] - d[0]);
-    let hv = 1e-6 * (d[3] - d[2]);
-    let a = sub(p.eval(u + hu, v), p.eval(u - hu, v));
-    let b = sub(p.eval(u, v + hv), p.eval(u, v - hv));
-    (scale(a, 0.5 / hu), scale(b, 0.5 / hv))
 }
 
 /// The unit normal `Pu × Pv` (zero where the patch is singular).

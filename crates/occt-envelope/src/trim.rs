@@ -765,13 +765,20 @@ pub fn debug_check_faces(ctx: &Ctx, tr: &Trimmed, n: usize) {
             .map(|lp| {
                 let mut v = Vec::new();
                 for e in lp {
-                    for j in 0..64 {
-                        v.push(ctx.edge_uv(e, j as f64 / 64.0));
+                    for j in 0..1024 {
+                        v.push(ctx.edge_uv(e, j as f64 / 1024.0));
                     }
                 }
                 v
             })
             .collect();
+        let near = |uv: P2| {
+            loops
+                .iter()
+                .flatten()
+                .map(|p| ((p[0] - uv[0]) / (d[1] - d[0])).hypot((p[1] - uv[1]) / (d[3] - d[2])))
+                .fold(f64::INFINITY, f64::min)
+        };
         let (du, dv) = ((d[1] - d[0]) / n as f64, (d[3] - d[2]) / n as f64);
         let eps = 1e-9 * ctx.shell.size;
         let (mut extra, mut missing, mut shown) = (0.0, 0.0, 0);
@@ -798,7 +805,7 @@ pub fn debug_check_faces(ctx: &Ctx, tr: &Trimmed, n: usize) {
                         missing += a;
                     }
                     if shown < 12 {
-                        eprintln!("   patch {k}: face says {inside}, oracle {k_} at {uv:?}");
+                        eprintln!("   patch {k}: face says {inside}, oracle {k_} at {uv:?} ({:.1e} from the nearest loop point)", near(uv));
                         shown += 1;
                     }
                 }

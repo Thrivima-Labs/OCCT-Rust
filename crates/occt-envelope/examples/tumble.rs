@@ -1,4 +1,6 @@
 //! Tumbling-torus sweeps: volume, area and time. `cargo run --release --example tumble -- NAME`
+// 0.7071 is the benchmark's own number, not 1/√2
+#![allow(clippy::approx_constant, clippy::type_complexity)]
 use occt_envelope::canal::{CanalTool, CircleSpine};
 use occt_envelope::{sweep_canal_report, CompoundMotion};
 use occt_gprop::brep_gprop::{surface_properties, surface_properties_eps, volume_properties, volume_properties_eps};

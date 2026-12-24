@@ -113,7 +113,7 @@ impl Pair<'_> {
         for _ in 0..40 {
             let r = self.residual(&q);
             let c4 = row.map(|(w, qq)| (0..4).map(|k| w[k] * (q[k] - qq[k]) / s[k]).sum::<f64>());
-            if norm(r) <= tol && c4.map_or(true, |c| c.abs() <= 1e-14) {
+            if norm(r) <= tol && c4.is_none_or(|c| c.abs() <= 1e-14) {
                 return Some(q);
             }
             let j = self.jac(&q);
@@ -164,23 +164,49 @@ impl Pair<'_> {
     pub fn tangent(&self, q: &[f64; 4]) -> Option<([f64; 4], V3, f64)> {
         let s = self.scales();
         let j = self.jac(q);
-        let na = cross(j[0], j[1]);
-        let nb = cross(j[2], j[3]);
-        let t = cross(na, nb);
-        let sin = norm(t) / (norm(na) * norm(nb)).max(1e-300);
-        let t3 = unit(t);
-        // a = pinv(Ja) t3, b = pinv(-Jb)… (columns 2,3 hold −Jb)
-        let pa = lsq2(j[0], j[1], t3)?;
-        let pb = lsq2(scale(j[2], -1.0), scale(j[3], -1.0), t3)?;
-        let mut tq = [pa[0] / s[0], pa[1] / s[1], pb[0] / s[2], pb[1] / s[3]];
+        // the sheets' normals, exact where the patches know them (on a cuspidal edge too)
+        let line = |p: usize, u: f64, v: f64, a: V3, b: V3| {
+            self.shell.patches[p].normal_line(u, v).unwrap_or_else(|| {
+                let n = cross(a, b);
+                scale(n, 1.0 / norm(n).max(1e-300))
+            })
+        };
+        let na = line(self.pa, q[0], q[1], j[0], j[1]);
+        let nb = line(self.pb, q[2], q[3], j[2], j[3]);
+        let t3 = cross(na, nb);
+        let sin = norm(t3);
+        // the curve's direction in the (normalised) parameters: the null vector of the
+        // normalised 3×4 Jacobian, by its signed 3×3 minors (well defined while the Jacobian has
+        // rank 3, as it has where one sheet is singular and the other crosses it)
+        let jn: [V3; 4] = [scale(j[0], s[0]), scale(j[1], s[1]), scale(j[2], s[2]), scale(j[3], s[3])];
+        let det3 = |a: V3, b: V3, c: V3| dot(a, cross(b, c));
+        let mut tq = [
+            det3(jn[1], jn[2], jn[3]),
+            -det3(jn[0], jn[2], jn[3]),
+            det3(jn[0], jn[1], jn[3]),
+            -det3(jn[0], jn[1], jn[2]),
+        ];
         let l: f64 = tq.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if l <= 0.0 {
+        let scale_j: f64 = jn.iter().map(|c| norm(*c)).fold(0.0, f64::max);
+        if l <= 1e-14 * scale_j.powi(3) {
             return None;
         }
         for x in &mut tq {
             *x /= l;
         }
-        Some((tq, t3, sin))
+        // its sense: along the crossing's direction in space where the curve moves in space
+        let vel = [
+            (0..2).map(|k| jn[k][0] * tq[k]).sum::<f64>(),
+            (0..2).map(|k| jn[k][1] * tq[k]).sum::<f64>(),
+            (0..2).map(|k| jn[k][2] * tq[k]).sum::<f64>(),
+        ];
+        let t3u = if sin > 0.0 { scale(t3, 1.0 / sin) } else { unit(vel) };
+        if dot(vel, t3u) < 0.0 {
+            for x in &mut tq {
+                *x = -*x;
+            }
+        }
+        Some((tq, t3u, sin))
     }
 }
 
@@ -563,9 +589,6 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
                 }
             }
         }
-        if std::env::var("ENVELOPE_DEBUG").is_ok() {
-            eprintln!("   marched {} points from {:?} to {:?}; seed spent now: {}", c.q.len(), c.q[0], c.q.last().unwrap(), spent.contains(&(pa, pb, pkey(pa, pb, &q))));
-        }
         curves.push(c);
     }
     // a crossing that leaves a patch across a glue goes on in the patch glued there: trace
@@ -738,6 +761,8 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
         let mut ended = false;
         let mut fix: Option<EndFix> = None;
         let mut travelled = 0.0;
+        let mut travelled4 = 0.0;
+        let s4 = pair.scales();
         let start3 = pair.fa(&q);
         for _ in 0..400_000 {
             let cur = *pts.last().unwrap();
@@ -751,17 +776,23 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
             ])
             .max(1e-300);
             let mut accepted = None;
+            // the step in the normalised parameters: from the step in space, capped where the
+            // curve barely moves in space (by a cuspidal edge, where it turns back in space)
+            let dlmax = 0.02;
             for _ in 0..30 {
-                let dl = h / speed;
+                let dl = (h / speed).min(dlmax);
                 let mut pred = cur;
                 for k in 0..4 {
                     pred[k] += tq[k] * dl * s[k];
                 }
                 if let Some(nq) = pair.newton(pred, Some((tq, pred)), tol) {
                     if let Some((ntq, nt3, sin)) = pair.tangent(&nq) {
-                        let turn = dot(nt3, t3).abs().clamp(-1.0, 1.0).acos();
+                        // accepted on the curve's course in the parameters, which stays smooth
+                        // where its course in space turns back
+                        let turn = (0..4).map(|k| ntq[k] * tq[k]).sum::<f64>().abs().clamp(-1.0, 1.0).acos();
+                        let d4 = (0..4).map(|k| ((nq[k] - cur[k]) / s[k]).powi(2)).sum::<f64>().sqrt();
                         let jump = norm(sub(pair.fa(&nq), pair.fa(&cur)));
-                        if turn < 0.15 && jump < 2.0 * h && jump > 0.2 * h {
+                        if turn < 0.15 && d4 < 2.0 * dl && d4 > 0.2 * dl {
                             if sin < 2e-3 && fold_gap(pair.shell, pair.pa, &nq[..2], pair.pb, &nq[2..]).0 >= 0.05 {
                                 let x = pair.fa(&nq);
                                 return Err(format!(
@@ -771,7 +802,7 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
                             }
                             let ntq = if (0..4).map(|k| ntq[k] * tq[k]).sum::<f64>() < 0.0 { ntq.map(|x| -x) } else { ntq };
                             let nt3 = if dot(nt3, t3) < 0.0 { scale(nt3, -1.0) } else { nt3 };
-                            accepted = Some((nq, ntq, nt3, turn, jump));
+                            accepted = Some((nq, ntq, nt3, turn, jump, d4));
                             break;
                         }
                     }
@@ -781,7 +812,7 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
                     break;
                 }
             }
-            let Some((nq, ntq, nt3, turn, jump)) = accepted else {
+            let Some((nq, ntq, nt3, turn, jump, d4)) = accepted else {
                 let x = pair.fa(&cur);
                 return Err(format!(
                     "lost the crossing of patches {} and {} near ({:.4}, {:.4}, {:.4}) at {:?} after {} points (sin {:.2e})",
@@ -850,8 +881,20 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
                 break;
             }
             travelled += jump;
+            travelled4 += d4;
             let x = pair.fa(&nq);
-            if travelled > 4.0 * hmax && norm(sub(x, start3)) < 0.75 * jump.max(h) && dir > 0.0 {
+            let back4 = (0..4).map(|k| ((nq[k] - q[k]) / s4[k]).powi(2)).sum::<f64>().sqrt();
+            if dir > 0.0 && travelled4 > 8.0 * d4 && back4 < 0.75 * d4 {
+                closed = true;
+                break;
+            }
+            // a crossing of a patch with itself closes in space halfway round its loop of
+            // parameter pairs, where the pairs have swapped (the loop is kept as that half)
+            let swapped = pair.pa == pair.pb && {
+                let qs = [q[2], q[3], q[0], q[1]];
+                (0..4).map(|k| ((nq[k] - qs[k]) / s4[k]).powi(2)).sum::<f64>().sqrt() < 0.75 * d4
+            };
+            if dir > 0.0 && travelled > 4.0 * hmax && norm(sub(x, start3)) < 0.75 * jump.max(h) && swapped {
                 closed = true;
                 break;
             }
@@ -1066,8 +1109,7 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     let mut nodes: Vec<(f64, [f64; 4])> = Vec::new();
     let mut seed = seed_at(r_top);
     let mut r = r_top;
-    loop {
-        let Some(q) = solve(r, seed).or_else(|| solve(r, seed_at(r))) else { break };
+    while let Some(q) = solve(r, seed).or_else(|| solve(r, seed_at(r))) {
         if std::env::var("ENVELOPE_DEBUG").is_ok() {
             eprintln!("  node r {r:.3e} accuracy {:.2e} sin {:?} q {q:?}", pair.sensitivity(&q, w) * eta, pair.tangent(&q).map(|t| t.2));
         }
@@ -1173,7 +1215,7 @@ fn exit_point(pair: &Pair, inq: &[f64; 4], outq: &[f64; 4], tol: f64) -> Option<
             }
             let f = (edge - inq[k]) / d;
             let crossing_out = (edge == lo && outq[k] < lo) || (edge == hi && outq[k] > hi);
-            if crossing_out && (0.0..=1.0).contains(&f) && best.map_or(true, |bb| f < bb.0) {
+            if crossing_out && (0.0..=1.0).contains(&f) && best.is_none_or(|bb| f < bb.0) {
                 best = Some((f, k, edge));
             }
         }

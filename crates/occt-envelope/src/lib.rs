@@ -15,6 +15,10 @@
 //!   swept region's boundary from the corners' paths and the sides' envelopes, cut at every
 //!   crossing and classified, then carried along the normal into a solid.
 
+// numeric code indexes several arrays in step; its tuple types are spelled out where used
+#![allow(clippy::needless_range_loop, clippy::type_complexity)]
+
+pub mod api;
 pub mod assemble;
 pub mod brep;
 pub mod canal;
@@ -25,6 +29,7 @@ pub mod planar;
 pub mod ssi;
 pub mod trim;
 
+pub use api::{recognize, sweep_solid, sweep_solid_with, Tool};
 pub use motion::{CompoundMotion, Step, V3};
 pub use planar::{Frame, Op, Region, P2};
 
@@ -101,8 +106,8 @@ fn planar_motion(tool: &PrismTool, motion: &CompoundMotion) -> Result<planar::Mo
 pub fn sweep_prism(tool: &PrismTool, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError> {
     let m = planar_motion(tool, motion)?;
     let b = planar::swept_region(&m, &tool.profile, t0, t1, None)?;
-    let (face, _) = brep::planar_face(&b, &tool.frame, FIT_TOLERANCE * b.size)?;
-    brep::extrude(&face, &tool.frame, tool.z0, tool.z1)
+    let (faces, _) = brep::planar_faces(&b, &tool.frame, FIT_TOLERANCE * b.size)?;
+    brep::extrude(&faces, &tool.frame, tool.z0, tool.z1)
 }
 
 /// A prism workpiece combined by `op` with what a prism tool fills under a planar motion, when
@@ -127,8 +132,8 @@ pub fn sweep_prism_with(
         return Err(EnvelopeError::Unsupported("a fuse of prisms of different heights".into()));
     }
     let b = planar::swept_region(&m, &tool.profile, t0, t1, Some((&work.region, op)))?;
-    let (face, _) = brep::planar_face(&b, &tool.frame, FIT_TOLERANCE * b.size)?;
-    brep::extrude(&face, &tool.frame, wlo, whi)
+    let (faces, _) = brep::planar_faces(&b, &tool.frame, FIT_TOLERANCE * b.size)?;
+    brep::extrude(&faces, &tool.frame, wlo, whi)
 }
 
 /// The solid a canal tool (a torus: a ball swept round a circle) fills under any rigid motion
@@ -156,8 +161,6 @@ pub fn sweep_canal_report(
     let ratio = (raw.size / tool.r).max(1.0);
     let nt = ((96.0 * (t1 - t0).abs().max(0.5)) as usize).clamp(64, 1024);
     let ncap = ((8.0 + ratio.sqrt()) as usize).clamp(12, 64);
-    let m: usize = std::env::var("ENVELOPE_MESH").ok().and_then(|x| x.parse().ok()).unwrap_or(1);
-    let (nth, nt, ncap) = (nth * m, nt * m, ncap * m);
     let grids = [(nth, nt), (nth, ncap), (nth, nt), (nth, ncap)];
     assemble::solid_from_raw(&raw, &grids)
 }

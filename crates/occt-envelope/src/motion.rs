@@ -144,6 +144,38 @@ impl CompoundMotion {
         (x, dx)
     }
 
+    /// A body point's place, velocity and acceleration at `t` (a vector's when `free`, which
+    /// turns but does not slide). A turn by `a = rate·t` about `k` through `o` maps `x` to
+    /// `y = o + R(a)(x − o)` with `Ṙ = rate·[k]×R`, so `ẏ = R ẋ + rate k×(y − o)` and
+    /// `ÿ = R ẍ + 2 rate k×(R ẋ) + rate² k×(k×(y − o))`.
+    pub fn apply_d2(&self, t: f64, p: V3, free: bool) -> (V3, V3, V3) {
+        let (mut x, mut dx, mut ddx) = (p, [0.0; 3], [0.0; 3]);
+        for s in &self.steps {
+            match *s {
+                Step::Turn { origin, axis, rate } => {
+                    let a = rate * t;
+                    let o = if free { [0.0; 3] } else { origin };
+                    let y = add(o, rotate_vec(sub(x, o), axis, a));
+                    let rdx = rotate_vec(dx, axis, a);
+                    let rel = sub(y, o);
+                    let dy = add(rdx, scale(cross(axis, rel), rate));
+                    let ddy = add(
+                        rotate_vec(ddx, axis, a),
+                        add(scale(cross(axis, rdx), 2.0 * rate), scale(cross(axis, cross(axis, rel)), rate * rate)),
+                    );
+                    (x, dx, ddx) = (y, dy, ddy);
+                }
+                Step::Slide { per_unit } => {
+                    if !free {
+                        x = add(x, scale(per_unit, t));
+                        dx = add(dx, per_unit);
+                    }
+                }
+            }
+        }
+        (x, dx, ddx)
+    }
+
     /// The body point that is at `x` at time `t`.
     pub fn inverse(&self, t: f64, x: V3) -> V3 {
         let mut p = x;
@@ -223,6 +255,30 @@ mod tests {
             assert!(close(dv, m.apply_vec(t, d), 1e-15));
             let fdv = scale(sub(m.apply_vec(t + h, d), m.apply_vec(t - h, d)), 0.5 / h);
             assert!(close(ddv, fdv, 1e-8));
+        }
+    }
+
+    #[test]
+    fn second_derivative() {
+        let m = CompoundMotion::new()
+            .turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7)
+            .turn([0.0, 0.5, 0.5], [0.94, 0.24, 0.24], -1.0)
+            .slide([0.1, 0.2, 0.3]);
+        let p = [3.0, 1.0, 2.0];
+        for free in [false, true] {
+            let t = 0.4;
+            let h = 1e-4;
+            let f = |t: f64| m.apply_d2(t, p, free).0;
+            let (x, dx, ddx) = m.apply_d2(t, p, free);
+            for k in 0..3 {
+                let d1 = (f(t - 2.0 * h)[k] - 8.0 * f(t - h)[k] + 8.0 * f(t + h)[k] - f(t + 2.0 * h)[k]) / (12.0 * h);
+                let d2 = (f(t + h)[k] - 2.0 * x[k] + f(t - h)[k]) / (h * h);
+                assert!((d1 - dx[k]).abs() < 1e-9, "{free} {k}: {d1} vs {}", dx[k]);
+                assert!((d2 - ddx[k]).abs() < 1e-5, "{free} {k}: {d2} vs {}", ddx[k]);
+            }
+            if !free {
+                assert_eq!(x, m.apply(t, p));
+            }
         }
     }
 

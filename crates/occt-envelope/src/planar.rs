@@ -571,7 +571,7 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
                         for &(pi, j) in l {
                             if pi == pa {
                                 let d = len2(sub2(polys[pi][j].1, q));
-                                if best.map_or(true, |b| d < b.0) {
+                                if best.is_none_or(|b| d < b.0) {
                                     best = Some((d, polys[pi][j].0));
                                 }
                             }
