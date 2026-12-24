@@ -42,6 +42,7 @@ mod contact;
 mod envelope;
 pub mod error;
 pub mod motion;
+mod occlusion;
 mod profile;
 mod shadow;
 mod tool;

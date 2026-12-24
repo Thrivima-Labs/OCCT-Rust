@@ -32,7 +32,7 @@ use occt_geom::geom2d::{BSplineCurve2d, Curve2d, GeomCurve2d, HCurve2d};
 use occt_geom::{
     BSplineCurve, BSplineSurface, Curve, GeomCurve, HCurve, HSurface, Surface, TrimmedCurve,
 };
-use occt_gp::{Pnt, Pnt2d};
+use occt_gp::Pnt2d;
 use occt_topo::brep::tool as bt;
 use occt_topo::top_exp::Explorer;
 use occt_topo::{
@@ -460,6 +460,20 @@ fn fit_piece(tl: &Tool, fr: &Frame, curves: &[ContactCurve], pc: &Piece) -> Resu
     }
 }
 
+/// Five exact points inside a piece of a characteristic curve.
+fn exact_samples(tl: &Tool, fr: &Frame, curves: &[ContactCurve], pc: &Piece) -> Vec<V3> {
+    let c = &curves[pc.curve];
+    let f = &tl.faces[pc.face];
+    let span = c.span();
+    (1..=5)
+        .map(|k| {
+            let s = pc.sa + (pc.sb - pc.sa) * k as f64 / 6.0;
+            let uv = c.eval(f, fr, if s > span { s - span } else { s });
+            f.point(uv[0], uv[1])
+        })
+        .collect()
+}
+
 /// Sign of `n̂ · V` over a face (taken at an interior point where it is clearly non-zero).
 fn classify(fg: &FaceGeom, fr: &Frame, face: &Face) -> Result<f64> {
     let cls = FClass2d::new(face, 1e-9).map_err(cons("classifier"))?;
@@ -619,6 +633,9 @@ pub(crate) fn envelope_solid(
     let bld = Builder;
     let mut contact_edges: Vec<Vec<Edge>> = vec![Vec::new(); tl.faces.len()];
     let mut walls_from: Vec<BSplineCurve> = Vec::new();
+    // exact points on each wall's curve, for the occlusion test (the fit is 1e-7 off the
+    // surface, and a line through a point that far inside crosses it twice, ~1e-3 away)
+    let mut wall_samples: Vec<Vec<V3>> = Vec::new();
     let mut max_tol = 1e-7 * scale;
     for pc in &pcs {
         let fit = fit_piece(tl, fr, &curves, pc)?;
@@ -646,6 +663,7 @@ pub(crate) fn envelope_solid(
             .map_err(cons("characteristic pcurve"))?;
         contact_edges[pc.face].push(e);
         walls_from.push(fit.c3);
+        wall_samples.push(exact_samples(tl, fr, &curves, pc));
     }
 
     // 3. the tool's edges, split where characteristic curves end on them
@@ -720,8 +738,8 @@ pub(crate) fn envelope_solid(
     for eg in &tl.edges {
         emap.add(eg.edge.as_shape());
     }
-    let mut trailing: Vec<Face> = Vec::new();
-    let mut leading: Vec<Face> = Vec::new();
+    let mut trailing: Vec<(Face, usize)> = Vec::new();
+    let mut leading: Vec<(Face, usize)> = Vec::new();
     // sub-edge → (trails, leads) counts of the pieces it bounds
     let mut sides = IndexedMapOfShape::new();
     let mut side_class: Vec<(u32, u32)> = Vec::new();
@@ -791,9 +809,9 @@ pub(crate) fn envelope_solid(
                 ex.next();
             }
             if g < 0.0 {
-                trailing.push(p);
+                trailing.push((p, fi));
             } else {
-                leading.push(p);
+                leading.push((p, fi));
             }
         }
     }
@@ -810,17 +828,52 @@ pub(crate) fn envelope_solid(
             }
             let (tr, ld) = side_class[k - 1];
             if tr == 1 && ld == 1 {
-                walls_from.push(edge_bspline(s)?);
+                let c = edge_bspline(s)?;
+                let (a, b) = (c.first_parameter(), c.last_parameter());
+                let mut pts = Vec::new();
+                for k in 1..=5 {
+                    pts.push(from_pnt(
+                        &c.value(a + (b - a) * k as f64 / 6.0)
+                            .map_err(cons("wall curve"))?,
+                    ));
+                }
+                walls_from.push(c);
+                wall_samples.push(pts);
             }
+        }
+    }
+    // 5b. a slide whose paths meet the tool more than once: some piece is hidden behind
+    //     another part of the tool, and its sweep is not on the boundary (the certificate below
+    //     would refuse it too; this says why, before the work of building it)
+    if let Frame::Linear { d, .. } = *fr {
+        let mut rays = crate::occlusion::Rays::new(tl, d)?;
+        for (pieces, sign, what) in [
+            (&trailing, -1.0, "a face that trails the slide"),
+            (&leading, 1.0, "a face that leads the slide"),
+        ] {
+            for (f, fi) in pieces {
+                let mut flags = Vec::new();
+                for uv in crate::occlusion::interior_points(f, 5)? {
+                    flags.push(rays.covered(tl.faces[*fi].point(uv[0], uv[1]), sign)?);
+                }
+                crate::occlusion::refuse_hidden(&flags, what)?;
+            }
+        }
+        for pts in &wall_samples {
+            let mut flags = Vec::new();
+            for p in pts {
+                flags.push(rays.covered(*p, 1.0)? || rays.covered(*p, -1.0)?);
+            }
+            crate::occlusion::refuse_hidden(&flags, "a curve the slide carries")?;
         }
     }
     let mut faces: Vec<Shape> = Vec::new();
     let loc0 = Location::new(&motion_trsf(fr, t0));
     let loc1 = Location::new(&motion_trsf(fr, t1));
-    for f in &trailing {
+    for (f, _) in &trailing {
         faces.push(f.as_shape().moved(&loc0));
     }
-    for f in &leading {
+    for (f, _) in &leading {
         faces.push(f.as_shape().moved(&loc1));
     }
     // turns and screws: walls in quarter turns, as the steady solids
@@ -908,7 +961,6 @@ pub(crate) fn envelope_solid(
             "the envelope does not bound the swept volume (it has {v:.9}, the motion sweeps {expect:.9}): some path of the motion meets the tool twice, or the envelope folds through itself"
         )));
     }
-    let _ = Pnt::new(0.0, 0.0, 0.0);
     Ok(solid)
 }
 

@@ -22,6 +22,7 @@ occt-bop = { path = "../occt-bop" }
 occt-bopds = { path = "../occt-bopds" }
 occt-convert = { path = "../occt-convert" }
 occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-extrema2 = { path = "../occt-extrema2" }
 
 [dev-dependencies]
 occt-offset = { path = "../occt-offset" }

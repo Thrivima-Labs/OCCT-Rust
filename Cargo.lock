@@ -807,6 +807,7 @@ dependencies = [
  "occt-brepbuilder2",
  "occt-classify",
  "occt-convert",
+ "occt-extrema2",
  "occt-geom",
  "occt-gp",
  "occt-gprop",

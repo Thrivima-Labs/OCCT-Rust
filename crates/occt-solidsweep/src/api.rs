@@ -63,6 +63,16 @@ fn partial(
     t0: f64,
     t1: f64,
 ) -> Result<Shape> {
+    if let Frame::Axial { o, a, .. } = *fr {
+        // On the axis the paths shrink to points (a turn) or to lines (a screw), and orbit
+        // coordinates are singular there: the shadow and its measure are not built across it.
+        let mut rays = crate::occlusion::Rays::new(tl, a)?;
+        if !rays.hits(o, -1e3 * tl.scale, 1e3 * tl.scale)?.is_empty() {
+            return Err(SweepError::Envelope(
+                "the motion's axis passes through the tool; a sweep that stops partway is built only for tools clear of the axis".into(),
+            ));
+        }
+    }
     let sref = angular_frame(tl, fr)?;
     let pts = tl.samples(24);
     if let Frame::Axial { k, .. } = *fr {
