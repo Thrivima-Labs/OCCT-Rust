@@ -84,6 +84,16 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   bore 1.4e-11, helical groove 3.2e-10 (relative volume errors).
 - **brep-bench:** 18 cases newly pass through it (13 by the through route, 5 using the envelope); the rest of the
   solid-sweep cases are refused by it with reasons.
+- **Degenerate outlines (round 2):** saddles of `n̂·V` on its zero level become curve-network nodes; smooth
+  edges in the contact set (seams on the silhouette) are candidates; arcs lying on one another are merged; side
+  probes no seed reaches are settled by exact orbit–face intersection; slides project tool edges exactly
+  (rational poles); the through test uses exact extents. Three more closed forms (torus slid square to its axis
+  4.6e-11, capsule with seams on its outline 6.3e-10, drum 1e-5° off edge-on 3.0e-10). brep-bench: drum pushed
+  aslant, drum with rounded ends and two beads slid through a rod moved onto the sweep (all public, probe and
+  secret parameter sets of the two drum cases pass).
+- **Designed, not built** (crate docs, "Next"): layered sweeps for orbits meeting the tool more than once
+  (helical coordinates make a screw a slide, so tight helices fit too), a core shared with `occt-envelope` for
+  general motions, and a height-field union for many slides of one upright CAM tool.
 
 ## Open follow-ups across crates
 
