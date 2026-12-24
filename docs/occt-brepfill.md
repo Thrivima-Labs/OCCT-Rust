@@ -25,7 +25,7 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKBool/BRepFill` (sweeps & lofts) and `Mo
 
 ## Beyond OCCT: developable loft and loft along guides
 
-- **`api::DevelopableLoft`** (`src/developable.rs`) joins the points of two planar convex sections, or a section
+- **`api::DevelopableLoft`** (`src/transition_loft.rs`) joins the points of two planar convex sections, or a section
   and a point, that share a supporting plane. The result is their convex hull: the sheet-metal transition, where a
   corner meets a side in a flat triangle, a corner meets an arc in a cone, and parallel sides meet in a trapezoid.
   Supporting planes are labelled by the angle of the first section's outward normal, and each line, corner or arc

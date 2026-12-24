@@ -7,7 +7,7 @@ pub mod make_pipe;
 pub mod make_pipe_shell;
 pub mod thru_sections;
 
-pub use crate::developable::{DevelopableLoft, LateralFace, SectionFeature};
+pub use crate::transition_loft::{DevelopableLoft, LateralFace, SectionFeature};
 pub use loft_with_guides::LoftWithGuides;
 pub use make_pipe::MakePipe;
 pub use make_pipe_shell::MakePipeShell;
