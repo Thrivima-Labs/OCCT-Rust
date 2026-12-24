@@ -252,6 +252,12 @@ fn ensure_positive_solid(shape: Shape) -> Shape {
 }
 
 fn wrap_shell_as_solid(sewed: &Shape) -> std::result::Result<Shape, OffsetError> {
+    wrap_shell_as_solid_measured(sewed).map(|(s, _)| s)
+}
+
+/// `wrap_shell_as_solid`, with the volume it measured to orient the shell (positive once oriented; None when the
+/// measure failed or there was no shell), so that a caller checking the volume does not integrate it again.
+fn wrap_shell_as_solid_measured(sewed: &Shape) -> std::result::Result<(Shape, Option<f64>), OffsetError> {
     let bb = Builder;
     let exp = Explorer::find(sewed, ShapeEnum::Shell);
     if exp.more() {
@@ -265,12 +271,13 @@ fn wrap_shell_as_solid(sewed: &Shape) -> std::result::Result<Shape, OffsetError>
                     .map_err(|_| OffsetError::UnknownError)?;
                 let solid: Solid = bb.make_solid();
                 let _ = bb.add(solid.as_shape(), sh.as_shape());
-                return Ok(solid.as_shape().clone());
+                return Ok((solid.as_shape().clone(), Some(-gp.mass())));
             }
+            return Ok((solid_tmp.as_shape().clone(), Some(gp.mass())));
         }
-        Ok(solid_tmp.as_shape().clone())
+        Ok((solid_tmp.as_shape().clone(), None))
     } else {
-        Ok(sewed.clone())
+        Ok((sewed.clone(), None))
     }
 }
 
@@ -2970,10 +2977,8 @@ pub(crate) fn offset_convex_polyhedron_arc(
     }
 
     shell.as_shape().set_closed(true);
-    let solid = wrap_shell_as_solid(shell.as_shape())?;
-    let pos_vol = brep_gprop::volume_properties(&solid, false, false)
-        .map(|gp| gp.mass() > tol * tol * tol)
-        .unwrap_or(false);
+    let (solid, volume) = wrap_shell_as_solid_measured(shell.as_shape())?;
+    let pos_vol = volume.is_some_and(|v| v > tol * tol * tol);
     if pos_vol && is_shell_closed_manifold(&solid) {
         Ok(solid)
     } else {

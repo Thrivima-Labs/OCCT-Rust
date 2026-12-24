@@ -61,7 +61,7 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKOffset/{BRepOffset, BRepOffsetAPI}` cov
 - **`cyl_10x25` with `offset = -12`**: OCCT 8.0.2 reverses the cylinder radius to `+2` (`vol = 4π`, `h = 1`). Our port rejects inverted solid cylinders (`is_done() == false`). The underlying `BRepOffset::Surface` helper keeps OCCT's exact `Reversed` status and radius bit-for-bit.
 - **`box_top_open` thick solid with `offset = -6`**: OCCT 8.0.2 returns the original unmodified 6-face box (`vol = 6000`) when the cavity collapses. Our port rejects the collapsed cavity (`is_done() == false`).
 - **Collapsed 2D wires (`rect_20x10 -6`, `slot_20_r5 -6`)**: OCCT returns an empty wire (`edges = 0`); our port sets `is_done() == false`. Both agree on collapse.
-- **Degenerate pole edges on `box_10x20x30 +2.0 arc`**: dropping the zero-length degenerated pole edge from each spherical triangle wire matches OCCT's exact `26 faces / 48 edges / 24 vertices` topology and `1.28e-14` Hausdorff distance, while `occt-check` currently flags `valid = false` on the trimmed pole wire (OCCT itself reports `valid = true`).
+- **Box `Arc` corners**: the box's positive `Arc` offset goes through the convex-polyhedron builder, whose corner spheres are turned, as `BRepOffset_Offset::Init(Vertex)` turns them, so that the patch sits about u = π, v = 0 with no pole or seam inside it (the builder picks the pole direction its own way: the one farthest from the face normals). The former construction (spheres about z, pole edge dropped) matched OCCT's `26 / 48 / 24` topology but left each octant's wire open in UV, so `occt-check` reported `valid = false`; the result is valid now (`tests/box_arc_offset_valid.rs`).
 
 ## OCCT undefined behaviour excluded from the goldens
 
@@ -98,7 +98,7 @@ Single-threaded, best of 5 (`oracle/offset_bench.cpp` at `-O2` vs `crates/occt-o
 | Operation | Rust (ns/op) | OCCT 8.0.2 (ns/op) | Ratio (OCCT / Rust) | Checksum |
 |---|---:|---:|---:|---|
 | `box_offset_intersect` | 91,524.6 | 791,609.3 | **8.65x faster** | `11424` |
-| `box_offset_arc` | 3,788,520.4 | 5,305,211.8 | **1.40x faster** | `11187.492558` |
+| `box_offset_arc` | 8,178,954.0 | 5,305,211.8 | 0.65x (valid corner patches since 2026-12-25; was 3,788,520.4 with invalid ones) | `11187.492558` |
 | `box_thick_solid` | 2,535,969.2 | 3,049,787.1 | **1.20x faster** | `2608.5` |
 | `cylinder_thick_cup` | 1,509,725.7 | 1,224,294.7 | 0.81x | `3229.55724789` |
 | `wire_offset_rect_arc` | 6,542.4 | 199,078.1 | **30.43x faster** | `69.4247779608` |
@@ -113,5 +113,4 @@ Single-threaded, best of 5 (`oracle/offset_bench.cpp` at `-O2` vs `crates/occt-o
 - **Deferred APIs** (returning `Err(Error::NotImplemented)`): `BRepOffsetAPI_DraftAngle`, `BRepOffsetAPI_MakeDraft`, `BRepOffsetAPI_MiddlePath`. `BRepOffsetAPI_MakePipe`, `MakePipeShell`, and `ThruSections` already live in `occt-brepfill`.
 - **`BRepOffsetAPI_MakeOffset` general curves / open wires**: arbitrary B-spline/ellipse contours and complex multi-domain open-wire offsets await `BRepFill_OffsetWire` (`MAT2d` / `Bisector`).
 - **General curved-surface `MakeOffset` with `Arc` rolling-ball intersection**: arbitrary freeform BSpline/mixed-concavity 3D offsets beyond the analytic/polyhedron paths currently fall back to `Offset::from_face` + `Inter3d` + `Sewing` rather than the full `BRepOffset_MakeOffset_1.cxx` loop-splitting pipeline.
-- **Degenerate pole check on `box_10x20x30 +2.0 arc`**: construct each spherical octant with an explicit 3-edge wire (matching OCCT's `0101000` curve/vertex flags) so `occt-check` reports `valid = true` alongside the exact `26 / 48 / 24` topology.
 - **Follow-up**: `occt-offset` is not yet wired into root `docs/STATUS.md` or `oracle/Makefile` (owned by the coordinator).
