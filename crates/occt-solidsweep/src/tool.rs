@@ -38,18 +38,41 @@ pub(crate) struct D2 {
 impl FaceGeom {
     fn new(face: &Face) -> Result<FaceGeom> {
         let (Some(surf), loc) = bt::surface(face) else {
-            return Err(SweepError::BadTool("a face of the tool has no surface".into()));
+            return Err(SweepError::BadTool(
+                "a face of the tool has no surface".into(),
+            ));
         };
-        let t = loc.transformation().clone();
+        let t = *loc.transformation();
         let tr = if loc.is_identity() { None } else { Some(t) };
-        let sign = if face.as_shape().orientation() == Orientation::Reversed { -1.0 } else { 1.0 };
+        let sign = if face.as_shape().orientation() == Orientation::Reversed {
+            -1.0
+        } else {
+            1.0
+        };
         let (u0, u1, v0, v1) = occt_bnd::brep_bnd_lib::uv_bounds(face)
             .map_err(|e| SweepError::BadTool(format!("a face's parameter bounds: {e}")))?;
-        let uper = if surf.is_u_periodic() { surf.u_period().ok() } else { None };
-        let vper = if surf.is_v_periodic() { surf.v_period().ok() } else { None };
+        let uper = if surf.is_u_periodic() {
+            surf.u_period().ok()
+        } else {
+            None
+        };
+        let vper = if surf.is_v_periodic() {
+            surf.v_period().ok()
+        } else {
+            None
+        };
         let cls = FClass2d::new(face, 1e-9)
             .map_err(|e| SweepError::BadTool(format!("a face's classifier: {e}")))?;
-        Ok(FaceGeom { face: face.clone(), surf, tr, sign, ub: [u0, u1, v0, v1], uper, vper, cls })
+        Ok(FaceGeom {
+            face: face.clone(),
+            surf,
+            tr,
+            sign,
+            ub: [u0, u1, v0, v1],
+            uper,
+            vper,
+            cls,
+        })
     }
 
     #[inline]
@@ -91,7 +114,14 @@ impl FaceGeom {
                 suv: self.tv(d.d2uv),
                 svv: self.tv(d.d2v),
             },
-            Err(_) => D2 { p: [f64::NAN; 3], su: [0.0; 3], sv: [0.0; 3], suu: [0.0; 3], suv: [0.0; 3], svv: [0.0; 3] },
+            Err(_) => D2 {
+                p: [f64::NAN; 3],
+                su: [0.0; 3],
+                sv: [0.0; 3],
+                suu: [0.0; 3],
+                suv: [0.0; 3],
+                svv: [0.0; 3],
+            },
         }
     }
 
@@ -107,11 +137,10 @@ impl FaceGeom {
 
     /// Whether `(u, v)` lies in the face (or on its boundary).
     pub fn inside(&self, u: f64, v: f64) -> bool {
-        matches!(self.cls.perform(&Pnt2d::new(u, v), true), Ok(State::In) | Ok(State::On))
-    }
-
-    pub fn is_plane(&self) -> bool {
-        matches!(&*self.surf, occt_geom::Surface::Plane(_))
+        matches!(
+            self.cls.perform(&Pnt2d::new(u, v), true),
+            Ok(State::In) | Ok(State::On)
+        )
     }
 }
 
@@ -132,21 +161,13 @@ pub(crate) struct EdgeGeom {
 
 impl EdgeGeom {
     pub fn point(&self, t: f64) -> V3 {
-        let Some(c) = &self.curve else { return [f64::NAN; 3] };
+        let Some(c) = &self.curve else {
+            return [f64::NAN; 3];
+        };
         match c.d0(t) {
             Ok(p) => match &self.tr {
                 Some(tr) => from_pnt(&p.transformed(tr)),
                 None => from_pnt(&p),
-            },
-            Err(_) => [f64::NAN; 3],
-        }
-    }
-    pub fn tangent(&self, t: f64) -> V3 {
-        let Some(c) = &self.curve else { return [f64::NAN; 3] };
-        match c.d1(t) {
-            Ok(d) => match &self.tr {
-                Some(tr) => from_vec(&d.d1.transformed(tr)),
-                None => from_vec(&d.d1),
             },
             Err(_) => [f64::NAN; 3],
         }
@@ -187,6 +208,142 @@ pub(crate) struct Tool {
     pub scale: f64,
 }
 
+/// One wire of a face in boundary order: each edge (as the wire holds it) with the parameter
+/// points where it starts and ends.
+fn wire_ends(wire: &occt_topo::Wire, face: &Face) -> Vec<(Edge, Pnt2d, Pnt2d)> {
+    let mut out = Vec::new();
+    if let Ok(mut wex) = occt_brepadaptor::WireExplorer::with_face(wire, face) {
+        while wex.more() {
+            let e = wex.current().clone();
+            let (pc, a, b, _) = bt::curve_on_surface(&e, face);
+            if let Some(pc) = pc {
+                if let (Ok(pa), Ok(pb)) = (pc.value(a), pc.value(b)) {
+                    let (s, t) = if e.orientation() == Orientation::Reversed {
+                        (pb, pa)
+                    } else {
+                        (pa, pb)
+                    };
+                    out.push((e, s, t));
+                }
+            }
+            if wex.next().is_err() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Where a loop jumps in parameter space from `q` to `p` across a singular line of the surface
+/// (every point between them is the same 3D point: a pole, an apex), with no degenerate edge
+/// to carry it.
+fn singular_gap(surf: &HSurface, q: Pnt2d, p: Pnt2d, tol: f64) -> bool {
+    let (dx, dy) = (p.x() - q.x(), p.y() - q.y());
+    if dx.hypot(dy) <= 1e-9 {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (surf.value(q.x(), q.y()), surf.value(p.x(), p.y())) else {
+        return false;
+    };
+    if a.distance(&b) > tol {
+        return false;
+    }
+    [0.25, 0.5, 0.75].iter().all(|w| {
+        surf.value(q.x() + w * dx, q.y() + w * dy)
+            .is_ok_and(|m| m.distance(&a) <= tol)
+    })
+}
+
+/// The tool, with the degenerate edges its faces lack put in.
+///
+/// A face whose boundary runs into a pole along one meridian and out along another, with no
+/// degenerate edge between, has a loop that jumps in parameter space; classification in
+/// parameter space closes it with a chord (misplacing a whole corner of the face), and the face
+/// cannot be split. The missing edge is the straight parameter line across the jump, on the
+/// pole's vertex: what `ShapeFix_Wire::FixDegenerated` would add.
+pub(crate) fn healed(shape: &Shape) -> Result<Shape> {
+    let bld = occt_topo::Builder;
+    let mut reshape = occt_brepbuilder2::reshape::ReShape::new();
+    let mut changed = false;
+    let mut fx = Explorer::find(shape, ShapeEnum::Face);
+    while fx.more() {
+        let face = Face::from_shape_unchecked(fx.current().oriented(Orientation::Forward));
+        fx.next();
+        let (Some(surf), loc) = bt::surface(&face) else {
+            continue;
+        };
+        let tol = bt::tolerance_face(&face).max(1e-7);
+        let mut wires = Vec::new();
+        let mut face_changed = false;
+        let mut wx = Explorer::find(face.as_shape(), ShapeEnum::Wire);
+        while wx.more() {
+            let wire = occt_topo::Wire::from_shape_unchecked(wx.current().clone());
+            wx.next();
+            let ends = wire_ends(&wire, &face);
+            let n = ends.len();
+            let mut edges: Vec<Edge> = Vec::new();
+            let mut gaps = false;
+            for i in 0..n {
+                edges.push(ends[i].0.clone());
+                let (q, p) = (ends[i].2, ends[(i + 1) % n].1);
+                if n > 1 && singular_gap(&surf, q, p, tol) {
+                    let v = occt_topo::top_exp::last_vertex(&ends[i].0, true);
+                    let len = (p.x() - q.x()).hypot(p.y() - q.y());
+                    let dir = occt_gp::Dir2d::new((p.x() - q.x()) / len, (p.y() - q.y()) / len)
+                        .map_err(|e| SweepError::BadTool(format!("{e}")))?;
+                    let line = occt_geom::geom2d::Line2d::new(occt_gp::Ax2d::new(q, dir));
+                    let de = bld.make_edge_empty();
+                    let mut vf = v.clone();
+                    vf.set_orientation(Orientation::Forward);
+                    let mut vr = v.clone();
+                    vr.set_orientation(Orientation::Reversed);
+                    let fail =
+                        |e: occt_topo::Error| SweepError::BadTool(format!("healing a pole: {e}"));
+                    bld.add(de.as_shape(), vf.as_shape()).map_err(fail)?;
+                    bld.add(de.as_shape(), vr.as_shape()).map_err(fail)?;
+                    bld.update_edge_pcurve_face(
+                        &de,
+                        Some(std::sync::Arc::new(occt_geom::geom2d::Curve2d::Line(line))),
+                        &face,
+                        tol,
+                    )
+                    .map_err(fail)?;
+                    bld.degenerated(&de, true).map_err(fail)?;
+                    bld.range(&de, 0.0, len, false).map_err(fail)?;
+                    edges.push(de);
+                    gaps = true;
+                }
+            }
+            if gaps {
+                let nw = bld.make_wire();
+                for e in &edges {
+                    bld.add(nw.as_shape(), e.as_shape())
+                        .map_err(|e| SweepError::BadTool(format!("{e}")))?;
+                }
+                wires.push(nw.as_shape().oriented(wire.as_shape().orientation()));
+                face_changed = true;
+            } else {
+                wires.push(wire.as_shape().clone());
+            }
+        }
+        if face_changed {
+            let nf = bld.make_face_loc(Some(surf), &loc, bt::tolerance_face(&face));
+            for w in &wires {
+                bld.add(nf.as_shape(), w)
+                    .map_err(|e| SweepError::BadTool(format!("{e}")))?;
+            }
+            reshape.replace(face.as_shape(), nf.as_shape());
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(shape.clone());
+    }
+    reshape
+        .apply(shape, ShapeEnum::Shape)
+        .map_err(|e| SweepError::BadTool(format!("healing the tool: {e}")))
+}
+
 impl Tool {
     pub fn new(shape: &Shape) -> Result<Tool> {
         let mut fmap = IndexedMapOfShape::new();
@@ -208,7 +365,11 @@ impl Tool {
                 let idx = if k == 0 {
                     emap.add(e.as_shape());
                     let (c, loc, t0, t1) = bt::curve(&e);
-                    let tr = if loc.is_identity() { None } else { Some(loc.transformation().clone()) };
+                    let tr = if loc.is_identity() {
+                        None
+                    } else {
+                        Some(*loc.transformation())
+                    };
                     edges.push(EdgeGeom {
                         edge: e.clone(),
                         curve: c,
@@ -238,13 +399,18 @@ impl Tool {
         let mut bb = occt_bnd::BndBox::new();
         occt_bnd::brep_bnd_lib::add(shape, &mut bb, false)
             .map_err(|e| SweepError::BadTool(format!("bounding box: {e}")))?;
-        let (x0, y0, z0, x1, y1, z1) =
-            bb.get().map_err(|e| SweepError::BadTool(format!("bounding box: {e}")))?;
+        let (x0, y0, z0, x1, y1, z1) = bb
+            .get()
+            .map_err(|e| SweepError::BadTool(format!("bounding box: {e}")))?;
         let scale = ((x1 - x0).powi(2) + (y1 - y0).powi(2) + (z1 - z0).powi(2)).sqrt();
         if !(scale.is_finite() && scale > 0.0) {
             return Err(SweepError::BadTool("the tool has no extent".into()));
         }
-        Ok(Tool { faces, edges, scale })
+        Ok(Tool {
+            faces,
+            edges,
+            scale,
+        })
     }
 
     /// Points spread over the tool's faces and edges (for clearance checks, never for geometry).

@@ -10,7 +10,10 @@ use std::f64::consts::PI;
 // Adaptive integration: the fixed-order rule loses ~1e-3 on faces bounded by intersection
 // B-splines, far above what these tests measure.
 fn vol(s: &Shape) -> f64 {
-    volume_properties_eps(s, 1e-10, false, false).unwrap().0.mass()
+    volume_properties_eps(s, 1e-10, false, false)
+        .unwrap()
+        .0
+        .mass()
 }
 fn area(s: &Shape) -> f64 {
     surface_properties_eps(s, 1e-10, false).unwrap().0.mass()
@@ -34,7 +37,10 @@ fn rel(a: f64, b: f64) -> f64 {
 #[test]
 fn ball_turned_whole_is_a_torus() {
     let (big, r) = (5.0, 1.5);
-    let ball = MakeOneAxis::sphere_center(Pnt::new(big, 0.0, 0.7), r).solid().unwrap().into_shape();
+    let ball = MakeOneAxis::sphere_center(Pnt::new(big, 0.0, 0.7), r)
+        .solid()
+        .unwrap()
+        .into_shape();
     let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
     let t = std::time::Instant::now();
     let s = sweep_solid(&ball, &Motion::turn(axis), 0.0, 2.0 * PI).unwrap();
@@ -43,7 +49,11 @@ fn ball_turned_whole_is_a_torus() {
     let a = area(&s);
     let ve = 2.0 * PI * PI * big * r * r;
     let ae = 4.0 * PI * PI * big * r;
-    eprintln!("torus: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})", rel(v, ve), rel(a, ae));
+    eprintln!(
+        "torus: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(a, ae)
+    );
     assert!(rel(v, ve) < 1e-8 && rel(a, ae) < 1e-8);
     assert!(closed(&s));
 }
@@ -51,10 +61,11 @@ fn ball_turned_whole_is_a_torus() {
 #[test]
 fn drum_turned_whole_about_a_parallel_axis_is_a_ring() {
     let (big, rho, h) = (4.0, 1.0, 2.0);
-    let drum = MakeOneAxis::cylinder_axes(Ax2::from_pnt_dir(Pnt::new(0.0, big, -1.0), Dir::DZ), rho, h)
-        .solid()
-        .unwrap()
-        .into_shape();
+    let drum =
+        MakeOneAxis::cylinder_axes(Ax2::from_pnt_dir(Pnt::new(0.0, big, -1.0), Dir::DZ), rho, h)
+            .solid()
+            .unwrap()
+            .into_shape();
     let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
     let s = sweep_solid(&drum, &Motion::turn(axis), -1.0, -1.0 + 2.0 * PI).unwrap();
     let ve = PI * ((big + rho).powi(2) - (big - rho).powi(2)) * h;
@@ -70,7 +81,10 @@ fn ball_pushed_aslant_through_a_plate_bores_an_oblique_cylinder() {
         .solid()
         .unwrap()
         .into_shape();
-    let ball = MakeOneAxis::sphere_center(Pnt::new(-1.0, -0.5, -3.0), r).solid().unwrap().into_shape();
+    let ball = MakeOneAxis::sphere_center(Pnt::new(-1.0, -0.5, -3.0), r)
+        .solid()
+        .unwrap()
+        .into_shape();
     let d = Vec3::new(2.0, 1.0, 9.0);
     let cut = sweep_cut(&plate, &ball, &Motion::slide(d), 0.0, 1.0).unwrap();
     let cosg = 9.0 / (4.0f64 + 1.0 + 81.0).sqrt();
@@ -94,7 +108,9 @@ fn ball_screwed_through_a_rod_cuts_a_uniform_helical_groove() {
 /// bracket).
 fn ball_shadow_w(r: f64, c: f64, rho: f64, k: f64, sign: f64) -> f64 {
     // z² = ρ² − r² − c² + 2rc cos θ ≥ 0
-    let cmax = ((r * r + c * c - rho * rho) / (2.0 * r * c)).clamp(-1.0, 1.0).acos();
+    let cmax = ((r * r + c * c - rho * rho) / (2.0 * r * c))
+        .clamp(-1.0, 1.0)
+        .acos();
     let f = |th: f64| {
         let z2 = (rho * rho - r * r - c * c + 2.0 * r * c * th.cos()).max(0.0);
         sign * z2.sqrt() - k * th
@@ -130,7 +146,11 @@ fn ball_shadow_moment(c: f64, rho: f64, k: f64) -> f64 {
     let mut m = 0.0;
     // composite midpoint-Simpson on φ ∈ (−π/2, π/2)
     for i in 0..n {
-        for (x, wt) in [(-0.774_596_669_241_483_4, 5.0 / 9.0), (0.0, 8.0 / 9.0), (0.774_596_669_241_483_4, 5.0 / 9.0)] {
+        for (x, wt) in [
+            (-0.774_596_669_241_483_4, 5.0 / 9.0),
+            (0.0, 8.0 / 9.0),
+            (0.774_596_669_241_483_4, 5.0 / 9.0),
+        ] {
             let a = -PI / 2.0 + PI * i as f64 / n as f64;
             let b = a + PI / n as f64;
             let phi = 0.5 * (a + b) + 0.5 * (b - a) * x;
@@ -146,8 +166,14 @@ fn screw_groove(height: f64) {
     // A screw-invariant groove loses the same area in every plane across the axis:
     // removed = H · (2π / lead) · ∫ r dA over the shadow in (r, w = z − kθ).
     let (big, rho, lead) = (4.0, 0.8, 3.0);
-    let rod = MakeOneAxis::cylinder(big + rho + 0.5, height).solid().unwrap().into_shape();
-    let ball = MakeOneAxis::sphere_center(Pnt::new(big, 0.0, 0.0), rho).solid().unwrap().into_shape();
+    let rod = MakeOneAxis::cylinder(big + rho + 0.5, height)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let ball = MakeOneAxis::sphere_center(Pnt::new(big, 0.0, 0.0), rho)
+        .solid()
+        .unwrap()
+        .into_shape();
     let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
     let t0 = -2.0 * PI * (rho + 0.3) / lead;
     let t1 = 2.0 * PI * (height + rho + 0.3) / lead;
@@ -156,7 +182,127 @@ fn screw_groove(height: f64) {
     eprintln!("screw cut (H {height}) {:?}", t.elapsed());
     let removed = PI * (big + rho + 0.5).powi(2) * height - vol(&cut);
     let expect = height * 2.0 * PI / lead * ball_shadow_moment(big, rho, lead / (2.0 * PI));
-    eprintln!("groove: removed {removed} vs {expect} ({:.2e})", rel(removed, expect));
+    eprintln!(
+        "groove: removed {removed} vs {expect} ({:.2e})",
+        rel(removed, expect)
+    );
     assert!(rel(removed, expect) < 1e-8);
     assert!(closed(&cut));
+}
+
+#[test]
+fn ball_slid_is_a_capsule() {
+    let (r, d) = (1.5, Vec3::new(4.0, 3.0, 12.0));
+    let ball = MakeOneAxis::sphere_center(Pnt::new(1.0, -2.0, 0.5), r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let t = std::time::Instant::now();
+    let s = sweep_solid(&ball, &Motion::slide(d), 0.0, 1.0).unwrap();
+    eprintln!("capsule sweep {:?}", t.elapsed());
+    let l = d.magnitude();
+    let (v, ve) = (vol(&s), 4.0 / 3.0 * PI * r.powi(3) + PI * r * r * l);
+    let (a, ae) = (area(&s), 4.0 * PI * r * r + 2.0 * PI * r * l);
+    eprintln!(
+        "capsule: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(a, ae)
+    );
+    assert!(rel(v, ve) < 1e-7 && rel(a, ae) < 1e-7);
+    assert!(closed(&s));
+}
+
+#[test]
+fn ball_turned_partway_is_a_torus_piece_with_round_ends() {
+    let (big, r, turn) = (5.0, 1.0, 2.0);
+    let ball = MakeOneAxis::sphere_center(Pnt::new(big, 0.0, 0.0), r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let s = sweep_solid(&ball, &Motion::turn(axis), 0.0, turn).unwrap();
+    let (v, ve) = (
+        vol(&s),
+        4.0 / 3.0 * PI * r.powi(3) + turn * PI * r * r * big,
+    );
+    eprintln!("turned ball: volume {v} vs {ve} ({:.2e})", rel(v, ve));
+    assert!(rel(v, ve) < 1e-7);
+    assert!(closed(&s));
+}
+
+#[test]
+fn ball_screwed_partway_is_a_spring_coil() {
+    // Pappus for a helical tube: the volume is the disc's area times the length of the helix
+    // its centre runs along, plus the two half balls at the ends.
+    let (big, r, lead, turn) = (2.0, 0.4, 1.5, 3.0 * 2.0 * PI);
+    let ball = MakeOneAxis::sphere_center(Pnt::new(big, 0.0, 0.0), r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let s = sweep_solid(&ball, &Motion::screw(axis, lead), 0.0, turn).unwrap();
+    let k = lead / (2.0 * PI);
+    let path = turn * (big * big + k * k).sqrt();
+    let (v, ve) = (vol(&s), 4.0 / 3.0 * PI * r.powi(3) + PI * r * r * path);
+    eprintln!("coil: volume {v} vs {ve} ({:.2e})", rel(v, ve));
+    assert!(rel(v, ve) < 1e-7);
+    assert!(closed(&s));
+}
+
+#[test]
+fn rounded_block_slid_aslant_obeys_steiner() {
+    // Everything within r of the box B slid along d is the zonotope Z = B ⊕ [0, d] grown by r:
+    // V = V(Z) + S(Z) r + π (a + b + c + |d|) r² + 4πr³/3 (Steiner's formula).
+    use occt_offset::{JoinType, MakeOffsetShape, OffsetMode};
+    let (a, b, c, r) = (8.0, 4.0, 2.0, 1.0);
+    let d = [8.0f64, 5.0, 3.0];
+    let core = MakeBox::from_corners(&Pnt::new(1.0, 1.0, 1.0), &Pnt::new(9.0, 5.0, 3.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let mut grown = MakeOffsetShape::new();
+    grown.perform_by_join(
+        &core,
+        r,
+        1e-7,
+        OffsetMode::Skin,
+        false,
+        false,
+        JoinType::Arc,
+        false,
+    );
+    assert!(grown.is_done());
+    let block = grown.shape().clone();
+    let t = std::time::Instant::now();
+    let s = sweep_solid(
+        &block,
+        &Motion::slide(Vec3::new(d[0], d[1], d[2])),
+        0.0,
+        1.0,
+    )
+    .unwrap();
+    eprintln!("rounded block sweep {:?}", t.elapsed());
+    let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let vz = a * b * c + d[0].abs() * b * c + d[1].abs() * c * a + d[2].abs() * a * b;
+    let cr = |u: [f64; 3]| {
+        let w = [
+            u[1] * d[2] - u[2] * d[1],
+            u[2] * d[0] - u[0] * d[2],
+            u[0] * d[1] - u[1] * d[0],
+        ];
+        (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt()
+    };
+    let sz = 2.0 * (a * b + b * c + c * a)
+        + 2.0 * (a * cr([1.0, 0.0, 0.0]) + b * cr([0.0, 1.0, 0.0]) + c * cr([0.0, 0.0, 1.0]));
+    let ve = vz + sz * r + PI * (a + b + c + dl) * r * r + 4.0 / 3.0 * PI * r.powi(3);
+    let ae = sz + 2.0 * PI * (a + b + c + dl) * r + 4.0 * PI * r * r;
+    let (v, ar) = (vol(&s), area(&s));
+    eprintln!(
+        "rounded block: volume {v} vs {ve} ({:.2e}); area {ar} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(ar, ae)
+    );
+    assert!((ve - 694.654_452_730_443_5).abs() < 1e-9 && (ae - 474.11451085738198).abs() < 1e-9);
+    assert!(rel(v, ve) < 1e-7 && rel(ar, ae) < 1e-7);
+    assert!(closed(&s));
 }

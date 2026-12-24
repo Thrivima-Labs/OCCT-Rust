@@ -43,7 +43,7 @@ pub(crate) fn contact_gn(f: &FaceGeom, fr: &Frame, u: f64, v: f64) -> f64 {
     let (p, su, sv) = f.d1(u, v);
     let n = mul(cross(su, sv), f.sign());
     let nn = norm(n);
-    if !(nn > 0.0) || !p[0].is_finite() {
+    if nn.is_nan() || nn <= 0.0 || !p[0].is_finite() {
         return f64::NAN;
     }
     dot(n, fr.velocity(p)) / nn
@@ -251,8 +251,16 @@ pub(crate) fn boundary_roots(tool: &Tool, fr: &Frame, fi: usize) -> Vec<Root> {
                     let tr = 0.5 * (a + b);
                     let uv = uv_on(pc, tr);
                     let p = e.point(tr);
-                    if !roots.iter().any(|r: &Root| r.edge == ei && norm(sub(r.p, p)) < 1e-9 * tool.scale) {
-                        roots.push(Root { edge: ei, t: tr, uv, p });
+                    if !roots
+                        .iter()
+                        .any(|r: &Root| r.edge == ei && norm(sub(r.p, p)) < 1e-9 * tool.scale)
+                    {
+                        roots.push(Root {
+                            edge: ei,
+                            t: tr,
+                            uv,
+                            p,
+                        });
                     }
                 }
                 tp = t;
@@ -357,7 +365,7 @@ pub(crate) fn trace_face(tool: &Tool, fr: &Frame, fi: usize, roots: &[Root]) -> 
     }
     // Segments per cell.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-    let mut link = |a: usize, b: usize, adj: &mut Vec<Vec<usize>>| {
+    let link = |a: usize, b: usize, adj: &mut Vec<Vec<usize>>| {
         if a != usize::MAX && b != usize::MAX && a != b {
             adj[a].push(b);
             adj[b].push(a);
@@ -369,7 +377,10 @@ pub(crate) fn trace_face(tool: &Tool, fr: &Frame, fi: usize, roots: &[Root]) -> 
             let top = hnode[i * (nv + 1) + j + 1];
             let left = vnode[i * nv + j];
             let right = vnode[(i + 1) * nv + j];
-            let ids: Vec<usize> = [bottom, right, top, left].into_iter().filter(|&x| x != usize::MAX).collect();
+            let ids: Vec<usize> = [bottom, right, top, left]
+                .into_iter()
+                .filter(|&x| x != usize::MAX)
+                .collect();
             match ids.len() {
                 2 => link(ids[0], ids[1], &mut adj),
                 4 => {
@@ -417,7 +428,10 @@ pub(crate) fn trace_face(tool: &Tool, fr: &Frame, fi: usize, roots: &[Root]) -> 
         let mut cur = s;
         let mut closed = false;
         loop {
-            let next = adj[cur].iter().copied().find(|&x| x != prev && (!used[x] || (x == s && chain.len() > 2)));
+            let next = adj[cur]
+                .iter()
+                .copied()
+                .find(|&x| x != prev && (!used[x] || (x == s && chain.len() > 2)));
             match next {
                 Some(n) if n == s => {
                     closed = true;
@@ -602,7 +616,13 @@ fn clip(
 ) {
     let inside: Vec<bool> = pts.iter().map(|p| f.inside(p[0], p[1])).collect();
     if closed && inside.iter().all(|&b| b) {
-        out.push(ContactCurve { face: fi, uv: pts, closed: true, wrap, ends: [None, None] });
+        out.push(ContactCurve {
+            face: fi,
+            uv: pts,
+            closed: true,
+            wrap,
+            ends: [None, None],
+        });
         return;
     }
     let n = pts.len();
@@ -675,13 +695,20 @@ fn clip(
                 let d = sub2(q1, q0);
                 let ab = sub2(b, a);
                 let den = cross2(d, ab);
-                let mut mu = if den.abs() > 1e-300 { cross2(sub2(a, q0), ab) / den } else { dot2(sub2(a, q0), d) / dot2(d, d) };
+                let mut mu = if den.abs() > 1e-300 {
+                    cross2(sub2(a, q0), ab) / den
+                } else {
+                    dot2(sub2(a, q0), d) / dot2(d, d)
+                };
                 let dl = norm2(d).max(1e-300);
                 let mut nu = [-d[1] / dl, d[0] / dl];
                 if dot2(nu, sub2(lerp2(a, b, 0.5), q0)) < 0.0 {
                     nu = mul2(nu, -1.0);
                 }
-                let off = mul2(nu, 1e-9 * (f.ub[1] - f.ub[0]).abs().max((f.ub[3] - f.ub[2]).abs()));
+                let off = mul2(
+                    nu,
+                    1e-9 * (f.ub[1] - f.ub[0]).abs().max((f.ub[3] - f.ub[2]).abs()),
+                );
                 let h = |m: f64| {
                     let p = add2(add2(q0, mul2(d, m)), off);
                     contact_gn(f, fr, p[0], p[1])
@@ -718,11 +745,27 @@ fn clip(
                     }
                 }
                 let uv = add2(q0, mul2(d, mu));
-                let t = e.t0 + (e.t1 - e.t0) * mu;
+                // `q0` was moved by whole periods next to the curve: bring the parameter back
+                // onto the edge, whose pcurve spans the period
+                let t = e.t0
+                    + (e.t1 - e.t0)
+                        * if (0.0..=1.0).contains(&mu) {
+                            mu
+                        } else {
+                            mu.rem_euclid(1.0)
+                        };
                 if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
-                    eprintln!("pole end: a {a:?} b {b:?} q0 {q0:?} d {d:?} mu {mu} uv {uv:?} g {}", h(mu));
+                    eprintln!(
+                        "pole end: a {a:?} b {b:?} q0 {q0:?} d {d:?} mu {mu} uv {uv:?} g {}",
+                        h(mu)
+                    );
                 }
-                return Some(Root { edge: ei, t, uv, p: pole });
+                return Some(Root {
+                    edge: ei,
+                    t,
+                    uv,
+                    p: pole,
+                });
             }
         }
         None
@@ -740,7 +783,11 @@ fn clip(
         let b = i - 1;
         let mut uv: Vec<V2> = Vec::new();
         let mut ends = [None, None];
-        let r0 = if a > 0 { nearest_root(pts[a - 1], pts[a]) } else { nearest_root(pts[a], pts[(a + 1).min(n - 1)]) };
+        let r0 = if a > 0 {
+            nearest_root(pts[a - 1], pts[a])
+        } else {
+            nearest_root(pts[a], pts[(a + 1).min(n - 1)])
+        };
         if let Some(r) = r0 {
             let ruv = unwrap_near(f, r.uv, pts[a]);
             if dist2(ruv, pts[a]) > 1e-12 {
@@ -749,7 +796,11 @@ fn clip(
             ends[0] = Some(Root { uv: ruv, ..r });
         }
         uv.extend_from_slice(&pts[a..=b]);
-        let r1 = if b + 1 < n { nearest_root(pts[b], pts[b + 1]) } else { nearest_root(pts[b], pts[b.saturating_sub(1)]) };
+        let r1 = if b + 1 < n {
+            nearest_root(pts[b], pts[b + 1])
+        } else {
+            nearest_root(pts[b], pts[b.saturating_sub(1)])
+        };
         if let Some(r) = r1 {
             let ruv = unwrap_near(f, r.uv, pts[b]);
             if dist2(ruv, pts[b]) > 1e-12 {
@@ -757,8 +808,25 @@ fn clip(
             }
             ends[1] = Some(Root { uv: ruv, ..r });
         }
+        if std::env::var_os("OCCT_SWEEP_DEBUG").is_some()
+            && (ends[0].is_none() || ends[1].is_none())
+        {
+            eprintln!(
+                "clip: face {fi} ub {:?} open end: a {a} b {b} n {n} first {:?} last {:?} roots {:?}",
+                f.ub,
+                pts[a],
+                pts[b],
+                roots.iter().map(|r| (r.edge, r.uv)).collect::<Vec<_>>()
+            );
+        }
         if uv.len() >= 2 {
-            out.push(ContactCurve { face: fi, uv, closed: false, wrap: [0.0, 0.0], ends });
+            out.push(ContactCurve {
+                face: fi,
+                uv,
+                closed: false,
+                wrap: [0.0, 0.0],
+                ends,
+            });
         }
     }
 }

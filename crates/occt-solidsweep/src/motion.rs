@@ -76,12 +76,19 @@ impl Motion {
                 let dh = mul(d, 1.0 / n);
                 let e1 = perpendicular(dh);
                 let e2 = cross(dh, e1);
-                Ok(Frame::Linear { e1, e2, d, inv_d2: 1.0 / (n * n) })
+                Ok(Frame::Linear {
+                    e1,
+                    e2,
+                    d,
+                    inv_d2: 1.0 / (n * n),
+                })
             }
             Motion::Turn { axis } => Ok(Frame::axial(axis, 0.0)),
             Motion::Screw { axis, lead } => {
                 if !lead.is_finite() {
-                    return Err(SweepError::BadMotion("the screw's lead is not finite".into()));
+                    return Err(SweepError::BadMotion(
+                        "the screw's lead is not finite".into(),
+                    ));
                 }
                 Ok(Frame::axial(axis, lead / (2.0 * PI)))
             }
@@ -95,7 +102,13 @@ pub(crate) enum Frame {
     /// Slide: `q = (x·e1, x·e2)`, `s = x·d / |d|²`.
     Linear { e1: V3, e2: V3, d: V3, inv_d2: f64 },
     /// Turn (`k = 0`) or screw: `q = (r, z − kθ)`, `s = θ` (unwrapped near a reference angle).
-    Axial { o: V3, e1: V3, e2: V3, a: V3, k: f64 },
+    Axial {
+        o: V3,
+        e1: V3,
+        e2: V3,
+        a: V3,
+        k: f64,
+    },
 }
 
 impl Frame {
@@ -103,7 +116,13 @@ impl Frame {
         let a = from_dir(axis.direction());
         let e1 = perpendicular(a);
         let e2 = cross(a, e1);
-        Frame::Axial { o: from_pnt(axis.location()), e1, e2, a, k }
+        Frame::Axial {
+            o: from_pnt(axis.location()),
+            e1,
+            e2,
+            a,
+            k,
+        }
     }
 
     /// Velocity of the motion at `x` (the same at every instant).
@@ -164,20 +183,18 @@ impl Frame {
             Frame::Linear { e1, e2, d, .. } => add(add(mul(e1, q[0]), mul(e2, q[1])), mul(d, s)),
             Frame::Axial { o, e1, e2, a, k } => {
                 let (c, sn) = (s.cos(), s.sin());
-                add(o, add(add(mul(e1, q[0] * c), mul(e2, q[0] * sn)), mul(a, q[1] + k * s)))
+                add(
+                    o,
+                    add(
+                        add(mul(e1, q[0] * c), mul(e2, q[0] * sn)),
+                        mul(a, q[1] + k * s),
+                    ),
+                )
             }
         }
     }
 
     pub fn is_axial(&self) -> bool {
         matches!(self, Frame::Axial { .. })
-    }
-
-    /// Lead per radian (0 for slides and turns).
-    pub fn k(&self) -> f64 {
-        match *self {
-            Frame::Linear { .. } => 0.0,
-            Frame::Axial { k, .. } => k,
-        }
     }
 }

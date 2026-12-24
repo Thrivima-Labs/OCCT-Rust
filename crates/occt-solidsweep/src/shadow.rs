@@ -84,7 +84,11 @@ impl<'a> Shadow<'a> {
     /// The 2D point of candidate `c` at `s`.
     pub fn eval(&self, c: usize, s: f64) -> V2 {
         match &self.cands[c] {
-            Cand::Edge { edge, .. } => self.fr.project(self.tool.edges[*edge].point(s), self.sref).0,
+            Cand::Edge { edge, .. } => {
+                self.fr
+                    .project(self.tool.edges[*edge].point(s), self.sref)
+                    .0
+            }
             Cand::Contact { curve, .. } => {
                 let cc = &self.curves[*curve];
                 let f = &self.tool.faces[cc.face];
@@ -95,22 +99,11 @@ impl<'a> Shadow<'a> {
         }
     }
 
-    /// The 3D point of the tool a candidate's point comes from (None for window lines).
-    pub fn eval3(&self, c: usize, s: f64) -> Option<V3> {
-        match &self.cands[c] {
-            Cand::Edge { edge, .. } => Some(self.tool.edges[*edge].point(s)),
-            Cand::Contact { curve, .. } => {
-                let cc = &self.curves[*curve];
-                let f = &self.tool.faces[cc.face];
-                let uv = cc.eval(f, &self.fr, s);
-                Some(f.point(uv[0], uv[1]))
-            }
-            Cand::Line { .. } => None,
-        }
-    }
-
     fn in_window(&self, q: V2) -> bool {
-        q[0] >= self.window[0] && q[0] <= self.window[1] && q[1] >= self.window[2] && q[1] <= self.window[3]
+        q[0] >= self.window[0]
+            && q[0] <= self.window[1]
+            && q[1] >= self.window[2]
+            && q[1] <= self.window[3]
     }
 
     /// Whether the orbit through `q` meets the tool.
@@ -119,7 +112,11 @@ impl<'a> Shadow<'a> {
         // nearest seeds overall
         let mut best: Vec<(f64, usize, usize)> = Vec::new();
         for (fi, ss) in self.seeds.iter().enumerate() {
-            let mut local: Vec<(f64, usize)> = ss.iter().enumerate().map(|(k, (_, p))| (dist2(*p, q), k)).collect();
+            let mut local: Vec<(f64, usize)> = ss
+                .iter()
+                .enumerate()
+                .map(|(k, (_, p))| (dist2(*p, q), k))
+                .collect();
             local.sort_by(|a, b| a.0.total_cmp(&b.0));
             for &(d, k) in local.iter().take(3) {
                 best.push((d, fi, k));
@@ -141,7 +138,10 @@ impl<'a> Shadow<'a> {
                 }
                 let (p, su, sv) = f.d1(uv[0], uv[1]);
                 let dq = self.fr.dproject(p);
-                let j = [[dot(dq[0], su), dot(dq[0], sv)], [dot(dq[1], su), dot(dq[1], sv)]];
+                let j = [
+                    [dot(dq[0], su), dot(dq[0], sv)],
+                    [dot(dq[1], su), dot(dq[1], sv)],
+                ];
                 // (JᵀJ + μ diag) Δ = −Jᵀ r
                 let a11 = j[0][0] * j[0][0] + j[1][0] * j[1][0];
                 let a12 = j[0][0] * j[0][1] + j[1][0] * j[1][1];
@@ -191,30 +191,6 @@ impl<'a> Shadow<'a> {
     fn inside(&self, q: V2) -> bool {
         self.in_window(q) && self.covered(q)
     }
-
-    /// Area of `D` (∮ x dy over the loops).
-    pub fn area(&self) -> f64 {
-        let mut a = 0.0;
-        for lp in &self.loops {
-            a += loop_area(self, lp);
-        }
-        a
-    }
-}
-
-fn loop_area(sh: &Shadow, lp: &[Arc]) -> f64 {
-    let mut a = 0.0;
-    for arc in lp {
-        let n = 64;
-        let mut prev = sh.eval(arc.cand, arc.s0);
-        for k in 1..=n {
-            let s = arc.s0 + (arc.s1 - arc.s0) * k as f64 / n as f64;
-            let p = sh.eval(arc.cand, s);
-            a += 0.5 * cross2(prev, p);
-            prev = p;
-        }
-    }
-    a
 }
 
 /// Sample candidate `c` into a polyline (parameters and points).
@@ -257,7 +233,15 @@ fn sample(sh: &Shadow, c: usize, tol: f64, hmax: f64) -> Vec<(f64, V2)> {
 }
 
 /// Solve `A(s) = B(t)` near `(s, t)`.
-fn refine_crossing(sh: &Shadow, ca: usize, cb: usize, mut s: f64, mut t: f64, ra: (f64, f64), rb: (f64, f64)) -> Option<(f64, f64, V2)> {
+fn refine_crossing(
+    sh: &Shadow,
+    ca: usize,
+    cb: usize,
+    mut s: f64,
+    mut t: f64,
+    ra: (f64, f64),
+    rb: (f64, f64),
+) -> Option<(f64, f64, V2)> {
     let ha = 1e-7 * (ra.1 - ra.0).abs().max(1e-12);
     let hb = 1e-7 * (rb.1 - rb.0).abs().max(1e-12);
     let (alo, ahi) = (ra.0.min(ra.1), ra.0.max(ra.1));
@@ -340,7 +324,9 @@ pub(crate) fn angular_frame(tool: &Tool, fr: &Frame) -> Result<f64> {
         hi = hi.max(s);
     }
     if hi - lo > 2.0 * PI - 0.2 {
-        return Err(SweepError::Envelope("the tool wraps round the motion's axis".into()));
+        return Err(SweepError::Envelope(
+            "the tool wraps round the motion's axis".into(),
+        ));
     }
     Ok(0.5 * (lo + hi))
 }
@@ -398,14 +384,27 @@ pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> R
         ts.sort_by(|a, b| a.total_cmp(b));
         ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12 * (e.t1 - e.t0).abs().max(1.0));
         for w in ts.windows(2) {
-            sh.cands.push(Cand::Edge { edge: ei, t0: w[0], t1: w[1] });
+            sh.cands.push(Cand::Edge {
+                edge: ei,
+                t0: w[0],
+                t1: w[1],
+            });
         }
     }
     for (ci, c) in sh.curves.iter().enumerate() {
-        sh.cands.push(Cand::Contact { curve: ci, s0: 0.0, s1: c.span() });
+        sh.cands.push(Cand::Contact {
+            curve: ci,
+            s0: 0.0,
+            s1: c.span(),
+        });
     }
     let [x0, x1, y0, y1] = window;
-    for (a, b) in [([x0, y0], [x1, y0]), ([x1, y0], [x1, y1]), ([x1, y1], [x0, y1]), ([x0, y1], [x0, y0])] {
+    for (a, b) in [
+        ([x0, y0], [x1, y0]),
+        ([x1, y0], [x1, y1]),
+        ([x1, y1], [x0, y1]),
+        ([x0, y1], [x0, y0]),
+    ] {
         sh.cands.push(Cand::Line { a, b });
     }
     arrange(&mut sh)?;
@@ -416,15 +415,26 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
     let scale = sh.tool.scale;
     let tol_v = 1e-8 * scale;
     // Polylines.
-    let polys: Vec<Vec<(f64, V2)>> = (0..sh.cands.len()).map(|c| sample(sh, c, 1e-4 * scale, 0.02 * scale)).collect();
+    let polys: Vec<Vec<(f64, V2)>> = (0..sh.cands.len())
+        .map(|c| sample(sh, c, 1e-4 * scale, 0.02 * scale))
+        .collect();
     // Split parameters per candidate: ends plus crossings.
-    let mut splits: Vec<Vec<f64>> = sh.cands.iter().map(|c| {
-        let (a, b) = c.range();
-        vec![a, b]
-    }).collect();
+    let mut splits: Vec<Vec<f64>> = sh
+        .cands
+        .iter()
+        .map(|c| {
+            let (a, b) = c.range();
+            vec![a, b]
+        })
+        .collect();
     // Segment index with a uniform grid.
     let mut segs: Vec<(usize, usize)> = Vec::new();
-    let mut bb = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+    let mut bb = [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
     for (c, p) in polys.iter().enumerate() {
         for k in 0..p.len() - 1 {
             segs.push((c, k));
@@ -481,9 +491,16 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
         }
     }
     if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
-        eprintln!("arrange: {} crossings; self {}", crossings.len(), crossings.iter().filter(|c| c.0 == c.2).count());
+        eprintln!(
+            "arrange: {} crossings; self {}",
+            crossings.len(),
+            crossings.iter().filter(|c| c.0 == c.2).count()
+        );
         for c in crossings.iter().take(6) {
-            eprintln!("   crossing {:?} {} / {:?} {}", sh.cands[c.0], c.1, sh.cands[c.2], c.3);
+            eprintln!(
+                "   crossing {:?} {} / {:?} {}",
+                sh.cands[c.0], c.1, sh.cands[c.2], c.3
+            );
         }
     }
     let mut points: Vec<V2> = Vec::new();
@@ -513,7 +530,11 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
                 let (q0, q1) = (poly[k].1, poly[k + 1].1);
                 let d = sub2(q1, q0);
                 let l2 = dot2(d, d);
-                let w = if l2 > 0.0 { (dot2(sub2(p, q0), d) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                let w = if l2 > 0.0 {
+                    (dot2(sub2(p, q0), d) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 let dd = dist2(p, lerp2(q0, q1, w));
                 if dd < best.0 {
                     best = (dd, k, w);
@@ -532,7 +553,10 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
             let h = 1e-7 * (hi - lo).abs().max(1e-300);
             for _ in 0..30 {
                 let q = sh.eval(c, s);
-                let d = mul2(sub2(sh.eval(c, (s + h).min(hi)), sh.eval(c, (s - h).max(lo))), 1.0 / (2.0 * h));
+                let d = mul2(
+                    sub2(sh.eval(c, (s + h).min(hi)), sh.eval(c, (s - h).max(lo))),
+                    1.0 / (2.0 * h),
+                );
                 let den = dot2(d, d);
                 if den <= 0.0 {
                     break;
@@ -550,7 +574,7 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
     }
     // Arcs and vertices.
     let mut verts: Vec<V2> = Vec::new();
-    let mut vid = |q: V2, verts: &mut Vec<V2>| -> usize {
+    let vid = |q: V2, verts: &mut Vec<V2>| -> usize {
         for (i, v) in verts.iter().enumerate() {
             if dist2(*v, q) < tol_v {
                 return i;
@@ -560,10 +584,9 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
         verts.len() - 1
     };
     let mut arcs: Vec<Arc> = Vec::new();
-    for c in 0..sh.cands.len() {
+    for (c, sp) in splits.iter_mut().enumerate() {
         let (a, b) = sh.cands[c].range();
         let sgn = if b >= a { 1.0 } else { -1.0 };
-        let sp = &mut splits[c];
         sp.sort_by(|x, y| (sgn * x).total_cmp(&(sgn * y)));
         let span = (b - a).abs();
         sp.dedup_by(|x, y| (*x - *y).abs() < 1e-11 * span.max(1e-300));
@@ -574,7 +597,13 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
             if v0 == v1 && dist2(sh.eval(c, 0.5 * (w[0] + w[1])), p0) < tol_v {
                 continue;
             }
-            arcs.push(Arc { cand: c, s0: w[0], s1: w[1], v0, v1 });
+            arcs.push(Arc {
+                cand: c,
+                s0: w[0],
+                s1: w[1],
+                v0,
+                v1,
+            });
         }
     }
     sh.verts = verts;
@@ -587,23 +616,53 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
         let pm = sh.eval(arc.cand, sm);
         let tg = sub2(sh.eval(arc.cand, sm + h), sh.eval(arc.cand, sm - h));
         let l = norm2(tg);
-        if !(l > 0.0) {
+        if l.is_nan() || l <= 0.0 {
             continue;
         }
         let nl = [-tg[1] / l, tg[0] / l];
         let left = sh.inside(add2(pm, mul2(nl, delta)));
         let right = sh.inside(sub2(pm, mul2(nl, delta)));
         if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
-            eprintln!("  arc {:?} {}..{} at {:?}: left {} right {} (window {})", sh.cands[arc.cand], arc.s0, arc.s1, pm, left, right, sh.in_window(pm));
+            eprintln!(
+                "  arc {:?} {}..{} at {:?}: left {} right {} (window {})",
+                sh.cands[arc.cand],
+                arc.s0,
+                arc.s1,
+                pm,
+                left,
+                right,
+                sh.in_window(pm)
+            );
         }
         if left != right {
-            kept.push(if left { arc } else { Arc { cand: arc.cand, s0: arc.s1, s1: arc.s0, v0: arc.v1, v1: arc.v0 } });
+            kept.push(if left {
+                arc
+            } else {
+                Arc {
+                    cand: arc.cand,
+                    s0: arc.s1,
+                    s1: arc.s0,
+                    v0: arc.v1,
+                    v1: arc.v0,
+                }
+            });
         }
     }
     if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
-        eprintln!("shadow: {} candidates, {} contact curves, {} kept arcs", sh.cands.len(), sh.curves.len(), kept.len());
+        eprintln!(
+            "shadow: {} candidates, {} contact curves, {} kept arcs",
+            sh.cands.len(),
+            sh.curves.len(),
+            kept.len()
+        );
         for (i, c) in sh.curves.iter().enumerate() {
-            eprintln!("  curve {i}: face {} closed {} n {} ends {:?}", c.face, c.closed, c.uv.len(), c.ends.iter().map(|e| e.map(|r| r.edge)).collect::<Vec<_>>());
+            eprintln!(
+                "  curve {i}: face {} closed {} n {} ends {:?}",
+                c.face,
+                c.closed,
+                c.uv.len(),
+                c.ends.iter().map(|e| e.map(|r| r.edge)).collect::<Vec<_>>()
+            );
             if std::env::var_os("OCCT_SWEEP_DEBUG_UV").is_some() {
                 for (k, p) in c.uv.iter().enumerate() {
                     eprintln!("    uv {k} {p:?}");
@@ -611,14 +670,22 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
             }
         }
         for a in &kept {
-            eprintln!("  kept {:?} {:?} -> {:?}", sh.cands[a.cand], sh.verts[a.v0], sh.verts[a.v1]);
+            eprintln!(
+                "  kept {:?} {:?} -> {:?}",
+                sh.cands[a.cand], sh.verts[a.v0], sh.verts[a.v1]
+            );
         }
     }
     // Remove duplicates (a window side lying on an edge, two candidates on one curve).
     let mut uniq: Vec<Arc> = Vec::new();
     for a in kept {
         let dup = uniq.iter().any(|b| {
-            b.v0 == a.v0 && b.v1 == a.v1 && dist2(sh.eval(a.cand, 0.5 * (a.s0 + a.s1)), sh.eval(b.cand, 0.5 * (b.s0 + b.s1))) < 1e-7 * scale
+            b.v0 == a.v0
+                && b.v1 == a.v1
+                && dist2(
+                    sh.eval(a.cand, 0.5 * (a.s0 + a.s1)),
+                    sh.eval(b.cand, 0.5 * (b.s0 + b.s1)),
+                ) < 1e-7 * scale
         });
         if !dup {
             uniq.push(a);
@@ -650,7 +717,9 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
         while cur.v1 != lp[0].v0 {
             guard += 1;
             if guard > uniq.len() + 2 {
-                return Err(SweepError::Construction("the shadow's boundary does not close".into()));
+                return Err(SweepError::Construction(
+                    "the shadow's boundary does not close".into(),
+                ));
             }
             let din = tangent_in(sh, &cur);
             let back = [-din[0], -din[1]];
@@ -681,7 +750,9 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
         loops.push(lp);
     }
     if loops.is_empty() {
-        return Err(SweepError::Envelope("the tool's shadow is empty inside the region that matters".into()));
+        return Err(SweepError::Envelope(
+            "the tool's shadow is empty inside the region that matters".into(),
+        ));
     }
     sh.loops = loops;
     Ok(())

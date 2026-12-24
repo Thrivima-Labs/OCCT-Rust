@@ -39,6 +39,7 @@
 
 mod api;
 mod contact;
+mod envelope;
 pub mod error;
 pub mod motion;
 mod profile;

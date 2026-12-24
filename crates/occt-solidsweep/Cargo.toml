@@ -19,4 +19,9 @@ occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
 occt-prim = { path = "../occt-prim" }
 occt-sewing = { path = "../occt-sewing" }
 occt-bop = { path = "../occt-bop" }
+occt-bopds = { path = "../occt-bopds" }
+occt-convert = { path = "../occt-convert" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
 
+[dev-dependencies]
+occt-offset = { path = "../occt-offset" }
