@@ -62,6 +62,10 @@ pub struct Builder {
     pub(crate) non_destructive: bool,
     pub(crate) glue: GlueEnum,
     pub(crate) check_inverted: bool,
+    /// BRepFeat_Builder's overrides of Prepare and FillIn3DParts are on (see `feat_builder`).
+    pub(crate) feat_mode: bool,
+    /// BRepFeat_Builder's myRemoved: dropped from the solids' IN parts in `feat_mode`.
+    pub(crate) feat_removed: HashSet<ShapeKey>,
 }
 
 impl Default for Builder {
@@ -89,6 +93,8 @@ impl Builder {
             non_destructive: false,
             glue: GlueEnum::Off,
             check_inverted: true,
+            feat_mode: false,
+            feat_removed: HashSet::new(),
         }
     }
 
@@ -101,6 +107,7 @@ impl Builder {
         self.shapes_sd.clear();
         self.origins.clear();
         self.in_parts.clear();
+        self.feat_removed.clear();
         self.pave_filler = None;
     }
 
@@ -280,6 +287,10 @@ impl Builder {
     }
 
     pub(crate) fn prepare(&mut self) {
+        if self.feat_mode {
+            // BRepFeat_Builder::Prepare (FillRemoved finds nothing to remove before the images are filled)
+            self.report.clear();
+        }
         let bb = BRepBuilder;
         self.shape_state.shape = bb.make_compound().into_shape();
     }
@@ -1087,6 +1098,20 @@ impl Builder {
     }
 
     fn fill_in_3d_parts(&mut self, draft_solids: &mut HashMap<ShapeKey, Shape>) {
+        if self.feat_mode {
+            // BRepFeat_Builder::FillIn3DParts: the base algorithm, then the removed faces taken out of the IN parts
+            self.report.clear();
+            self.fill_in_3d_parts_base(draft_solids);
+            let removed = &self.feat_removed;
+            for l in self.in_parts.values_mut() {
+                l.retain(|f| !removed.contains(&ShapeKey(f.clone())));
+            }
+            return;
+        }
+        self.fill_in_3d_parts_base(draft_solids);
+    }
+
+    fn fill_in_3d_parts_base(&mut self, draft_solids: &mut HashMap<ShapeKey, Shape>) {
         let mut shape_box_map: HashMap<ShapeKey, BndBox> = HashMap::new();
         let mut fence: HashSet<ShapeKey> = HashSet::new();
         let mut l_faces: Vec<Shape> = Vec::new();

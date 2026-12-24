@@ -1,0 +1,27 @@
+[package]
+name = "occt-feat"
+description = "OCCT 8.0.2 TKFeat (BRepFeat_MakePrism, BRepFeat_Form, LocOpe) ported to Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+occt-bnd = { path = "../occt-bnd" }
+occt-extrema = { path = "../occt-extrema" }
+occt-classify = { path = "../occt-classify" }
+occt-check = { path = "../occt-check" }
+occt-prim = { path = "../occt-prim" }
+occt-brepbuilder = { path = "../occt-brepbuilder" }
+occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
+occt-bop = { path = "../occt-bop" }
+
+[dev-dependencies]
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-shapediff = { path = "../occt-shapediff" }
+occt-gprop = { path = "../occt-gprop" }
+occt-testkit = { path = "../occt-testkit" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

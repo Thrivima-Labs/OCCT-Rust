@@ -315,6 +315,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "occt-feat"
+version = "0.1.0"
+dependencies = [
+ "occt-bnd",
+ "occt-bop",
+ "occt-brepadaptor",
+ "occt-brepbuilder",
+ "occt-brepbuilder2",
+ "occt-check",
+ "occt-classify",
+ "occt-extrema",
+ "occt-geom",
+ "occt-gp",
+ "occt-gprop",
+ "occt-prim",
+ "occt-shapediff",
+ "occt-testkit",
+ "occt-topo",
+ "serde_json",
+]
+
+[[package]]
 name = "occt-fillet"
 version = "0.1.0"
 dependencies = [
