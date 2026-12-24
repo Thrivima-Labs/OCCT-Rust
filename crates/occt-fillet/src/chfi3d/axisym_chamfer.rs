@@ -115,7 +115,7 @@ fn face_boundary_circles(
     origin: &Pnt,
     z_vec: &Vec3,
     z_dir: &Dir,
-) -> Option<(Vec<RZ>, Vec<Pnt>)> {
+) -> Option<(Vec<RZ>, Vec<(Pnt, f64)>)> {
     let mut edge_counts: Vec<(Edge, usize)> = Vec::new();
     let mut ex = Explorer::find(f.as_shape(), ShapeEnum::Edge);
     while ex.more() {
@@ -166,10 +166,20 @@ fn face_boundary_circles(
     let mut verts = Vec::with_capacity(vmap.extent());
     for i in 1..=vmap.extent() {
         if let Ok(v) = occt_topo::topods::vertex(vmap.find_key(i)) {
-            verts.push(brep_tool::pnt(&v));
+            verts.push((brep_tool::pnt(&v), brep_tool::tolerance_vertex(&v)));
         }
     }
     Some((circles, verts))
+}
+
+/// The sign of an elementary surface's parametric normal (∂S/∂u × ∂S/∂v) against the normal its
+/// frame's main direction gives: a left-handed frame (as a revolution may build) turns it over.
+fn handedness(pos: &Ax3) -> f64 {
+    if pos.direct() {
+        1.0
+    } else {
+        -1.0
+    }
 }
 
 /// Evaluate the outward unit normal `(nr, nz)` of a face `f` at a 3D point `p_test` lying in the
@@ -184,13 +194,15 @@ fn face_outward_normal_rz(
     z_vec: &Vec3,
 ) -> Option<(f64, f64)> {
     let n_geom = match surf.as_ref() {
-        Surface::Plane(pl) => Vec3::from_dir(pl.position().direction()),
+        Surface::Plane(pl) => {
+            Vec3::from_dir(pl.position().direction()).scaled(handedness(pl.position()))
+        }
         Surface::Cylinder(cyl) => {
             let loc = cyl.position().location();
             let ax = Vec3::from_dir(cyl.position().direction());
             let dv = Vec3::from_points(loc, p_test);
             let rad = dv.subtracted(&ax.scaled(dv.dot(&ax)));
-            rad.normalized().ok()?
+            rad.normalized().ok()?.scaled(handedness(cyl.position()))
         }
         Surface::Cone(cone) => {
             let pos = cone.position();
@@ -201,11 +213,14 @@ fn face_outward_normal_rz(
             let r_hat = rad.normalized().ok()?;
             let ang = cone.semi_angle();
             // dS/du x dS/dv points along cos(ang) * r_hat - sin(ang) * ax
-            r_hat.scaled(ang.cos()).subtracted(&ax.scaled(ang.sin()))
+            r_hat
+                .scaled(ang.cos())
+                .subtracted(&ax.scaled(ang.sin()))
+                .scaled(handedness(pos))
         }
         Surface::Sphere(sph) => {
             let dv = Vec3::from_points(sph.position().location(), p_test);
-            dv.normalized().ok()?
+            dv.normalized().ok()?.scaled(handedness(sph.position()))
         }
         _ => return None,
     };
@@ -221,7 +236,10 @@ fn face_outward_normal_rz(
 /// Compute contact point at exact straight-line distance `d` along `seg` starting from its endpoint
 /// (`at_end = true` means stepping backwards from `seg.end` toward `seg.start`;
 /// `at_end = false` means stepping forwards from `seg.start` toward `seg.end`).
-fn step_chord_along_segment(seg: &MeridianSeg, at_end: bool, d: f64) -> Result<(RZ, f64)> {
+/// Where a chamfer distance `d` (a chord, in the meridian plane) from the corner reaches along
+/// `seg`: the point, its latitude on a sphere, and whether it reaches the segment's far end (within
+/// the confusion tolerance), so the chamfer consumes the whole face.
+fn step_chord_along_segment(seg: &MeridianSeg, at_end: bool, d: f64) -> Result<(RZ, f64, bool)> {
     if !d.is_finite() || d <= 1e-9 {
         return Err(Error::Domain("chamfer distance must be positive"));
     }
@@ -233,12 +251,15 @@ fn step_chord_along_segment(seg: &MeridianSeg, at_end: bool, d: f64) -> Result<(
                 (seg.start, seg.end)
             };
             let len = p0.dist(p1);
-            if d >= len - 1e-6 {
+            if (d - len).abs() <= TOL {
+                return Ok((p1, 0.0, true));
+            }
+            if d > len {
                 return Err(Error::RadiusTooBig("chamfer distance exceeds face extent"));
             }
             let t = d / len;
             let p = RZ::new(p0.r + t * (p1.r - p0.r), p0.z + t * (p1.z - p0.z));
-            Ok((p, 0.0))
+            Ok((p, 0.0, false))
         }
         MeridianKind::SphereArc {
             z_center,
@@ -246,12 +267,22 @@ fn step_chord_along_segment(seg: &MeridianSeg, at_end: bool, d: f64) -> Result<(
             phi_start,
             phi_end,
         } => {
-            if d >= 2.0 * radius - 1e-6 {
+            let (far, phi_far) = if at_end {
+                (seg.start, phi_start)
+            } else {
+                (seg.end, phi_end)
+            };
+            let near = if at_end { seg.end } else { seg.start };
+            // The chord to the far end, against which a distance that consumes the face is told.
+            if (d - near.dist(far)).abs() <= TOL {
+                return Ok((far, phi_far, true));
+            }
+            if d >= 2.0 * radius {
                 return Err(Error::RadiusTooBig("chamfer distance exceeds sphere diameter"));
             }
             let delta = 2.0 * (d / (2.0 * radius)).asin();
             let span = (phi_end - phi_start).abs();
-            if delta >= span - 1e-6 {
+            if delta >= span {
                 return Err(Error::RadiusTooBig("chamfer distance exceeds spherical face extent"));
             }
             let dir_sign = if phi_end >= phi_start { 1.0 } else { -1.0 };
@@ -261,7 +292,7 @@ fn step_chord_along_segment(seg: &MeridianSeg, at_end: bool, d: f64) -> Result<(
                 phi_start + dir_sign * delta
             };
             let p = RZ::new(radius * phi_new.cos(), z_center + radius * phi_new.sin());
-            Ok((p, phi_new))
+            Ok((p, phi_new, false))
         }
     }
 }
@@ -308,8 +339,8 @@ fn intersect_bevel_with_segment(
     other_seg: &MeridianSeg,
     other_at_end: bool,
     angle: f64,
-) -> Result<(RZ, f64)> {
-    if !angle.is_finite() || angle <= 1e-6 || angle >= PI - 1e-6 {
+) -> Result<(RZ, f64, bool)> {
+    if !angle.is_finite() || angle <= 0.0 || angle >= PI {
         return Err(Error::Domain("chamfer angle out of range"));
     }
     let t_ref_into = tangent_into_segment(ref_seg, ref_at_end)?;
@@ -339,12 +370,17 @@ fn intersect_bevel_with_segment(
             let rhs = (q0.r - p_ref.r, q0.z - p_ref.z);
             let s = (rhs.0 * (-dv.1) - rhs.1 * (-dv.0)) / det;
             let u = (ray.0 * rhs.1 - ray.1 * rhs.0) / det;
-            if s <= 1e-7 || u <= 1e-7 || u >= 1.0 - 1e-6 {
+            let len = dv.0.hypot(dv.1);
+            if s <= TOL || u * len <= TOL || (u - 1.0) * len > TOL {
                 return Err(Error::RadiusTooBig("dist-angle chamfer exceeds adjacent face"));
             }
-            let p = RZ::new(q0.r + u * dv.0, q0.z + u * dv.1);
             let _ = p_e;
-            Ok((p, 0.0))
+            if ((1.0 - u) * len).abs() <= TOL {
+                // The bevel meets the adjacent face's far end: that face is consumed.
+                return Ok((q1, 0.0, true));
+            }
+            let p = RZ::new(q0.r + u * dv.0, q0.z + u * dv.1);
+            Ok((p, 0.0, false))
         }
         MeridianKind::SphereArc {
             z_center,
@@ -363,18 +399,26 @@ fn intersect_bevel_with_segment(
             let sq = disc.sqrt();
             let lo = phi_start.min(phi_end);
             let hi = phi_start.max(phi_end);
+            // The arc's far end from the corner: a bevel that meets the sphere there consumes it.
+            let (far, phi_far) = if other_at_end {
+                (other_seg.start, phi_start)
+            } else {
+                (other_seg.end, phi_end)
+            };
             let mut best: Option<(f64, RZ, f64)> = None;
             for &s in &[0.5 * (-b - sq), 0.5 * (-b + sq)] {
-                if s <= 1e-7 {
+                if s <= TOL {
                     continue;
                 }
                 let rr = p_ref.r + s * ray.0;
                 let zz = p_ref.z + s * ray.1;
-                if rr < -1e-7 {
+                if rr < -TOL {
                     continue;
                 }
                 let phi = (zz - z_center).atan2(rr.max(0.0));
-                if phi > lo + 1e-6 && phi < hi - 1e-6 {
+                let ang_tol = TOL / radius;
+                let phi_near = if other_at_end { phi_end } else { phi_start };
+                if phi >= lo - ang_tol && phi <= hi + ang_tol && (phi - phi_near).abs() > ang_tol {
                     if best.is_none() || s < best.unwrap().0 {
                         best = Some((s, RZ::new(rr.max(0.0), zz), phi));
                     }
@@ -385,7 +429,10 @@ fn intersect_bevel_with_segment(
                     "dist-angle chamfer exceeds spherical face extent",
                 ));
             };
-            Ok((p, phi))
+            if p.dist(far) <= TOL {
+                return Ok((far, phi_far, true));
+            }
+            Ok((p, phi, false))
         }
     }
 }
@@ -615,13 +662,31 @@ pub(crate) fn try_build_axisymmetric_chamfer(
                         let c0 = circles[0];
                         let phi_c = (c0.z - z_c).atan2(c0.r);
                         // Detect which pole (+pi/2 or -pi/2) belongs to this spherical face
-                        let p_north = origin.translated(&z_vec.scaled(z_c + r_s));
-                        let p_south = origin.translated(&z_vec.scaled(z_c - r_s));
-                        let has_north = verts.iter().any(|vp| vp.distance(&p_north) < 1e-3);
-                        let has_south = verts.iter().any(|vp| vp.distance(&p_south) < 1e-3);
-                        let phi_pole = if has_north && !has_south {
+                        // A cap bounded by one circle reaches one pole: the face's vertex farthest
+                        // from the circle's plane, which must lie on the axis at that pole. Judged
+                        // by position, not by a fixed distance, so a cap however small or narrow
+                        // is read the same way.
+                        let pole = verts
+                            .iter()
+                            .map(|(vp, vtol)| {
+                                let dv = Vec3::from_points(&origin, vp);
+                                let zv = dv.dot(&z_vec);
+                                let rv = dv.subtracted(&z_vec.scaled(zv)).magnitude();
+                                (zv, rv, vtol.max(TOL))
+                            })
+                            .max_by(|a, b| {
+                                (a.0 - c0.z)
+                                    .abs()
+                                    .partial_cmp(&(b.0 - c0.z).abs())
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                        let Some((z_pole, r_pole, ptol)) = pole else {
+                            return Ok(None);
+                        };
+                        let at = |z: f64| (z_pole - z).abs() <= ptol && r_pole <= ptol;
+                        let phi_pole = if at(z_c + r_s) {
                             FRAC_PI_2
-                        } else if has_south && !has_north {
+                        } else if at(z_c - r_s) {
                             -FRAC_PI_2
                         } else {
                             return Ok(None);
@@ -681,11 +746,16 @@ pub(crate) fn try_build_axisymmetric_chamfer(
     }
 
     // 3. Order segments into a single connected meridian chain (closed loop or axis-to-axis chain).
-    let n = raw_segs.len();
-    let start_idx = raw_segs
+    //    Segments are joined nearest end to nearest start; the largest gap allowed scales with the
+    //    meridian's extent (and is never under the confusion tolerance), so a solid a ten-thousandth
+    //    the size, or one with ends a few millionths apart, chains the same way.
+    let extent = raw_segs
         .iter()
-        .position(|s| s.start.r < 1e-5)
-        .unwrap_or(0);
+        .flat_map(|s| [s.start, s.end])
+        .fold(0.0_f64, |m, p| m.max(p.r.abs()).max(p.z.abs()));
+    let link_tol = (1e-4 * extent).max(TOL);
+    let n = raw_segs.len();
+    let start_idx = raw_segs.iter().position(|s| s.start.r <= TOL).unwrap_or(0);
     let mut chain = Vec::with_capacity(n);
     let mut used = vec![false; n];
     chain.push(raw_segs[start_idx].clone());
@@ -705,15 +775,15 @@ pub(crate) fn try_build_axisymmetric_chamfer(
         let Some(ni) = next else {
             return Ok(None);
         };
-        if raw_segs[ni].start.dist(cur_end) > 1e-3 {
+        if raw_segs[ni].start.dist(cur_end) > link_tol {
             return Ok(None);
         }
         used[ni] = true;
         chain.push(raw_segs[ni].clone());
     }
 
-    let is_loop = chain.last().unwrap().end.dist(chain[0].start) < 1e-3;
-    let is_axis_open = chain[0].start.r < 1e-5 && chain.last().unwrap().end.r < 1e-5;
+    let is_loop = chain.last().unwrap().end.dist(chain[0].start) < link_tol;
+    let is_axis_open = chain[0].start.r <= TOL && chain.last().unwrap().end.r <= TOL;
     if !is_loop && !is_axis_open {
         return Ok(None);
     }
@@ -723,7 +793,7 @@ pub(crate) fn try_build_axisymmetric_chamfer(
         // Find index `i` such that `chain[i].end ≈ sp_rz` and `chain[next].start ≈ sp_rz`
         let m = chain.len();
         let mut found_corner: Option<(usize, usize)> = None;
-        let mut best_d = 1e-3;
+        let mut best_d = link_tol;
         for i in 0..m {
             let next_i = if i + 1 < m {
                 i + 1
@@ -755,48 +825,48 @@ pub(crate) fn try_build_axisymmetric_chamfer(
             matches_next && !matches_prev
         });
 
-        let (p_prev, phi_prev, p_next, phi_next) = match sp.method {
-            ChamfMethod::Sym => {
-                let (pp, phip) = step_chord_along_segment(&chain[i_prev], true, sp.d1)?;
-                let (pn, phin) = step_chord_along_segment(&chain[i_next], false, sp.d1)?;
-                (pp, phip, pn, phin)
-            }
+        let ((p_prev, phi_prev, gone_prev), (p_next, phi_next, gone_next)) = match sp.method {
+            ChamfMethod::Sym => (
+                step_chord_along_segment(&chain[i_prev], true, sp.d1)?,
+                step_chord_along_segment(&chain[i_next], false, sp.d1)?,
+            ),
             ChamfMethod::TwoDist => {
                 let (d_prev, d_next) = if ref_is_next {
                     (sp.d2, sp.d1)
                 } else {
                     (sp.d1, sp.d2)
                 };
-                let (pp, phip) = step_chord_along_segment(&chain[i_prev], true, d_prev)?;
-                let (pn, phin) = step_chord_along_segment(&chain[i_next], false, d_next)?;
-                (pp, phip, pn, phin)
+                (
+                    step_chord_along_segment(&chain[i_prev], true, d_prev)?,
+                    step_chord_along_segment(&chain[i_next], false, d_next)?,
+                )
             }
             ChamfMethod::DistAngle => {
                 let p_e = chain[i_prev].end;
                 if ref_is_next {
-                    let (pn, phin) = step_chord_along_segment(&chain[i_next], false, sp.d1)?;
-                    let (pp, phip) = intersect_bevel_with_segment(
+                    let next = step_chord_along_segment(&chain[i_next], false, sp.d1)?;
+                    let prev = intersect_bevel_with_segment(
                         p_e,
-                        pn,
+                        next.0,
                         &chain[i_next],
                         false,
                         &chain[i_prev],
                         true,
                         sp.angle,
                     )?;
-                    (pp, phip, pn, phin)
+                    (prev, next)
                 } else {
-                    let (pp, phip) = step_chord_along_segment(&chain[i_prev], true, sp.d1)?;
-                    let (pn, phin) = intersect_bevel_with_segment(
+                    let prev = step_chord_along_segment(&chain[i_prev], true, sp.d1)?;
+                    let next = intersect_bevel_with_segment(
                         p_e,
-                        pp,
+                        prev.0,
                         &chain[i_prev],
                         true,
                         &chain[i_next],
                         false,
                         sp.angle,
                     )?;
-                    (pp, phip, pn, phin)
+                    (prev, next)
                 }
             }
         };
@@ -819,10 +889,25 @@ pub(crate) fn try_build_axisymmetric_chamfer(
             orig_face: None,
             generated_from_edge: Some(sp.edge.clone()),
         };
-        if i_next == 0 {
+        let (at_prev, at_next) = if i_next == 0 {
             chain.push(bevel);
+            (i_prev, 0)
         } else {
             chain.insert(i_next, bevel);
+            (i_prev, i_next + 1)
+        };
+        // A face the chamfer reaches across in full is gone: the bevel runs from (or to) the
+        // corner beyond it. Removed from the higher index down so the other stays put.
+        let mut gone: Vec<usize> = [(gone_prev, at_prev), (gone_next, at_next)]
+            .into_iter()
+            .filter_map(|(g, i)| g.then_some(i))
+            .collect();
+        gone.sort_unstable_by(|a, b| b.cmp(a));
+        for i in gone {
+            chain.remove(i);
+        }
+        if chain.len() < 2 {
+            return Err(Error::RadiusTooBig("chamfer consumes the whole meridian"));
         }
     }
 
@@ -846,7 +931,7 @@ pub(crate) fn try_build_axisymmetric_chamfer(
             .translated(&x_vec.scaled(rz.r))
             .translated(&z_vec.scaled(rz.z));
         let v = bb.make_vertex(&p3, TOL);
-        let circ_opt = if rz.r > 1e-6 {
+        let circ_opt = if rz.r > TOL {
             let c_pt = origin.translated(&z_vec.scaled(rz.z));
             let ax2 = Ax2::new(c_pt, z_dir, x_dir)?;
             let circ = Circ::new(ax2, rz.r)?;
@@ -913,7 +998,7 @@ pub(crate) fn try_build_axisymmetric_chamfer(
 
                     let f = bb.make_face(Some(hs.clone()), TOL);
                     bb.add(f.as_shape(), w_out.as_shape())?;
-                    if r_min > 1e-6 {
+                    if r_min > TOL {
                         if let Some(e_inner) = e_min {
                             let inner_ori = if dr < 0.0 {
                                 Orientation::Reversed
@@ -943,7 +1028,7 @@ pub(crate) fn try_build_axisymmetric_chamfer(
                         Ok(())
                     };
                     attach_pln_circ(e_outer, r_max)?;
-                    if r_min > 1e-6 {
+                    if r_min > TOL {
                         if let Some(e_inner) = e_min {
                             attach_pln_circ(e_inner, r_min)?;
                         }
@@ -1085,7 +1170,7 @@ pub(crate) fn try_build_axisymmetric_chamfer(
                 let hs: HSurface =
                     Arc::new(Surface::Sphere(SphericalSurface::new(ax3, radius)?));
 
-                let e_lo = if phi_lo > -FRAC_PI_2 + 1e-6 {
+                let e_lo = if lat_circles[j_lo].is_some() {
                     let e = lat_circles[j_lo].as_ref().unwrap();
                     let pc =
                         make_2d_line(Pnt2d::new(0.0, phi_lo), Pnt2d::new(TAU, phi_lo), 0.0, TAU)?;
@@ -1094,7 +1179,7 @@ pub(crate) fn try_build_axisymmetric_chamfer(
                 } else {
                     make_degen_edge(&seam_verts[j_lo], &hs, -FRAC_PI_2)?
                 };
-                let e_hi = if phi_hi < FRAC_PI_2 - 1e-6 {
+                let e_hi = if lat_circles[j_hi].is_some() {
                     let e = lat_circles[j_hi].as_ref().unwrap();
                     let pc =
                         make_2d_line(Pnt2d::new(0.0, phi_hi), Pnt2d::new(TAU, phi_hi), 0.0, TAU)?;
@@ -1117,18 +1202,13 @@ pub(crate) fn try_build_axisymmetric_chamfer(
                 )?
                 .edge()?
                 .clone();
-                let pc_sf = make_2d_line(
-                    Pnt2d::new(TAU, phi_lo),
-                    Pnt2d::new(TAU, phi_hi),
-                    phi_lo,
-                    phi_hi,
-                )?;
-                let pc_sr = make_2d_line(
-                    Pnt2d::new(0.0, phi_lo),
-                    Pnt2d::new(0.0, phi_hi),
-                    phi_lo,
-                    phi_hi,
-                )?;
+                // MakeEdge brings a circle's parameters into [0, 2π), so a seam below the equator
+                // runs over (φ_lo + 2π, φ_hi + 2π): its pcurves follow the edge's own range.
+                let (t_lo, t_hi) = brep_tool::range(&e_seam);
+                let pc_sf =
+                    make_2d_line(Pnt2d::new(TAU, phi_lo), Pnt2d::new(TAU, phi_hi), t_lo, t_hi)?;
+                let pc_sr =
+                    make_2d_line(Pnt2d::new(0.0, phi_lo), Pnt2d::new(0.0, phi_hi), t_lo, t_hi)?;
                 bb.update_edge_pcurves(&e_seam, Some(pc_sf), Some(pc_sr), Some(&hs), &id, TOL)?;
                 bb.same_parameter(&e_seam, true)?;
                 bb.same_range(&e_seam, true)?;
@@ -1164,7 +1244,10 @@ pub(crate) fn try_build_axisymmetric_chamfer(
     if shape_volume(&solid) < 0.0 {
         solid = solid.reversed();
     }
-    if shape_volume(&solid) <= 1e-9 {
+    // Any positive volume is a solid: a sector a ten-thousandth the size, or a needle of a
+    // millionth of a radian, holds far less than any fixed threshold.
+    let volume = shape_volume(&solid);
+    if volume.is_nan() || volume <= 0.0 {
         return Err(Error::NotDone("axisymmetric chamfer produced degenerate solid"));
     }
 

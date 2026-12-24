@@ -305,6 +305,16 @@ impl MakeChamfer {
         self.my_builder.add_da(dis, angle, e.clone(), f.clone());
     }
 
+    /// A chamfer whose distances vary linearly along edge `E` (beyond OCCT, which has none):
+    /// `on_f = (start, end)` on face `F` and `on_other = (start, end)` on the edge's other face,
+    /// from the edge's start (its natural first vertex) to its end. Built with straight sections
+    /// on a straight edge between two planes or an open circular edge between a plane and a
+    /// coaxial cylinder, one such edge per build; any other edge is refused.
+    pub fn add_variable(&mut self, on_f: (f64, f64), on_other: (f64, f64), e: &Edge, f: &Face) {
+        self.my_builder
+            .add_variable(on_f, on_other, e.clone(), f.clone());
+    }
+
     pub fn contour(&self, e: &Edge) -> usize {
         self.my_builder.find_contour_by_edge(e)
     }

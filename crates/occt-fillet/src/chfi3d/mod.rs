@@ -27,4 +27,6 @@ pub use blend_section::{BlendSection, SectionBlend, VariableSection};
 pub use builder::{search_sing, ChFi3dBuilder, FilletShape};
 pub use ch_builder::ChFi3dChBuilder;
 pub use fil_builder::ChFi3dFilBuilder;
-pub use solid_builder::{classify_edge_concavity, ChamferEdgeSpec, FilletEdgeSpec, FilletHistory};
+pub use solid_builder::{
+    classify_edge_concavity, ChamferEdgeSpec, ChamferLaw, FilletEdgeSpec, FilletHistory,
+};

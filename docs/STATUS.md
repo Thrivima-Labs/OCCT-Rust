@@ -241,6 +241,23 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 - feat: LocOpe_CSIntersector takes IntCurvesFace_Intersector's line path where OCCT hands over a curve adaptor; the
   same analytic code on plane/cylinder/cone/sphere/torus, a different seed (same roots) on other surfaces. No golden
   has such a face.
+- bop (bench/a3): BOPTools_AlgoTools::IsInternalFace trusts the angle test at the first edge the face shares
+  with two faces of the solid. A split face is all in or all out, so the port reads every such edge and, if
+  their answers differ, classifies the face by a point (OCCT's own fallback) instead. Where two sweep pieces of
+  a ball overlap in a strip 1e-4 thick, their cylinders both tangent to the ball, one short edge among those
+  near-tangent faces said out where three said in; the strip then stayed with the wrong piece and a 26.5 mm³
+  solid inside the tools survived a multi-tool Cut (OCCT 8.0.2 too: 349.463 for 322.937,
+  `raster_sweeps_sharing_a_ball_cut_at_once`). When the edges agree nothing changes. Not yet: the same
+  near-tangency fools every edge of a face at once when a piece's start sphere lies on the cavity an earlier
+  ball cut left (Common 0 for 30.98, both kernels); the angle test has no noise bound there.
+- prim (bench/a3): BRepSweep_Translation::DirectSolid orients a prism by the normal at the middle of the
+  face's UV box, which can lie off the face: a half sphere cut through its centre across the seam has the
+  whole period for its U bounds, the middle falls on the other half, and OCCT 8.0.2 returns the prism inside out
+  (BRepCheck passes it; a ball-end mill's sweep piece, volume −71.546, which a Cut then treats as the whole
+  space outside it). When the face's boundary does not wind round that middle (sampled pcurves), the sign of
+  the volume swept, `v · ∫ n dA` with the vector area ½∮ p × dp, decides instead. Prisms of faces whose middle
+  is on them are unchanged (prim_prism goldens bit-identical); `occt-prim/tests/prism.rs`
+  `prism_of_a_face_whose_uv_middle_is_off_it`. The revolution sweep keeps OCCT's rule.
 - brepalgoapi (PR #1): `build()` after `new()` does not run the boolean a second time (`Built::holds` in
   `algo.rs`, `boolean_op.rs`, `section.rs`). OCCT reruns it on arguments whose tolerances the first run raised;
   `integration/nist-ctc-05` gets 729 STEP edges instead of 725 and a 1.2e-12 volume difference. No golden covers it.
@@ -338,3 +355,52 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   (`SetOffsetOnFace`), which changes a bore's radius. The solid is taken as the filled solid (defeaturing) less
   the region the wall's surface encloses; that is checked by recutting in place before the move, and a wall that
   fails it (a blind bore, an outer face) is refused. `occt-offset/tests/move_cavity.rs`.
+- fillet (bench/a3): `MakeChamfer::add_variable(on_f, on_other, e, f)` is a chamfer whose two distances vary
+  linearly along the edge, which OCCT does not have (its chamfers are constant). It is built with straight
+  sections, exactly (a bilinear patch) on a straight edge between two planes and as a ruled B-spline between
+  its two rails (fitted to about 1e-9 relative) on an open circular edge between a plane and a coaxial
+  cylinder; any other edge is refused.
+- fillet (bench/a3): the exact axisymmetric chamfer (coaxial planes, cylinders, cones, spheres) builds a
+  chamfer whose distance reaches a face's far end within the confusion tolerance (a flat face to its centre, a
+  bore down its whole length, a distance-angle bevel onto a ball's pole) by removing that face from the
+  meridian; OCCT's ChFi3d refuses or fails such chamfers. Its distance-angle bevels are exact cones, where
+  OCCT's `AddDA` fits a B-spline.
+- brepfill (bench/a3): `developable::developable_surface(c1, c2, from, to, tol)` builds the developable surface
+  ruled between two curves (each ruling where one plane touches both), which OCCT does not have (its
+  `ThruSections` joins equal parameters). The relation is traced by pseudo-arclength continuation and the
+  rails interpolated to `tol`; the oloid's quarter comes out with its area π r² to 1e-10.
+- inttools (bench/a3): where two faces are tangent (a bull-nose plunge beside the groove another left: the flat
+  end touching the floor at one point, the corner tori sharing a tube circle through it), the walk along their
+  intersection runs into a face edge short of the vertex the curve ends at, up to 0.04 away, and OCCT 8.0.2 then
+  splits the faces wrong: its Common of the two is 0 (590.04 is right). `snap_tangent_wline_endpoints`
+  (`face_face.rs`) also moves an end that stopped on an edge to that vertex, and fills the gap with points on
+  both surfaces spaced like the walk's last step, each checked within the snap tolerance (no snap if one is
+  not); it keeps the surfaces' own periods across a seam. Common and Cut come out valid and summing to the
+  block (`occt-bop/tests/tangent_tori.rs`). Not yet: the same touch off both faces' seams with the plunge at
+  exactly 180° gives a Common right in volume but with a self-intersecting wire (OCCT passes the check only by
+  raising the vertex tolerance to 2e-3); and now that BRepCheck_Wire analyses free-form pcurves instead of
+  refusing them, the touch where both seams meet does too (the section runs within tolerance along the floor's
+  edge for some 0.05 and the pcurves cross there three times). OCCT gives a self-intersecting wire there as
+  well, with a Common 3e-6 short; ours is 1e-7 off.
+- inttools (bench/a3): `clean_tangent_zones` (`face_face.rs`), after the walk and before `LineConstructor`. On a
+  stretch where the two surfaces are tangent the section runs inside a crescent between the faces' boundary arcs
+  that is narrower than the walk's accuracy (about `tol / sin θ` across the curve), so the walk records a
+  crossing of one face's arc a little before the point where the section really leaves that face, at the line's
+  end on a face vertex or at the other face's crossing; `LineConstructor` then drops the short stretch between,
+  and the curve stops short (a sliver, or the tool's region left as a separate solid). Such a crossing is dropped
+  when the stretch on its other side is inside both faces, the surfaces are tangent (sin θ < 0.05) at it and at
+  the next vertex, and every walk point up to that vertex is inside the crossing's face or nearer its boundary
+  than `tol / sin θ` (capped at 1e-2). At a tangent end, the point before the end is also dropped while the last
+  step is under half the previous one: the approximation, which only passes through the points, otherwise
+  overshoots the end along the common tangent and turns back, a hook within tolerance of both surfaces whose
+  pcurve crosses the face boundary touching the section there. Cases: a groove cut in two half turns with a
+  plunge 1e-4 out on the seams (Common was 0 with an invalid Cut; now 1.3e-6 from the quadrature), and the
+  five-axis-dome block before its 59th cut (self-intersecting wire), both in `occt-bop/tests/tangent_tori.rs`.
+  OCCT 8.0.2 is valid on both (on the first its Common is 1.0e-6 short, ours 1.3e-6): its walk happens to stop
+  short and it grows the vertex tolerances to reach.
+  Both passes (this one and `snap_tangent_wline_endpoints`) touch only walked lines: a line IntPatch samples
+  from an analytic curve (`ImpImp`, through ALineToWLine) has exact points, closer together on purpose where
+  the curve turns, and thinning them there made the approximation ten times looser than OCCT's (a ball's sweep
+  cylinder tangent to the ball at its end: 3.2e-3 for 2.9e-4) and left a stray solid in a multi-tool Cut
+  (`occt-inttools/tests/ff_sampled_analytic.rs`, `raster_sweeps_cut_at_once_leave_one_solid`); on such lines
+  the port now matches OCCT exactly.

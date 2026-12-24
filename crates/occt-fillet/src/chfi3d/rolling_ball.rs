@@ -2299,6 +2299,18 @@ fn collect_solid_faces_with_ori(solid: &Shape) -> Vec<Face> {
 /// unrelated faces and inner hole wires untouched, with exact analytical volume and full
 /// `BRepCheck` validity!
 #[allow(clippy::too_many_arguments)]
+/// The cross-section of a blend built by the direct variable builders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum BlendSection {
+    /// A circular arc tangent to both faces: a fillet, its radius by the builder's law.
+    Arc,
+    /// A straight line between the two contacts: a chamfer. `on_1` and `on_2` are its distances
+    /// from the edge on the first and the second face, at the edge's start and at its end (its
+    /// natural first and last vertex), varying linearly between.
+    Line { on_1: (f64, f64), on_2: (f64, f64) },
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_var_rad_planar_direct(
     current: &Shape,
     p0: &Pnt,
@@ -2310,6 +2322,7 @@ pub(crate) fn apply_var_rad_planar_direct(
     is_convex: bool,
     r1: f64,
     r2: f64,
+    section: BlendSection,
     envelope: bool,
 ) -> Result<Option<(Shape, Vec<Shape>, Vec<(Shape, Shape)>)>> {
     let ue_v = Vec3::from_dir(u_e);
@@ -2491,12 +2504,21 @@ pub(crate) fn apply_var_rad_planar_direct(
     }
 
     // 3. Compute exact contact points & validate they lie strictly inside e1_0, e2_0, e1_1, e2_1.
-    let d_start = r1 / tan_h;
-    let d_end = r2 / tan_h;
-    let t1_0 = p0.translated(&w1.scaled(d_start));
-    let t2_0 = p0.translated(&w2.scaled(d_start));
-    let t1_1 = p1.translated(&w1.scaled(d_end));
-    let t2_1 = p1.translated(&w2.scaled(d_end));
+    //    A fillet's setback is the same on both faces, r / tan(θ/2); a chamfer's is as given.
+    let ((a_0, a_1), (b_0, b_1)) = match section {
+        BlendSection::Arc => ((r1 / tan_h, r2 / tan_h), (r1 / tan_h, r2 / tan_h)),
+        BlendSection::Line { on_1, on_2 } => (on_1, on_2),
+    };
+    if [a_0, a_1, b_0, b_1]
+        .iter()
+        .any(|d| !d.is_finite() || *d <= 0.0)
+    {
+        return Err(Error::Domain("blend setbacks must be positive"));
+    }
+    let t1_0 = p0.translated(&w1.scaled(a_0));
+    let t2_0 = p0.translated(&w2.scaled(b_0));
+    let t1_1 = p1.translated(&w1.scaled(a_1));
+    let t2_1 = p1.translated(&w2.scaled(b_1));
 
     let check_on_seg = |a: &Pnt, b: &Pnt, q: &Pnt| -> bool {
         let ab = Vec3::from_points(a, b);
@@ -2519,30 +2541,42 @@ pub(crate) fn apply_var_rad_planar_direct(
         ));
     }
 
-    // 4. Build exact rational quadratic × linear BSplineSurface blend face!
-    let blend_poles = vec![
-        t2_0, *p0, t1_0, // u = 0
-        t2_1, *p1, t1_1, // u = len
-    ];
+    // 4. Build the exact blend face: a rational quadratic × linear BSplineSurface for a fillet,
+    //    the bilinear patch (a hyperbolic paraboloid, a plane when the setbacks keep step) ruled
+    //    by the straight sections for a chamfer.
+    //    With `envelope` the arc is the section of the balls' envelope (see envelope_section_weight).
     let w_mid = if envelope {
         envelope_section_weight(n1, n2, is_convex, (r2 - r1) / len)?
     } else {
         sin_h
     };
-    let blend_weights = vec![1.0, w_mid, 1.0, 1.0, w_mid, 1.0];
-    let blend_surf = BSplineSurface::new_rational(
-        &blend_poles,
-        &blend_weights,
-        3,
-        &[0.0, len],
-        &[0.0, 1.0],
-        &[2, 2],
-        &[3, 3],
-        1,
-        2,
-        false,
-        false,
-    )?;
+    let blend_surf = match section {
+        BlendSection::Arc => BSplineSurface::new_rational(
+            &[t2_0, *p0, t1_0, t2_1, *p1, t1_1],
+            &[1.0, w_mid, 1.0, 1.0, w_mid, 1.0],
+            3,
+            &[0.0, len],
+            &[0.0, 1.0],
+            &[2, 2],
+            &[3, 3],
+            1,
+            2,
+            false,
+            false,
+        )?,
+        BlendSection::Line { .. } => BSplineSurface::new(
+            &[t2_0, t1_0, t2_1, t1_1],
+            2,
+            &[0.0, len],
+            &[0.0, 1.0],
+            &[2, 2],
+            &[2, 2],
+            1,
+            1,
+            false,
+            false,
+        )?,
+    };
 
     let bb = BRepBuilder;
     let vt1_0 = bb.make_vertex(&t1_0, TOL);
@@ -4895,6 +4929,7 @@ pub(crate) fn apply_var_rad_plane_cyl_open_direct(
     r1: f64,
     r2: f64,
     law: &RadiusLaw,
+    section: BlendSection,
 ) -> Result<Option<(Shape, Vec<Shape>, Vec<(Shape, Shape)>)>> {
     // 1. Locate the matching partial circular edge on `current`.
     let mut ef = IndexedDataMapOfShapeListOfShape::new();
@@ -4995,17 +5030,30 @@ pub(crate) fn apply_var_rad_plane_cyl_open_direct(
         let frac = i as f64 / n_spans as f64;
         let ang = ang0 + frac * (ang1 - ang0);
         let u_law = if rev_law { 1.0 - frac } else { frac };
-        let r_cur = eval_radius_law(law, r1, r2, u_law);
-        if !r_cur.is_finite() || r_cur <= 1e-9 {
-            return Err(Error::Domain("variable fillet radius must be positive"));
+        // The setbacks on the plane (radially) and down the cylinder: a fillet's radius on both,
+        // a chamfer's own distances.
+        let (d_plane, d_cyl) = match section {
+            BlendSection::Arc => {
+                let r_cur = eval_radius_law(law, r1, r2, u_law);
+                (r_cur, r_cur)
+            }
+            BlendSection::Line { on_1, on_2 } => (
+                on_1.0 + u_law * (on_1.1 - on_1.0),
+                on_2.0 + u_law * (on_2.1 - on_2.0),
+            ),
+        };
+        if !d_plane.is_finite() || d_plane <= 0.0 || !d_cyl.is_finite() || d_cyl <= 0.0 {
+            return Err(Error::Domain("variable blend setbacks must be positive"));
         }
-        if radius_cyl + wp_r * r_cur <= 1e-4 {
-            return Err(Error::RadiusTooBig("variable fillet radius exceeds cylinder radius"));
+        if radius_cyl + wp_r * d_plane <= TOL {
+            return Err(Error::RadiusTooBig(
+                "variable blend setback exceeds cylinder radius",
+            ));
         }
         let r_hat = c_x.scaled(ang.cos()).added(&c_y.scaled(ang.sin()));
         let e_pt = c_loc.translated(&r_hat.scaled(radius_cyl));
-        let p1 = e_pt.translated(&r_hat.scaled(wp_r * r_cur));
-        let p2 = e_pt.translated(&z_v.scaled(wc_z * r_cur));
+        let p1 = e_pt.translated(&r_hat.scaled(wp_r * d_plane));
+        let p2 = e_pt.translated(&z_v.scaled(wc_z * d_cyl));
         p2_pts.push(p2);
         e_pts.push(e_pt);
         p1_pts.push(p1);
@@ -5029,34 +5077,58 @@ pub(crate) fn apply_var_rad_plane_cyl_open_direct(
     let col_e = interp_col(&e_pts);
     let col_p1 = interp_col(&p1_pts);
     let n_u_poles = col_p2.len();
-    let mut poles = Vec::with_capacity(n_u_poles * 3);
-    let mut weights = Vec::with_capacity(n_u_poles * 3);
-    let w_mid = std::f64::consts::FRAC_1_SQRT_2;
-    for i in 0..n_u_poles {
-        poles.push(col_p2[i]);
-        weights.push(1.0);
-        poles.push(col_e[i]);
-        weights.push(w_mid);
-        poles.push(col_p1[i]);
-        weights.push(1.0);
-    }
     let u_knots: Vec<f64> = (0..=n_spans).map(|i| i as f64).collect();
     let mut u_mults = vec![1i32; n_spans + 1];
     u_mults[0] = 4;
     u_mults[n_spans] = 4;
-    let blend_surf = BSplineSurface::new_rational(
-        &poles,
-        &weights,
-        3,
-        &u_knots,
-        &[0.0, 1.0],
-        &u_mults,
-        &[3, 3],
-        3,
-        2,
-        false,
-        false,
-    )?;
+    let blend_surf = match section {
+        BlendSection::Arc => {
+            let mut poles = Vec::with_capacity(n_u_poles * 3);
+            let mut weights = Vec::with_capacity(n_u_poles * 3);
+            let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+            for i in 0..n_u_poles {
+                poles.push(col_p2[i]);
+                weights.push(1.0);
+                poles.push(col_e[i]);
+                weights.push(w_mid);
+                poles.push(col_p1[i]);
+                weights.push(1.0);
+            }
+            BSplineSurface::new_rational(
+                &poles,
+                &weights,
+                3,
+                &u_knots,
+                &[0.0, 1.0],
+                &u_mults,
+                &[3, 3],
+                3,
+                2,
+                false,
+                false,
+            )?
+        }
+        // A chamfer is ruled between its two rails, each ruling straight in its half plane.
+        BlendSection::Line { .. } => {
+            let mut poles = Vec::with_capacity(n_u_poles * 2);
+            for i in 0..n_u_poles {
+                poles.push(col_p2[i]);
+                poles.push(col_p1[i]);
+            }
+            BSplineSurface::new(
+                &poles,
+                2,
+                &u_knots,
+                &[0.0, 1.0],
+                &u_mults,
+                &[2, 2],
+                3,
+                1,
+                false,
+                false,
+            )?
+        }
+    };
 
     let u_max = n_spans as f64;
     let p1_0 = p1_pts[0];
