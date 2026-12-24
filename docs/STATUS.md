@@ -168,3 +168,6 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   a change of sign of the meridians' separation across it is a crossing (bisected), none is a touch and is left
   out. A tangent zone (meridians coinciding over an interval) still goes to the general intersection.
   `occt-bop/tests/coaxial_revolutions.rs`.
+- offset: `MakeThickSolid::make_closed_hollow_by_join` hollows a solid with no opening (the solid less its inner
+  parallel body, a closed cavity). OCCT has no such operation: its `MakeThickSolid` with no closing faces returns
+  the offset shape alone, and occt-rs keeps that. `occt-offset/tests/closed_hollow.rs`.
