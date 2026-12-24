@@ -1514,7 +1514,7 @@ fn compute_parameter(vertex: &Vertex, edge: &Edge) -> f64 {
 
 /// Adds each shape to its box (the first number says whose it is). None depends on another one.
 fn add_shapes(parallel: bool, boxes: &mut [(usize, Shape, BndBox)]) {
-    occt_parallel::map_mut(parallel, boxes, &mut (), || (), |_, _, (_, s, b)| {
+    occt_parallel::map_mut(parallel, false, boxes, &mut (), || (), |_, _, (_, s, b)| {
         let _ = brep_bnd::add(s, b);
     });
 }

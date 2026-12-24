@@ -22,6 +22,7 @@ use crate::bopalgo::tools::{AlgoToolsBOP, OrderedPbMap};
 use crate::bopds::{CoupleOfPaveBlocks, InterfEF, InterfVF, Pair, PaveBlockHandle};
 use crate::boptools::algo_tools_2d::AlgoTools2D;
 use crate::boptools::box_tree::{BoxTree, BvhBox3};
+use crate::boptools::parallel::{is_simple_edge, is_simple_face};
 use crate::boptools::AlgoTools;
 
 /// Fast exact analytic Line-Plane transverse intersection (avoids constructing full EdgeFace/IntCurveSurface adaptors
@@ -190,7 +191,8 @@ impl PaveFiller {
             tasks.iter().map(|t| (t.e.clone(), t.f.clone(), t.pb_range, t.quick)).collect();
         let run_parallel = self.options.run_parallel();
         let own = &mut self.context;
-        let results = occt_parallel::map_mut(run_parallel, &mut inputs, own, Context::new, |ctx, _, (e, f, range, quick)| {
+        let long = !tasks.iter().all(|t| is_simple_edge(&t.e) && is_simple_face(&t.f));
+        let results = occt_parallel::map_mut(run_parallel, long, &mut inputs, own, Context::new, |ctx, _, (e, f, range, quick)| {
             if !*quick {
                 if let Some(cp) = cross_line_plane(ctx, e, f, range, fuzz) {
                     return Some((vec![cp], 0.0));

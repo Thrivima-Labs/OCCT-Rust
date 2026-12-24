@@ -649,7 +649,7 @@ impl FaceMesher {
 pub fn discretize_faces(model: &mut ModelData, params: &Parameters) -> bool {
     let ModelData { faces, edges, .. } = model;
     let shared: &[EdgeData] = edges;
-    let found = occt_parallel::map_mut(params.in_parallel, faces, &mut (), || (), |_, fi, face| {
+    let found = occt_parallel::map_mut(params.in_parallel, true, faces, &mut (), || (), |_, fi, face| {
         discretize_face(face, shared, fi, params)
     });
     for pc in found.into_iter().flatten() {

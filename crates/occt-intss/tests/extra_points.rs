@@ -54,7 +54,7 @@ fn extra_points_do_not_depend_on_idle_cores() {
             // Inside a loop with one long item the other cores are idle.
             occt_parallel::set_threads(8);
             let mut items = [true, false];
-            let shared = occt_parallel::map_mut(true, &mut items, &mut (), || (), |_, _, long| long.then(run));
+            let shared = occt_parallel::map_mut(true, true, &mut items, &mut (), || (), |_, _, long| long.then(run));
             assert!(shared[0].as_ref() == Some(&alone), "wavy {wavy}, tilt {tilt}, {count} points");
         }
     }

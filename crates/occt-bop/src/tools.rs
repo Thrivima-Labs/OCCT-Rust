@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 use occt_bnd::{brep_bnd_lib, BndBox};
 use occt_bopds::boptools::box_tree::{BoxTree, BvhBox3};
+use occt_bopds::boptools::parallel::is_simple_face;
 use occt_bopds::boptools::{AlgoTools as BopdsAlgoTools, AlgoTools2D, AlgoTools3D, ConnexityBlock};
 use occt_geom::geom2d::{Curve2d, GeomCurve2d, Line2d, TrimmedCurve2d};
 use occt_geom::{GeomCurve, GeomSurface, HSurface, Surface};
@@ -1608,7 +1609,7 @@ pub fn classify_faces(
 
     // Build face boxes and BVH tree.
     let mut face_boxes: Vec<(Shape, BndBox)> = faces.iter().map(|f| (f.clone(), BndBox::new())).collect();
-    occt_parallel::map_mut(run_parallel, &mut face_boxes, &mut (), || (), |_, _, (f, b)| {
+    occt_parallel::map_mut(run_parallel, false, &mut face_boxes, &mut (), || (), |_, _, (f, b)| {
         if let Some(known) = shape_box_map.get(&ShapeKey(f.clone())) {
             *b = *known;
         } else {
@@ -1623,7 +1624,8 @@ pub fn classify_faces(
 
     // The solids do not depend on each other. Each thread has its own context, as in BOPTools_Parallel.
     let mut solids: Vec<(&Shape, Solid)> = solids.iter().filter_map(|s| Some((s, s.as_solid()?))).collect();
-    let inside = occt_parallel::map_mut(run_parallel, &mut solids, ctx, Context::new, |ctx, _, (sol_s, solid)| {
+    let long = !faces.iter().all(|f| f.as_face().is_some_and(|f| is_simple_face(&f)));
+    let inside = occt_parallel::map_mut(run_parallel, long, &mut solids, ctx, Context::new, |ctx, _, (sol_s, solid)| {
         let (sol_s, solid) = (*sol_s, &*solid);
         let mut indices = Vec::new();
         let box_s = if let Some(b) = shape_box_map.get(&ShapeKey(sol_s.clone())) {

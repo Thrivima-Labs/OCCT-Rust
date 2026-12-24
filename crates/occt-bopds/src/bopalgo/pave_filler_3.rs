@@ -20,6 +20,7 @@ use crate::bopalgo::options::AlertKind;
 use crate::bopalgo::pave_filler::PaveFiller;
 use crate::bopalgo::tools::{AlgoToolsBOP, OrderedPbMap};
 use crate::bopds::{CoupleOfPaveBlocks, InterfEE, InterfVE, Pave, PaveBlockHandle, ShapeInfo};
+use crate::boptools::parallel::is_simple_edge;
 use crate::boptools::AlgoTools;
 
 impl PaveFiller {
@@ -127,7 +128,8 @@ impl PaveFiller {
             })
             .collect();
         let run_parallel = self.options.run_parallel();
-        let done = occt_parallel::map_mut(run_parallel, &mut algos, &mut (), || (), |_, _, ee_algo| {
+        let long = !tasks.iter().all(|t| is_simple_edge(&t.e1) && is_simple_edge(&t.e2));
+        let done = occt_parallel::map_mut(run_parallel, long, &mut algos, &mut (), || (), |_, _, ee_algo| {
             ee_algo.perform().is_ok() && ee_algo.is_done()
         });
 

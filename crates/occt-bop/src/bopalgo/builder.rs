@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use occt_bnd::BndBox;
+use occt_bopds::boptools::parallel::is_simple_face;
 use occt_bopds::boptools::{AlgoTools2D, AlgoTools3D};
 use occt_bopds::{GlueEnum, PaveFiller, DS};
 use occt_geom::GeomSurface;
@@ -794,7 +795,8 @@ impl Builder {
         // what it already holds.
         let run_parallel = self.run_parallel;
         let own = &mut self.context;
-        let split = occt_parallel::map_mut(run_parallel, &mut tasks, own, Context::new, |ctx, _, (idx, af, le)| {
+        let long = tasks.iter().any(|(_, af, le)| le.len() > 100 || !is_simple_face(af));
+        let split = occt_parallel::map_mut(run_parallel, long, &mut tasks, own, Context::new, |ctx, _, (idx, af, le)| {
             let mut bf = BuilderFace::new();
             bf.set_face(af);
             bf.set_shapes(std::mem::take(le));
@@ -1293,7 +1295,9 @@ impl Builder {
         // The solids do not depend on each other. Each thread has its own context, as in BOPTools_Parallel.
         let run_parallel = self.run_parallel;
         let own = &mut self.context;
-        let split = occt_parallel::map_mut(run_parallel, &mut tasks, own, Context::new, |ctx, _, (_, sfs)| {
+        let simple = |f: &Shape| f.as_face().is_some_and(|f| is_simple_face(&f));
+        let long = tasks.iter().any(|(_, sfs)| sfs.len() > 50 || !sfs.iter().all(simple));
+        let split = occt_parallel::map_mut(run_parallel, long, &mut tasks, own, Context::new, |ctx, _, (_, sfs)| {
             let mut bs = BuilderSolid::new();
             bs.set_shapes(std::mem::take(sfs));
             bs.set_run_parallel(run_parallel);

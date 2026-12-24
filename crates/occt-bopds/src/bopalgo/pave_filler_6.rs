@@ -26,6 +26,7 @@ use crate::bopalgo::pave_filler_6_post::{
 use crate::bopds::{
     CoupleOfPaveBlocks, Curve, IndexedPbSet, InterfFF, Pave, PaveBlockHandle, Point, ShapeInfo,
 };
+use crate::boptools::parallel::{is_flat, is_simple_face};
 use crate::boptools::algo_tools_3d::AlgoTools3D;
 use crate::boptools::box_tree::{BoxTree, BvhBox3};
 use crate::boptools::AlgoTools;
@@ -155,7 +156,9 @@ impl PaveFiller {
         // The pairs do not depend on each other. Each thread has its own context, as in BOPTools_Parallel; this one
         // keeps what it already holds.
         let run_parallel = self.options.run_parallel();
-        let results = occt_parallel::map_mut(run_parallel, &mut tasks, &mut self.context, Context::new, |ctx, _, task| {
+        let simple = |a: &Face, b: &Face| is_flat(a) && is_simple_face(b);
+        let long = !tasks.iter().all(|t| simple(&t.f1, &t.f2) || simple(&t.f2, &t.f1));
+        let results = occt_parallel::map_mut(run_parallel, long, &mut tasks, &mut self.context, Context::new, |ctx, _, task| {
             let mut ff_algo = FaceFace::new();
             ff_algo.set_parameters(b_approx, b_c2d1, b_c2d2, approx_tol);
             ff_algo.set_fuzzy_value(fuzz);

@@ -69,7 +69,7 @@ impl PaveFiller {
         }
 
         // The ranges do not depend on each other; OCCT works them out in parallel too.
-        occt_parallel::map_mut(self.options.run_parallel(), &mut ranges, &mut (), || (), |_, _, sr| {
+        occt_parallel::map_mut(self.options.run_parallel(), false, &mut ranges, &mut (), || (), |_, _, sr| {
             let _ = sr.perform();
         });
         for (pb, sr) in blocks.iter().zip(&ranges) {

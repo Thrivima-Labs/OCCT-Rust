@@ -45,8 +45,32 @@ pub fn threads() -> usize {
     }
 }
 
-/// A loop that is still going after this long is worth all free cores. Starting a thread costs some tens of microseconds.
-const WORTH_MORE: Duration = Duration::from_micros(100);
+/// What a helper usually needs to get going.
+const USUAL_DELAY: Duration = Duration::from_micros(50);
+
+/// What the last helpers needed to get going, on average, and when the last one did.
+static DELAY: Mutex<Option<(Duration, Instant)>> = Mutex::new(None);
+
+/// How long a loop has to last before it gets helpers: as long as a helper needs to get going. A loop cannot end before
+/// all its helpers have had their turn, so a short one is done sooner without any.
+///
+/// While other programs keep the cores busy, some helpers need milliseconds. The last ones have shown that, but it counts
+/// only for fifty times as long, so that short loops get helpers again when the cores are free. A loop that lasts half a
+/// millisecond gets them in any case.
+fn patience() -> Duration {
+    recent(*lock(&DELAY)).map_or(USUAL_DELAY, |delay| delay.clamp(USUAL_DELAY, 10 * USUAL_DELAY))
+}
+
+/// A helper has got going, this long after it was started. One that was late does not decide alone.
+fn note_delay(delay: Duration) {
+    let mut last = lock(&DELAY);
+    let mean = recent(*last).map_or(delay, |before| (7 * before + delay) / 8);
+    *last = Some((mean, Instant::now()));
+}
+
+fn recent(last: Option<(Duration, Instant)>) -> Option<Duration> {
+    last.filter(|(delay, at)| at.elapsed() < 50 * *delay).map(|(delay, _)| delay)
+}
 
 /// How many threads are running items, in all loops of the program together.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -132,8 +156,13 @@ fn wake_helpers() {
 /// makes one with `init`. With `parallel` false, a single thread allowed or fewer than two items, the items run one
 /// after another on the calling thread. A panic in `f` reaches the caller; items that have not started by then are left
 /// out.
+///
+/// `long` says that an item may take a millisecond or more. Then a helper is started at once, so that a long item holds
+/// nobody up. Else helpers come only when the loop has lasted 0.05 ms, or up to 0.5 ms while they are slow to get going
+/// because the computer is busy: many loops are done by then.
 pub fn map_mut<T, S, R>(
     parallel: bool,
+    long: bool,
     items: &mut [T],
     own: &mut S,
     init: impl Fn() -> S + Sync,
@@ -143,13 +172,11 @@ where
     T: Send,
     R: Send,
 {
-    run(parallel, true, items, own, init, f)
+    run(parallel, long, items, own, init, f)
 }
 
 /// [`map_mut`] for a loop inside an item of another loop, in code that has no parallel option of its own: it runs in
 /// parallel when the loop around it does, on the cores that are idle at the time.
-///
-/// `long` says that each item takes a millisecond or more, so that it is worth having a helper ready from the start.
 ///
 /// While the calling thread waits for its helpers, others may use its core. It has one again as soon as the last helper is
 /// done, so it may hold a lock during the loop, as long as the items of the loop do not need that lock.
@@ -199,13 +226,14 @@ where
         done: Mutex::new(Vec::with_capacity(count)),
         panic: Mutex::new(None),
         started: Instant::now(),
+        patience: patience(),
         helper_at_once,
         init,
         f,
     };
     thread::scope(|scope| {
         if helper_at_once {
-            team.start(scope, 1);
+            team.start(scope);
         }
         team.guarded(|| team.work(scope, || own));
         // While this thread only waits for its helpers, others may use its core.
@@ -244,7 +272,9 @@ struct Team<'item, T, R, I, F> {
     /// The first panic of an item.
     panic: Mutex<Option<Box<dyn Any + Send>>>,
     started: Instant,
-    /// Always have one helper on its way, so that long items hold nobody up; else start them only for free cores.
+    /// After this long, helpers are started for all free cores.
+    patience: Duration,
+    /// Always have one helper on its way, so that long items hold nobody up.
     helper_at_once: bool,
     init: I,
     f: F,
@@ -257,21 +287,23 @@ where
     I: Fn() -> S + Sync,
     F: Fn(&mut S, usize, &mut T) -> R + Sync,
 {
-    /// Starts `n` helpers, but not more than there are items waiting.
-    fn start<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, n: usize) {
-        for _ in 0..n {
-            {
-                let mut queue = lock(&self.queue);
-                if queue.items.len() <= queue.coming {
-                    return;
-                }
-                queue.coming += 1;
-            }
-            // When the system refuses another thread, the ones already running do the work.
-            if thread::Builder::new().spawn_scoped(scope, move || self.help(scope)).is_err() {
-                lock(&self.queue).coming -= 1;
+    /// Starts a helper if more items wait than helpers are on their way.
+    fn start<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) {
+        {
+            let mut queue = lock(&self.queue);
+            if queue.items.len() <= queue.coming {
                 return;
             }
+            queue.coming += 1;
+        }
+        let asked = Instant::now();
+        let help = move || {
+            note_delay(asked.elapsed());
+            self.help(scope);
+        };
+        // When the system refuses another thread, the ones already running do the work.
+        if thread::Builder::new().spawn_scoped(scope, help).is_err() {
+            lock(&self.queue).coming -= 1;
         }
     }
 
@@ -348,10 +380,12 @@ where
             } else {
                 // This item may last, and those of the other threads too: then nobody comes by here to start a helper for
                 // the items that wait. So the next one is always on its way, and more of them once the loop has lasted.
+                // Every thread starts only one before it goes on with its item: to start them all takes longer than many
+                // a loop.
                 let ready = self.helper_at_once as usize;
-                let wanted = if self.started.elapsed() > WORTH_MORE { free_cores().max(ready) } else { ready };
-                if wanted > coming {
-                    self.start(scope, wanted - coming);
+                let wanted = if self.started.elapsed() > self.patience { free_cores().max(ready) } else { ready };
+                if coming < wanted {
+                    self.start(scope);
                 }
             }
             let s = match state {
@@ -405,6 +439,38 @@ mod tests {
         }
     }
 
+    /// Without a helper from the start, all come as soon as the loop has lasted.
+    #[test]
+    fn a_loop_of_short_items_gets_help_when_it_lasts() {
+        with_threads(4, || {
+            let all = Count::default();
+            map_mut(true, false, &mut [(); 9], &mut (), || (), |_, i, _| match i {
+                0 => thread::sleep(20 * USUAL_DELAY),
+                _ => all.meet(4),
+            });
+        });
+    }
+
+    /// A helper that was late makes the next loops wait longer before they start one, but not for good.
+    #[test]
+    fn a_late_helper_is_remembered_for_a_while() {
+        with_threads(4, || {
+            let late = Duration::from_millis(2);
+            let begun = Instant::now();
+            *lock(&DELAY) = Some((late, begun));
+            let wait = patience();
+            let mut threads = [thread::current().id(); 40];
+            map_mut(true, false, &mut threads, &mut (), || (), |_, _, id| *id = thread::current().id());
+            if begun.elapsed() < 10 * USUAL_DELAY {
+                assert_eq!(wait, 10 * USUAL_DELAY);
+                assert_eq!(threads, [thread::current().id(); 40], "a helper came to a loop that was done sooner");
+            }
+            *lock(&DELAY) = Some((late, Instant::now()));
+            thread::sleep(51 * late);
+            assert_eq!(patience(), USUAL_DELAY);
+        });
+    }
+
     /// Counts how many threads are inside at the same time.
     #[derive(Default)]
     struct Meter {
@@ -430,7 +496,7 @@ mod tests {
             for count in [0, 1, 2, 7, 1000] {
                 let mut items: Vec<usize> = (0..count).collect();
                 let out = with_threads(n, || {
-                    map_mut(true, &mut items, &mut (), || (), |_, i, x| {
+                    map_mut(true, true, &mut items, &mut (), || (), |_, i, x| {
                         *x += 1;
                         (i, *x * 10)
                     })
@@ -446,7 +512,7 @@ mod tests {
         for (parallel, n, used) in [(true, 1, 1), (false, 8, 1), (true, 4, 4)] {
             let together = Count::default();
             let ids = with_threads(n, || {
-                map_mut(parallel, &mut [(); 40], &mut (), || (), |_, _, _| {
+                map_mut(parallel, true, &mut [(); 40], &mut (), || (), |_, _, _| {
                     together.meet(used);
                     thread::current().id()
                 })
@@ -461,8 +527,8 @@ mod tests {
         for n in [2, 3, 4, 8, 3, 4, 8] {
             let (one, inside) = (Count::default(), Count::default());
             with_threads(n, || {
-                map_mut(true, &mut vec![(); n], &mut (), || (), |_, _, _| one.meet(n));
-                map_mut(true, &mut [()], &mut (), || (), |_, _, _| {
+                map_mut(true, true, &mut vec![(); n], &mut (), || (), |_, _, _| one.meet(n));
+                map_mut(true, true, &mut [()], &mut (), || (), |_, _, _| {
                     map_inside(true, &mut vec![(); n], &mut (), || (), |_, _, _| inside.meet(n));
                 });
             });
@@ -471,7 +537,7 @@ mod tests {
 
     /// Two levels of loops: `outer` items, each with a loop of `inner` items of `ms` milliseconds.
     fn nested(parallel: bool, outer: &[usize], ms: u64, meter: &Meter) -> Vec<Vec<usize>> {
-        map_mut(parallel, &mut outer.to_vec(), &mut (), || (), |_, _, inner| {
+        map_mut(parallel, true, &mut outer.to_vec(), &mut (), || (), |_, _, inner| {
             map_inside(true, &mut vec![(); *inner], &mut (), || (), |_, i, _| {
                 meter.during(ms);
                 i
@@ -486,7 +552,7 @@ mod tests {
             // millisecond until four threads have been there at once, and no time from then on.
             let meter = Meter::default();
             let out = with_threads(4, || {
-                map_mut(true, &mut [1, 1, 60_000, 1, 1], &mut (), || (), |_, _, inner| {
+                map_mut(true, true, &mut [1, 1, 60_000, 1, 1], &mut (), || (), |_, _, inner| {
                     map_inside(long, &mut vec![(); *inner], &mut (), || (), |_, i, _| {
                         if *inner > 1 && meter.most() < 4 {
                             meter.during(1);
@@ -508,7 +574,7 @@ mod tests {
     fn a_loop_inside_a_single_item_uses_the_cores() {
         let together = Count::default();
         with_threads(4, || {
-            map_mut(true, &mut [()], &mut (), || (), |_, _, _| {
+            map_mut(true, true, &mut [()], &mut (), || (), |_, _, _| {
                 map_inside(true, &mut [(); 24], &mut (), || (), |_, _, _| together.meet(4));
             });
         });
@@ -529,7 +595,7 @@ mod tests {
         // The first item of the inner loop starts while all cores are busy, and ends only after the other items.
         let (busy, started, done) = (Count::default(), Count::default(), Count::default());
         with_threads(2, || {
-            map_mut(true, &mut [0, 1], &mut (), || (), |_, _, outer| {
+            map_mut(true, true, &mut [0, 1], &mut (), || (), |_, _, outer| {
                 if *outer == 1 {
                     busy.add();
                     started.reach(1);
@@ -553,9 +619,9 @@ mod tests {
         // Every item has a loop inside and lends its core while the helpers of that loop are still at work.
         let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
         with_threads(4, || {
-            map_mut(true, &mut [(); 300], &mut (), || (), |_, _, _| {
+            map_mut(true, true, &mut [(); 300], &mut (), || (), |_, _, _| {
                 most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
-                map_mut(true, &mut [(); 3], &mut (), || (), |_, _, _| thread::sleep(Duration::from_micros(50)));
+                map_mut(true, true, &mut [(); 3], &mut (), || (), |_, _, _| thread::sleep(Duration::from_micros(50)));
                 now.fetch_sub(1, SeqCst);
             })
         });
@@ -571,13 +637,13 @@ mod tests {
                 for _ in 0..2 {
                     scope.spawn(|| {
                         inside.reach(2);
-                        map_mut(true, &mut [()], &mut (), || (), |_, _, _| {
+                        map_mut(true, true, &mut [()], &mut (), || (), |_, _, _| {
                             others.add();
                             end.reach(1);
                         });
                     });
                 }
-                map_mut(true, &mut [()], &mut (), || (), |_, _, _| {
+                map_mut(true, true, &mut [()], &mut (), || (), |_, _, _| {
                     let caller = thread::current().id();
                     map_inside(true, &mut [(); 2], &mut (), || (), |_, _, _| {
                         inside.meet(2);
@@ -603,6 +669,7 @@ mod tests {
                 done: Mutex::new(Vec::new()),
                 panic: Mutex::new(None),
                 started: Instant::now(),
+                patience: USUAL_DELAY,
                 helper_at_once: true,
                 init: || (),
                 f: |_: &mut (), _: usize, _: &mut ()| (),
@@ -627,7 +694,7 @@ mod tests {
         for _ in 0..200 {
             let end = Count::default();
             with_threads(3, || {
-                map_mut(true, &mut [(); 8], &mut (), || (), |_, i, _| {
+                map_mut(true, true, &mut [(); 8], &mut (), || (), |_, i, _| {
                     if i > 0 {
                         return end.reach(1);
                     }
@@ -643,7 +710,7 @@ mod tests {
         for n in [1, 4] {
             let (mut own, together) = (100, Count::default());
             let out = with_threads(n, || {
-                map_mut(true, &mut [(); 40], &mut own, || 0, |state, _, _| {
+                map_mut(true, true, &mut [(); 40], &mut own, || 0, |state, _, _| {
                     together.meet(n);
                     *state += 1;
                     *state
@@ -659,7 +726,7 @@ mod tests {
         with_threads(4, || {
             for inside in [false, true] {
                 let r = catch_unwind(AssertUnwindSafe(|| {
-                    map_mut(true, &mut [0; 64], &mut (), || (), |_, i, _| {
+                    map_mut(true, true, &mut [0; 64], &mut (), || (), |_, i, _| {
                         if inside {
                             map_inside(true, &mut [0; 8], &mut (), || (), |_, j, _| assert_ne!((i, j), (20, 5), "item 20"));
                         } else {
@@ -668,7 +735,7 @@ mod tests {
                     })
                 }));
                 assert!(r.is_err());
-                assert_eq!(map_mut(true, &mut [1, 2, 3], &mut (), || (), |_, _, x| *x * 2), [2, 4, 6]);
+                assert_eq!(map_mut(true, true, &mut [1, 2, 3], &mut (), || (), |_, _, x| *x * 2), [2, 4, 6]);
             }
         });
     }
@@ -679,7 +746,7 @@ mod tests {
         let both = std::sync::Barrier::new(2);
         with_threads(2, || {
             let r = catch_unwind(AssertUnwindSafe(|| {
-                map_mut(true, &mut [(); 2], &mut (), || (), |_, _, _| {
+                map_mut(true, true, &mut [(); 2], &mut (), || (), |_, _, _| {
                     map_inside(true, &mut [(); 4], &mut (), || (), |_, j, _| {
                         if j == 0 {
                             both.wait();
@@ -701,7 +768,7 @@ mod tests {
                     scope.spawn(move || {
                         for k in 0..400usize {
                             let mut items: Vec<usize> = (0..(k + t) % 9).collect();
-                            let out = map_mut(true, &mut items, &mut (), || (), |_, i, _| {
+                            let out = map_mut(true, true, &mut items, &mut (), || (), |_, i, _| {
                                 map_inside(k % 2 == 0, &mut [1usize; 5], &mut (), || (), |_, j, x| {
                                     if (i + j + k) % 50 == 0 {
                                         thread::sleep(Duration::from_micros(150));

@@ -20,6 +20,7 @@ use crate::bopalgo::options::AlertKind;
 use crate::bopalgo::pave_filler::PaveFiller;
 use crate::bopalgo::tools::AlgoToolsBOP;
 use crate::bopds::{CommonBlockHandle, Pair, PaveBlockHandle, ShapeInfo};
+use crate::boptools::parallel::{is_simple_edge, is_simple_face};
 use crate::boptools::{AlgoTools, AlgoTools2D};
 
 impl PaveFiller {
@@ -392,7 +393,9 @@ impl PaveFiller {
             curve: Option<(HCurve2d, f64)>,
         }
         let run_parallel = self.options.run_parallel();
-        let made = occt_parallel::map_mut(run_parallel, &mut edges, &mut self.context, Context::new, |ctx, _, edge| {
+        let simple = |i: &usize| is_simple_edge(&tasks[*i].e) && is_simple_face(&tasks[*i].f);
+        let long = !edges.iter().flatten().all(simple);
+        let made = occt_parallel::map_mut(run_parallel, long, &mut edges, &mut self.context, Context::new, |ctx, _, edge| {
             let mut tol = bt::tolerance_edge(&tasks[edge[0]].e);
             let mut made = Vec::with_capacity(edge.len());
             for &i in edge.iter() {
