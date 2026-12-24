@@ -7,12 +7,12 @@ use std::sync::Arc;
 use occt_bnd::BndBox;
 use occt_brepbuilder::MakeFace;
 use occt_extrema::ExtPC;
-use occt_geom::{Curve, GeomAdaptorCurve, GeomCurve, HCurve, HSurface, Line, RectangularTrimmedSurface, Surface};
+use occt_geom::{GeomAdaptorCurve, GeomCurve, HCurve, HSurface, RectangularTrimmedSurface, Surface};
 use occt_gp::{elslib, precision, Pnt};
 use occt_topo::brep::tool as bt;
 use occt_topo::{Builder, Edge, Explorer, Face, MapOfShape, Orientation, Shape, ShapeEnum, Solid, Vertex};
 
-use crate::locope::{build_shape, CSIntersector, PrismCurve};
+use crate::locope::{build_shape, CSIntersector, FeatCurve};
 use crate::{Error, Result};
 
 /// BRepFeat.cxx NECHANTBARYC
@@ -60,14 +60,15 @@ struct CurveProjector {
 }
 
 impl CurveProjector {
-    fn new(cc: &PrismCurve) -> Result<CurveProjector> {
-        let hc: HCurve = Arc::new(Curve::Line(Line::from_lin(&cc.lin)));
-        let adaptor = if cc.first <= -precision::infinite() && cc.last >= precision::infinite() {
+    fn new(cc: &FeatCurve) -> Result<CurveProjector> {
+        let hc: HCurve = cc.hcurve();
+        let (first, last) = (cc.first(), cc.last());
+        let adaptor = if cc.is_periodic() || (first <= -precision::infinite() && last >= precision::infinite()) {
             GeomAdaptorCurve::new(&hc)?
         } else {
-            GeomAdaptorCurve::with_bounds(&hc, cc.first, cc.last)?
+            GeomAdaptorCurve::with_bounds(&hc, first, last)?
         };
-        Ok(CurveProjector { adaptor, first: cc.first, last: cc.last })
+        Ok(CurveProjector { adaptor, first, last })
     }
 
     /// The parameter of the nearest extremum (the first of equal ones), if any.
@@ -91,7 +92,7 @@ impl CurveProjector {
 }
 
 /// BRepFeat::ParametricBarycenter(S, CC). As in OCCT, a vertex counts in the divisor but adds no parameter.
-pub fn parametric_barycenter(s: &Shape, cc: &PrismCurve) -> Result<f64> {
+pub fn parametric_barycenter(s: &Shape, cc: &FeatCurve) -> Result<f64> {
     let proj = CurveProjector::new(cc)?;
     let mut parbar = 0.0;
     let mut nbp = 0i32;
@@ -121,7 +122,7 @@ pub struct MinMax {
 }
 
 /// BRepFeat::ParametricMinMax(S, CC, prmin, prmax, prbmin, prbmax, flag, theOri)
-pub fn parametric_min_max(s: &Shape, cc: &PrismCurve, the_ori: bool) -> Result<MinMax> {
+pub fn parametric_min_max(s: &Shape, cc: &FeatCurve, the_ori: bool) -> Result<MinMax> {
     let mut asi = CSIntersector::new(s);
     asi.perform(std::slice::from_ref(cc))?;
     let (prmin, prmax, flag);

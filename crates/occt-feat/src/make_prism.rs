@@ -11,7 +11,7 @@ use occt_topo::{Builder, Explorer, Face, Shape, ShapeEnum};
 
 use crate::brepfeat::{self, parametric_barycenter};
 use crate::form::{bind, dir_vec, Form, PerfSelection, StatusError};
-use crate::locope::{barycenter_of, sample_edges, CSIntersector, Prism, PrismCurve};
+use crate::locope::{barycenter_of, sample_edges, CSIntersector, Prism, FeatCurve};
 use crate::{Error, Result};
 
 /// BRepFeat_MakePrism
@@ -97,13 +97,13 @@ impl MakePrism {
     }
 
     /// Curves(S)
-    pub fn curves(&self) -> &[PrismCurve] {
+    pub fn curves(&self) -> &[FeatCurve] {
         &self.form.curves
     }
 
     /// BarycCurve()
-    pub fn baryc_curve(&self) -> Option<PrismCurve> {
-        self.form.bcurve
+    pub fn baryc_curve(&self) -> Option<FeatCurve> {
+        self.form.bcurve.clone()
     }
 
     fn vec(&self, k: f64) -> Vec3 {
@@ -121,21 +121,7 @@ impl MakePrism {
 
     /// The prism fused with (or cut from) the basis, or alone.
     fn boolean_with(&mut self, tool: &Shape) {
-        let f = &mut self.form;
-        if f.fuse && !f.just_feat {
-            let op = occt_bop::Fuse::new(f.sbase.clone(), tool.clone());
-            f.shape = op.shape().clone();
-            let s = f.shape.clone();
-            f.update_descendants(&op, &s, false);
-        } else if !f.fuse {
-            let op = occt_bop::Cut::new(f.sbase.clone(), tool.clone());
-            f.shape = op.shape().clone();
-            let s = f.shape.clone();
-            f.update_descendants(&op, &s, false);
-        } else {
-            f.shape = tool.clone();
-        }
-        f.done = true;
+        self.form.boolean_with(tool, true);
     }
 
     /// Perform(Length)
@@ -406,36 +392,9 @@ impl MakePrism {
         Ok(())
     }
 
-    /// MajMap: the first and last wires of the prism and the faces of its profile's edges into myMap.
+    /// MajMap
     fn maj_map(&mut self, the_prism: &Prism) -> Result<()> {
-        let f = &mut self.form;
-        for (shape, slot_first) in [(the_prism.first_shape(), true), (the_prism.last_shape(), false)] {
-            let exp = Explorer::find(shape, ShapeEnum::Wire);
-            if exp.more() {
-                let w = exp.current().clone();
-                let mut faces = Vec::new();
-                let mut e = Explorer::find(shape, ShapeEnum::Face);
-                while e.more() {
-                    faces.push(e.current().clone());
-                    e.next();
-                }
-                bind(&mut f.map, &w, faces);
-                if slot_first {
-                    f.fshape = w;
-                } else {
-                    f.lshape = w;
-                }
-            }
-        }
-        let mut exp = Explorer::find(&self.pbase, ShapeEnum::Edge);
-        while exp.more() {
-            let e = exp.current().clone();
-            exp.next();
-            if f.map.find_index(&e) == 0 {
-                f.map.add(&e, the_prism.shapes(&e)?.to_vec());
-            }
-        }
-        Ok(())
+        self.form.maj_map(&self.pbase, the_prism.first_shape(), the_prism.last_shape(), |e| Ok(the_prism.shapes(e)?.to_vec()))
     }
 
     /// HeightMax: twice the spread of the box of the basis, the sketch face and the From / Until shapes (those
@@ -481,12 +440,12 @@ impl MakePrism {
 }
 
 /// TestCurve(Base, V): the line along V through the barycenter of the sample points of the profile.
-fn test_curve(base: &Shape, v: &Dir) -> Result<PrismCurve> {
-    Ok(PrismCurve::infinite(Lin::from_pnt_dir(barycenter_of(&sample_edges(base)?), *v)))
+fn test_curve(base: &Shape, v: &Dir) -> Result<FeatCurve> {
+    Ok(FeatCurve::infinite(Lin::from_pnt_dir(barycenter_of(&sample_edges(base)?), *v)))
 }
 
 /// SensOfPrism(C, Until): -1 when Until lies behind the profile along C, else 1.
-fn sens_of_prism(c: &PrismCurve, until: &Shape) -> Result<i32> {
+fn sens_of_prism(c: &FeatCurve, until: &Shape) -> Result<i32> {
     let mut asi1 = CSIntersector::new(until);
     asi1.perform(std::slice::from_ref(c))?;
     let mut sens = 1;

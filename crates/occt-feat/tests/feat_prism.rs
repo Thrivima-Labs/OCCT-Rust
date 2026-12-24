@@ -2,97 +2,16 @@
 //! shape and up to unbounded planes, from a face to a face, by a length, through all, to the end and up to a
 //! height; fused, cut and alone. Each case is rebuilt here from its name.
 
-#![allow(clippy::mutable_key_type)]
+mod common;
 
-use std::collections::HashSet;
-use std::sync::Arc;
-
-use occt_bop::{Cut, Fuse, ShapeKey};
-use occt_brepadaptor::BRepAdaptorSurface;
-use occt_brepbuilder::make_polygon::MakePolygon;
-use occt_brepbuilder::make_wire::MakeWire;
-use occt_brepbuilder::{MakeEdge, MakeFace};
-use occt_check::Analyzer;
+use common::*;
+use occt_bop::{Cut, Fuse};
 use occt_feat::MakePrism;
-use occt_geom::{HSurface, Plane, Surface, SurfaceType};
-use occt_gp::{Ax2, Circ, Dir, Pln, Pnt, Vec3};
-use occt_gprop::{surface_properties, volume_properties};
-use occt_prim::api::{MakeBox, MakeOneAxis};
-use occt_prim::prism::MakePrism as SweepPrism;
+use occt_geom::SurfaceType;
+use occt_gp::{Ax2, Pnt, Vec3};
+use occt_prim::api::MakeOneAxis;
 use occt_testkit::golden;
-use occt_topo::brep::tool as bt;
-use occt_topo::{Builder, Explorer, Face, Shape, ShapeEnum, Vertex};
-use serde_json::Value;
-
-fn d(x: f64, y: f64, z: f64) -> Dir {
-    Dir::new(x, y, z).unwrap()
-}
-
-fn plane(o: Pnt, n: Dir) -> HSurface {
-    Arc::new(Surface::Plane(Plane::from_pln(&Pln::from_pnt_dir(o, n))))
-}
-
-fn plane_face(o: Pnt, n: Dir, w: &occt_topo::Wire) -> Face {
-    MakeFace::surface_wire(&plane(o, n), w, true).unwrap().face_result().unwrap().clone()
-}
-
-fn polygon(pts: &[Pnt], n: Dir) -> Face {
-    let w = MakePolygon::from_points(pts, true).unwrap().wire().unwrap().clone();
-    plane_face(pts[0], n, &w)
-}
-
-fn disk(c: Pnt, n: Dir, r: f64) -> Face {
-    let circ = Circ::new(Ax2::from_pnt_dir(c, n), r).unwrap();
-    let e = MakeEdge::curve(&MakeEdge::circle(&circ)).unwrap().edge().unwrap().clone();
-    let w = MakeWire::from_edges(&[e]).unwrap().wire().unwrap().clone();
-    plane_face(c, n, &w)
-}
-
-fn unbounded_plane(o: Pnt, n: Dir) -> Face {
-    MakeFace::surface(&plane(o, n), occt_gp::precision::confusion()).unwrap().face_result().unwrap().clone()
-}
-
-fn faces(s: &Shape, keep: impl Fn(&Face) -> bool) -> Vec<Face> {
-    let mut v = Vec::new();
-    let mut e = Explorer::find(s, ShapeEnum::Face);
-    while e.more() {
-        let f = Face::from_shape_unchecked(e.current().clone());
-        if keep(&f) {
-            v.push(f);
-        }
-        e.next();
-    }
-    v
-}
-
-fn compound(fs: &[Face]) -> Shape {
-    let b = Builder;
-    let c = b.make_compound();
-    for f in fs {
-        b.add(c.as_shape(), f.as_shape()).unwrap();
-    }
-    c.into_shape()
-}
-
-fn surf(f: &Face) -> BRepAdaptorSurface {
-    BRepAdaptorSurface::new(f, true).unwrap()
-}
-
-fn flat_at(f: &Face, k: usize, v: f64) -> bool {
-    if surf(f).get_type() != SurfaceType::Plane {
-        return false;
-    }
-    let mut e = Explorer::find(f.as_shape(), ShapeEnum::Vertex);
-    while e.more() {
-        let p = bt::pnt(&Vertex::from_shape_unchecked(e.current().clone()));
-        let c = [p.x(), p.y(), p.z()];
-        if (c[k] - v).abs() > 1e-9 {
-            return false;
-        }
-        e.next();
-    }
-    true
-}
+use occt_topo::{Face, Shape};
 
 fn slanted(f: &Face) -> bool {
     let a = surf(f);
@@ -107,14 +26,6 @@ fn slanted(f: &Face) -> bool {
 fn sphere_of(f: &Face, r: f64) -> bool {
     let a = surf(f);
     a.get_type() == SurfaceType::Sphere && (a.sphere().unwrap().radius() - r).abs() < 1e-9
-}
-
-fn box_corners(a: Pnt, b: Pnt) -> Shape {
-    MakeBox::from_corners(&a, &b).solid().unwrap().into_shape()
-}
-
-fn extrude(f: &Face, v: Vec3) -> Shape {
-    SweepPrism::new(f.as_shape(), &v, false, true).unwrap().shape
 }
 
 fn gabled_frame() -> Shape {
@@ -283,107 +194,24 @@ fn run(name: &str) -> occt_feat::Result<MakePrism> {
     Ok(mp)
 }
 
-fn count(s: &Shape, t: ShapeEnum) -> usize {
-    if s.is_null() {
-        return 0;
-    }
-    let mut seen = HashSet::new();
-    let mut e = Explorer::find(s, t);
-    while e.more() {
-        seen.insert(ShapeKey(e.current().clone()));
-        e.next();
-    }
-    seen.len()
-}
-
-fn int(c: &Value, k: &str) -> i64 {
-    c[k].as_i64().unwrap_or_else(|| panic!("{k} in {}", c["name"]))
-}
-
-fn rel(a: f64, b: f64) -> f64 {
-    if a == b {
-        0.0
-    } else {
-        (a - b).abs() / a.abs().max(b.abs())
-    }
-}
-
 #[test]
 fn make_prism_against_occt() {
-    let cases = golden("feat_prism");
-    let mut failures = Vec::new();
-    let (mut worst_vol, mut worst_area) = (0.0f64, 0.0f64);
-    let mut tolerance_only = 0;
-    for c in cases.iter() {
+    let mut tally = Tally::default();
+    for c in golden("feat_prism").iter() {
         let name = c["name"].as_str().unwrap();
-        let mp = match run(name) {
-            Ok(mp) => mp,
-            Err(e) => {
-                failures.push(format!("{name}: error {e}"));
-                continue;
-            }
-        };
-        assert!(c.get("e").is_none(), "{name}: OCCT threw");
-        let r = if mp.is_done() { mp.shape().clone() } else { Shape::default() };
-        let mut got = vec![
-            ("done", mp.is_done() as i64),
-            ("status", mp.current_status_error() as i64),
-            ("solids", count(&r, ShapeEnum::Solid) as i64),
-            ("shells", count(&r, ShapeEnum::Shell) as i64),
-            ("faces", count(&r, ShapeEnum::Face) as i64),
-            ("edges", count(&r, ShapeEnum::Edge) as i64),
-            ("verts", count(&r, ShapeEnum::Vertex) as i64),
-            ("first", if mp.is_done() { mp.form.first_shape().len() as i64 } else { 0 }),
-            ("last", if mp.is_done() { mp.form.last_shape().len() as i64 } else { 0 }),
-        ];
-        let (mut vol, mut area) = (0.0, 0.0);
-        if !r.is_null() {
-            got.push(("valid", Analyzer::new(&r, true).unwrap().is_valid_shape().unwrap() as i64));
-            vol = volume_properties(&r, false, false).unwrap().mass();
-            area = surface_properties(&r, false).unwrap().mass();
-        } else {
-            got.push(("valid", 0));
-        }
-        for (k, v) in &got {
-            if *v != int(c, k) {
-                failures.push(format!("{name}: {k} {v}, OCCT {}", int(c, k)));
-            }
-        }
-        let (rv, ra) = (rel(vol, c["vol"].as_f64().unwrap()), rel(area, c["area"].as_f64().unwrap()));
-        worst_vol = worst_vol.max(rv);
-        worst_area = worst_area.max(ra);
-        if rv > 1e-12 || ra > 1e-12 {
-            failures.push(format!("{name}: volume {vol} area {area}, OCCT {} {}", c["vol"], c["area"]));
-        }
-        let brep = c["brep"].as_str().unwrap();
-        if !brep.is_empty() && !r.is_null() {
-            let port = occt_shapediff::brep_write::write(&r);
-            if let Ok(dir) = std::env::var("FEAT_DUMP") {
-                std::fs::write(format!("{dir}/{name}.occt.brep"), brep).unwrap();
-                std::fs::write(format!("{dir}/{name}.port.brep"), &port).unwrap();
-            }
-            let rep = occt_shapediff::compare_texts(brep, &port, &occt_shapediff::Options::default()).unwrap();
-            println!("{name}: {:?} max face distance {:.3e}", rep.verdict, rep.max_face_distance);
-            // The Boolean operations below the feature raise a few vertex and edge tolerances to 2e-7 where OCCT
-            // keeps 1e-7 (docs/occt-bop.md, the occt-bopds tolerance follow-up): those, and the bounding box they
-            // widen, are the only differences beyond shapediff's equivalence allowed.
-            use occt_shapediff::Category as K;
-            let other: Vec<_> = rep
-                .differences
-                .iter()
-                .filter(|df| df.beyond && !(df.category == K::Tolerance || (df.category == K::Measure && df.what.starts_with("bbox"))))
-                .collect();
-            if !rep.unmatched_a.is_empty() || !rep.unmatched_b.is_empty() || !other.is_empty() {
-                for df in other.iter().take(6) {
-                    println!("  {df:?}");
-                }
-                failures.push(format!("{name}: shape differs from OCCT's beyond tolerances"));
-            }
-            if rep.verdict == occt_shapediff::Verdict::Different {
-                tolerance_only += 1;
-            }
+        match run(name) {
+            Ok(mp) => tally.check(
+                c,
+                &Outcome {
+                    done: mp.is_done(),
+                    status: mp.current_status_error() as i64,
+                    shape: mp.shape().clone(),
+                    first: mp.form.first_shape().len(),
+                    last: mp.form.last_shape().len(),
+                },
+            ),
+            Err(e) => tally.failures.push(format!("{name}: error {e}")),
         }
     }
-    println!("worst relative volume {worst_vol:.3e}, area {worst_area:.3e}; {tolerance_only} differ in tolerances only");
-    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+    tally.finish();
 }

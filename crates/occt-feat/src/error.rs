@@ -42,7 +42,9 @@ from_layer!(
     occt_check::Error,
     occt_prim::Error,
     occt_brepbuilder::Error,
-    occt_brepbuilder2::Error
+    occt_brepbuilder2::Error,
+    occt_extrema2::Error,
+    occt_brepfill::Error
 );
 
 pub type Result<T> = std::result::Result<T, Error>;

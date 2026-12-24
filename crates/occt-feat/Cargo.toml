@@ -18,6 +18,10 @@ occt-prim = { path = "../occt-prim" }
 occt-brepbuilder = { path = "../occt-brepbuilder" }
 occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
 occt-bop = { path = "../occt-bop" }
+occt-extrema2 = { path = "../occt-extrema2" }
+occt-brepfill = { path = "../occt-brepfill" }
+occt-convert = { path = "../occt-convert" }
+occt-bspl = { path = "../occt-bspl" }
 
 [dev-dependencies]
 occt-brepadaptor = { path = "../occt-brepadaptor" }

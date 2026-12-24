@@ -6,19 +6,19 @@
 //! commented out in BRepFeat_MakePrism. The port has the other way, the Boolean one (theOpe == 2): the tool,
 //! trimmed by the From / Until faces that are not part of the basis shape, is fused with (or cut from) the basis
 //! by BRepFeat_Builder, keeping only the parts of the tool between From and Until along the feature's direction.
-//! The selection steps for periodic curves (BRepFeat_MakeRevol's circles) are not ported: the prism's curves are
-//! lines.
+//! A revolution's curves are circles (periodic): the direction search skips them, and the From / Until and kept-part
+//! parameters are brought into one period, as in OCCT.
 //! Licensed under LGPL-2.1-only WITH OCCT-exception-1.0.
 
 use occt_bop::bopalgo::FeatBuilder;
 use occt_check::Analyzer;
 use occt_geom::Surface;
-use occt_gp::{precision, Dir};
+use occt_gp::{elclib, precision, Dir};
 use occt_topo::brep::tool as bt;
 use occt_topo::{Builder, Explorer, Face, IndexedDataMapOfShape, MapOfShape, Orientation, Shape, ShapeEnum};
 
 use crate::brepfeat::{self, parametric_min_max, untrimmed, REAL_FIRST, REAL_LAST};
-use crate::locope::{CSIntersector, PrismCurve};
+use crate::locope::{CSIntersector, FeatCurve};
 use crate::Result;
 
 /// BRepFeat_StatusError
@@ -100,8 +100,8 @@ pub struct Form {
     pub(crate) sfrom: Shape,
     pub(crate) suntil: Shape,
     pub(crate) perf_selection: PerfSelection,
-    pub(crate) curves: Vec<PrismCurve>,
-    pub(crate) bcurve: Option<PrismCurve>,
+    pub(crate) curves: Vec<FeatCurve>,
+    pub(crate) bcurve: Option<FeatCurve>,
     pub(crate) status: StatusError,
     pub(crate) generated: Vec<Shape>,
 }
@@ -261,6 +261,64 @@ impl Form {
         }
     }
 
+    /// The tool fused with (or cut from) the basis, or alone. BRepFeat_MakeRevol's Perform(Angle) and
+    /// Perform(Until) test only myFuse (`honour_just_feat` false): for mode 2 they fuse.
+    pub(crate) fn boolean_with(&mut self, tool: &Shape, honour_just_feat: bool) {
+        let just_feat = honour_just_feat && self.just_feat;
+        if self.fuse && !just_feat {
+            let op = occt_bop::Fuse::new(self.sbase.clone(), tool.clone());
+            self.shape = op.shape().clone();
+            let s = self.shape.clone();
+            self.update_descendants(&op, &s, false);
+        } else if !self.fuse {
+            let op = occt_bop::Cut::new(self.sbase.clone(), tool.clone());
+            self.shape = op.shape().clone();
+            let s = self.shape.clone();
+            self.update_descendants(&op, &s, false);
+        } else {
+            self.shape = tool.clone();
+        }
+        self.done = true;
+    }
+
+    /// MajMap (the same static in BRepFeat_MakePrism and _MakeRevol): the first and last wires of the sweep with
+    /// their faces, and what each edge of the profile sweeps, into myMap.
+    pub(crate) fn maj_map(
+        &mut self,
+        pbase: &Shape,
+        first: &Shape,
+        last: &Shape,
+        shapes: impl Fn(&Shape) -> Result<Vec<Shape>>,
+    ) -> Result<()> {
+        for (shape, slot_first) in [(first, true), (last, false)] {
+            let exp = Explorer::find(shape, ShapeEnum::Wire);
+            if exp.more() {
+                let w = exp.current().clone();
+                let mut faces = Vec::new();
+                let mut e = Explorer::find(shape, ShapeEnum::Face);
+                while e.more() {
+                    faces.push(e.current().clone());
+                    e.next();
+                }
+                bind(&mut self.map, &w, faces);
+                if slot_first {
+                    self.fshape = w;
+                } else {
+                    self.lshape = w;
+                }
+            }
+        }
+        let mut exp = Explorer::find(pbase, ShapeEnum::Edge);
+        while exp.more() {
+            let e = exp.current().clone();
+            exp.next();
+            if self.map.find_index(&e) == 0 {
+                self.map.add(&e, shapes(&e)?);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn not_done(&mut self, status: StatusError) {
         self.done = false;
         self.status = status;
@@ -378,7 +436,10 @@ impl Form {
                 }
                 let mu = asi2.point(jj, 1).parameter;
                 let mu_ = asi2.point(jj, asi2.nb_points(jj)).parameter;
-                // the prism's curves are lines, never periodic
+                // a periodic curve (a revolution's circle) gives no direction and no From / Until face
+                if scur[jj - 1].is_periodic() {
+                    continue;
+                }
                 let (ku, kf);
                 if mu <= mf_ && mf <= mu_ {
                     sens = 1;
@@ -530,7 +591,7 @@ impl Form {
         let mut prmax = REAL_FIRST + 2.0 * precision::confusion();
         let mut flag1 = false;
         if !lshape.is_empty() && self.perf_selection != PerfSelection::NoSelection {
-            let Some(c) = self.bcurve else {
+            let Some(c) = self.bcurve.clone() else {
                 self.not_done(StatusError::EmptyBaryCurve);
                 return Ok(());
             };
@@ -543,10 +604,19 @@ impl Form {
                     let m1 = parametric_min_max(&self.sfrom, &c, false)?;
                     let m2 = parametric_min_max(&self.suntil, &c, false)?;
                     flag1 = m2.flag;
-                    prmin = m1.prmin.min(m2.prmin);
-                    prmax = m1.prmax.max(m2.prmax);
-                    pbmin = m1.prbmin.min(m2.prbmin);
-                    pbmax = m1.prbmax.max(m2.prbmax);
+                    if c.is_periodic() {
+                        // a revolution: From's parameters brought into the period that ends at Until's
+                        let period = c.period();
+                        prmax = m2.prmax;
+                        prmin = if flag1 { elclib::in_period(m1.prmin, prmax - period, prmax) } else { m1.prmin.min(m2.prmin) };
+                        pbmax = m2.prbmax;
+                        pbmin = elclib::in_period(m1.prbmin, pbmax - period, pbmax);
+                    } else {
+                        prmin = m1.prmin.min(m2.prmin);
+                        prmax = m1.prmax.max(m2.prmax);
+                        pbmin = m1.prbmin.min(m2.prbmin);
+                        pbmax = m1.prbmax.max(m2.prbmax);
+                    }
                 }
                 PerfSelection::SelectionShU => {
                     if !self.just_feat && sens == 0 {
@@ -655,7 +725,18 @@ impl Form {
             if !self.just_feat {
                 let mut keep_parts = false;
                 for part in &lshape {
-                    let m = parametric_min_max(part, &c, false)?;
+                    let m = if c.is_periodic() {
+                        // oriented, then brought into the period that ends at the part's last parameter
+                        let period = c.period();
+                        let mut m = parametric_min_max(part, &c, true)?;
+                        if m.flag {
+                            m.prmin = elclib::in_period(m.prmin, m.prmax - period, m.prmax);
+                        }
+                        m.prbmin = elclib::in_period(m.prbmin, m.prbmax - period, m.prbmax);
+                        m
+                    } else {
+                        parametric_min_max(part, &c, false)?
+                    };
                     let (pmin, pmax, min, max) = select(&m, flag1);
                     if min <= pmax - delta && max >= pmin + delta {
                         keep_parts = true;

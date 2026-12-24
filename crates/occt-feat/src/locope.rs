@@ -6,7 +6,7 @@ use occt_brepbuilder2::modifier::{Modifier, TrsfModification};
 use occt_classify::brep_class3d::{CurvesFaceIntersector, SolidClassifier};
 use occt_classify::int_curve_surface::TransitionOnCurve;
 use occt_geom::GeomCurve;
-use occt_gp::{precision, Lin, Pnt, Trsf, Vec3};
+use occt_gp::{precision, Ax1, Ax2, Circ, Dir, Lin, Pnt, Trsf, Vec3};
 use occt_topo::brep::tool as bt;
 use occt_topo::top_exp::map_shapes_and_ancestors;
 use occt_topo::{
@@ -52,19 +52,62 @@ pub fn sample_edges(s: &Shape) -> Result<Vec<Pnt>> {
     Ok(seq)
 }
 
-/// The curves LocOpe_Prism hands out: a Geom_Line (BarycCurve, `first`/`last` = -/+ Precision::Infinite()) or a
-/// Geom_TrimmedCurve on one (Curves). Both are lines parametrized by the distance along `lin`.
-#[derive(Clone, Copy, Debug)]
-pub struct PrismCurve {
-    pub lin: Lin,
-    pub first: f64,
-    pub last: f64,
+/// The curves a feature hands out (Curves, BarycCurve): from LocOpe_Prism a Geom_Line (BarycCurve, on
+/// -/+ Precision::Infinite()) or a Geom_TrimmedCurve on one (Curves), both parametrized by the distance along the
+/// line; from LocOpe_Revol a Geom_Circle, parametrized by the angle on [0, 2 PI] and periodic; from LocOpe_Pipe a
+/// Geom_BSplineCurve, the pipe line through a point.
+#[derive(Clone, Debug)]
+pub enum FeatCurve {
+    Line { lin: Lin, first: f64, last: f64 },
+    Circle(Circ),
+    BSpline(std::sync::Arc<occt_geom::BSplineCurve>),
 }
 
-impl PrismCurve {
+impl FeatCurve {
     /// Geom_Line(A1)
-    pub fn infinite(lin: Lin) -> PrismCurve {
-        PrismCurve { lin, first: -precision::infinite(), last: precision::infinite() }
+    pub fn infinite(lin: Lin) -> FeatCurve {
+        FeatCurve::Line { lin, first: -precision::infinite(), last: precision::infinite() }
+    }
+
+    /// FirstParameter()
+    pub fn first(&self) -> f64 {
+        match self {
+            FeatCurve::Line { first, .. } => *first,
+            FeatCurve::Circle(_) => 0.0,
+            FeatCurve::BSpline(c) => c.first_parameter(),
+        }
+    }
+
+    /// LastParameter()
+    pub fn last(&self) -> f64 {
+        match self {
+            FeatCurve::Line { last, .. } => *last,
+            FeatCurve::Circle(_) => 2.0 * std::f64::consts::PI,
+            FeatCurve::BSpline(c) => c.last_parameter(),
+        }
+    }
+
+    /// IsPeriodic()
+    pub fn is_periodic(&self) -> bool {
+        match self {
+            FeatCurve::Circle(_) => true,
+            FeatCurve::BSpline(c) => c.is_periodic(),
+            FeatCurve::Line { .. } => false,
+        }
+    }
+
+    /// Period(), for a periodic curve.
+    pub fn period(&self) -> f64 {
+        2.0 * std::f64::consts::PI
+    }
+
+    /// The curve as a Geom_Curve (the untrimmed line, or the circle).
+    pub fn hcurve(&self) -> occt_geom::HCurve {
+        match self {
+            FeatCurve::Line { lin, .. } => std::sync::Arc::new(occt_geom::Curve::Line(occt_geom::Line::from_lin(lin))),
+            FeatCurve::Circle(c) => std::sync::Arc::new(occt_geom::Curve::Circle(occt_geom::Circle::from_circ(c))),
+            FeatCurve::BSpline(c) => std::sync::Arc::new(occt_geom::Curve::BSpline(c.as_ref().clone())),
+        }
     }
 }
 
@@ -82,10 +125,11 @@ pub struct PntFace {
 /// LocOpe_CSIntersector, for curves (Perform(NCollection_Sequence<Handle(Geom_Curve)>)).
 ///
 /// Each face is intersected through IntCurvesFace_Intersector(face, 0., aRestr = true, UseBToler = true). OCCT
-/// hands the curve over as an adaptor; the port takes the line path of the intersector, which for the analytic
-/// surfaces (plane, cylinder, cone, sphere, torus) runs the same analytic intersection. On other surfaces OCCT
-/// seeds from a polygon of the curve and the port from the polyhedron's box along the line: both refine the same
-/// roots.
+/// hands the curve over as an adaptor; for lines and circles the port takes the line (circle) path of the
+/// intersector, which for the analytic surfaces (plane, cylinder, cone, sphere, torus) runs the same analytic
+/// intersection. On other surfaces OCCT seeds from a polygon of the curve and the port from the polyhedron's box
+/// along the line: both refine the same roots. B-spline curves (pipe lines) take the adaptor path itself
+/// (IntCurveSurface_HInter through occt-extrema2).
 #[derive(Default)]
 pub struct CSIntersector {
     shape: Shape,
@@ -107,7 +151,7 @@ impl CSIntersector {
     }
 
     /// Perform(Scur)
-    pub fn perform(&mut self, scur: &[PrismCurve]) -> Result<()> {
+    pub fn perform(&mut self, scur: &[FeatCurve]) -> Result<()> {
         if self.shape.is_null() || scur.is_empty() {
             return Err(Error::Construction("LocOpe_CSIntersector::Perform"));
         }
@@ -117,11 +161,45 @@ impl CSIntersector {
         while exp.more() {
             let face = Face::from_shape_unchecked(exp.current().clone());
             exp.next();
-            let mut int = CurvesFaceIntersector::with_tolerance(&face, 0.0, true, true)?;
+            let mut int = None;
+            let mut gint = None;
             for (i, c) in scur.iter().enumerate() {
-                int.perform(&c.lin, c.first, c.last)?;
-                if int.is_done() {
-                    add_points(&int, &mut self.points[i], &face);
+                if let FeatCurve::BSpline(bs) = c {
+                    if gint.is_none() {
+                        gint = Some(occt_extrema2::int_cs::curves_face::CurvesFaceIntersector::with_tolerance(
+                            &face, 0.0, true, true,
+                        )?);
+                    }
+                    let gi = gint.as_mut().expect("built above");
+                    let hc: occt_geom::HCurve = std::sync::Arc::new(occt_geom::Curve::BSpline(bs.as_ref().clone()));
+                    let ad = occt_geom::GeomAdaptorCurve::new(&hc)?;
+                    gi.perform_curve(&ad, c.first(), c.last())?;
+                    if gi.is_done() {
+                        for j in 1..=gi.nb_pnt() {
+                            insert_point(
+                                &mut self.points[i],
+                                &face,
+                                gi.transition(j),
+                                gi.pnt(j),
+                                gi.w_parameter(j),
+                                gi.u_parameter(j),
+                                gi.v_parameter(j),
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if int.is_none() {
+                    int = Some(CurvesFaceIntersector::with_tolerance(&face, 0.0, true, true)?);
+                }
+                let it = int.as_mut().expect("built above");
+                match c {
+                    FeatCurve::Line { lin, first, last } => it.perform(lin, *first, *last)?,
+                    FeatCurve::Circle(circ) => it.perform_circle(circ, c.first(), c.last())?,
+                    FeatCurve::BSpline(_) => unreachable!("handled above"),
+                }
+                if it.is_done() {
+                    add_points(it, &mut self.points[i], &face);
                 }
             }
         }
@@ -147,23 +225,20 @@ impl CSIntersector {
 /// AddPoints: each point goes in before the first one of a greater parameter.
 fn add_points(int: &CurvesFaceIntersector, seq: &mut Vec<PntFace>, face: &Face) {
     for j in 1..=int.nb_pnt() {
-        let orientation = match int.transition(j) {
-            TransitionOnCurve::In => Orientation::Forward,
-            TransitionOnCurve::Out => Orientation::Reversed,
-            TransitionOnCurve::Tangent => Orientation::External,
-        };
-        let param = int.w_parameter(j);
-        let pt = PntFace {
-            pnt: int.pnt(j),
-            face: face.clone(),
-            orientation,
-            parameter: param,
-            u: int.u_parameter(j),
-            v: int.v_parameter(j),
-        };
-        let k = seq.iter().position(|q| q.parameter - param > 0.0).unwrap_or(seq.len());
-        seq.insert(k, pt);
+        insert_point(seq, face, int.transition(j), int.pnt(j), int.w_parameter(j), int.u_parameter(j), int.v_parameter(j));
     }
+}
+
+/// One point of AddPoints: it goes in before the first one of a greater parameter.
+fn insert_point(seq: &mut Vec<PntFace>, face: &Face, tr: TransitionOnCurve, pnt: Pnt, param: f64, u: f64, v: f64) {
+    let orientation = match tr {
+        TransitionOnCurve::In => Orientation::Forward,
+        TransitionOnCurve::Out => Orientation::Reversed,
+        TransitionOnCurve::Tangent => Orientation::External,
+    };
+    let pt = PntFace { pnt, face: face.clone(), orientation, parameter: param, u, v };
+    let k = seq.iter().position(|q| q.parameter - param > 0.0).unwrap_or(seq.len());
+    seq.insert(k, pt);
 }
 
 /// LocOpe_BuildShape(L): shells (and solids, when a shell is closed) out of a list of faces.
@@ -420,6 +495,84 @@ fn is_inside(s1: &Shape, s2: &Shape) -> Result<bool> {
     Ok(true)
 }
 
+/// What LocOpe_Prism::IntPerf and LocOpe_Revol::IntPerf take from their sweep (the same code in both): the first
+/// and last shapes, the result (the sweep's shape, or for a profile with an edge shared by two faces a shape rebuilt
+/// from the swept faces of its free edges and the two ends), and each edge of the profile with what it sweeps.
+struct SweptMap {
+    first_shape: Shape,
+    last_shape: Shape,
+    res: Shape,
+    map: Vec<(Shape, Vec<Shape>)>,
+}
+
+impl SweptMap {
+    fn build<K: occt_prim::sweep::SweepKind>(sweep: &mut occt_prim::sweep::Sweep<K>, base: &Shape) -> Result<SweptMap> {
+        let gen = sweep.core.gen_shape.clone();
+        let first_shape = sweep.first_shape(&gen)?;
+        let last_shape = sweep.last_shape(&gen)?;
+        let mut map: Vec<(Shape, Vec<Shape>)> = Vec::new();
+        let bound = |map: &Vec<(Shape, Vec<Shape>)>, e: &Shape| map.iter().any(|(k, _)| k.is_same(e));
+        let res;
+        if base.shape_type() == ShapeEnum::Face {
+            let mut exp = Explorer::find(base, ShapeEnum::Edge);
+            while exp.more() {
+                let edg = exp.current().clone();
+                exp.next();
+                if !bound(&map, &edg) {
+                    let desc = sweep.shape_gen(&edg)?;
+                    map.push((edg, if desc.is_null() { Vec::new() } else { vec![desc] }));
+                }
+            }
+            res = sweep.shape()?;
+        } else {
+            let mut the_ef_map = IndexedDataMapOfShapeListOfShape::new();
+            map_shapes_and_ancestors(base, ShapeEnum::Edge, ShapeEnum::Face, &mut the_ef_map);
+            let mut lfaces: Vec<Shape> = Vec::new();
+            let mut toremove = false;
+            for i in 1..=the_ef_map.extent() {
+                let edg = the_ef_map.find_key(i).clone();
+                let desc = sweep.shape_gen(&edg)?;
+                let mut list = Vec::new();
+                if !desc.is_null() {
+                    if the_ef_map.find_from_index(i).len() >= 2 {
+                        toremove = true;
+                    } else {
+                        list.push(desc.clone());
+                        lfaces.push(desc);
+                    }
+                }
+                if let Some(slot) = map.iter_mut().find(|(k, _)| k.is_same(&edg)) {
+                    slot.1 = list;
+                } else {
+                    map.push((edg, list));
+                }
+            }
+            if toremove {
+                for s in [&first_shape, &last_shape] {
+                    let mut exp = Explorer::find(s, ShapeEnum::Face);
+                    while exp.more() {
+                        lfaces.push(exp.current().clone());
+                        exp.next();
+                    }
+                }
+                res = build_shape(&lfaces)?;
+            } else {
+                let mut exp = Explorer::find(base, ShapeEnum::Edge);
+                while exp.more() {
+                    let edg = exp.current().clone();
+                    exp.next();
+                    if !bound(&map, &edg) {
+                        let desc = sweep.shape_gen(&edg)?;
+                        map.push((edg, if desc.is_null() { Vec::new() } else { vec![desc] }));
+                    }
+                }
+                res = sweep.shape()?;
+            }
+        }
+        Ok(SweptMap { first_shape, last_shape, res, map })
+    }
+}
+
 /// LocOpe_Prism: the prism of a profile along a vector, optionally after a translation of the profile, with the
 /// face each edge of the profile sweeps.
 pub struct Prism {
@@ -456,68 +609,8 @@ impl Prism {
             modif = Some(m);
         }
         let mut the_prism = occt_prim::prism::Prism::new(&the_base, v, false, true)?;
-        let gen = the_prism.sweep.core.gen_shape.clone();
-        let first_shape = the_prism.sweep.first_shape(&gen)?;
-        let last_shape = the_prism.sweep.last_shape(&gen)?;
-        let mut map: Vec<(Shape, Vec<Shape>)> = Vec::new();
-        let bound = |map: &Vec<(Shape, Vec<Shape>)>, e: &Shape| map.iter().any(|(k, _)| k.is_same(e));
-        let res;
-        if the_base.shape_type() == ShapeEnum::Face {
-            let mut exp = Explorer::find(&the_base, ShapeEnum::Edge);
-            while exp.more() {
-                let edg = exp.current().clone();
-                exp.next();
-                if !bound(&map, &edg) {
-                    let desc = the_prism.sweep.shape_gen(&edg)?;
-                    map.push((edg, if desc.is_null() { Vec::new() } else { vec![desc] }));
-                }
-            }
-            res = the_prism.shape()?;
-        } else {
-            let mut the_ef_map = IndexedDataMapOfShapeListOfShape::new();
-            map_shapes_and_ancestors(&the_base, ShapeEnum::Edge, ShapeEnum::Face, &mut the_ef_map);
-            let mut lfaces: Vec<Shape> = Vec::new();
-            let mut toremove = false;
-            for i in 1..=the_ef_map.extent() {
-                let edg = the_ef_map.find_key(i).clone();
-                let desc = the_prism.sweep.shape_gen(&edg)?;
-                let mut list = Vec::new();
-                if !desc.is_null() {
-                    if the_ef_map.find_from_index(i).len() >= 2 {
-                        toremove = true;
-                    } else {
-                        list.push(desc.clone());
-                        lfaces.push(desc);
-                    }
-                }
-                if let Some(slot) = map.iter_mut().find(|(k, _)| k.is_same(&edg)) {
-                    slot.1 = list;
-                } else {
-                    map.push((edg, list));
-                }
-            }
-            if toremove {
-                for s in [&first_shape, &last_shape] {
-                    let mut exp = Explorer::find(s, ShapeEnum::Face);
-                    while exp.more() {
-                        lfaces.push(exp.current().clone());
-                        exp.next();
-                    }
-                }
-                res = build_shape(&lfaces)?;
-            } else {
-                let mut exp = Explorer::find(&the_base, ShapeEnum::Edge);
-                while exp.more() {
-                    let edg = exp.current().clone();
-                    exp.next();
-                    if !bound(&map, &edg) {
-                        let desc = the_prism.sweep.shape_gen(&edg)?;
-                        map.push((edg, if desc.is_null() { Vec::new() } else { vec![desc] }));
-                    }
-                }
-                res = the_prism.shape()?;
-            }
-        }
+        let swept = SweptMap::build(&mut the_prism.sweep, &the_base)?;
+        let (first_shape, last_shape, res, mut map) = (swept.first_shape, swept.last_shape, swept.res, swept.map);
         if let Some(m) = &modif {
             let mut exp = Explorer::find(base, ShapeEnum::Edge);
             while exp.more() {
@@ -569,18 +662,95 @@ impl Prism {
     }
 
     /// Curves(Scurves): through each sample point of the first shape, the line along V on [-2|V|, 2|V|].
-    pub fn curves(&self) -> Result<Vec<PrismCurve>> {
+    pub fn curves(&self) -> Result<Vec<FeatCurve>> {
         let spt = sample_edges(&self.first_shape)?;
         let height = (self.vec.x() * self.vec.x() + self.vec.y() * self.vec.y() + self.vec.z() * self.vec.z()).sqrt();
         let (u1, u2) = (-2.0 * height, 2.0 * height);
         let d = occt_gp::Dir::from_vec(self.vec)?;
-        Ok(spt.iter().map(|p| PrismCurve { lin: Lin::from_pnt_dir(*p, d), first: u1, last: u2 }).collect())
+        Ok(spt.iter().map(|p| FeatCurve::Line { lin: Lin::from_pnt_dir(*p, d), first: u1, last: u2 }).collect())
     }
 
     /// BarycCurve(): the line along V through the barycenter of the sample points of the first shape.
-    pub fn baryc_curve(&self) -> Result<PrismCurve> {
-        Ok(PrismCurve::infinite(Lin::from_pnt_dir(barycenter_of(&sample_edges(&self.first_shape)?), occt_gp::Dir::from_vec(self.vec)?)))
+    pub fn baryc_curve(&self) -> Result<FeatCurve> {
+        Ok(FeatCurve::infinite(Lin::from_pnt_dir(barycenter_of(&sample_edges(&self.first_shape)?), occt_gp::Dir::from_vec(self.vec)?)))
     }
+}
+
+/// LocOpe_Revol: the revolution of a profile about an axis, with the face each edge of the profile sweeps.
+/// (LocOpe_Revol's Perform with a rotation of the profile first, angledec, has no caller in OCCT 8.0.2's features:
+/// BRepFeat_MakeRevol keeps that call commented out. Not ported.)
+pub struct Revol {
+    axis: Ax1,
+    first_shape: Shape,
+    last_shape: Shape,
+    res: Shape,
+    map: Vec<(Shape, Vec<Shape>)>,
+}
+
+impl Revol {
+    /// Perform(Base, Axis, Angle)
+    pub fn new(base: &Shape, axis: &Ax1, angle: f64) -> Result<Revol> {
+        let mut the_revol = occt_prim::revol::Revol::new(base, axis, angle, false)?;
+        let swept = SweptMap::build(&mut the_revol.sweep, base)?;
+        Ok(Revol {
+            axis: *axis,
+            first_shape: swept.first_shape,
+            last_shape: swept.last_shape,
+            res: swept.res,
+            map: swept.map,
+        })
+    }
+
+    /// Shape()
+    pub fn shape(&self) -> &Shape {
+        &self.res
+    }
+
+    /// FirstShape()
+    pub fn first_shape(&self) -> &Shape {
+        &self.first_shape
+    }
+
+    /// LastShape()
+    pub fn last_shape(&self) -> &Shape {
+        &self.last_shape
+    }
+
+    /// Shapes(S): what edge S of the profile sweeps (Standard_NoSuchObject when S is not one).
+    pub fn shapes(&self, s: &Shape) -> Result<&[Shape]> {
+        self.map
+            .iter()
+            .find(|(k, _)| k.is_same(s))
+            .map(|(_, v)| v.as_slice())
+            .ok_or(Error::NotDone("LocOpe_Revol::Shapes: not an edge of the profile"))
+    }
+
+    /// Curves(Scurves): the circle about the axis through each sample point of the first shape off the axis.
+    pub fn curves(&self) -> Result<Vec<FeatCurve>> {
+        Ok(sample_edges(&self.first_shape)?.iter().filter_map(|p| find_circle(&self.axis, p)).map(FeatCurve::Circle).collect())
+    }
+
+    /// BarycCurve(): the circle about the axis through the barycenter of the sample points of the first shape
+    /// (None, a null handle in OCCT, when the barycenter is on the axis).
+    pub fn baryc_curve(&self) -> Result<Option<FeatCurve>> {
+        Ok(find_circle(&self.axis, &barycenter_of(&sample_edges(&self.first_shape)?)).map(FeatCurve::Circle))
+    }
+}
+
+/// FindCircle(Ax, Pt, Ci): the circle about Ax through Pt, its X direction toward Pt; None on the axis.
+fn find_circle(ax: &Ax1, pt: &Pnt) -> Option<Circ> {
+    let dax = *ax.direction();
+    let loc = *ax.location();
+    let op = Vec3::from_points(&loc, pt);
+    let prm = op.dot(&Vec3::from_dir(&dax));
+    let prj = Pnt(loc.xyz().added(dax.xyz().multiplied(prm)));
+    let axx = Vec3::from_points(&prj, pt);
+    let radius = axx.magnitude();
+    if radius < precision::confusion() {
+        return None;
+    }
+    let a2 = Ax2::new(prj, dax, Dir::from_vec(axx).ok()?).ok()?;
+    Circ::new(a2, radius).ok()
 }
 
 /// The barycenter of sample points, summed as OCCT does (from the origin, then divided by the count).
