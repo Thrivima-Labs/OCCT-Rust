@@ -2501,6 +2501,36 @@ pub(crate) fn offset_convex_polyhedron(
     )
 }
 
+/// The faces round vertex `vi` of a closed polyhedron, counterclockwise seen from outside, starting
+/// at `start`. `face_vids` holds each face's vertices counterclockwise seen from outside and
+/// `edge_to_face` maps each directed edge `(a, b)` of a face to that face. If `p` precedes `vi` in
+/// face `f`, the face beyond the edge `p -> vi` (the one holding `vi -> p`) is the next one
+/// counterclockwise. `None` when the faces round `vi` do not form one fan of all of `f_list`.
+fn faces_ccw_round_vertex(
+    vi: usize,
+    start: usize,
+    f_list: &[usize],
+    face_vids: &[Vec<usize>],
+    edge_to_face: &HashMap<(usize, usize), usize>,
+) -> Option<Vec<usize>> {
+    let mut ordered = Vec::with_capacity(f_list.len());
+    let mut f = start;
+    loop {
+        ordered.push(f);
+        let ids = &face_vids[f];
+        let k = ids.iter().position(|&v| v == vi)?;
+        let p = ids[(k + ids.len() - 1) % ids.len()];
+        f = *edge_to_face.get(&(vi, p))?;
+        if f == start {
+            break;
+        }
+        if ordered.len() >= f_list.len() || ordered.contains(&f) {
+            return None;
+        }
+    }
+    (ordered.len() == f_list.len()).then_some(ordered)
+}
+
 /// Exact 3D Minkowski sum `P ⊕ B_r` (`r > 0`) for any convex planar polyhedron `P`
 /// (tetrahedra, disphenoids, drafted/tapered blocks, prisms, general convex polytopes).
 pub(crate) fn offset_convex_polyhedron_arc(
@@ -2884,14 +2914,20 @@ pub(crate) fn offset_convex_polyhedron_arc(
         let mean_dir = Dir::from_vec(mean_n).map_err(|_| OffsetError::UnknownError)?;
         let order_frame =
             PlaneFrame::from_origin_dir(vp, mean_dir).ok_or(OffsetError::UnknownError)?;
-        let mut ordered = f_list.clone();
-        ordered.sort_by(|&a, &b| {
+        let mut by_angle = f_list.clone();
+        by_angle.sort_by(|&a, &b| {
             let pa = order_frame.project(vp.translated(&polys[a].0));
             let pb = order_frame.project(vp.translated(&polys[b].0));
             pa.angle()
                 .partial_cmp(&pb.angle())
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        // The patch's arcs must follow the faces counterclockwise round the vertex seen from
+        // outside. Sorting the normals by angle about `mean_n` gives that order only when
+        // `mean_n` lies inside their spherical polygon, which `v - p_int` need not (a small
+        // corner patch of a zonohedron is one): take the order from the topology instead.
+        let ordered = faces_ccw_round_vertex(vi, by_angle[0], f_list, &face_vids, &edge_to_face)
+            .ok_or(OffsetError::UnknownError)?;
 
         // Orient sphere so `mean_n` sits at (u = PI, v = 0), and choose `pole_dir` perpendicular
         // to `mean_n` minimizing max |n_i · pole_dir| so every spherical polygon vertex and edge
