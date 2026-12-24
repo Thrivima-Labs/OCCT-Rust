@@ -850,33 +850,67 @@ fn wall(
             "the motion's rotation could not be represented exactly enough".into(),
         ));
     }
-    // pcurve of the other curve on the wall, in the other curve's parameter
+    // pcurve of the other curve on the wall, in the other curve's parameter: interpolated through
+    // the points solved at the other curve's samples, and refined where it strays (the span can
+    // change fast where the two curves meet, faster than the curves themselves): each stretch
+    // whose midpoint is off the other curve by more than the tolerance gets its midpoint solved
+    // and added, until every midpoint is within it
     let leno = f_o.par[no];
-    let paro: Vec<f64> = f_o.par.iter().map(|p| p / leno).collect();
-    let r2 = Interpolator::<2>::with_parameters(&uv2, &paro, false, 1e-14)
-        .ok()
-        .and_then(|mut it| {
-            it.perform().ok()?;
-            it.result().cloned()
-        })
-        .ok_or_else(|| SweepError::Construction("a wall's pcurve".into()))?;
-    let c2 = BSplineCurve2d::new(
-        r2.poles.iter().map(|p| Pnt2d::new(p[0], p[1])).collect(),
-        r2.knots.iter().map(|k| k * leno).collect(),
-        r2.mults.clone(),
-        r2.degree,
-        false,
-    )
-    .map_err(cons("wall pcurve"))?;
-    // checked at the midpoints of the other curve's samples
-    let mut err = f_b.err.max(f_o.err);
-    for k in 0..no {
-        let wm = 0.5 * (f_o.par[k] + f_o.par[k + 1]);
-        let q2 = c2.value(wm).map_err(cons("wall pcurve"))?;
-        let on = from_pnt(&surf.d0(q2.x(), q2.y()).map_err(cons("wall"))?);
-        let ex = from_pnt(&f_o.c3.value(wm).map_err(cons("wall"))?);
-        err = err.max(norm(sub(on, ex)));
-    }
+    let mut par_n: Vec<f64> = f_o.par.clone();
+    let mut tau_n: Vec<f64> = (0..=no).map(|k| tau_of(f_o.taus[2 * k])).collect();
+    let mut uv_n: Vec<V2> = uv2.clone();
+    let mut err;
+    let mut rounds = 0;
+    let c2 = loop {
+        let paro: Vec<f64> = par_n.iter().map(|p| p / leno).collect();
+        let r2 = Interpolator::<2>::with_parameters(&uv_n, &paro, false, 1e-14)
+            .ok()
+            .and_then(|mut it| {
+                it.perform().ok()?;
+                it.result().cloned()
+            })
+            .ok_or_else(|| SweepError::Construction("a wall's pcurve".into()))?;
+        let c2 = BSplineCurve2d::new(
+            r2.poles.iter().map(|p| Pnt2d::new(p[0], p[1])).collect(),
+            r2.knots.iter().map(|k| k * leno).collect(),
+            r2.mults.clone(),
+            r2.degree,
+            false,
+        )
+        .map_err(cons("wall pcurve"))?;
+        // checked at the midpoints between the nodes
+        err = f_b.err.max(f_o.err);
+        let mut bad = Vec::new();
+        for k in 0..par_n.len() - 1 {
+            let wm = 0.5 * (par_n[k] + par_n[k + 1]);
+            let q2 = c2.value(wm).map_err(cons("wall pcurve"))?;
+            let on = from_pnt(&surf.d0(q2.x(), q2.y()).map_err(cons("wall"))?);
+            let ex = from_pnt(&f_o.c3.value(wm).map_err(cons("wall"))?);
+            let e = norm(sub(on, ex));
+            if e > tol {
+                bad.push(k);
+            }
+            err = err.max(e);
+        }
+        rounds += 1;
+        if bad.is_empty() || rounds > 12 {
+            break c2;
+        }
+        for &k in bad.iter().rev() {
+            let wm = 0.5 * (par_n[k] + par_n[k + 1]);
+            let tm = 0.5 * (tau_n[k] + tau_n[k + 1]);
+            let pm = from_pnt(&f_o.c3.value(wm).map_err(cons("wall"))?);
+            let mut q = pcurve_point(tm, pm)?;
+            q[1] = if base_is_lo {
+                q[1].max(0.0)
+            } else {
+                q[1].min(0.0)
+            };
+            par_n.insert(k + 1, wm);
+            tau_n.insert(k + 1, tm);
+            uv_n.insert(k + 1, q);
+        }
+    };
     if err > 10.0 * tol {
         return Err(SweepError::Accuracy(format!(
             "a wall of the layered sweep is {err:.1e} off its trimming curve"

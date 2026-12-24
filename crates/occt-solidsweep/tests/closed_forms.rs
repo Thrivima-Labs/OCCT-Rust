@@ -436,7 +436,26 @@ fn ball_on_the_screw_axis_is_a_capsule() {
 /// stadium the spine circle sweeps, thickened by the tube's radius.
 #[test]
 fn torus_slid_in_its_plane_past_its_hole_is_a_thick_stadium() {
-    let (big, r, l) = (10.0, 3.0, 24.0);
+    thick_stadium(10.0, 3.0, 24.0, 1e-7);
+}
+
+/// A thin tube (minor radius 0.5 of 10): the contact curves meet at saddles a grid cell from the
+/// face's boundary, where a curve ending at a saddle was once clipped onto the boundary root
+/// across the thin face (regression: the fit of that curve never converged).
+#[test]
+fn thin_torus_slid_past_its_hole() {
+    thick_stadium(10.0, 0.5, 24.0, 2e-7);
+}
+
+/// A fat tube (minor radius 9.5 of 10, the hole 1 across): the layered walls' span changes fast
+/// where the two sheets meet, and the wall's pcurve is refined until it is on its trimming curve
+/// (regression: it was refused 8.2e-5 off).
+#[test]
+fn fat_torus_slid_past_its_hole() {
+    thick_stadium(10.0, 9.5, 24.0, 2e-7);
+}
+
+fn thick_stadium(big: f64, r: f64, l: f64, tol: f64) {
     let ring = MakeOneAxis::torus_axes(Ax2::from_pnt_dir(Pnt::new(0.0, 0.0, 0.0), Dir::DZ), big, r)
         .solid()
         .unwrap()
@@ -454,11 +473,11 @@ fn torus_slid_in_its_plane_past_its_hole_is_a_thick_stadium() {
         + 2.0 * PI * r * (PI * big + 2.0 * r)
         + 2.0 * PI * l * r;
     eprintln!(
-        "thick stadium: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        "thick stadium R {big} r {r}: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
         rel(v, ve),
         rel(a, ae)
     );
-    assert!(rel(v, ve) < 1e-7 && rel(a, ae) < 1e-7);
+    assert!(rel(v, ve) < tol && rel(a, ae) < tol);
     assert!(closed(&s));
 }
 
