@@ -202,3 +202,9 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   five-axis-dome block before its 59th cut (self-intersecting wire), both in `occt-bop/tests/tangent_tori.rs`.
   OCCT 8.0.2 is valid on both (on the first its Common is 1.0e-6 short, ours 1.3e-6): its walk happens to stop
   short and it grows the vertex tolerances to reach.
+  Both passes (this one and `snap_tangent_wline_endpoints`) touch only walked lines: a line IntPatch samples
+  from an analytic curve (`ImpImp`, through ALineToWLine) has exact points, closer together on purpose where
+  the curve turns, and thinning them there made the approximation ten times looser than OCCT's (a ball's sweep
+  cylinder tangent to the ball at its end: 3.2e-3 for 2.9e-4) and left a stray solid in a multi-tool Cut
+  (`occt-inttools/tests/ff_sampled_analytic.rs`, `raster_sweeps_cut_at_once_leave_one_solid`); on such lines
+  the port now matches OCCT exactly.

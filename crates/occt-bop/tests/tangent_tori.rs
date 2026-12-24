@@ -252,3 +252,38 @@ fn tangent_tori_section_does_not_overshoot_the_vertex() {
     let (vb, vc, vr) = (volume(&block), volume(&both), volume(&rest));
     assert!((vc + vr - vb).abs() <= 1e-8 * vb, "Common {vc} + Cut {vr} != block {vb}");
 }
+
+/// A plate cut at once by six pieces of a ball-end mill's raster sweeps (balls, the half
+/// cylinders a slide sweeps and their end caps), each sweep's cylinder tangent to the balls at
+/// its ends. The sections there are sampled analytic lines; when the tangency passes thinned
+/// their points the looser curves split the tools' common faces differently and a stray solid
+/// of 12 mm³ stayed in the result (159898.69, two solids). OCCT 8.0.2: 159886.392103008, one
+/// solid.
+#[test]
+fn raster_sweeps_cut_at_once_leave_one_solid() {
+    let all = occt_topo::brep_tools::read(include_str!("data/raster_six_sweeps.brep"))
+        .unwrap()
+        .shape;
+    let mut it = occt_topo::topods::Iterator::new(&all, true, true);
+    let plate = it.value().clone();
+    it.next();
+    let mut tools = Vec::new();
+    while it.more() {
+        tools.push(it.value().clone());
+        it.next();
+    }
+    assert_eq!(tools.len(), 6);
+    let op = occt_bop::Cut::new_multi(vec![plate], tools);
+    assert!(op.is_done());
+    let out = op.shape().clone();
+    assert!(is_valid(&out), "Cut invalid");
+    let mut nb_solids = 0;
+    let mut ex = occt_topo::top_exp::Explorer::find(&out, occt_topo::ShapeEnum::Solid);
+    while ex.more() {
+        nb_solids += 1;
+        ex.next();
+    }
+    assert_eq!(nb_solids, 1);
+    let v = volume(&out);
+    assert!((v - 159_886.392_103_008).abs() <= 1e-9 * v, "volume {v}");
+}

@@ -2573,7 +2573,7 @@ fn snap_tangent_wline_endpoints(
             continue;
         };
         let n = wl.nb_pnts();
-        if n < 3 {
+        if n < 3 || !is_walked(wl) {
             continue;
         }
         let p_first = wl.point(1);
@@ -3117,12 +3117,23 @@ fn clean_tangent_zones(
         let PatchLine::W(wl) = line else {
             continue;
         };
+        if !is_walked(wl) {
+            continue;
+        }
         zone.drop_crossings(wl, ctx)?;
         for is_start in [true, false] {
             zone.even_end_step(wl, is_start);
         }
     }
     Ok(())
+}
+
+/// Whether the points of `wl` come from a walk, so that each is known across the curve only to
+/// about the tolerance over the sine of the angle between the surfaces. The points of a line
+/// sampled from an analytic curve (`ImpImp`) are exact, and ALineToWLine shortens its steps on
+/// purpose where the curve turns: the tangency passes must leave such a line as it is.
+fn is_walked(wl: &occt_intss::intpatch::wline::WLine) -> bool {
+    wl.get_creating_way() != occt_intss::intpatch::wline::WLType::ImpImp
 }
 
 /// The 3D distance from `p` to the nearest edge of `face`.
