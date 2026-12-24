@@ -174,3 +174,9 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
 - offset: `MakeThickSolid::make_thick_solid_by_simple_both_sides` thickens a sheet to both sides at once (the
   sheet moved by `-below` without walls, then thickened by `above + below` with the simple algorithm). OCCT's
   thickening goes to one side only. `occt-offset/tests/thicken_simple.rs`.
+- offset: `BRepOffset_MakeSimpleOffset` builds the wall between an edge and its offset that are arcs of coaxial
+  circles on the exact cylinder or cone through them, as `BRepOffset_MakeOffset::MakeMissingWalls` does, where
+  OCCT's simple algorithm rules a B-spline (a thin slab's volume was off by 1e-5 of itself through the ruled
+  wall's pcurves). It also thickens a closed shell into the solid between the shell and its offset (the larger
+  the boundary, the smaller the cavity, checked by classification), where OCCT returns
+  `ErrorInvalidNbShells`. `occt-offset/tests/thicken_simple.rs`.
