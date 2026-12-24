@@ -110,6 +110,14 @@ fn fit_arc(sh: &Shadow, cand: usize, s0: f64, s1: f64, p0: V2, p1: V2, depth: us
         }
         if n >= 1536 {
             if depth >= 12 {
+                if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+                    eprintln!(
+                        "fit failed: {:?} s {s0}..{s1} p0 {p0:?} eval {:?} p1 {p1:?} eval {:?} err {err:e}",
+                        sh.cands[cand],
+                        sh.eval(cand, s0),
+                        sh.eval(cand, s1)
+                    );
+                }
                 return Err(SweepError::Accuracy(format!(
                     "a boundary curve of the tool's shadow could not be fitted within {tol:.1e} (left {err:.1e})"
                 )));

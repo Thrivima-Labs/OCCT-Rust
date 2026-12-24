@@ -263,12 +263,7 @@ pub fn sweep_within(workpiece: &Shape, tool: &Shape, motion: &Motion, t0: f64, t
     // A screw swept more than a turn must not lay the shadow over itself.
     if let Frame::Axial { k, .. } = fr {
         if k != 0.0 && sb - sa > 2.0 * PI {
-            let mut wl = f64::INFINITY;
-            let mut wh = f64::NEG_INFINITY;
-            for &v in &sh.verts {
-                wl = wl.min(v[1]);
-                wh = wh.max(v[1]);
-            }
+            let (wl, wh) = sh.extent(1);
             if wh - wl >= (2.0 * PI * k).abs() {
                 return Err(SweepError::Envelope(
                     "successive turns of the screw overlap inside the workpiece, so its groove runs into itself".into(),

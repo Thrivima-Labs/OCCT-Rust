@@ -14,8 +14,10 @@
 use crate::motion::Frame;
 use crate::tool::{uv_on, FaceGeom, Tool};
 use crate::v3::*;
+use occt_topo::brep::tool as bt;
+use occt_topo::Edge;
 
-/// `g`, its gradient, and the normal's length at `(u, v)`.
+/// `g = n̂ · V` (unit normal), its gradient, and the normal's length at `(u, v)`.
 #[inline]
 pub(crate) fn contact_g(f: &FaceGeom, fr: &Frame, u: f64, v: f64) -> (f64, V2, f64) {
     let d = f.d2(u, v);
@@ -24,13 +26,18 @@ pub(crate) fn contact_g(f: &FaceGeom, fr: &Frame, u: f64, v: f64) -> (f64, V2, f
     let nu = mul(add(cross(d.suu, d.sv), cross(d.su, d.suv)), s);
     let nv = mul(add(cross(d.suv, d.sv), cross(d.su, d.svv)), s);
     let vel = fr.velocity(d.p);
-    let g = dot(n, vel);
-    let gu = dot(nu, vel) + dot(n, fr.dvelocity(d.su));
-    let gv = dot(nv, vel) + dot(n, fr.dvelocity(d.sv));
-    (g, [gu, gv], norm(n))
+    let nn = norm(n);
+    // `g = n̂ · V`, with the unit normal: the raw `n · V` also vanishes wherever the
+    // parameterization degenerates (a cone's apex, a sphere's pole), a false root that would
+    // pull every contact curve into the singular point.
+    let g = dot(n, vel) / nn;
+    let dnn = [dot(n, nu) / nn, dot(n, nv) / nn];
+    let gu = (dot(nu, vel) + dot(n, fr.dvelocity(d.su)) - g * dnn[0]) / nn;
+    let gv = (dot(nv, vel) + dot(n, fr.dvelocity(d.sv)) - g * dnn[1]) / nn;
+    (g, [gu, gv], nn)
 }
 
-/// `g / |n|` (the sign of lead or trail, scaled to be comparable across the face).
+/// `n̂ · V` alone (the sign of lead or trail, scaled to be comparable across the face).
 #[inline]
 pub(crate) fn contact_gn(f: &FaceGeom, fr: &Frame, u: f64, v: f64) -> f64 {
     let (p, su, sv) = f.d1(u, v);
@@ -436,7 +443,7 @@ pub(crate) fn trace_face(tool: &Tool, fr: &Frame, fi: usize, roots: &[Root]) -> 
     let mut out = Vec::new();
     for (pts, closed, wrap) in polys {
         let pts = refine(f, fr, pts, closed, wrap);
-        clip(tool, f, fi, pts, closed, wrap, roots, &mut out);
+        clip(tool, fr, f, fi, pts, closed, wrap, roots, &mut out);
     }
     out
 }
@@ -584,6 +591,7 @@ fn refine(f: &FaceGeom, fr: &Frame, pts: Vec<V2>, closed: bool, wrap: V2) -> Vec
 #[allow(clippy::too_many_arguments)]
 fn clip(
     tool: &Tool,
+    fr: &Frame,
     f: &FaceGeom,
     fi: usize,
     pts: Vec<V2>,
@@ -628,7 +636,20 @@ fn clip(
             }
         }
         let reach = 2.0 * l2.sqrt() + 1e-6 * tool.scale;
-        if let Some(r) = best.filter(|(d, _)| *d <= reach).map(|(_, r)| r) {
+        if let Some(mut r) = best.filter(|(d, _)| *d <= reach).map(|(_, r)| r) {
+            // On a seam the root has two parameter points, one per side; keep the one on the
+            // polyline's side (on a periodic surface `unwrap_near` does this already).
+            let e = &tool.edges[r.edge];
+            if bt::is_closed_on_face(&e.edge, &f.face) {
+                let other = e.edge.as_shape().reversed();
+                let other = Edge::from_shape_unchecked(other);
+                if let (Some(pc), _, _, _) = bt::curve_on_surface(&other, &f.face) {
+                    let alt = uv_on(&pc, r.t);
+                    if alt[0].is_finite() && dist2(alt, a) < dist2(r.uv, a) {
+                        r.uv = alt;
+                    }
+                }
+            }
             return Some(r);
         }
         // a singular point (a pole or an apex): the curve ends on a degenerate edge
@@ -644,18 +665,64 @@ fn clip(
                 if norm(sub(pole, pa)) > reach {
                     continue;
                 }
-                // the point of the degenerate edge's curve nearest `a` in the parameter plane
-                let m = 256;
-                let mut bt = (f64::INFINITY, e.t0);
-                for k in 0..=m {
-                    let t = e.t0 + (e.t1 - e.t0) * k as f64 / m as f64;
-                    let d = dist2(unwrap_near(f, uv_on(pc, t), a), a);
-                    if d < bt.0 {
-                        bt = (d, t);
+                // Where the curve meets the degenerate edge's (straight) pcurve: start from
+                // the crossing of the chord `a b` with it, then solve `n̂ · V = 0` on a line a
+                // hair inside the face, since on the edge itself the normal is undefined. Every
+                // point of that pcurve is the same 3D point, so only the curve's direction into
+                // the singular point depends on this.
+                let q0 = unwrap_near(f, uv_on(pc, e.t0), a);
+                let q1 = add2(q0, sub2(uv_on(pc, e.t1), uv_on(pc, e.t0)));
+                let d = sub2(q1, q0);
+                let ab = sub2(b, a);
+                let den = cross2(d, ab);
+                let mut mu = if den.abs() > 1e-300 { cross2(sub2(a, q0), ab) / den } else { dot2(sub2(a, q0), d) / dot2(d, d) };
+                let dl = norm2(d).max(1e-300);
+                let mut nu = [-d[1] / dl, d[0] / dl];
+                if dot2(nu, sub2(lerp2(a, b, 0.5), q0)) < 0.0 {
+                    nu = mul2(nu, -1.0);
+                }
+                let off = mul2(nu, 1e-9 * (f.ub[1] - f.ub[0]).abs().max((f.ub[3] - f.ub[2]).abs()));
+                let h = |m: f64| {
+                    let p = add2(add2(q0, mul2(d, m)), off);
+                    contact_gn(f, fr, p[0], p[1])
+                };
+                // the root nearest the chord's crossing: widen a bracket step by step, then
+                // bisect (the line can hold the other curves' roots too)
+                let g0 = h(mu);
+                if g0 != 0.0 && g0.is_finite() {
+                    let mut found = None;
+                    let mut w = 1e-4;
+                    while w < 0.5 && found.is_none() {
+                        for side in [-1.0, 1.0] {
+                            let m2 = mu + side * w;
+                            let g2 = h(m2);
+                            if g2.is_finite() && (g2 > 0.0) != (g0 > 0.0) {
+                                found = Some(if side < 0.0 { (m2, mu) } else { (mu, m2) });
+                                break;
+                            }
+                        }
+                        w *= 1.5;
+                    }
+                    if let Some((mut lo, mut hi)) = found {
+                        let glo = h(lo);
+                        for _ in 0..80 {
+                            let m = 0.5 * (lo + hi);
+                            let gm = h(m);
+                            if (gm > 0.0) == (glo > 0.0) {
+                                lo = m;
+                            } else {
+                                hi = m;
+                            }
+                        }
+                        mu = 0.5 * (lo + hi);
                     }
                 }
-                let uv = unwrap_near(f, uv_on(pc, bt.1), a);
-                return Some(Root { edge: ei, t: bt.1, uv, p: pole });
+                let uv = add2(q0, mul2(d, mu));
+                let t = e.t0 + (e.t1 - e.t0) * mu;
+                if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+                    eprintln!("pole end: a {a:?} b {b:?} q0 {q0:?} d {d:?} mu {mu} uv {uv:?} g {}", h(mu));
+                }
+                return Some(Root { edge: ei, t, uv, p: pole });
             }
         }
         None

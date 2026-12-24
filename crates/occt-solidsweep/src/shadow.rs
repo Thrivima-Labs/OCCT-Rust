@@ -65,6 +65,22 @@ pub(crate) struct Shadow<'a> {
 }
 
 impl<'a> Shadow<'a> {
+    /// The range of coordinate `axis` over the shadow's boundary loops.
+    pub fn extent(&self, axis: usize) -> (f64, f64) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for lp in &self.loops {
+            for a in lp {
+                for k in 0..=64 {
+                    let p = self.eval(a.cand, a.s0 + (a.s1 - a.s0) * k as f64 / 64.0);
+                    lo = lo.min(p[axis]);
+                    hi = hi.max(p[axis]);
+                }
+            }
+        }
+        (lo, hi)
+    }
+
     /// The 2D point of candidate `c` at `s`.
     pub fn eval(&self, c: usize, s: f64) -> V2 {
         match &self.cands[c] {
@@ -464,6 +480,12 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
             }
         }
     }
+    if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+        eprintln!("arrange: {} crossings; self {}", crossings.len(), crossings.iter().filter(|c| c.0 == c.2).count());
+        for c in crossings.iter().take(6) {
+            eprintln!("   crossing {:?} {} / {:?} {}", sh.cands[c.0], c.1, sh.cands[c.2], c.3);
+        }
+    }
     let mut points: Vec<V2> = Vec::new();
     for (ca, s, cb, t) in crossings {
         let ra = sh.cands[ca].range();
@@ -582,6 +604,11 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
         eprintln!("shadow: {} candidates, {} contact curves, {} kept arcs", sh.cands.len(), sh.curves.len(), kept.len());
         for (i, c) in sh.curves.iter().enumerate() {
             eprintln!("  curve {i}: face {} closed {} n {} ends {:?}", c.face, c.closed, c.uv.len(), c.ends.iter().map(|e| e.map(|r| r.edge)).collect::<Vec<_>>());
+            if std::env::var_os("OCCT_SWEEP_DEBUG_UV").is_some() {
+                for (k, p) in c.uv.iter().enumerate() {
+                    eprintln!("    uv {k} {p:?}");
+                }
+            }
         }
         for a in &kept {
             eprintln!("  kept {:?} {:?} -> {:?}", sh.cands[a.cand], sh.verts[a.v0], sh.verts[a.v1]);
