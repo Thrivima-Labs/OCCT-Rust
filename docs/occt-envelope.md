@@ -167,6 +167,22 @@ classification asks only the sign of the swept set's signed distance. Its scan o
 certified by `CompoundMotion::speed_bound` (a bound on the pulled-back point's speed), so where
 the distance is positive it steps ahead as far as the bound proves the distance stays positive.
 
+## Robustness round the public numbers
+
+None of the bench's occt-envelope cases is parameterized, so none has probes or a secret set. The
+tumbling tori were swept by hand instead. Each of the four was run at tube radius ×0.9, ×1.1 and
+×1.0000001, and at motion range ×0.93 and ×1.07 (the tumble example's `TUBE=` and `SPAN=`), which
+is 20 variants. 19 of them build. The one refusal is a grazing crossing: the torus at tube ×1.1,
+sin 9.9e-4, which is the near-orthogonal problem.
+
+The sweep found three refusals with general causes, now fixed:
+
+- Classification samples whose verdict depends on the step size are skipped.
+- The vertex pool merged within 1e-6 of the size; it now merges within 1e-8.
+- Pre-image crossings are accepted where the two points meet in space.
+
+`tumbles_round_their_public_numbers` locks the first two in.
+
 ## Open
 
 - The crossed tumbles. Their degenerate ends are now placed, with nodes and uncertainty measured in
