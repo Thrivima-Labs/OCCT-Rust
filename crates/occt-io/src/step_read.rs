@@ -13,7 +13,7 @@ use occt_bspl::bsplclib;
 use occt_extrema::ext_pc::ExtPC;
 use occt_geom::geom2d::{BSplineCurve2d, Curve2d, GeomCurve2d, HCurve2d, Line2d};
 use occt_geom::{
-    BSplineCurve, BSplineSurface, Circle, ConicalSurface, Curve, CylindricalSurface, Ellipse,
+    BSplineCurve, BSplineSurface, Circle, ConicalSurface, Curve, CylindricalSurface, Ellipse, OffsetSurface,
     GeomAdaptorCurve, GeomCurve, GeomSurface, HCurve, HSurface, Hyperbola, Line, Parabola, Plane,
     SphericalSurface,
     Surface, SurfaceOfLinearExtrusion, SurfaceOfRevolution, ToroidalSurface, TrimmedCurve,
@@ -1206,6 +1206,19 @@ impl<'a> StepContext<'a> {
             return Ok(Arc::new(Surface::Revolution(SurfaceOfRevolution::new(
                 curve, &ax1,
             ))));
+        }
+
+        if let Some(args) = ent.simple_args("OFFSET_SURFACE") {
+            let bid = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} OFFSET_SURFACE missing basis_surface"))
+            })?;
+            let d = args.get(2).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} OFFSET_SURFACE missing distance"))
+            })?;
+            let basis = self.build_surface(bid)?;
+            let o = OffsetSurface::new(basis, d * self.scale, false)
+                .map_err(|e| IoError::ParseError(format!("#{id} OFFSET_SURFACE: {e}")))?;
+            return Ok(Arc::new(Surface::Offset(o)));
         }
 
         if let Some(args) = ent.simple_args("RECTANGULAR_TRIMMED_SURFACE") {

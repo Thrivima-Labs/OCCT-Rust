@@ -748,9 +748,14 @@ impl StepWriter {
                 let id = self.emit(&format!("SURFACE_OF_REVOLUTION('',#{cid},#{aid})"));
                 Ok((id, false))
             }
-            Surface::Offset(_) => Err(IoError::UnsupportedEntity(
-                "OffsetSurface is not supported in STEP writer".into(),
-            )),
+            Surface::Offset(o) => {
+                // STEP offsets along its basis's normal; where that is OCCT's reversed (`flip`), so is the
+                // distance.
+                let (bid, flip) = self.write_surface(o.basis_surface())?;
+                let d = if flip { -o.offset() } else { o.offset() };
+                let id = self.emit(&format!("OFFSET_SURFACE('',#{bid},{},.F.)", fmt_real(d)));
+                Ok((id, flip))
+            }
         }
     }
 
