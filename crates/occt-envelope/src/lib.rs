@@ -307,6 +307,34 @@ mod tests {
         assert!((ar - ea).abs() < 1e-9 * ea, "area {ar} vs {ea} ({rep:?})");
     }
 
+    /// Regressions found by sweeping the tumbling tori round their public numbers: a short piece
+    /// between two near cuts (the half-turn's range ×1.07) once folded into one vertex, and a
+    /// classification sample next to a degenerate end (the tumbling torus's tube ×0.9) once
+    /// stepped onto the other sheet. Both must build, to occt-gprop's own agreement with
+    /// itself (the eps 1e-9 values when they were fixed).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "minutes unoptimised: cargo test --release")]
+    fn tumbles_round_their_public_numbers() {
+        // the benchmark's own number, not 1/√2
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let lean = |l: f64, a: f64, h: f64| {
+            let (l, a) = (l.to_radians(), a.to_radians());
+            ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()])
+        };
+        let cases: [(f64, ([f64; 3], [f64; 3]), f64, f64, f64); 2] = [
+            (0.16, lean(30.0, 20.0, h), 0.375, 1.07 * 90.0, 13.054625336040),
+            (0.45, ([0.0, 0.5, 0.5], [1.0, 0.0, 0.0]), 0.25, 75.0, 22.391421603051),
+        ];
+        for (r, (q, u), ka, deg, ev) in cases {
+            let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r };
+            let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], ka).turn(q, u, -1.0);
+            let (s, rep) = sweep_canal_report(&tool, &m, -deg.to_radians(), deg.to_radians()).unwrap();
+            let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+            assert!((v - ev).abs() < 1e-9 * ev, "volume {v} vs {ev} ({rep:?})");
+        }
+    }
+
     #[test]
     fn quarter_turn_prism_volume() {
         let tool = PrismTool { frame: z_frame(), profile: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], z0: -1.0, z1: 2.0 };
