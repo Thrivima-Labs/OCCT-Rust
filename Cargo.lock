@@ -283,6 +283,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "occt-envelope"
+version = "0.1.0"
+dependencies = [
+ "occt-bop",
+ "occt-brepbuilder",
+ "occt-brepbuilder2",
+ "occt-geom",
+ "occt-gp",
+ "occt-gprop",
+ "occt-parallel",
+ "occt-prim",
+ "occt-topo",
+]
+
+[[package]]
 name = "occt-extrema"
 version = "0.1.0"
 dependencies = [
@@ -309,6 +324,32 @@ dependencies = [
  "occt-intana",
  "occt-math",
  "occt-parallel",
+ "occt-testkit",
+ "occt-topo",
+ "serde_json",
+]
+
+[[package]]
+name = "occt-feat"
+version = "0.1.0"
+dependencies = [
+ "occt-bnd",
+ "occt-bop",
+ "occt-brepadaptor",
+ "occt-brepbuilder",
+ "occt-brepbuilder2",
+ "occt-brepfill",
+ "occt-bspl",
+ "occt-check",
+ "occt-classify",
+ "occt-convert",
+ "occt-extrema",
+ "occt-extrema2",
+ "occt-geom",
+ "occt-gp",
+ "occt-gprop",
+ "occt-prim",
+ "occt-shapediff",
  "occt-testkit",
  "occt-topo",
  "serde_json",
@@ -540,6 +581,7 @@ dependencies = [
  "occt-gp",
  "occt-gprop",
  "occt-mesh",
+ "occt-offset",
  "occt-prim",
  "occt-sewing",
  "occt-shapeanalysis",
@@ -627,11 +669,17 @@ version = "0.1.0"
 name = "occt-prim"
 version = "0.1.0"
 dependencies = [
+ "occt-brepadaptor",
+ "occt-brepbuilder",
+ "occt-brepbuilder2",
  "occt-check",
  "occt-extrema",
+ "occt-extrema2",
  "occt-geom",
  "occt-gp",
  "occt-gprop",
+ "occt-sewing",
+ "occt-shapediff",
  "occt-testkit",
  "occt-topo",
  "serde_json",
@@ -646,12 +694,15 @@ dependencies = [
  "occt-brepadaptor",
  "occt-brepbuilder2",
  "occt-bspl",
+ "occt-check",
  "occt-convert",
  "occt-extrema",
  "occt-extrema2",
  "occt-geom",
  "occt-gp",
+ "occt-gprop",
  "occt-math",
+ "occt-prim",
  "occt-testkit",
  "occt-topo",
  "serde_json",
@@ -793,6 +844,29 @@ dependencies = [
  "occt-testkit",
  "occt-topo",
  "serde_json",
+]
+
+[[package]]
+name = "occt-solidsweep"
+version = "0.1.0"
+dependencies = [
+ "occt-approx",
+ "occt-bnd",
+ "occt-bop",
+ "occt-bopds",
+ "occt-brepadaptor",
+ "occt-brepbuilder",
+ "occt-brepbuilder2",
+ "occt-classify",
+ "occt-convert",
+ "occt-extrema2",
+ "occt-geom",
+ "occt-gp",
+ "occt-gprop",
+ "occt-offset",
+ "occt-prim",
+ "occt-sewing",
+ "occt-topo",
 ]
 
 [[package]]

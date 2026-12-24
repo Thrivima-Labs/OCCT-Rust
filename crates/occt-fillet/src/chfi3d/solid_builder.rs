@@ -32,6 +32,7 @@ use occt_topo::{
     Orientation, Shape, ShapeEnum, Shell, Solid, Vertex,
 };
 
+use crate::chfi3d::blend_section::{SectionBlend, VariableSection};
 use crate::error::{Error, Result};
 
 const TOL: f64 = 1e-7;
@@ -126,6 +127,10 @@ pub struct FilletEdgeSpec {
     pub r2: f64,
     pub variable: bool,
     pub law: RadiusLaw,
+    /// A non-circular section in place of the rolling ball (`r1`, `r2`, `law` are then unused).
+    pub section: Option<SectionBlend>,
+    /// The surface a variable radius makes from its balls.
+    pub var_section: VariableSection,
 }
 
 /// Specification of a single chamfer edge request.
@@ -137,6 +142,21 @@ pub struct ChamferEdgeSpec {
     pub d2: f64,
     pub angle: f64,
     pub ref_face: Option<Face>,
+    /// Distances that vary along the edge, for a chamfer built by `MakeChamfer::add_variable`;
+    /// `None` for a constant chamfer (`method`, `d1`, `d2`, `angle`).
+    pub law: Option<ChamferLaw>,
+}
+
+/// How a chamfer's distances vary along its edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ChamferLaw {
+    /// Linearly with the edge's parameter, from the first value at the edge's start (its natural
+    /// first vertex) to the second at its end: `on_ref` on the reference face (the first face of
+    /// the edge when none is named), `on_other` on the other face.
+    Linear {
+        on_ref: (f64, f64),
+        on_other: (f64, f64),
+    },
 }
 
 /// History recorded by a fillet or chamfer build.
@@ -3473,6 +3493,13 @@ pub fn build_fillet(input: &Shape, specs: &[FilletEdgeSpec]) -> Result<(Shape, F
     if specs.is_empty() {
         return Err(Error::NotDone("no edges added to MakeFillet"));
     }
+    // The fast paths below all make circular sections square to the spine.
+    if specs
+        .iter()
+        .any(|s| s.section.is_some() || (s.variable && s.var_section == VariableSection::Envelope))
+    {
+        return crate::chfi3d::general_builder::build_general_fillet(input, specs);
+    }
 
     // 1. Axis-aligned box path (covers 1-edge, 2-edge chain, 3-edge corner, face edges, all 12, var-rad).
     if let Some(bx) = detect_axis_aligned_box(input) {
@@ -3565,6 +3592,9 @@ pub fn build_fillet(input: &Shape, specs: &[FilletEdgeSpec]) -> Result<(Shape, F
 pub fn build_chamfer(input: &Shape, specs: &[ChamferEdgeSpec]) -> Result<(Shape, FilletHistory)> {
     if specs.is_empty() {
         return Err(Error::NotDone("no edges added to MakeChamfer"));
+    }
+    if specs.iter().any(|sp| sp.law.is_some()) {
+        return crate::chfi3d::general_builder::build_general_variable_chamfer(input, specs);
     }
 
     // Helper: compute (d_on_face_a, d_on_face_b) for a chamfer spec on a box edge.

@@ -26,6 +26,8 @@ pub enum Error {
     Builder(occt_brepbuilder::Error),
     Approx2(occt_approx2::Error),
     Check(occt_check::Error),
+    /// An error from a [`crate::modifier::nurbs_convert::PCurveProjector`] given by a crate above this one.
+    Projection(String),
 }
 
 impl fmt::Display for Error {

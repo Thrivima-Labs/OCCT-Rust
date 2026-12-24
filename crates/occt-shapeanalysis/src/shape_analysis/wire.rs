@@ -1050,10 +1050,9 @@ impl ShapeAnalysisWire {
         let Ok(ac) = Geom2dAdaptorCurve::new(&crv) else {
             return (false, pts2d, pts3d);
         };
-        // Note: occt-int2d does not yet port single-curve self-intersection (Geom2dInt_GInter(C, D)).
-        // If `inter` is unsupported, return false without panicking.
+        // Geom2dInt_GInter Inter(AC, domain, tolint, tolint): the curve's own self-intersections.
         let mut inter = GInter::new();
-        if inter.perform_domains(&ac, &domain, &ac, &domain, tolint, tolint).is_err() || !inter.is_done() {
+        if inter.perform_self(&ac, &domain, tolint, tolint).is_err() || !inter.is_done() {
             return (false, pts2d, pts3d);
         }
         let v1 = sae.first_vertex(&edge);

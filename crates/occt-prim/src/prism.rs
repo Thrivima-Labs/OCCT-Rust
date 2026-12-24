@@ -300,7 +300,10 @@ impl SweepKind for Translation {
     }
 
     /// DirectSolid: BRepAdaptor_Surface D1 at the middle of the face's UV bounds; the solid's shell is reversed
-    /// when the sweep vector points to the side of the face's normal.
+    /// when the sweep vector points to the side of the face's normal. Departure: that middle can lie off the
+    /// face (a half sphere cut across the seam has the whole period for its U bounds), and OCCT then turns the
+    /// solid inside out. When the face's boundary does not wind round that middle, the sign of the volume
+    /// swept, `v · ∫ n dA`, decides instead: the face's vector area gives it (unless it is too small to tell).
     fn direct_solid(&self, _c: &SweepCore, gen_s: &Shape, _d: &NumShape) -> Result<Orientation> {
         let f = as_face(gen_s);
         let (umin, umax, vmin, vmax) =
@@ -317,7 +320,19 @@ impl SweepKind for Translation {
             du.transform(l.transformation());
             dv.transform(l.transformation());
         }
-        let x = self.vec.dot_cross(&du, &dv);
+        let mut x = self.vec.dot_cross(&du, &dv);
+        let (um, vm) = (
+            (a.first_u_parameter() + a.last_u_parameter()) / 2.,
+            (a.first_v_parameter() + a.last_v_parameter()) / 2.,
+        );
+        if winding_number(&f, um, vm)?.is_some_and(|w| w.abs() < 0.5) {
+            if let Some(area) = vector_area(&f)? {
+                let flux = self.vec.dot(&area);
+                if flux.abs() > 1e-7 * self.vec.magnitude() * area.magnitude() {
+                    x = flux;
+                }
+            }
+        }
         Ok(if x > 0. { Orientation::Reversed } else { Orientation::Forward })
     }
 
@@ -433,4 +448,90 @@ impl MakePrism {
     pub fn is_deleted(&self, s: &Shape) -> bool {
         !self.prism.sweep.is_used(s)
     }
+}
+
+/// How many times the face's boundary, taken forward in its surface's parameters, winds round `(u, v)`:
+/// ±1 inside, 0 outside. Each pcurve is sampled; `None` when an edge has no pcurve on the face.
+fn winding_number(f: &Face, u: f64, v: f64) -> Result<Option<f64>> {
+    const SAMPLES: usize = 64;
+    let fwd = as_face(&f.as_shape().oriented(Orientation::Forward));
+    let mut turn = 0.;
+    let mut ex = occt_topo::Explorer::find(fwd.as_shape(), ShapeEnum::Edge);
+    while ex.more() {
+        let e = as_edge(ex.current());
+        ex.next();
+        let (Some(c), first, last, _) = tool::curve_on_surface(&e, &fwd) else {
+            return Ok(None);
+        };
+        let reversed = e.orientation() == Orientation::Reversed;
+        let mut prev: Option<f64> = None;
+        for k in 0..=SAMPLES {
+            let s = k as f64 / SAMPLES as f64;
+            let t = if reversed {
+                last + (first - last) * s
+            } else {
+                first + (last - first) * s
+            };
+            let p = occt_geom::geom2d::GeomCurve2d::value(c.as_ref(), t)?;
+            let ang = (p.y() - v).atan2(p.x() - u);
+            if let Some(a0) = prev {
+                let mut d = ang - a0;
+                if d > std::f64::consts::PI {
+                    d -= 2. * std::f64::consts::PI;
+                } else if d < -std::f64::consts::PI {
+                    d += 2. * std::f64::consts::PI;
+                }
+                turn += d;
+            }
+            prev = Some(ang);
+        }
+    }
+    Ok(Some(turn / (2. * std::f64::consts::PI)))
+}
+
+/// `∫ n dA` over the face's surface, its normal taken as `du × dv` (the face forward): ½ ∮ p × dp around
+/// its boundary, so the face's own extent counts, not its UV box. Seam edges cancel, degenerate ones add
+/// nothing. `None` when an edge has no 3D curve.
+fn vector_area(f: &Face) -> Result<Option<Vec3>> {
+    const SPANS: usize = 16;
+    // Gauss–Legendre, 4 points on [-1, 1].
+    const GAUSS: [(f64, f64); 4] = [
+        (-0.861_136_311_594_052_6, 0.347_854_845_137_453_9),
+        (-0.339_981_043_584_856_3, 0.652_145_154_862_546_1),
+        (0.339_981_043_584_856_3, 0.652_145_154_862_546_1),
+        (0.861_136_311_594_052_6, 0.347_854_845_137_453_9),
+    ];
+    let fwd = f.as_shape().oriented(Orientation::Forward);
+    let mut sum = Vec3::new(0., 0., 0.);
+    let mut ex = occt_topo::Explorer::find(&fwd, ShapeEnum::Edge);
+    while ex.more() {
+        let e = as_edge(ex.current());
+        ex.next();
+        if tool::degenerated(&e) {
+            continue;
+        }
+        let (Some(c), l, first, last) = tool::curve(&e) else {
+            return Ok(None);
+        };
+        let h = (last - first) / SPANS as f64;
+        let mut acc = Vec3::new(0., 0., 0.);
+        for k in 0..SPANS {
+            let mid = first + (k as f64 + 0.5) * h;
+            for (xi, w) in GAUSS {
+                let r = occt_geom::GeomCurve::d1(c.as_ref(), mid + 0.5 * h * xi)?;
+                let (mut p, mut d) = (r.p, r.d1);
+                if !l.is_identity() {
+                    p.transform(l.transformation());
+                    d.transform(l.transformation());
+                }
+                let pv = Vec3::new(p.x(), p.y(), p.z());
+                acc = acc.added(&pv.crossed(&d).multiplied(0.5 * h * w));
+            }
+        }
+        if e.orientation() == Orientation::Reversed {
+            acc = acc.reversed();
+        }
+        sum = sum.added(&acc);
+    }
+    Ok(Some(sum.multiplied(0.5)))
 }

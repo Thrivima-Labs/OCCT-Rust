@@ -23,6 +23,7 @@ pub mod brep_fill;
 pub mod compatible_wires;
 pub(crate) mod corner;
 pub mod deferred;
+pub mod developable;
 pub mod enums;
 pub mod error;
 pub mod generator;

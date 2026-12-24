@@ -3,16 +3,22 @@
 //! Licensed under LGPL-2.1-only WITH OCCT-exception-1.0.
 
 use std::collections::HashMap;
+use std::f64::consts::PI;
 use std::sync::Arc;
 
 use occt_bop::{IndexedDataMap, ShapeKey};
 use occt_brepbuilder::{MakeEdge, MakeFace};
 use occt_brepbuilder2::brep_lib::curves::build_curves3d;
 use occt_brepbuilder2::modifier::Modifier;
-use occt_geom::geom2d::{Curve2d, Line2d};
-use occt_geom::{Curve, Geom2dAdaptorCurve, GeomAdaptorSurface, GeomSurface, Surface, TrimmedCurve};
+use occt_brepadaptor::BRepAdaptorCurve;
+use occt_geom::adaptor::CurveType;
+use occt_geom::geom2d::{BSplineCurve2d, Curve2d, Line2d};
+use occt_geom::{
+    ConicalSurface, Curve, CylindricalSurface, Geom2dAdaptorCurve, GeomAdaptorSurface, GeomSurface, HSurface, Surface,
+    TrimmedCurve,
+};
 use occt_geomfill::profiler::GeomFillGenerator;
-use occt_gp::{precision, Dir2d, Pnt2d, Vec3};
+use occt_gp::{precision, Ax3, Dir, Dir2d, Pnt, Pnt2d, Vec3};
 use occt_sewing::Quilt;
 use occt_shapeanalysis::shape_analysis::FreeBounds;
 use occt_shapeanalysis::shape_build::ShapeBuildReShape;
@@ -196,11 +202,11 @@ impl MakeSimpleOffset {
     fn build_missing_walls(&mut self) -> bool {
         let bb = Builder;
         let new_faces = bb.make_compound();
-        let Ok(fb) = FreeBounds::from_shape_toler(&self.input_shape, -1.0, false, false) else {
-            self.error = SimpleOffsetStatus::ErrorWallFaceComputation;
-            return false;
-        };
+        // ShapeAnalysis_FreeBounds aFB(myInputShape): the shared-edge constructor with its defaults
+        // (splitclosed = false, splitopen = true, checkinternaledges = false), not the sewing one.
+        let fb = FreeBounds::from_shape_shared(&self.input_shape, false, true, false);
         let free_wires = fb.get_closed_wires();
+        let free_wires_empty = !Explorer::find(free_wires.as_shape(), ShapeEnum::Edge).more();
 
         let mut exp_cw = Explorer::find(free_wires.as_shape(), ShapeEnum::Wire);
         while exp_cw.more() {
@@ -269,6 +275,13 @@ impl MakeSimpleOffset {
             self.error = SimpleOffsetStatus::ErrorInvalidNbShells;
             return false;
         };
+
+        if free_wires_empty {
+            if let Some(solid) = closed_shells_solid(&shells) {
+                self.res_shape = solid;
+                return true;
+            }
+        }
 
         let mut res_shell: Option<Shell> = None;
         let mut exp_sh = Explorer::find(&shells, ShapeEnum::Shell);
@@ -348,6 +361,10 @@ impl MakeSimpleOffset {
         if let Ok((_, Some(face))) =
             occt_brepbuilder2::find_surface::make_face_wire(&wire, true)
         {
+            return Some(face);
+        }
+
+        if let Some(face) = coaxial_circle_wall(&orig_copy, &new_edge, &wall1, &wall2, &wire) {
             return Some(face);
         }
 
@@ -598,3 +615,202 @@ fn compute_max_angle_on_shape(shape: &Shape, res_angle: &mut f64) {
         }
     }
 }
+
+/// The circle through an edge, its centre, unit normal and radius, when the edge lies on one (to the edge's
+/// tolerance, at least Precision::Confusion, over 17 samples).
+fn edge_circle(e: &Edge) -> Option<(Pnt, Vec3, f64)> {
+    let c = BRepAdaptorCurve::new(e).ok()?;
+    let (f, l) = (c.first_parameter(), c.last_parameter());
+    let at = |k: f64| c.d0(f + (l - f) * k).ok();
+    let (a, b, d) = (at(0.0)?, at(1.0 / 3.0)?, at(2.0 / 3.0)?);
+    let (ab, ad) = (Vec3::from_points(&a, &b), Vec3::from_points(&a, &d));
+    let n = ab.crossed(&ad);
+    let nn = n.square_magnitude();
+    if nn <= 1e-24 * ab.square_magnitude() * ad.square_magnitude() {
+        return None;
+    }
+    // the circumcentre of a, b, d: a + (|ad|^2 (n x ab) + |ab|^2 (ad x n)) / (2 |n|^2)
+    let w = n.crossed(&ab).multiplied(ad.square_magnitude()).added(&ad.crossed(&n).multiplied(ab.square_magnitude()));
+    let centre = a.translated(&w.multiplied(0.5 / nn));
+    let r = centre.distance(&a);
+    let tol = bt::tolerance_edge(e).max(precision::confusion());
+    for k in 0..=16 {
+        if (centre.distance(&at(f64::from(k) / 16.0)?) - r).abs() > tol {
+            return None;
+        }
+    }
+    Some((centre, n.normalized().ok()?, r))
+}
+
+/// A pcurve running from (u0, v) to (u1, v) linearly in the parameter over [first, last].
+fn iso_v_pcurve(u0: f64, u1: f64, v: f64, first: f64, last: f64) -> Option<Arc<Curve2d>> {
+    let bs = BSplineCurve2d::new(vec![Pnt2d::new(u0, v), Pnt2d::new(u1, v)], vec![first, last], vec![2, 2], 1, false).ok()?;
+    Some(Arc::new(Curve2d::BSpline(bs)))
+}
+
+/// The wall between an edge and its offset that are arcs of coaxial circles, on the exact cylinder or cone
+/// through them, as BRepOffset_MakeOffset::MakeMissingWalls builds it. Not in OCCT's MakeSimpleOffset, which
+/// rules a B-spline there (see docs/STATUS.md, "Deliberate departures"). `wire` is `edge`, `wall1` (from the
+/// edge's last vertex), `offset` and `wall2`, as oriented in it; `wall1` and `wall2` are one edge when the
+/// arcs are whole circles. None where the arcs are not coaxial circles, lie in one plane (that wall is found
+/// as a plane before) or are too small for the tolerance.
+fn coaxial_circle_wall(edge: &Edge, offset: &Edge, wall1: &Edge, wall2: &Edge, wire: &Wire) -> Option<Face> {
+    let tol = precision::confusion();
+    let ce = BRepAdaptorCurve::new(edge).ok()?;
+    let (c1, n1, r1) = if ce.get_type() == CurveType::Circle {
+        let c = ce.circle().ok()?;
+        (*c.location(), Vec3::from_dir(c.axis().direction()), c.radius())
+    } else {
+        edge_circle(edge)?
+    };
+    let (f, l) = (ce.first_parameter(), ce.last_parameter());
+    let (p0, pq, p1) = (ce.d0(f).ok()?, ce.d0(0.75 * f + 0.25 * l).ok()?, ce.d0(l).ok()?);
+    // a right-handed frame at the edge's centre, x to its start, z turning it positively (told by its first
+    // quarter, at most a quarter turn): u = 0 at its start, growing along it
+    let turn = Vec3::from_points(&c1, &p0).crossed(&Vec3::from_points(&c1, &pq)).dot(&n1);
+    let z = if turn < 0.0 { n1.reversed() } else { n1 };
+    let ax3 = Ax3::new(c1, Dir::from_vec(z).ok()?, Dir::from_vec(Vec3::from_points(&c1, &p0)).ok()?).ok()?;
+    // the offset circle through the offset of the edge's start (the end of `wall2`), whose vertices are exact
+    // where a circle fitted to the offset curve is not
+    let cw2 = BRepAdaptorCurve::new(wall2).ok()?;
+    // (a wall's curve runs from the edge to the offset whichever way the wire uses it)
+    let q0 = cw2.d0(cw2.last_parameter()).ok()?;
+    let d0 = Vec3::from_points(&c1, &q0);
+    let h = d0.dot(&z);
+    let r2 = d0.added(&z.multiplied(-h)).magnitude();
+    if r1.min(r2) <= 1e3 * tol || h.abs() <= tol {
+        return None;
+    }
+    let (xd, yd) = (Vec3::from_dir(ax3.x_direction()), Vec3::from_dir(ax3.y_direction()));
+    let angle = |p: &Pnt| {
+        let d = Vec3::from_points(&c1, p);
+        d.dot(&yd).atan2(d.dot(&xd)).rem_euclid(2.0 * PI)
+    };
+    // v from the edge (0) to its offset (v2, of the sign of h)
+    let (surf, v2) = if (r1 - r2).abs() <= tol {
+        (Surface::Cylinder(CylindricalSurface::new(ax3, r1).ok()?), h)
+    } else {
+        let a = ((r2 - r1) / h).atan();
+        (Surface::Cone(ConicalSurface::new(ax3, a, r1).ok()?), (r2 - r1).hypot(h).copysign(h))
+    };
+    let surf: HSurface = Arc::new(surf);
+    let closed = wall1.is_same(wall2.as_shape());
+    // the arc's sweep: 2 pi for a whole circle
+    let ue = if closed { 2.0 * PI } else { angle(&p1) };
+    if ue <= tol {
+        return None;
+    }
+    let co = BRepAdaptorCurve::new(offset).ok()?;
+    let (fo, lo) = (co.first_parameter(), co.last_parameter());
+    let tol_o = tol.max(bt::tolerance_edge(offset));
+    let start = surf.value(0.0, v2).ok()?;
+    // the offset's parameter runs the same way as the edge's, or against it: told by where its first quarter
+    // ends, since a whole circle starts and ends in one place
+    let quarter = angle(&co.d0(0.75 * fo + 0.25 * lo).ok()?);
+    let forward = (quarter - 0.25 * ue).abs() < (quarter - 0.75 * ue).abs();
+    if co.d0(if forward { fo } else { lo }).ok()?.distance(&start) > tol_o {
+        return None;
+    }
+    // the offset on that circle
+    for k in 0..=8 {
+        let d = Vec3::from_points(&c1, &co.d0(fo + (lo - fo) * f64::from(k) / 8.0).ok()?);
+        let hz = d.dot(&z);
+        if (hz - h).abs() > tol_o || (d.added(&z.multiplied(-hz)).magnitude() - r2).abs() > tol_o {
+            return None;
+        }
+    }
+    // each wall a generatrix from (u, 0) to (u, v2), its parameter running over its length from the edge
+    let sv = v2.signum();
+    let mut lines = Vec::with_capacity(2);
+    for (w, u) in [(wall1, ue), (wall2, 0.0)] {
+        let cw = BRepAdaptorCurve::new(w).ok()?;
+        let (a, b) = (cw.first_parameter(), cw.last_parameter());
+        let (pa, pb) = (cw.d0(a).ok()?, cw.d0(b).ok()?);
+        if pa.distance(&surf.value(u, 0.0).ok()?) > tol
+            || pb.distance(&surf.value(u, v2).ok()?) > tol_o
+            || (b - a - v2.abs()).abs() > tol_o
+        {
+            return None;
+        }
+        lines.push(Some(Arc::new(Curve2d::Line(Line2d::from_pnt_dir(Pnt2d::new(u, -a * sv), Dir2d::new(0.0, sv).ok()?)))));
+    }
+    let bb = Builder;
+    let loc = Location::default();
+    let _ = bb.update_edge_pcurve(edge, iso_v_pcurve(0.0, ue, 0.0, f, l), Some(&surf), &loc, tol);
+    let pc = if forward { iso_v_pcurve(0.0, ue, v2, fo, lo) } else { iso_v_pcurve(ue, 0.0, v2, fo, lo) };
+    let _ = bb.update_edge_pcurve(offset, pc, Some(&surf), &loc, tol);
+    // Linear in the edges' parameters, as their pcurves on the faces they bound are: the edges stay
+    // same-parameter (an edge marked otherwise would have FixSameParameter re-approximate its pcurves on those
+    // faces too, and an exact line on a sphere become a B-spline off it by 1e-9).
+    let (at_end, at_start) = (lines[0].take(), lines[1].take());
+    // The wire runs anticlockwise in (u, v) where v2 > 0; where v2 < 0 it is reversed, and the seam of a
+    // whole circle is then used forward at u = 0 (as MakeMissingWalls rebuilds it for a cone turned the other
+    // way).
+    let wire = if v2 > 0.0 {
+        wire.clone()
+    } else {
+        let w = bb.make_wire();
+        let mut edges = Vec::new();
+        let mut it = occt_topo::topods::Iterator::of(wire.as_shape());
+        while it.more() {
+            edges.push(it.value().reversed());
+            it.next();
+        }
+        for e in edges.iter().rev() {
+            bb.add(w.as_shape(), e).ok()?;
+        }
+        w
+    };
+    if closed {
+        let (pf, pr) = if v2 > 0.0 { (at_end, at_start) } else { (at_start, at_end) };
+        let _ = bb.update_edge_pcurves(wall1, pf, pr, Some(&surf), &loc, tol);
+    } else {
+        let _ = bb.update_edge_pcurve(wall1, at_end, Some(&surf), &loc, tol);
+        let _ = bb.update_edge_pcurve(wall2, at_start, Some(&surf), &loc, tol);
+    }
+    MakeFace::surface_wire(&surf, &wire, true).ok()?.face_result().ok().cloned()
+}
+
+/// A closed shell and its offset, two closed shells with no wall between them, as the solid between them: the
+/// one enclosing more volume its outer boundary, the other its cavity. Not in OCCT, whose MakeSimpleOffset
+/// refuses a closed shell (`ErrorInvalidNbShells`); see docs/STATUS.md, "Deliberate departures".
+fn closed_shells_solid(shells: &Shape) -> Option<Shape> {
+    let bb = Builder;
+    let mut found: Vec<(Shell, f64)> = Vec::new();
+    let mut ex = Explorer::find(shells, ShapeEnum::Shell);
+    while ex.more() {
+        let sh = Shell::try_from(ex.current().clone()).ok()?;
+        if !bt::is_closed(sh.as_shape()) {
+            return None;
+        }
+        // the shell turned to enclose a positive volume
+        let solid = bb.make_solid();
+        bb.add(solid.as_shape(), sh.as_shape()).ok()?;
+        let v = occt_gprop::volume_properties(solid.as_shape(), false, false).ok()?.mass();
+        let sh = if v < 0.0 { Shell::try_from(sh.as_shape().reversed()).ok()? } else { sh };
+        found.push((sh, v.abs()));
+        ex.next();
+    }
+    if found.len() != 2 {
+        return None;
+    }
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    // the smaller inside the larger: a vertex of it in the larger's solid
+    let outer = bb.make_solid();
+    bb.add(outer.as_shape(), found[0].0.as_shape()).ok()?;
+    let vx = Explorer::find(found[1].0.as_shape(), ShapeEnum::Vertex);
+    if !vx.more() {
+        return None;
+    }
+    let p = bt::pnt(&Vertex::try_from(vx.current().clone()).ok()?);
+    let mut clf = occt_classify::brep_class3d::SolidClassifier::new(outer.as_shape()).ok()?;
+    clf.perform(&p, precision::confusion()).ok()?;
+    if clf.state() != occt_topo::State::In {
+        return None;
+    }
+    let solid = bb.make_solid();
+    bb.add(solid.as_shape(), found[0].0.as_shape()).ok()?;
+    bb.add(solid.as_shape(), &found[1].0.as_shape().reversed()).ok()?;
+    Some(solid.as_shape().clone())
+}
+

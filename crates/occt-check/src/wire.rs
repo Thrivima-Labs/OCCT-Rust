@@ -630,19 +630,9 @@ impl WireCheck {
                 my_domain1 = tab_dom[i - 1];
             }
             // Inter.Perform(C1, myDomain1, tolint, tolint): the self-intersection of one curve.
-            let self_points: Vec<IntersectionPoint> = match c1.get_type() {
-                CurveType::Line
-                | CurveType::Circle
-                | CurveType::Ellipse
-                | CurveType::Parabola
-                | CurveType::Hyperbola => Vec::new(),
-                _ if !auto_intersection_is_possible(&c1, &my_domain1)? => Vec::new(),
-                _ => {
-                    return Err(Error::NotImplemented(
-                        "Geom2dInt_GInter::Perform(C, D, ...): self-intersection of a free-form pcurve",
-                    ))
-                }
-            };
+            inter.perform_self(&c1, &my_domain1, tolint, tolint)?;
+            let self_points: Vec<IntersectionPoint> =
+                if inter.is_done() { inter.points().to_vec() } else { Vec::new() };
             let c3_1 = curve3d(&e1);
             for ip in &self_points {
                 if ip.transition_of_first().position_on_curve() == Position::Middle
@@ -1096,29 +1086,4 @@ fn is_closed2d_for_periodic_face(face: &Face, p1: &Pnt2d, p2: &Pnt2d, vertex: &V
         }
     }
     Ok(true)
-}
-
-/// The first steps of IntCurve_IntPolyPolyGen::Perform(C, D, TolConf, Tol) (the self-intersection of a free-form
-/// curve, NbIter 0): the IntCurve_ThePolygon2d of twice NbSamples(C, D) points and its AutoIntersectionIsPossible
-/// (some polygon segment points against the first one). When it is false OCCT finds no point and is done. The polygon
-/// lives in occt-int2d, which keeps it private: this is a copy of the part that decides.
-fn auto_intersection_is_possible(c: &Geom2dAdaptorCurve, d: &Domain) -> Result<bool> {
-    let tool = occt_int2d::curve_tool::CurveTool(c);
-    let nbsamples = 2 * tool.nb_samples_range(d.first_parameter()?, d.last_parameter()?)?;
-    let nb_pts = if nbsamples < 3 { 3 } else { nbsamples };
-    let mut u = d.first_parameter()?;
-    let u1 = d.last_parameter()?;
-    let du = (u1 - u) / (nb_pts - 1) as f64;
-    let mut pnts = Vec::with_capacity(nb_pts as usize);
-    for _ in 0..nb_pts {
-        pnts.push(c.value(u)?);
-        u += du;
-    }
-    let vref = Vec2d::from_points(&pnts[0], &pnts[1]);
-    for i in 2..pnts.len() {
-        if Vec2d::from_points(&pnts[i - 1], &pnts[i]).dot(&vref) < 0.0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }

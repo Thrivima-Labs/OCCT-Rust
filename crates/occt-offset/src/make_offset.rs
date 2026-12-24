@@ -210,6 +210,12 @@ impl MakeOffset {
             return;
         }
 
+        // Thickening a sheet is the general engine's: none of the analytic builders below joins
+        // the moved faces of a sheet or builds its walls.
+        if self.thickening && self.try_general_engine() {
+            return;
+        }
+
         // Fast path: single face offset.
         if self.shape_in.shape_type() == ShapeEnum::Face {
             if let Ok(face) = Face::try_from(self.shape_in.clone()) {
@@ -503,6 +509,9 @@ impl MakeOffset {
                         return;
                     }
                 }
+                if self.try_general_engine() {
+                    return;
+                }
                 self.error = OffsetError::UnknownError;
                 return;
             }
@@ -519,6 +528,9 @@ impl MakeOffset {
                     self.done = true;
                     return;
                 }
+            }
+            if self.try_general_engine() {
+                return;
             }
             self.error = OffsetError::UnknownError;
             return;
@@ -545,7 +557,13 @@ impl MakeOffset {
             }
         }
 
-        // General fallback: offset each face + Inter3d + Sew.
+        // The general engine (BRepOffset_MakeOffset's classic path), where no analytic builder
+        // above applies.
+        if self.try_general_engine() {
+            return;
+        }
+
+        // Last fallback: offset each face + Inter3d + Sew.
         // For solid inputs, enforce closed-manifold + valid positive-volume checks so
         // unsolvable cases cleanly decline (`is_done() == false`) instead of emitting an
         // invalid open shell.
@@ -599,6 +617,64 @@ impl MakeOffset {
         } else {
             self.error = OffsetError::UnknownError;
         }
+    }
+
+    /// The shape offset by the general engine (`engine::OffsetEngine`, the classic path of
+    /// `BRepOffset_MakeOffset`), taken when it is a valid solid of positive volume (a valid shape
+    /// when the input holds no solid). The engine has the arc join only, and one offset for all
+    /// faces.
+    fn try_general_engine(&mut self) -> bool {
+        if !matches!(self.join, JoinType::Arc | JoinType::Intersection)
+            || !self.face_offset.is_empty()
+        {
+            return false;
+        }
+        // Thickening with the faces joined only to their neighbours leaves offsets that cross
+        // other, non-adjacent offsets (a bend thickened past its radius) uncut: then the engine is
+        // run again in its complete intersection mode, which cuts every pair of offset faces.
+        let modes: &[bool] = if self.thickening && !self.inter {
+            &[false, true]
+        } else {
+            &[self.inter]
+        };
+        for &inter in modes {
+            if let Some(res) = self.run_general_engine(inter) {
+                self.offset_shape = res;
+                self.done = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The general engine's result in the given intersection mode, when it is what MakeOffset
+    /// returns: a valid solid for a solid or a thickened sheet, a valid shape otherwise.
+    fn run_general_engine(&self, inter: bool) -> Option<Shape> {
+        let mut eng = crate::engine::OffsetEngine::new(
+            &self.shape_in,
+            self.offset,
+            self.tol,
+            inter,
+            self.join,
+            self.thickening,
+        );
+        let res = eng.perform().ok()?;
+        let res = if res.shape_type() == ShapeEnum::Solid {
+            shell_builders::ensure_positive_solid(res)
+        } else {
+            res
+        };
+        let wants_solid =
+            self.thickening || Explorer::find(&self.shape_in, ShapeEnum::Solid).more();
+        let ok = if wants_solid {
+            res.shape_type() == ShapeEnum::Solid
+                && shell_builders::is_valid_positive_solid(&res, self.tol)
+        } else {
+            occt_check::Analyzer::new(&res, true)
+                .and_then(|a| a.is_valid(&res))
+                .unwrap_or(false)
+        };
+        ok.then_some(res)
     }
 
     pub fn make_thick_solid(&mut self) {
@@ -1162,10 +1238,6 @@ fn detect_axis_aligned_box(shape: &Shape) -> Option<BoxInfo> {
 fn offset_box(info: &BoxInfo, offset: f64, join: JoinType, tol: f64) -> std::result::Result<Shape, OffsetError> {
     let [x0, y0, z0] = info.min;
     let [x1, y1, z1] = info.max;
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let dz = z1 - z0;
-
     if offset < 0.0 || matches!(join, JoinType::Intersection | JoinType::Tangent) {
         let nx0 = x0 - offset;
         let nx1 = x1 + offset;
@@ -1182,120 +1254,14 @@ fn offset_box(info: &BoxInfo, offset: f64, join: JoinType, tol: f64) -> std::res
         return Ok(s.as_shape().clone());
     }
 
-    // Arc join with positive offset: exact 26-face Minkowski sum of box + sphere(r).
-    let r = offset;
-    let mut sewing = Sewing::new(tol.max(1e-6), true, true, false, false);
-
-    let add_plane_rect = |sw: &mut Sewing,
-                          origin: Pnt,
-                          normal: Dir,
-                          xdir: Dir,
-                          u0: f64,
-                          u1: f64,
-                          v0: f64,
-                          v1: f64| {
-        if let Ok(ax3) = Ax3::new(origin, normal, xdir) {
-            let surf = Arc::new(Surface::Plane(Plane::new(ax3)));
-            if let Ok(mf) = MakeFace::surface_bounds(&surf, u0, u1, v0, v1, tol) {
-                if let Ok(f) = mf.face_result() {
-                    let _ = sw.add(f.as_shape());
-                }
-            }
-        }
-    };
-
-    // 6 offset planar faces.
-    add_plane_rect(&mut sewing, Pnt::new(x0, y0, z1 + r), Dir::DZ, Dir::DX, 0.0, dx, 0.0, dy);
-    add_plane_rect(&mut sewing, Pnt::new(x0, y0, z0 - r), Dir::DZ.reversed(), Dir::DX, 0.0, dx, -dy, 0.0);
-    add_plane_rect(&mut sewing, Pnt::new(x1 + r, y0, z0), Dir::DX, Dir::DY, 0.0, dy, 0.0, dz);
-    add_plane_rect(&mut sewing, Pnt::new(x0 - r, y0, z0), Dir::DX.reversed(), Dir::DY, 0.0, dy, -dz, 0.0);
-    add_plane_rect(&mut sewing, Pnt::new(x0, y1 + r, z0), Dir::DY, Dir::DZ, 0.0, dz, 0.0, dx);
-    add_plane_rect(&mut sewing, Pnt::new(x0, y0 - r, z0), Dir::DY.reversed(), Dir::DZ, 0.0, dz, -dx, 0.0);
-
-    // 12 quarter-cylinder edge fillets.
-    let add_edge_cyl = |sw: &mut Sewing, origin: Pnt, axis_z: Dir, x_start: Dir, len: f64| {
-        if let Ok(ax3) = Ax3::new(origin, axis_z, x_start) {
-            if let Ok(cyl) = CylindricalSurface::new(ax3, r) {
-                let surf = Arc::new(Surface::Cylinder(cyl));
-                if let Ok(mf) = MakeFace::surface_bounds(&surf, 0.0, FRAC_PI_2, 0.0, len, tol) {
-                    if let Ok(f) = mf.face_result() {
-                        let _ = sw.add(f.as_shape());
-                    }
-                }
-            }
-        }
-    };
-
-    let nx = Dir::DX.reversed();
-    let ny = Dir::DY.reversed();
-    let nz = Dir::DZ.reversed();
-
-    // 4 edges parallel to Z
-    add_edge_cyl(&mut sewing, Pnt::new(x1, y1, z0), Dir::DZ, Dir::DX, dz);
-    add_edge_cyl(&mut sewing, Pnt::new(x0, y1, z0), Dir::DZ, Dir::DY, dz);
-    add_edge_cyl(&mut sewing, Pnt::new(x0, y0, z0), Dir::DZ, nx, dz);
-    add_edge_cyl(&mut sewing, Pnt::new(x1, y0, z0), Dir::DZ, ny, dz);
-
-    // 4 edges parallel to X
-    add_edge_cyl(&mut sewing, Pnt::new(x0, y1, z1), Dir::DX, Dir::DY, dx);
-    add_edge_cyl(&mut sewing, Pnt::new(x0, y0, z1), Dir::DX, Dir::DZ, dx);
-    add_edge_cyl(&mut sewing, Pnt::new(x0, y0, z0), Dir::DX, ny, dx);
-    add_edge_cyl(&mut sewing, Pnt::new(x0, y1, z0), Dir::DX, nz, dx);
-
-    // 4 edges parallel to Y
-    add_edge_cyl(&mut sewing, Pnt::new(x1, y0, z1), Dir::DY, Dir::DZ, dy);
-    add_edge_cyl(&mut sewing, Pnt::new(x0, y0, z1), Dir::DY, nx, dy);
-    add_edge_cyl(&mut sewing, Pnt::new(x0, y0, z0), Dir::DY, nz, dy);
-    add_edge_cyl(&mut sewing, Pnt::new(x1, y0, z0), Dir::DY, Dir::DX, dy);
-
-    // 8 eighth-sphere corner patches.
-    let corners = [
-        (Pnt::new(x1, y1, z1), 0.0, FRAC_PI_2, 0.0, FRAC_PI_2),
-        (Pnt::new(x0, y1, z1), FRAC_PI_2, PI, 0.0, FRAC_PI_2),
-        (Pnt::new(x0, y0, z1), PI, 3.0 * FRAC_PI_2, 0.0, FRAC_PI_2),
-        (Pnt::new(x1, y0, z1), 3.0 * FRAC_PI_2, TAU, 0.0, FRAC_PI_2),
-        (Pnt::new(x1, y1, z0), 0.0, FRAC_PI_2, -FRAC_PI_2, 0.0),
-        (Pnt::new(x0, y1, z0), FRAC_PI_2, PI, -FRAC_PI_2, 0.0),
-        (Pnt::new(x0, y0, z0), PI, 3.0 * FRAC_PI_2, -FRAC_PI_2, 0.0),
-        (Pnt::new(x1, y0, z0), 3.0 * FRAC_PI_2, TAU, -FRAC_PI_2, 0.0),
-    ];
-    for (cp, u0, u1, v0, v1) in corners {
-        if let Ok(ax3) = Ax3::new(cp, Dir::DZ, Dir::DX) {
-            if let Ok(sph) = SphericalSurface::new(ax3, r) {
-                let surf = Arc::new(Surface::Sphere(sph));
-                if let Ok(mf) = MakeFace::surface_bounds(&surf, u0, u1, v0, v1, tol) {
-                    if let Ok(f) = mf.face_result() {
-                        // Drop the zero-length degenerated pole edge from each spherical triangle wire
-                        // so sewing matches OCCT's exact 48-edge (3-sided octant) topology.
-                        let bb = Builder;
-                        let clean_f = bb.make_face(Some(Arc::clone(&surf)), tol);
-                        let mut exp_w = Explorer::find(f.as_shape(), ShapeEnum::Wire);
-                        while exp_w.more() {
-                            let new_w = bb.make_wire();
-                            let mut exp_e = Explorer::find(exp_w.current(), ShapeEnum::Edge);
-                            while exp_e.more() {
-                                if let Ok(e) = Edge::try_from(exp_e.current().clone()) {
-                                    if !bt::degenerated(&e) {
-                                        let _ = bb.add(new_w.as_shape(), e.as_shape());
-                                    }
-                                }
-                                exp_e.next();
-                            }
-                            let ws = new_w.as_shape().clone();
-                            ws.set_closed(true);
-                            let _ = bb.add(clean_f.as_shape(), new_w.as_shape());
-                            exp_w.next();
-                        }
-                        let _ = sewing.add(clean_f.as_shape());
-                    }
-                }
-            }
-        }
-    }
-
-    sewing.perform().map_err(|_| OffsetError::UnknownError)?;
-    let sewed = sewing.sewed_shape();
-    wrap_shell_as_solid(sewed)
+    // Arc join with positive offset: exact 26-face Minkowski sum of box + sphere(r), built as for any convex
+    // polyhedron. Each corner is a sphere triangle whose sphere is turned (as BRepOffset_Offset turns the sphere at
+    // a vertex) so that no pole or seam falls in the patch: a sphere about z with its pole in the corner, the former
+    // construction here, left the patch's wire open in UV once the degenerated pole edge was dropped.
+    let block = MakeBox::from_corners(&Pnt::new(x0, y0, z0), &Pnt::new(x1, y1, z1))
+        .solid()
+        .map_err(|_| OffsetError::UnknownError)?;
+    shell_builders::offset_convex_polyhedron_arc(block.as_shape(), offset, tol)
 }
 
 fn thick_solid_box(

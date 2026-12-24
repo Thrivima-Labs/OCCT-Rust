@@ -17,7 +17,7 @@ exceptions agreed. No case needed the tolerance fallback: every compared walk fo
 
 - Discrete results are equal in every compared case: line counts and types, vertex flags, arcs, transitions, the
   IsDone / IsEmpty / TangentFaces / OppositeFaces flags, and step and evaluation counts where they are recorded.
-- In the end-to-end `IntPatch_Intersection` goldens, all 2,071 cases are compared and agree on line count and type, except 38 pending on code
+- In the end-to-end `IntPatch_Intersection` goldens, all 2,071 cases are compared and agree on line count and type, except 36 pending on code
   outside this crate (see "Not ported"). Those cases cover 11.2 M walking-line points, all hashed bit for bit.
 - 40 tests pass (`cargo test --release -p occt-intss`, about 55 s). `cargo clippy -p occt-intss --all-targets`
   is clean. Every oracle is ASan-clean.
@@ -185,11 +185,18 @@ surface evaluation through the adaptor enum.
 - **HSurfaceTool::IsSurfG1.** It returns NotImplemented and nothing here calls it.
 - **TreatLC / IsRegularity.** They need a TopoDS_Edge, which Adaptor3d_TopolTool never has, so OCCT returns at once
   and so does the port.
-- **Pending on other crates** (38 `IntPatch_Intersection` cases; the tests count them separately):
+- **Pending on other crates** (36 `IntPatch_Intersection` cases; the tests count them separately):
   - GeomGridEval_OffsetSurface, 14 cases (offset surfaces in IntPolyh sampling);
-  - PrmPrm polyhedron self-intersection, 21 cases;
-  - ProjLib_ProjectOnPlane::PerformApprox, 3 cases (approximation, T6b / occt-approx2);
-  - Geom2dInt_GInter self-intersection of a single curve, 2 cases.
+  - PrmPrm polyhedron self-intersection, 21 cases (IntPatch_Polyhedron, InterferencePolyhedron, PolyhedronBVH,
+    BVHTraversal and Intf's tangent zones and section lines, about 3,600 lines of OCCT);
+  - ProjLib_ProjectOnPlane::PerformApprox, 3 cases (approximation, T6b / occt-approx2).
+
+  The extrusion branch of the self-intersection Perform is ported (`extrusion_profile_crosses_itself`): the basis
+  curve projected along the extrusion onto the plane through the origin (ProjLib_ProjectOnPlane, then
+  ProjLib_ProjectedCurve and ProjLib::MakePCurveOfType, from occt-extrema), and the profile's self-intersections
+  through the domain-less `GInter::perform_self_whole` (`Geom2dInt_GInter(C, TolConf, Tol)`). A profile that does
+  not cross itself, or is closed and meets itself once, gives no lines; the 2 golden cases on this branch now agree.
+  A profile that crosses itself goes on to the PrmPrm self-intersection, which is still pending.
 
   The 27 ImpPrm cases and 2 inter cases that needed Extrema_ExtPExtS / ExtPRevS now run through occt-extrema2
   (commits af3a649 and the following one), and all are bit-identical.

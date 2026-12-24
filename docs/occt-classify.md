@@ -31,7 +31,7 @@ The polyhedral path of IntCurveSurface is not ported. It is needed for solids wi
   - the 2D classifier's curve transition.
 
   Because of this, a `SolidClassifier` returns OCCT's results only for OCCT's own sequence of calls. The oracles run one classifier per shape over the whole point sequence, and the tests replay that same sequence.
-- **Analytic-only intersector.** `CurvesFaceIntersector` handles only the line case, with UseBToler false, as BRepClass3d_SolidExplorer builds it. A face on another surface type gets an intersector whose `perform` returns `Error::NotImplemented`. OCCT would build a polyhedron at that point.
+- **Analytic-only intersector.** `CurvesFaceIntersector` handles only the line case. `CurvesFaceIntersector::new` is the UseBToler-false intersector BRepClass3d_SolidExplorer builds; `with_tolerance(face, tol, restr, use_btoler)` is the general constructor, and its UseBToler path (InternalCall's second classification of a hit at the largest edge tolerance, kept ON only when an edge's 3D curve passes within it) is what LocOpe_CSIntersector uses for the prism feature (occt-feat). A face on another surface type gets an intersector whose `perform` returns `Error::NotImplemented`. OCCT would build a polyhedron at that point.
 - **Abstract adaptors become concrete types.** OCCT's `IntCurveSurface_HInter` is templated on the curve tool; it becomes a line-specific `LineSurfInter`. Extrema's curve tool reaches a `BRepAdaptor_Curve` through the `EdgeCurve` wrapper, which implements `occt_extrema::CurveTool`.
 - **Random numbers are reproduced.** The edge/vertex tree is filled in NCollection_UBTreeFiller's random order, which uses `std::mt19937` with its default seed. The tree's shape decides the order in which the line selector meets edges, and that order is visible in the results. `ubtree.rs` therefore carries a Mersenne Twister, checked against the C++ standard's 10000th value. It also carries math_BullardGenerator, which PerformInfinitePoint uses.
 
@@ -51,7 +51,7 @@ The polyhedral path of IntCurveSurface is not ported. It is needed for solids wi
 | BRepClass3d_SolidExplorer | `brep_class3d.rs` (`SolidExplorer`) | InitShape, Segment / OtherSegment, PointInTheFace, FindAPointInTheFace, ClassifyUVPoint |
 | BRepClass3d_BndBoxTree (selectors) | `brep_class3d.rs` | Extrema_ExtPC on edges, Extrema_ExtCC / ExtPElC against the line |
 | BRepClass3d_Intersector3d, BRepClass3d_SolidPassiveClassifier | `brep_class3d.rs` | |
-| IntCurvesFace_Intersector | `brep_class3d.rs` (`CurvesFaceIntersector`) | line, analytic surfaces, UseBToler false |
+| IntCurvesFace_Intersector | `brep_class3d.rs` (`CurvesFaceIntersector`) | line, analytic surfaces, UseBToler false and true |
 | BRepTopAdaptor_TopolTool (Classify) | `brep_class3d.rs` (`TopolTool`) | |
 | IntCurveSurface_HInter, IntCurveSurface_Inter.pxx / InterUtils.pxx, IntCurveSurface_Intersection | `int_curve_surface.rs` | line case; PerformConicSurfLine with IntAna |
 | Extrema_ExtCC (line case), Extrema_ExtElC (Lin/Lin, Lin/Circ, Lin/Elips), Extrema_ExtElC2d (Lin2d/Circ2d) | `ext_cc.rs` | PrepareResults, PrepareParallelResult |
