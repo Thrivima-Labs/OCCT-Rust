@@ -146,6 +146,14 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- prim (bench/a3): BRepSweep_Translation::DirectSolid orients a prism by the normal at the middle of the
+  face's UV box, which can lie off the face: a half sphere cut through its centre across the seam has the
+  whole period for its U bounds, the middle falls on the other half, and OCCT 8.0.2 returns the prism inside out
+  (BRepCheck passes it; a ball-end mill's sweep piece, volume −71.546, which a Cut then treats as the whole
+  space outside it). When the face's boundary does not wind round that middle (sampled pcurves), the sign of
+  the volume swept, `v · ∫ n dA` with the vector area ½∮ p × dp, decides instead. Prisms of faces whose middle
+  is on them are unchanged (prim_prism goldens bit-identical); `occt-prim/tests/prism.rs`
+  `prism_of_a_face_whose_uv_middle_is_off_it`. The revolution sweep keeps OCCT's rule.
 - brepalgoapi (PR #1): `build()` after `new()` does not run the boolean a second time (`Built::holds` in
   `algo.rs`, `boolean_op.rs`, `section.rs`). OCCT reruns it on arguments whose tolerances the first run raised;
   `integration/nist-ctc-05` gets 729 STEP edges instead of 725 and a 1.2e-12 volume difference. No golden covers it.
