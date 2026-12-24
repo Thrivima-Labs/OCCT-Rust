@@ -77,8 +77,9 @@
 //! twice (concave seams, rings leaning past their fold, a ring slid in its own plane, a slide
 //! shorter than a gap), stopped turns and screws whose axis passes through the tool, faces that
 //! slide within themselves in a stopped sweep, screws that carry the tool round onto its own
-//! path, general paths (not one-parameter subgroups), and outline features thinner than the
-//! Boolean tolerance (a disc 1e-8 off edge-on is swept, but the cut may not close).
+//! path, general paths (not one-parameter subgroups), and cuts whose Boolean leaves a face
+//! that does not close (an outline sliver near the Boolean tolerance: a drum 1.5e-6° off
+//! edge-on is swept exactly, and `sweep_cut` checks every loop of the cut and refuses it).
 //!
 //! ## Next: sweeps whose orbits meet the tool more than once (design, not built)
 //!
