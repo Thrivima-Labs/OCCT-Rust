@@ -52,6 +52,12 @@ Total: **23,997,468+ floating-point values bit-identical** with OCCT 8.0.2 acros
 
 Speed ratios are OCCT time ÷ Rust time where the reports give them that way; see each report for the exact tables.
 
+## New features (not in OCCT 8.0.2)
+
+| Crate | What | Tests | Report |
+|---|---|---|---|
+| occt-envelope | Solids swept by a tool under a compound rigid motion (turns about fixed, possibly skew lines and slides, one parameter) and their Booleans with a workpiece. Prisms of polygons under planar motions (exact section-by-section Booleans); ring tori under any compound motion: closed-form offset sheets of the spine's swept surface, conical points blown up, self-crossings traced exactly, global trimming against the exact swept set, shared-edge B-rep with measured tolerances (surfaces 1e-10, curves 1e-10 of the size). Entry point `sweep_solid(tool: &Shape, motion: &CompoundMotion, t0, t1)`; refusals are `EnvelopeError` with a message for the user. brep-bench: tumbling-torus half-turn and thin pass, torus and full-turn built (unsettled), crossed and near-orthogonal tumbles refused | 18 pass | [occt-envelope.md](occt-envelope.md) |
+
 ## Running
 
 None — Milestones 1–8 complete!
