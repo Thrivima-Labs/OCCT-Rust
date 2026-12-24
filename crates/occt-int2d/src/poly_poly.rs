@@ -1,7 +1,9 @@
 //! IntCurve_IntPolyPolyGen (two-curve path) as instantiated by Geom2dInt_GInter
 //! (Geom2dInt_TheIntPCurvePCurveOfGInter), with its helpers ported privately: IntCurve_Polygon2dGen,
 //! IntCurve_DistBetweenPCurvesGen, IntCurve_ExactIntersectionPoint, Intf_InterferencePolygon2d,
-//! Intf_SectionPoint and Intf_TangentZone. The self-intersection path is not ported.
+//! Intf_SectionPoint and Intf_TangentZone, and the self-intersection path of one curve
+//! (`perform_self`, IntCurve_IntPolyPolyGen's "Auto Intersection" with Intf_InterferencePolygon2d's
+//! auto interference).
 
 use crate::curve_tool::{proj_find_parameter, CurveTool};
 use crate::error::{Error, Result};
@@ -288,6 +290,13 @@ impl Polygon2d {
             self.nb_pnt_in - 1
         }
     }
+    /// AutoIntersectionIsPossible(): whether the polygon ever turns back against its first segment.
+    fn auto_intersection_is_possible(&self) -> bool {
+        let p = |i: i32| self.pnts[self.idx(i)];
+        let vref = Vec2d::from_points(&p(1), &p(2));
+        (3..=self.nb_pnt_in).any(|i| Vec2d::from_points(&p(i - 1), &p(i)).dot(&vref) < 0.0)
+    }
+
     #[inline]
     fn inf_parameter(&self) -> f64 {
         self.params[self.idx(1)]
@@ -424,26 +433,86 @@ impl TangentZone {
 }
 
 // ------------------------------------------------------------------------------------------------------------
-// Intf_InterferencePolygon2d (two polygons)
+// Intf_InterferencePolygon2d (two polygons, or the auto interference of one)
 
 struct InterferencePolygon2d {
     spoins: Vec<SectionPoint>,
     tzones: Vec<TangentZone>,
     tolerance: f64,
+    /// SelfIntf
+    self_intf: bool,
+    /// oClos
+    o_clos: bool,
+    /// nbso
+    nbso: i32,
 }
 
 impl InterferencePolygon2d {
     fn new(o1: &Polygon2d, o2: &Polygon2d) -> Result<Self> {
-        let mut s = InterferencePolygon2d { spoins: Vec::new(), tzones: Vec::new(), tolerance: 0.0 };
+        let mut s = InterferencePolygon2d {
+            spoins: Vec::new(),
+            tzones: Vec::new(),
+            tolerance: 0.0,
+            self_intf: false,
+            o_clos: false,
+            nbso: 0,
+        };
         if !o1.bx.is_out(&o2.bx) {
             s.tolerance = o1.deflection_over_estimation() + o2.deflection_over_estimation();
             if s.tolerance == 0.0 {
                 s.tolerance = epsilon(1000.0);
             }
+            s.nbso = o1.nb_segments();
+            s.o_clos = o1.closed;
             s.interference(o1, o2)?;
             s.clean();
         }
         Ok(s)
+    }
+
+    /// Intf_InterferencePolygon2d(Obje): the auto interference of a polygon.
+    fn new_self(o: &Polygon2d) -> Result<Self> {
+        let mut s = InterferencePolygon2d {
+            spoins: Vec::new(),
+            tzones: Vec::new(),
+            tolerance: o.deflection_over_estimation() * 2.0,
+            self_intf: true,
+            o_clos: o.closed,
+            nbso: 0,
+        };
+        if s.tolerance == 0.0 {
+            s.tolerance = epsilon(1000.0);
+        }
+        s.interference_self(o)?;
+        s.clean();
+        Ok(s)
+    }
+
+    /// Interference(Obje): every segment against the ones after it.
+    fn interference_self(&mut self, o: &Polygon2d) -> Result<()> {
+        let n = o.nb_segments();
+        let d = o.deflection_over_estimation();
+        self.nbso = n;
+        for i1 in 1..=n {
+            let mut bso = BndBox2d::default();
+            let (p1b, p1e) = o.segment(i1)?;
+            bso.add_pnt(&p1b);
+            bso.add_pnt(&p1e);
+            bso.enlarge(d);
+            if !o.bx.is_out(&bso) {
+                for i2 in i1 + 1..=n {
+                    let mut bst = BndBox2d::default();
+                    let (p2b, p2e) = o.segment(i2)?;
+                    bst.add_pnt(&p2b);
+                    bst.add_pnt(&p2e);
+                    bst.enlarge(d);
+                    if !bso.is_out(&bst) {
+                        self.intersect(i1, i2, &p1b, &p1e, &p2b, &p2e);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn interference(&mut self, o1: &Polygon2d, o2: &Polygon2d) -> Result<()> {
@@ -540,6 +609,9 @@ impl InterferencePolygon2d {
 
     #[allow(clippy::too_many_arguments)]
     fn intersect(&mut self, i_obje1: i32, i_obje2: i32, beg_o: &Pnt2d, end_o: &Pnt2d, beg_t: &Pnt2d, end_t: &Pnt2d) {
+        if self.self_intf && (i_obje1 - i_obje2).abs() <= 1 {
+            return;
+        }
         let tolerance = self.tolerance;
         let mut nbpi: usize = 0;
         // OCCT's arrays hold 8 doubles, indexed from 1; a little slack keeps the rare 8th entry in bounds.
@@ -815,8 +887,12 @@ impl InterferencePolygon2d {
                 // (OCCT also stores parOSP/parTSP in parO[1]/parT[1], never read afterwards.)
                 the_pi[0] = SectionPoint::new(pnt_at(par_osp), Edge, i_obje1, par_osp, Edge, i_obje2, par_tsp, sin_teta);
             }
-            let contains = self.spoins.iter().any(|s| the_pi[0].is_equal(s));
-            if !contains {
+            if !self.self_intf {
+                let contains = self.spoins.iter().any(|s| the_pi[0].is_equal(s));
+                if !contains {
+                    self.spoins.push(the_pi[0]);
+                }
+            } else if i_obje2 - i_obje1 != 1 && (!self.o_clos || i_obje1 != 1 || i_obje2 != self.nbso) {
                 self.spoins.push(the_pi[0]);
             }
         } else if nbpi >= 2 {
@@ -1331,6 +1407,149 @@ impl IntPolyPoly {
                 self.base.insert(int_pt);
             }
         }
+        Ok(())
+    }
+
+    /// Perform(C1, D1, TolConf, Tol): the self-intersections of one curve (OCCT's "Auto Intersection").
+    pub(crate) fn perform_self(&mut self, c1: &CurveTool, d1: &Domain, the_tol_conf: f64, the_tol: f64) -> Result<()> {
+        self.base.reset_fields();
+        self.dom1 = *d1;
+        self.dom2 = *d1;
+        let tl = if the_tol < TOL_MINI { TOL_MINI } else { the_tol };
+        let tl_conf = if the_tol_conf < TOL_CONF_MINI { TOL_CONF_MINI } else { the_tol_conf };
+        // (OCCT goes on to work out PosSegment from the points found, and never uses it.)
+        self.perform_self_iter(c1, d1, tl_conf, tl, 0)
+    }
+
+    /// Perform(C1, D1, TolConf, Tol, NbIter, DeltaU, DeltaV) of one curve against itself.
+    fn perform_self_iter(&mut self, c1: &CurveTool, d1: &Domain, tol_conf: f64, tol: f64, nb_iter: i32) -> Result<()> {
+        self.base.done = false;
+        let mut nbsamples = c1.nb_samples(d1.first_parameter()?, d1.last_parameter()?)?;
+        if nb_iter > 3 || (nb_iter > 2 && nbsamples > 100) {
+            return Ok(());
+        }
+        // Twice the samples of a curve against another: a self-intersecting curve's polygon at
+        // the usual spacing is often far from the curve.
+        nbsamples *= 2;
+        if nb_iter > 0 {
+            nbsamples = (3 * (nbsamples * nb_iter)) / 2;
+        }
+        let mut poly1 = Polygon2d::new(c1, nbsamples, d1, tol)?;
+        if !poly1.auto_intersection_is_possible() {
+            self.base.done = true;
+            return Ok(());
+        }
+        if poly1.deflection_over_estimation() < tol_conf {
+            poly1.set_deflection_over_estimation(tol_conf);
+        }
+        let inter_pp = InterferencePolygon2d::new_self(&poly1)?;
+        let mut eip = ExactIntersectionPoint::new(c1, c1, tol_conf);
+
+        // Section points, in order of their segment on the first copy then on the second, the
+        // repeats of a pair of segments dropped.
+        let mut order: Vec<usize> = (0..inter_pp.spoins.len()).collect();
+        order.sort_by_key(|&k| (inter_pp.spoins[k].index_o2, inter_pp.spoins[k].index_t2));
+        let mut keep = vec![true; order.len()];
+        for i in 1..order.len() {
+            let (a, b) = (&inter_pp.spoins[order[i - 1]], &inter_pp.spoins[order[i]]);
+            if a.index_o2 == b.index_o2 && a.index_t2 == b.index_t2 {
+                keep[i - 1] = false;
+            }
+        }
+        let eps_x1 = 10.0 * c1.eps_x();
+        for (n, &k) in order.iter().enumerate() {
+            if !keep[n] {
+                continue;
+            }
+            let spnt = &inter_pp.spoins[k];
+            let mut seg_index1 = spnt.index_o2;
+            let mut param_on1 = spnt.param_obje;
+            let mut seg_index2 = spnt.index_t2;
+            let mut param_on2 = spnt.param_tool;
+            if (seg_index1 - seg_index2).abs() <= 1 {
+                continue;
+            }
+            eip.perform(&poly1, &poly1, &mut seg_index1, &mut seg_index2, &mut param_on1, &mut param_on2)?;
+            if eip.nbroots < 1 {
+                continue;
+            }
+            let (u, v) = (eip.root[1], eip.root[2]);
+            let (mut p1, mut tan1) = c1.d1(u)?;
+            let (p2, mut tan2) = c1.d1(v)?;
+            let mut dist = p1.distance(&p2);
+            if (u - v).abs() <= eps_x1 {
+                // the trivial root u = v, which is no intersection
+                dist = tol_conf + 1.0;
+            }
+            self.base.done = true;
+            if self
+                .base
+                .points()
+                .iter()
+                .any(|p| (u - p.param_on_first()).abs() <= eps_x1 && (v - p.param_on_second()).abs() <= eps_x1)
+            {
+                dist = tol_conf + 1.0;
+            }
+            if dist <= tol_conf {
+                let pos1 = domain_position(&p1, &self.dom1)?;
+                let pos2 = domain_position(&p2, &self.dom2)?;
+                let mut trans1 = Transition::default();
+                let mut trans2 = Transition::default();
+                if !determine_transition_tan(pos1, &tan1, &mut trans1, pos2, &tan2, &mut trans2) {
+                    let mut n1 = Vec2d::new(0.0, 0.0);
+                    let mut n2 = Vec2d::new(0.0, 0.0);
+                    (p1, tan1) = c1.d2(u, &mut n1)?;
+                    (_, tan2) = c1.d2(v, &mut n2)?;
+                    determine_transition(pos1, &mut tan1, &n1, &mut trans1, pos2, &mut tan2, &n2, &mut trans2);
+                }
+                self.base.insert(IntersectionPoint::new(p1, u, v, trans1, trans2, false));
+            }
+        }
+
+        // Tangent zones: each becomes a segment between its ends (never refined further here).
+        for zone in &inter_pp.tzones {
+            let (mut inf1, mut sup1, mut inf2, mut sup2) = (f64::MAX, -f64::MAX, f64::MAX, -f64::MAX);
+            for spnt1 in &zone.result {
+                let on_curve = |seg: i32, par: f64| {
+                    let (seg, par) = if seg > poly1.nb_segments() {
+                        (seg - 1, 1.0)
+                    } else if seg <= 0 {
+                        (1, 0.0)
+                    } else {
+                        (seg, par)
+                    };
+                    poly1.approx_param_on_curve(seg, par)
+                };
+                let pu = on_curve(spnt1.index_o2, spnt1.param_obje);
+                let pv = on_curve(spnt1.index_t2, spnt1.param_tool);
+                inf1 = inf1.min(pu);
+                inf2 = inf2.min(pv);
+                sup1 = sup1.max(pu);
+                sup2 = sup2.max(pv);
+            }
+            let (mut poly_u_inf, mut poly_u_sup, mut poly_v_inf, mut poly_v_sup) = (inf1, sup1, inf2, sup2);
+            let p1 = c1.value(poly_u_inf)?;
+            let distmemesens = p1.square_distance(&c1.value(poly_v_inf)?);
+            let distdiffsens = p1.square_distance(&c1.value(poly_v_sup)?);
+            if distmemesens > distdiffsens {
+                std::mem::swap(&mut poly_v_inf, &mut poly_v_sup);
+            }
+            let (pt_seg1, _, _) =
+                self.zone_end(c1, d1, c1, d1, &mut poly_u_inf, &mut poly_v_inf, inf1, sup1, inf2, sup2)?;
+            if (poly_u_inf - poly_u_sup).abs() <= c1.eps_x() || (poly_v_inf - poly_v_sup).abs() <= c1.eps_x() {
+                // a zone of no length: OCCT keeps nothing of it here
+                continue;
+            }
+            let (pt_seg2, tan1, tan2) =
+                self.zone_end(c1, d1, c1, d1, &mut poly_u_sup, &mut poly_v_sup, inf1, sup1, inf2, sup2)?;
+            let oppos = tan1.dot(&tan2) <= 0.0;
+            if inf1 > sup1 {
+                self.base.append_segment(IntersectionSegment::new(pt_seg2, pt_seg1, oppos, false));
+            } else {
+                self.base.append_segment(IntersectionSegment::new(pt_seg1, pt_seg2, oppos, false));
+            }
+        }
+        self.base.done = true;
         Ok(())
     }
 

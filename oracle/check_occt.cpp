@@ -21,6 +21,9 @@
 #include <BRepPrimAPI_MakeSphere.hxx>
 #include <BRepPrimAPI_MakeTorus.hxx>
 #include <GC_MakeArcOfCircle.hxx>
+#include <Geom_BezierCurve.hxx>
+#include <Geom_Plane.hxx>
+#include <TColgp_Array1OfPnt.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopTools_ListOfShape.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
@@ -159,6 +162,47 @@ int main() {
     BRepOffsetAPI_MakeThickSolid t;
     t.MakeThickSolidByJoin(b, rm, -0.8, 1e-3);
     return t.Shape();
+  });
+  // Sections that are B-splines, not conics (a ball and a cylinder leaning off its center, a cylinder leaning
+  // through a step): their pcurves go through the wire's self-intersection test (Geom2dInt_GInter on one curve).
+  for (int i = 0; i < 4; ++i) {
+    double lean = 10.0 + 15.0 * i;
+    emit("box minus ball minus a leaning cylinder " + std::to_string(i), [=] {
+      double a = lean * M_PI / 180.0;
+      TopoDS_Shape b = moved(box(40, 40, 40), -20, -20, -20);
+      TopoDS_Shape hollow = BRepAlgoAPI_Cut(b, BRepPrimAPI_MakeSphere(13).Shape()).Shape();
+      gp_Ax2 ax(gp_Pnt(0, 0, 0), gp_Dir(std::sin(a), 0, std::cos(a)));
+      return BRepAlgoAPI_Cut(hollow, BRepPrimAPI_MakeCylinder(ax, 5, 32).Shape()).Shape();
+    });
+  }
+  emit("stepped block drilled aslant across its step", [] {
+    BRepBuilderAPI_MakePolygon p;
+    for (auto q : {gp_Pnt(0, 0, 0), gp_Pnt(40, 0, 0), gp_Pnt(40, 0, 10), gp_Pnt(20, 0, 10), gp_Pnt(20, 0, 20), gp_Pnt(0, 0, 20)})
+      p.Add(q);
+    p.Close();
+    TopoDS_Shape blk = BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(p.Wire()).Face(), gp_Vec(0, 30, 0)).Shape();
+    double a = M_PI / 6;
+    gp_Pnt start(20 - 24.0 * std::sin(a), 15, 14 - 24.0 * std::cos(a));
+    gp_Ax2 ax(start, gp_Dir(std::sin(a), 0, std::cos(a)));
+    return BRepAlgoAPI_Cut(blk, BRepPrimAPI_MakeCylinder(ax, 5, 40).Shape()).Shape();
+  });
+  // Planar faces bounded by a Bezier and a line: one whose Bezier loops over itself (SelfIntersectingWire), and
+  // one whose Bezier turns back without crossing itself.
+  auto bezier_face = [](std::initializer_list<gp_Pnt> pts) {
+    TColgp_Array1OfPnt a(1, (int)pts.size());
+    int i = 1;
+    for (const gp_Pnt &q : pts) a(i++) = q;
+    occ::handle<Geom_BezierCurve> c = new Geom_BezierCurve(a);
+    TopoDS_Edge e1 = BRepBuilderAPI_MakeEdge(c).Edge();
+    TopoDS_Edge e2 = BRepBuilderAPI_MakeEdge(c->EndPoint(), c->StartPoint()).Edge();
+    TopoDS_Wire w = BRepBuilderAPI_MakeWire(e1, e2).Wire();
+    return TopoDS_Shape(BRepBuilderAPI_MakeFace(new Geom_Plane(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), w).Face());
+  };
+  emit("plane face bounded by a looped Bezier", [=] {
+    return bezier_face({gp_Pnt(0, 0, 0), gp_Pnt(8, 6, 0), gp_Pnt(-4, 6, 0), gp_Pnt(4, 0, 0)});
+  });
+  emit("plane face bounded by a Bezier that turns back", [=] {
+    return bezier_face({gp_Pnt(0, 0, 0), gp_Pnt(6, 4, 0), gp_Pnt(6, 8, 0), gp_Pnt(-3, 8, 0), gp_Pnt(-3, 3, 0)});
   });
   out.end();
 }

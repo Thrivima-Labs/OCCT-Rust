@@ -1000,13 +1000,23 @@ impl FaceFace {
                                     if self.my_approx1 {
                                         let mut bs1 = BSplineCurve2d::new(p2d, knots.to_vec(), mults.to_vec(), deg, false)?;
                                         check_and_fix_tangent_2d(&mut bs1, TOLCHECK, TOLANGCHECK, true, true);
-                                        a_curve.set_first_curve2d(Some(Arc::new(Curve2d::BSpline(bs1))));
+                                        let h: HCurve2d = Arc::new(Curve2d::BSpline(bs1));
+                                        if !reject_surface && !re_approx && !is_curve_valid(&h)? {
+                                            re_approx = true;
+                                            continue 'reapprox;
+                                        }
+                                        a_curve.set_first_curve2d(Some(h));
                                     }
                                     if self.my_approx2 {
                                         let p2d2 = mbspc_curve2d(mbspc, 2, nb_poles);
                                         let mut bs2 = BSplineCurve2d::new(p2d2, knots.to_vec(), mults.to_vec(), deg, false)?;
                                         check_and_fix_tangent_2d(&mut bs2, TOLCHECK, TOLANGCHECK, true, true);
-                                        a_curve.set_second_curve2d(Some(Arc::new(Curve2d::BSpline(bs2))));
+                                        let h: HCurve2d = Arc::new(Curve2d::BSpline(bs2));
+                                        if !reject_surface && !re_approx && !is_curve_valid(&h)? {
+                                            re_approx = true;
+                                            continue 'reapprox;
+                                        }
+                                        a_curve.set_second_curve2d(Some(h));
                                     }
                                     a_curve.set_tolerance(tol_c);
                                     self.my_seq_of_curve.push(a_curve);
@@ -1030,6 +1040,10 @@ impl FaceFace {
                                         let mut bs1 = BSplineCurve2d::new(p2d, knots.to_vec(), mults.to_vec(), deg, false)?;
                                         check_and_fix_tangent_2d(&mut bs1, TOLCHECK, TOLANGCHECK, true, true);
                                         let h: HCurve2d = Arc::new(Curve2d::BSpline(bs1));
+                                        if !reject_surface && !re_approx && !is_curve_valid(&h)? {
+                                            re_approx = true;
+                                            continue 'reapprox;
+                                        }
                                         b_pcurves_ok = check_pcurve(&h, &face2, ctx)?;
                                         a_curve.set_second_curve2d(Some(h));
                                     }
@@ -1038,6 +1052,10 @@ impl FaceFace {
                                         let mut bs2 = BSplineCurve2d::new(p2d1, knots.to_vec(), mults.to_vec(), deg, false)?;
                                         check_and_fix_tangent_2d(&mut bs2, TOLCHECK, TOLANGCHECK, true, true);
                                         let h: HCurve2d = Arc::new(Curve2d::BSpline(bs2));
+                                        if !reject_surface && !re_approx && !is_curve_valid(&h)? {
+                                            re_approx = true;
+                                            continue 'reapprox;
+                                        }
                                         b_pcurves_ok = b_pcurves_ok && check_pcurve(&h, &face1, ctx)?;
                                         a_curve.set_first_curve2d(Some(h));
                                     }
@@ -2055,6 +2073,26 @@ fn max_distance_eval(c: &HCurve, t: f64, face: &Face, ctx: &mut Context) -> Resu
     }
 }
 
+/// IsCurveValid(PCurve): false when an open, non-periodic pcurve crosses itself (Geom2dInt_GInter on the
+/// one curve, every tolerance 1e-10). MakeCurve then approximates the line again, without the surfaces.
+fn is_curve_valid(pc: &HCurve2d) -> Result<bool> {
+    let tolint = 1.0e-10;
+    if pc.is_closed() || pc.is_periodic() {
+        return Ok(true);
+    }
+    let (mut pf, mut pl) = (pc.first_parameter(), pc.last_parameter());
+    let (pntf, pntl) = (pc.d0(pf)?, pc.d0(pl)?);
+    let pca = occt_geom::Geom2dAdaptorCurve::new(pc)?;
+    if !pca.is_periodic()? {
+        pf = pf.max(pca.first_parameter());
+        pl = pl.min(pca.last_parameter());
+    }
+    let pcd = occt_int2d::Domain::new(&pntf, pf, tolint, &pntl, pl, tolint);
+    let mut pci = occt_int2d::GInter::new();
+    pci.perform_self(&pca, &pcd, tolint, tolint)?;
+    Ok(!(pci.is_done() && !pci.points().is_empty()))
+}
+
 fn check_pcurve(pc: &HCurve2d, face: &Face, ctx: &mut Context) -> Result<bool> {
     const N_POINTS: i32 = 23;
     let (mut umin, mut umax, mut vmin, mut vmax) = ctx.uv_bounds(face)?;
@@ -2877,4 +2915,23 @@ fn wline_ref_point(wl: &occt_intss::intpatch::wline::WLine, is_start: bool, end:
         ref_idx = if is_start { ref_idx + 1 } else { ref_idx - 1 };
     }
     *wl.point(ref_idx).value()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cubic(p: [(f64, f64); 4]) -> HCurve2d {
+        let poles = p.iter().map(|&(x, y)| Pnt2d::new(x, y)).collect();
+        Arc::new(Curve2d::BSpline(BSplineCurve2d::new(poles, vec![0.0, 1.0], vec![4, 4], 3, false).unwrap()))
+    }
+
+    /// IsCurveValid rejects an open pcurve that loops over itself and keeps one that only bends or is closed:
+    /// MakeCurve then approximates the walking line again rather than keep the looped one.
+    #[test]
+    fn is_curve_valid_rejects_a_looped_pcurve() {
+        assert!(!is_curve_valid(&cubic([(0.0, 0.0), (8.0, 6.0), (-4.0, 6.0), (4.0, 0.0)])).unwrap());
+        assert!(is_curve_valid(&cubic([(0.0, 0.0), (1.0, 6.0), (3.0, 6.0), (4.0, 0.0)])).unwrap());
+        assert!(is_curve_valid(&cubic([(0.0, 0.0), (8.0, 6.0), (-4.0, 6.0), (0.0, 0.0)])).unwrap());
+    }
 }

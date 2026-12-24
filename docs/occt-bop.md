@@ -5,7 +5,7 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKBO/{BOPAlgo, BRepAlgoAPI}` full Boolean
 - **Error / status agreement:** **52 / 52** exact
 - **Topology counts (solids/shells/faces/edges/vertices):** **52 / 52** exact
 - **History maps (`Generated` / `Modified` / `IsDeleted` across V/E/F/S):** **52 / 52** exact
-- **`BRepCheck_Analyzer` validity:** **45 / 45** exact (7 curved-pcurve cases hit an upstream `occt-int2d` `NotImplemented` inside `occt-check`)
+- **`BRepCheck_Analyzer` validity:** **52 / 52** exact
 - **Volume / surface-area / length agreement:** max volume abs error **2.274e-13 (4 ULPs)**, max area abs error **2.274e-13 (1 ULP)**, max length abs error **0.000e0 (0 ULPs)**
 - **`occt-shapediff` (22 exported `.brep` cases):** **22 / 22** have **`max_face_dist = 0.000e0`** (9 `Identical`, 6 `Equivalent`, 7 `Different` strictly due to 1e-7 vertex/edge tolerance differences from upstream `occt-bopds`)
 - **`cargo clippy -p occt-bop --all-targets -- -D warnings`:** clean (0 warnings, 0 errors)
@@ -77,7 +77,6 @@ ASan (`-fsanitize=address -g -O1 -ffp-contract=off -fno-fast-math`, `ASAN_OPTION
 - `src/shape_ext.rs`: `ShapeExt`, `ShapeKey`, `OrientedShapeKey`, `IndexedSet`, `IndexedDataMap`, and `LocalShapeSet`.
 - **Upstream `occt-bopds` follow-up 1:** Fix `crates/occt-bopds/src/boptools/set.rs:106` to hash subshapes ignoring orientation (`hash_same` instead of `hash_same_oriented`), matching `BOPTools_Set.cxx:176`.
 - **Upstream `occt-bopds` follow-up 2:** Ensure `PaveFiller::process_de` (`crates/occt-bopds/src/bopalgo/pave_filler_8.rs`) clears `myReference = -1` on unsplit degenerated edges even when `pave_blocks` is already empty (and verify `has_flag_out`).
-- **Upstream `occt-int2d` / `occt-check` follow-up:** `Geom2dInt_GInter::Perform(C, D, ...)` self-intersection of a free-form pcurve is not yet implemented, causing `occt_check::Analyzer::new` to return `Err(NotImplemented(_))` on `box_sphere_{fuse,cut,common,splitter}` and `rot_cyl_box_{cut,fuse,common}`.
 - **Upstream `occt-bopds` tolerance follow-up:** Vertex/edge tolerances on `cyl_through_box_*`, `box_sphere_*`, and `rot_cyl_box_cut` differ by up to `1.0e-7` (e.g. `1.0e-7` vs `2.00001e-7`) despite `0.000e0` Hausdorff distance and isomorphic topology.
 
 ## Tests and agreement
@@ -90,7 +89,7 @@ Run with `cargo test --release -p occt-bop -- --nocapture` (2 test targets: `bop
 | Error status exact | 52 / 52 (100%) |
 | Topology counts (S/Sh/F/E/V) exact | 52 / 52 (100%) |
 | History maps (V/E/F/S × M/G/D) exact | 52 / 52 (100%) |
-| `occt-check` validity exact | 45 / 45 (7 skipped due to upstream `occt-int2d` `NotImplemented`) |
+| `occt-check` validity exact | 52 / 52 |
 | Max volume abs error / ULPs | `2.274e-13` / 4 ULPs |
 | Max surface-area abs error / ULPs | `2.274e-13` / 1 ULP |
 | Max edge-length abs error / ULPs | `0.000e0` / 0 ULPs |

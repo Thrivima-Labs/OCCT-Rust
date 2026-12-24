@@ -91,7 +91,7 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
 - occt-prim: not ported: BRepPrimAPI_MakeRevol (needs canonical revolution-surface recognition, BRepTools_Quilt, pcurves on sphere/torus, axis check via extrema, UpdateInnerTolerances, ReShape), MakeHalfSpace, BuildCurves3d except degenerated edges. Private helpers to move: BRepTools::Update/IsReallyClosed, BRepLib::SameRange (to occt-topo or occt-brepbuilder), GeomAdaptor_SurfaceOfLinearExtrusion (to occt-geom; SurfaceOfRevolution also needed).
 - occt-topo: `curve_on_surface_index` now returns `None` past the last pcurve, as documented (fixed by the coordinator 2026-12-19).
 
-- occt-int2d: not ported: single-curve self-intersection. Private helpers to move: math_FunctionSample/FunctionAllRoots (to occt-math), 2D point/curve extrema GCurveLocator/GenLocateExtPC/GFuncExtPC and ExtElC2d(Lin2d, Elips2d) (to occt-extrema); polygon interference could become a shared Intf crate.
+- occt-int2d: not ported: the Geom2dAPI_InterCurveCurve(C1, Tol) wrapper (its engine, GInter::perform_self, is ported). Private helpers to move: math_FunctionSample/FunctionAllRoots (to occt-math), 2D point/curve extrema GCurveLocator/GenLocateExtPC/GFuncExtPC and ExtElC2d(Lin2d, Elips2d) (to occt-extrema); polygon interference could become a shared Intf crate.
 
 - occt-shapediff: brep_write belongs in occt-topo beside the reader; occt-prim writes +0 where OCCT writes -0 in 40 shapes (cosmetic); bounding boxes only for elementary geometry; matching is greedy; Hausdorff is sampled.
 
@@ -101,7 +101,7 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
 
 - occt-approx: not ported (taken by occt-approx2): ResolConstraint (needs math_Uzawa), AppDef_Variational, weighted smoothing forms, AdvApprox, Approx_SameParameter, Approx_CurveOnSurface, GeomLib. Speed 1.3–1.9x slower (row-slice API in occt-math Matrix/Vector likely fix). PLib::EvalLagrange lives in occt-approx/src/plib_ext.rs (belongs in occt-bspl). goldens/approx_lsq.json is 16.3 MB.
 
-- occt-check: not ported: BRepAlgoAPI_Check (needs booleans), pcurve self-intersection when the sampled polygon turns back (13 of 1,483 shapes refused; needs occt-int2d self-intersection), ValidateEdge exact method (needs GeomLib_CheckCurveOnSurface), parallel mode. 13 statuses unreached by goldens. Private helpers to move: LocateExtPC (occt-extrema), ValidateEdge/PrecCurve (BRepLib), checked CurveOnSurface (occt-topo's swallows CurveOnPlane errors), dir_nc (occt-gp).
+- occt-check: not ported: BRepAlgoAPI_Check (needs booleans), ValidateEdge exact method (needs GeomLib_CheckCurveOnSurface), parallel mode. 13 statuses unreached by goldens. Private helpers to move: LocateExtPC (occt-extrema), ValidateEdge/PrecCurve (BRepLib), checked CurveOnSurface (occt-topo's swallows CurveOnPlane errors), dir_nc (occt-gp).
 
 - occt-extrema: ExtPC::initialized runs SearchOfTolerance once more than OCCT (11 extra D1 evaluations per free-form curve, results unchanged).
 - occt-extrema2 private copies to move: math_GlobOptMin (occt-math), dir_nc (occt-gp), CurveTool accessors (occt-extrema), GCPnts Length (merge with occt-brepbuilder2's).

@@ -6,6 +6,7 @@ fn check(name: &str) {
     let st = common::run(name);
     common::report(name, &st);
     assert!(st.mismatches.is_empty(), "{name}: {} mismatches", st.mismatches.len());
+    assert!(st.skipped.is_empty(), "{name}: refused {:?}", st.skipped);
     st.agree.assert_within(name, 0);
 }
 
