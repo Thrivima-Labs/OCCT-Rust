@@ -160,7 +160,22 @@ fn chamfer_da(s: &Shape, edge: &Edge, face: &Face, d: f64, angle: f64) -> Shape 
 fn assert_solid(label: &str, s: &Shape, expected: f64) {
     let ana =
         Analyzer::new(s, true).unwrap_or_else(|e| panic!("{label}: Analyzer::new failed: {e}"));
-    assert!(ana.is_valid(s).unwrap(), "{label}: invalid shape");
+    if !ana.is_valid(s).unwrap() {
+        let mut details = Vec::new();
+        for i in 1..=ana.extent() {
+            if let Some(r) = ana.result_at(i) {
+                for st in r.status() {
+                    if *st != occt_check::Status::NoError {
+                        let msg = format!("{:?}:{:?}", ana.find_key(i).shape_type(), st);
+                        if !details.contains(&msg) {
+                            details.push(msg);
+                        }
+                    }
+                }
+            }
+        }
+        panic!("{label}: invalid shape: {details:?}");
+    }
     let v = volume(s);
     let rel = (v - expected).abs() / expected;
     assert!(
@@ -268,4 +283,112 @@ fn concave_ball_in_conical_seat() {
         Seg::Line((0.0, 5.0), (0.0, -6.0)),
     ]);
     assert_solid("ball in seat", &chamfered, exact);
+}
+
+fn chamfer_two_dist(s: &Shape, edge: &Edge, face: &Face, on_face: f64, other: f64) -> Shape {
+    let mut mk = MakeChamfer::new(s.clone());
+    mk.add_two_dist(on_face, other, edge, face);
+    mk.build();
+    assert!(mk.is_done(), "chamfer failed: {:?}", mk.last_error());
+    mk.shape().unwrap().clone()
+}
+
+#[test]
+fn chamfer_across_a_whole_flat_face() {
+    // A hemisphere's rim chamfered 5 in on its flat face, the whole way to the centre, and 1 on
+    // the ball: the flat face is gone and the chamfer is the cone from the origin.
+    let hemisphere = revolved(&[
+        Seg::Line((0.0, 0.0), (5.0, 0.0)),
+        Seg::Arc((5.0, 0.0), (0.0, 5.0), 0.0),
+        Seg::Line((0.0, 5.0), (0.0, 0.0)),
+    ]);
+    let (edge, face) = rim(&hemisphere, 5.0, 0.0);
+    let solid = chamfer_two_dist(&hemisphere, &edge, &face, 5.0, 1.0);
+    let delta = 2.0 * (0.1_f64).asin();
+    let q = (5.0 * delta.cos(), 5.0 * delta.sin());
+    let exact = meridian_volume(&[
+        Seg::Line((0.0, 0.0), q),
+        Seg::Arc(q, (0.0, 5.0), 0.0),
+        Seg::Line((0.0, 5.0), (0.0, 0.0)),
+    ]);
+    assert_solid("hemisphere to its centre", &solid, exact);
+}
+
+#[test]
+fn chamfer_down_a_whole_bore() {
+    // A ball bored through by a hole of radius 2, its upper rim chamfered down the bore's whole
+    // length and 1 on the ball: the bore is gone and the chamfer runs from the lower rim.
+    let z = 21.0_f64.sqrt();
+    let bored = revolved(&[
+        Seg::Line((2.0, -z), (2.0, z)),
+        Seg::Arc((2.0, z), (2.0, -z), 0.0),
+    ]);
+    assert_solid(
+        "bored ball",
+        &bored,
+        meridian_volume(&[
+            Seg::Line((2.0, -z), (2.0, z)),
+            Seg::Arc((2.0, z), (2.0, -z), 0.0),
+        ]),
+    );
+    let (edge, face) = rim(&bored, 2.0, z);
+    let solid = chamfer_two_dist(&bored, &edge, &face, 2.0 * z, 1.0);
+    let phi = z.atan2(2.0) - 2.0 * (0.1_f64).asin();
+    let q = (5.0 * phi.cos(), 5.0 * phi.sin());
+    let exact = meridian_volume(&[Seg::Line((2.0, -z), q), Seg::Arc(q, (2.0, -z), 0.0)]);
+    assert_solid("bored ball through its bore", &solid, exact);
+}
+
+#[test]
+fn distance_angle_chamfer_to_the_pole() {
+    // The chamfer angle at its limit: the bevel meets the ball at its pole, so the spherical cap
+    // is gone and the solid is two cones.
+    let alpha = 0.8_f64.acos();
+    let (r, d) = (5.0, 2.0);
+    let b = r - d;
+    let limit = alpha + (b * alpha.sin()).atan2(r - b * alpha.cos());
+    let rim_pt = (r * alpha.sin(), r * alpha.cos());
+    let sector = revolved(&[
+        Seg::Line((0.0, 0.0), rim_pt),
+        Seg::Arc(rim_pt, (0.0, r), 0.0),
+        Seg::Line((0.0, r), (0.0, 0.0)),
+    ]);
+    let (edge, face) = rim(&sector, rim_pt.0, rim_pt.1);
+    let solid = chamfer_da(&sector, &edge, &face, d, limit);
+    let p = (b * alpha.sin(), b * alpha.cos());
+    let exact = meridian_volume(&[
+        Seg::Line((0.0, 0.0), p),
+        Seg::Line(p, (0.0, r)),
+        Seg::Line((0.0, r), (0.0, 0.0)),
+    ]);
+    assert_solid("sector chamfered to its pole", &solid, exact);
+}
+
+#[test]
+fn sphere_zones_on_either_side_of_the_equator() {
+    // A ball of radius 5 between two planes, its upper rim chamfered 0.5 and 0.5: the zone left
+    // between two circles reaches below the equator in two of them (where the seam's parameters
+    // once ran 2π off its pcurves').
+    for (z0, z1) in [(1.0, 4.0), (-2.0, 4.0), (-4.0, -1.0)] {
+        let (r0, r1) = ((25.0_f64 - z0 * z0).sqrt(), (25.0_f64 - z1 * z1).sqrt());
+        let zone = revolved(&[
+            Seg::Line((0.0, z0), (r0, z0)),
+            Seg::Arc((r0, z0), (r1, z1), 0.0),
+            Seg::Line((r1, z1), (0.0, z1)),
+            Seg::Line((0.0, z1), (0.0, z0)),
+        ]);
+        let (edge, face) = rim(&zone, r1, z1);
+        let solid = chamfer_two_dist(&zone, &edge, &face, 0.5, 0.5);
+        let phi = z1.atan2(r1) - 2.0 * (0.05_f64).asin();
+        let q = (5.0 * phi.cos(), 5.0 * phi.sin());
+        let p = (r1 - 0.5, z1);
+        let exact = meridian_volume(&[
+            Seg::Line((0.0, z0), (r0, z0)),
+            Seg::Arc((r0, z0), q, 0.0),
+            Seg::Line(q, p),
+            Seg::Line(p, (0.0, z1)),
+            Seg::Line((0.0, z1), (0.0, z0)),
+        ]);
+        assert_solid(&format!("zone {z0}..{z1}"), &solid, exact);
+    }
 }
