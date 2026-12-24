@@ -180,3 +180,9 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   wall's pcurves). It also thickens a closed shell into the solid between the shell and its offset (the larger
   the boundary, the smaller the cavity, checked by classification), where OCCT returns
   `ErrorInvalidNbShells`. `occt-offset/tests/thicken_simple.rs`.
+- offset: `api::move_cavity_wall` moves the wall of a cavity (a bore through the solid, a ball- or ring-shaped
+  pocket) bodily by a vector, its neighbours trimmed or extended to it and the space it left closed over, the
+  wall breaking out through the solid's side if it goes that far. OCCT moves faces only along their normals
+  (`SetOffsetOnFace`), which changes a bore's radius. The solid is taken as the filled solid (defeaturing) less
+  the region the wall's surface encloses; that is checked by recutting in place before the move, and a wall that
+  fails it (a blind bore, an outer face) is refused. `occt-offset/tests/move_cavity.rs`.
