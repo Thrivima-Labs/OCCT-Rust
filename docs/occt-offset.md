@@ -22,7 +22,9 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKOffset/{BRepOffset, BRepOffsetAPI}` cov
   `FindSurface`, the arc wall where the free edge's offset is a point), `MakeShells` (`occt-sewing`'s
   `Quilt`), `SelectShells` (`Deboucle3D`) and `MakeSolid`. Faces whose offset turns inside out (a fillet
   or round smaller than the distance) drop out in the complete mode and their neighbours meet, as in OCCT.
-  `OffsetEngine::new(shape, offset, tol, inter, join, thickening).perform()`. Not yet: the intersection
+  A cone face moved past its apex (a ball-tipped cone shrunk past its tip) is cut there, the edges beyond
+  it shrunk to one degenerated edge at the apex (a departure: OCCT 8.0.2 keeps the face on the other nappe
+  and leaves the shell open). `OffsetEngine::new(shape, offset, tol, inter, join, thickening).perform()`. Not yet: the intersection
   join (`BuildOffsetByInter`), walls between coaxial circles or by `ThruSections`, per-face offsets,
   `MakeThickSolid`'s closing faces (`BuildOnContext`). Checked against OCCT 8.0.2 on the same inputs in
   `tests/engine_arc.rs` (volume and area to 1e-9, F/E/V, validity).
@@ -148,7 +150,5 @@ Single-threaded, best of 5 (`oracle/offset_bench.cpp` at `-O2` vs `crates/occt-o
 - **General engine, still missing**: the intersection join (`BuildOffsetByInter`, `ConnexIntByInt`,
   `ExtentFace`, `IntersectEdges`), the planar splitting mode of `BRepOffset_MakeOffset_1.cxx`, walls between
   coaxial circles and by `ThruSections` (cups and flanges thickened past their bends), `BuildOnContext`
-  (shells with closing faces), per-face offsets. An offset cone face carried past its apex (a ball-tipped
-  cone shrunk past its tip) comes out as OCCT's: an open two-face shell, not a solid; cutting the face at
-  the apex is the next step (OCCT 8.0.2 fails the same way).
+  (shells with closing faces), per-face offsets.
 - **Follow-up**: `occt-offset` is not yet wired into root `docs/STATUS.md` or `oracle/Makefile` (owned by the coordinator).

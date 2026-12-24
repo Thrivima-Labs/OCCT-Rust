@@ -37,6 +37,10 @@ pub struct Offset {
     my_shape: Shape,
     my_status: OffsetStatus,
     my_face: Face,
+    /// Images of the face's edges, kept only when the face was cut at a cone's apex (its edges
+    /// and the face's no longer pair one to one); the edges shrunk to the apex share one
+    /// degenerated edge, the image of the first of them.
+    cut_images: Option<HashMap<ShapeKey, Shape>>,
 }
 
 impl Default for Offset {
@@ -45,6 +49,7 @@ impl Default for Offset {
             my_shape: Shape::default(),
             my_status: OffsetStatus::Good,
             my_face: Face::default(),
+            cut_images: None,
         }
     }
 }
@@ -180,6 +185,10 @@ impl Offset {
         let mut uiso_degen = false;
         let (mut min_apex, mut max_apex) = (occt_gp::gp::ORIGIN, occt_gp::gp::ORIGIN);
         let mut has_singularity = false;
+        // edges of a cone face beyond the apex its offset passes (see below): degenerated at the apex
+        let mut collapsed: HashSet<ShapeKey> = HashSet::new();
+        let mut v_at_apex: Option<f64> = None;
+        let mut apex_pnt: Option<Pnt> = None;
         let (uf1, uf2, vf1, vf2) = occt_bnd::brep_bnd_lib::uv_bounds(face).map_err(bnd_err)?;
         if (!offset_outside || join_type != JoinType::Arc)
             && matches!(the_surf.as_ref(), Surface::Cone(_) | Surface::Offset(_))
@@ -273,6 +282,115 @@ impl Offset {
                         "BRepOffset_Offset: the parallel of a face with a singular iso on an offset surface is not ported",
                     ));
                 }
+            } else if let Surface::Cone(tc) = the_surf.as_ref() {
+                // Deliberate departure: a cone face moved past its apex. OCCT keeps the whole
+                // (u, v) range on the moved cone, so the part beyond the apex lies on the other
+                // nappe, turned inside out, and the shell stays open there. The face is cut at
+                // the apex instead, and the edges beyond it shrink to the apex as a degenerated
+                // edge, as OCCT does for a face that had one.
+                let the_cone = tc.cone()?;
+                let apex = the_cone.apex();
+                let (_ua, vapex) = elslib::cone_parameters(
+                    the_cone.position(),
+                    the_cone.ref_radius(),
+                    the_cone.semi_angle(),
+                    &apex,
+                );
+                let tol_v = precision::confusion();
+                if vf1 + tol_v < vapex && vapex < vf2 - tol_v {
+                    // the side beyond the apex is where the moved normal opposes the face's
+                    let um = 0.5 * (uf1 + uf2);
+                    let flipped = |v: f64| -> Result<bool> {
+                        let a = the_surf.d1(um, v)?;
+                        let b = s.d1(um, v)?;
+                        Ok(a.d1u.crossed(&a.d1v).dot(&b.d1u.crossed(&b.d1v)) < 0.0)
+                    };
+                    let below = flipped(0.5 * (vf1 + vapex))?;
+                    let above = flipped(0.5 * (vapex + vf2))?;
+                    if below == above {
+                        return Err(Error::Construction(
+                            "BRepOffset_Offset: a cone face moved across its apex on both sides",
+                        ));
+                    }
+                    let beyond = |v: f64| {
+                        if below {
+                            v < vapex - tol_v
+                        } else {
+                            v > vapex + tol_v
+                        }
+                    };
+                    // generatrices crossing the apex, by their end beyond it: that end goes to the apex
+                    let mut crossing_ends: Vec<Shape> = Vec::new();
+                    let mut explo = Explorer::find(face.as_shape(), ShapeEnum::Edge);
+                    while explo.more() {
+                        let e = Edge::from_shape_unchecked(explo.current().clone());
+                        explo.next();
+                        let (c2d, a, b, _) = bt::curve_on_surface(&e, face);
+                        let c2d = c2d.ok_or(Error::Construction(
+                            "BRepOffset_Offset: edge without pcurve",
+                        ))?;
+                        let vs = [
+                            c2d.value(a)?.y(),
+                            c2d.value(0.5 * (a + b))?.y(),
+                            c2d.value(b)?.y(),
+                        ];
+                        let n = vs.iter().filter(|&&v| beyond(v)).count();
+                        if n == 3 {
+                            if vs.iter().any(|&v| (v - vs[0]).abs() > tol_v) {
+                                return Err(Error::NotImplemented(
+                                    "BRepOffset_Offset: a cone face moved past its apex beyond an edge that is not a parallel",
+                                ));
+                            }
+                            collapsed.insert(ShapeKey(e.as_shape().clone()));
+                        } else if n > 0
+                            && !vs.iter().all(|&v| beyond(v) || (v - vapex).abs() <= tol_v)
+                        {
+                            let (p0, p1) = (c2d.value(a)?, c2d.value(b)?);
+                            let pm = c2d.value(0.5 * (a + b))?;
+                            if (p0.x() - p1.x()).abs() > tol_v
+                                || (pm.x() - p0.x()).abs() > tol_v
+                                || beyond(vs[1]) == beyond(vs[0]) && beyond(vs[1]) == beyond(vs[2])
+                            {
+                                return Err(Error::NotImplemented(
+                                    "BRepOffset_Offset: a cone face moved past its apex across an edge that is not a generatrix",
+                                ));
+                            }
+                            let (va, vb) = top_exp::vertices(&e, false);
+                            crossing_ends
+                                .push(if beyond(p0.y()) { va } else { vb }.as_shape().clone());
+                        }
+                    }
+                    let mut collapsed_v: HashSet<ShapeKey> = HashSet::new();
+                    let mut explo = Explorer::find(face.as_shape(), ShapeEnum::Edge);
+                    while explo.more() {
+                        let e = Edge::from_shape_unchecked(explo.current().clone());
+                        explo.next();
+                        if collapsed.contains(&ShapeKey(e.as_shape().clone())) {
+                            let (va, vb) = top_exp::vertices(&e, false);
+                            collapsed_v.insert(ShapeKey(va.as_shape().clone()));
+                            collapsed_v.insert(ShapeKey(vb.as_shape().clone()));
+                        }
+                    }
+                    if crossing_ends
+                        .iter()
+                        .any(|v| !collapsed_v.contains(&ShapeKey(v.clone())))
+                    {
+                        return Err(Error::NotImplemented(
+                            "BRepOffset_Offset: a cone face moved past its apex along a generatrix that ends inside it",
+                        ));
+                    }
+                    if !collapsed.is_empty() {
+                        apex_pnt = Some(apex);
+                        if below {
+                            v_at_apex = Some(vapex);
+                            min_apex = apex;
+                        } else {
+                            v_at_apex = Some(vapex);
+                            max_apex = apex;
+                        }
+                        has_singularity = true;
+                    }
+                }
             }
         }
 
@@ -294,7 +412,12 @@ impl Offset {
         let mut map_ss: HashMap<ShapeKey, Shape> = HashMap::new();
         let cur_face = Face::from_shape_unchecked(face.as_shape().oriented(Orientation::Forward));
         let mut von_degen: HashSet<ShapeKey> = HashSet::new();
-        let (_u1, _u2, v1, v2) = the_surf.bounds();
+        let (_u1, _u2, mut v1, mut v2) = the_surf.bounds();
+        if let Some(va) = v_at_apex {
+            // the untrimmed moved cone; the ends at the apex take its parameter
+            v1 = va;
+            v2 = va;
+        }
 
         let mut exp = Explorer::find(cur_face.as_shape(), ShapeEnum::Edge);
         while exp.more() {
@@ -302,6 +425,12 @@ impl Offset {
             let (vv1, vv2) = top_exp::vertices(&e, false);
             if has_singularity && bt::degenerated(&e) {
                 von_degen.insert(ShapeKey(vv1.as_shape().clone()));
+            }
+            if collapsed.contains(&ShapeKey(e.as_shape().clone())) {
+                von_degen.insert(ShapeKey(vv1.as_shape().clone()));
+                von_degen.insert(ShapeKey(vv2.as_shape().clone()));
+                exp.next();
+                continue;
             }
             if let Some(oe) = created.get(&ShapeKey(e.as_shape().clone())) {
                 let (ov1, ov2) = top_exp::vertices(&Edge::from_shape_unchecked(oe.clone()), false);
@@ -325,14 +454,97 @@ impl Offset {
             exp.next();
         }
 
+        if !collapsed.is_empty() {
+            for k in &von_degen {
+                map_ss.remove(k);
+            }
+        }
+
         let mut expw = Explorer::find(cur_face.as_shape(), ShapeEnum::Wire);
         while expw.more() {
             let w = expw.current().clone();
             let ow = bb.make_wire();
+            // the edges of this wire beyond the apex shrink to one degenerated edge (the pcurves
+            // of the pieces, in one direction along the apex's parallel, joined)
+            let mut merged_span: Option<(f64, f64, Orientation)> = None;
+            if let (Some(va), Some(ap)) = (v_at_apex, apex_pnt) {
+                let mut span: Option<(f64, f64, Orientation)> = None;
+                let mut mergeable = true;
+                let mut ex = Explorer::find(&w.oriented(Orientation::Forward), ShapeEnum::Edge);
+                while ex.more() {
+                    let e = Edge::from_shape_unchecked(ex.current().clone());
+                    ex.next();
+                    if !collapsed.contains(&ShapeKey(e.as_shape().clone())) {
+                        continue;
+                    }
+                    let (c2d, a, b, _) = bt::curve_on_surface(&e, &cur_face);
+                    let Some(c2d) = c2d else {
+                        mergeable = false;
+                        continue;
+                    };
+                    let (xa, xb) = (c2d.value(a)?.x(), c2d.value(b)?.x());
+                    span = match span {
+                        _ if xb <= xa => {
+                            mergeable = false;
+                            span
+                        }
+                        None => Some((xa, xb, e.orientation())),
+                        Some((lo, hi, o)) => {
+                            if o != e.orientation() {
+                                mergeable = false;
+                            }
+                            Some((lo.min(xa), hi.max(xb), o))
+                        }
+                    };
+                }
+                if mergeable {
+                    if let Some((lo, hi, o)) = span {
+                        if hi - lo > precision::p_confusion() {
+                            merged_span = Some((lo, hi, o));
+                            let _ = (va, ap);
+                        }
+                    }
+                }
+            }
+            let mut merged_edge: Option<Edge> = None;
             let mut expe = Explorer::find(&w.oriented(Orientation::Forward), ShapeEnum::Edge);
             while expe.more() {
                 let e = Edge::from_shape_unchecked(expe.current().clone());
                 let ek = ShapeKey(e.as_shape().clone());
+                if let (Some((lo, hi, o)), true) = (merged_span, collapsed.contains(&ek)) {
+                    if let Some(me) = &merged_edge {
+                        map_ss.insert(ek, me.as_shape().clone());
+                        expe.next();
+                        continue;
+                    }
+                    let (vv1, _) = top_exp::vertices(&e, false);
+                    let k1 = ShapeKey(vv1.as_shape().clone());
+                    let ov = if let Some(v) = map_ss.get(&k1) {
+                        v.clone()
+                    } else {
+                        let v = bb.make_vertex_empty();
+                        bb.update_vertex(
+                            &v,
+                            &apex_pnt.unwrap_or(max_apex),
+                            bt::tolerance_vertex(&vv1),
+                        )?;
+                        map_ss.insert(k1, v.as_shape().clone());
+                        v.as_shape().clone()
+                    };
+                    let va = v_at_apex.unwrap_or(v2);
+                    let me = bb.make_edge_empty();
+                    bb.add(me.as_shape(), &ov.oriented(Orientation::Forward))?;
+                    bb.add(me.as_shape(), &ov.oriented(Orientation::Reversed))?;
+                    bb.degenerated(&me, true)?;
+                    let c2d = line2d_through(&Pnt2d::new(lo, va), &Pnt2d::new(hi, va))?;
+                    update_edge_pcurve(&me, &c2d, &my_face, bt::tolerance_edge(&e))?;
+                    bb.range_face(&me, &my_face, 0.0, hi - lo)?;
+                    map_ss.insert(ek, me.as_shape().clone());
+                    bb.add(ow.as_shape(), &me.as_shape().oriented(o))?;
+                    merged_edge = Some(me);
+                    expe.next();
+                    continue;
+                }
                 let (vv1, vv2) = top_exp::vertices(&e, false);
                 let (k1, k2) = (
                     ShapeKey(vv1.as_shape().clone()),
@@ -390,8 +602,9 @@ impl Offset {
                         }
                         (p, p2d2.y())
                     };
+                    let is_collapsed = collapsed.contains(&ek);
                     // E a-t-il une image dans la Map des Created ?
-                    if let Some(c) = created.get(&ek) {
+                    if let Some(c) = created.get(&ek).filter(|_| !is_collapsed) {
                         oe = Edge::from_shape_unchecked(c.clone());
                     } else if let Some(c) = map_ss.get(&ek) {
                         // seam edge
@@ -416,7 +629,7 @@ impl Offset {
                         };
                         bb.add(oe.as_shape(), &ov1.oriented(vv1.orientation()))?;
                         bb.add(oe.as_shape(), &ov2.oriented(vv2.orientation()))?;
-                        if bt::degenerated(&e) {
+                        if bt::degenerated(&e) || is_collapsed {
                             bb.degenerated(&oe, true)?;
                         }
                     }
@@ -443,7 +656,7 @@ impl Offset {
                             update_edge_pcurve(&oe, &c2d, &my_face, e_tol)?;
                         }
                         bb.range_face(&oe, &my_face, f, lp)?;
-                        if !bt::degenerated(&e) && the_surf.is_u_closed() {
+                        if !bt::degenerated(&e) && !is_collapsed && the_surf.is_u_closed() {
                             let er = Edge::from_shape_unchecked(e.as_shape().reversed());
                             let (c2d_r, _, _, _) = bt::curve_on_surface(&er, &cur_face);
                             let c2d_r =
@@ -464,6 +677,11 @@ impl Offset {
                             } else {
                                 update_edge_pcurves(&oe, &c2d_1, &c2d, &my_face, e_tol)?;
                             }
+                            if !collapsed.is_empty() {
+                                // the seam's new pair of pcurves keeps the range from the
+                                // generatrix's end to the apex (OCCT leaves the lines' infinite one)
+                                bb.range_face(&oe, &my_face, f, lp)?;
+                            }
                         }
                     } else {
                         update_edge_pcurve(&oe, &c2d, &my_face, e_tol)?;
@@ -481,6 +699,26 @@ impl Offset {
             expw.next();
         }
 
+        self.cut_images = if collapsed.is_empty() {
+            None
+        } else {
+            // the degenerated edge stands as the image of the first edge it replaces only
+            let mut m = HashMap::new();
+            let mut given: HashSet<ShapeKey> = HashSet::new();
+            let mut ex = Explorer::find(cur_face.as_shape(), ShapeEnum::Edge);
+            while ex.more() {
+                let e = ex.current().clone();
+                ex.next();
+                let k = ShapeKey(e.clone());
+                let img = match map_ss.get(&k) {
+                    Some(oe) if given.insert(ShapeKey(oe.clone())) => oe.oriented(e.orientation()),
+                    Some(oe) if !collapsed.contains(&k) => oe.oriented(e.orientation()),
+                    _ => Shape::default(),
+                };
+                m.entry(k).or_insert(img);
+            }
+            Some(m)
+        };
         let mut my_face = my_face;
         my_face.set_orientation(face.orientation());
         occt_brepbuilder::tools::update(my_face.as_shape());
@@ -885,6 +1123,16 @@ impl Offset {
     /// `BRepOffset_Offset::Generated(Shape)`: the edge of the offset face made from an edge (or,
     /// for a tube, from a vertex) of the initial shape; null if there is none.
     pub fn generated(&self, shape: &Shape) -> Shape {
+        if let Some(m) = &self.cut_images {
+            if shape.shape_type() == ShapeEnum::Edge {
+                let img = m.get(&ShapeKey(shape.clone())).cloned().unwrap_or_default();
+                return if self.my_shape.orientation() == Orientation::Reversed && !img.is_null() {
+                    img.reversed()
+                } else {
+                    img
+                };
+            }
+        }
         match self.my_shape.shape_type() {
             ShapeEnum::Face => {
                 let mut exp = Explorer::find(

@@ -182,7 +182,8 @@ impl OffsetEngine {
                     continue;
                 }
                 let ote = of.generated(&cur_e);
-                if ote.is_null() {
+                // a degenerated image (an edge shrunk to a cone's apex) is no boundary to share
+                if ote.is_null() || bt::degenerated(&Edge::from_shape_unchecked(ote.clone())) {
                     continue;
                 }
                 shape_tgt.insert(k, ote.clone());

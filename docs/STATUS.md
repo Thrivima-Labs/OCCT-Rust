@@ -188,6 +188,14 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
 - offset (general engine, `engine/tool.rs`): `BRepOffset_Tool::Inter3D` does not glue a section in several
   pieces on a pair of non-elementary surfaces into one edge (`AssembleEdge`); the pieces are kept. The
   pcurves of a section are made by `BOPTools_AlgoTools2D::MakePCurveOnFace` in place of `ProjLib`.
+- offset (`BRepOffset_Offset`, `offset.rs`): a cone face whose offset passes the cone's apex is cut at the
+  apex. OCCT keeps the face's whole (u, v) range on the moved cone, so the part past the apex lies on the
+  other nappe, turned inside out, and the shell stays open there (OCCT 8.0.2 gives an open two-face shell for
+  a ball-tipped cone shrunk past its tip). The side past the apex is the one where the moved surface's normal
+  opposes the face's; the edges lying wholly past it (parallels only) shrink to one degenerated edge at the
+  apex, the generatrices crossing it end there, as OCCT builds a face that had a degenerated edge; a face
+  whose other edges cross the apex is refused. The degenerated edge is not shared with tangent neighbours.
+  Exact to 1e-15 against the closed form: `occt-offset/tests/engine_arc.rs`.
 - offset (general engine): a run whose every shell is open (dropped by `SelectShells`) is `NotDone` where
   OCCT reports done with an empty shape.
 - offset: `api::move_cavity_wall` moves the wall of a cavity (a bore through the solid, a ball- or ring-shaped

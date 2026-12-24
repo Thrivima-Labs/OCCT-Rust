@@ -316,3 +316,95 @@ fn make_offset_thickens_through_the_engine() {
         check("MakeOffset thickening", m.shape(), volume, area, fev);
     }
 }
+
+/// A cone on z, base radius 6 at z = 0, apex at z = 12, its tip rounded by a ball of radius 1
+/// tangent to the side.
+fn ball_tipped_cone() -> Shape {
+    let r5 = 5f64.sqrt();
+    let (zc, rt, zt) = (12.0 - r5, 2.0 / r5, 12.0 - 4.0 / r5);
+    let a_t = (zt - zc).atan2(rt).to_degrees();
+    revolved(&[
+        (0.0, 0.0, 6.0, 0.0, None),
+        (6.0, 0.0, rt, zt, None),
+        (0.0, zc, 1.0, a_t, Some(90.0)),
+        (0.0, 13.0 - r5, 0.0, 0.0, None),
+    ])
+}
+
+#[test]
+fn ball_tipped_cone_shrunk_past_its_tip() {
+    // Deliberate departure: OCCT 8.0.2 returns an open two-face shell (42.04307814837189 for
+    // d = 2, the moved cone kept past its apex on the other nappe). The cone is cut at its apex:
+    // the plain cone of height h = 12 - d·√5 - d and base radius h/2, πh³/12 and πh²(1 + √5)/4.
+    let r5 = 5f64.sqrt();
+    for d in [1.5, 2.0] {
+        let h: f64 = 12.0 - d * r5 - d;
+        let s = OffsetEngine::new(&ball_tipped_cone(), -d, 1e-7, true, JoinType::Arc, false)
+            .perform()
+            .unwrap();
+        let pi = std::f64::consts::PI;
+        check(
+            "ball-tipped cone shrunk",
+            &s,
+            pi * h.powi(3) / 12.0,
+            pi * h * h * (1.0 + r5) / 4.0,
+            (2, 3, 2),
+        );
+    }
+}
+
+#[test]
+fn ball_tipped_cone_hollowed_past_its_tip() {
+    // MakeThickSolid's closed hollow (the solid less its inner parallel body) through MakeOffset,
+    // which goes to the engine: V₀ − πh³/12, h = 10.5 − 1.5√5
+    let r5 = 5f64.sqrt();
+    let pi = std::f64::consts::PI;
+    let v0 = pi / 3.0 * (12.0 - 4.0 / r5) * (36.0 + 12.0 / r5 + 0.8)
+        + pi / 3.0 * (1.0 - 1.0 / r5).powi(2) * (2.0 + 1.0 / r5);
+    let h: f64 = 10.5 - 1.5 * r5;
+    let mut m = occt_offset::MakeThickSolid::new();
+    m.make_closed_hollow_by_join(&ball_tipped_cone(), -1.5, 1e-7, true, false, JoinType::Arc);
+    assert!(m.is_done());
+    let v = brep_gprop::volume_properties_eps(m.shape(), 1e-12, false, false)
+        .unwrap()
+        .0
+        .mass();
+    let want = v0 - pi * h.powi(3) / 12.0;
+    assert!((v - want).abs() <= 1e-9 * want, "volume {v}, exact {want}");
+}
+
+#[test]
+fn ball_tipped_cone_from_primitives_shrunk_past_its_tip() {
+    // the same solid fused from a frustum and a ball: the circle of tangency in four arcs and the
+    // ball's pole a degenerated edge; the arcs shrink to the apex as one degenerated edge
+    use occt_gp::{Ax2, Dir};
+    use occt_prim::api::MakeOneAxis;
+    let r5 = 5f64.sqrt();
+    let ax = Ax2::new(Pnt::new(0.0, 0.0, 0.0), Dir::DZ, Dir::DX).unwrap();
+    let frustum = MakeOneAxis::cone_axes(ax, 6.0, 2.0 / r5, 12.0 - 4.0 / r5)
+        .unwrap()
+        .solid()
+        .unwrap()
+        .into_shape();
+    let tip = MakeOneAxis::sphere_center(Pnt::new(0.0, 0.0, 12.0 - r5), 1.0)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let mut fuse = occt_bop::Fuse::new(frustum, tip);
+    fuse.build();
+    let solid = Explorer::find(fuse.shape(), ShapeEnum::Solid)
+        .current()
+        .clone();
+    let h: f64 = 10.0 - 2.0 * r5;
+    let pi = std::f64::consts::PI;
+    let s = OffsetEngine::new(&solid, -2.0, 1e-7, true, JoinType::Arc, false)
+        .perform()
+        .unwrap();
+    check(
+        "fused ball-tipped cone shrunk by 2",
+        &s,
+        pi * h.powi(3) / 12.0,
+        pi * h * h * (1.0 + r5) / 4.0,
+        (2, 3, 2),
+    );
+}
