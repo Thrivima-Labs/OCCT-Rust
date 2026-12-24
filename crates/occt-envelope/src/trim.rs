@@ -14,6 +14,7 @@
 //! of the patch's trimmed faces. The side of the normal the solid lies on is recorded, so each
 //! face is oriented outward.
 
+use crate::motion::{norm, sub};
 use crate::patch::{normal, Side};
 use crate::ssi::Traced;
 use std::f64::consts::PI;
@@ -439,6 +440,12 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize,
                 let mut sb = b0.0 + (b1.0 - b0.0) * v;
                 // Newton on the exact pre-images
                 let mut ok = false;
+                // next to a cuspidal edge a crossing curve's parameters are known only along
+                // the direction the patch keeps (across it they are fixed to about √ε, while the
+                // point in space is fixed to rounding): failing the parameters' test, the
+                // crossing is where the two points meet in space
+                let pat = &*ctx.shell.patches[k];
+                let mut best = (f64::INFINITY, sa, sb);
                 for _ in 0..30 {
                     let pa = norm2(ctx.uv(la, sa));
                     let pb = norm2(ctx.uv(lb, sb));
@@ -446,6 +453,11 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize,
                     if f[0].hypot(f[1]) < 1e-12 {
                         ok = true;
                         break;
+                    }
+                    let (ua, ub) = (ctx.uv(la, sa), ctx.uv(lb, sb));
+                    let gap = norm(sub(pat.eval(ua[0], ua[1]), pat.eval(ub[0], ub[1])));
+                    if gap < best.0 {
+                        best = (gap, sa, sb);
                     }
                     let ta = ctx.d1(la, sa);
                     let tb = ctx.d1(lb, sb);
@@ -460,6 +472,9 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize,
                     let dsb = (ta[0] * -f[1] - ta[1] * -f[0]) / det;
                     sa += dsa;
                     sb += dsb;
+                }
+                if !ok && best.0 <= 1e-12 * ctx.shell.size {
+                    (ok, sa, sb) = (true, best.1, best.2);
                 }
                 if !ok {
                     continue;

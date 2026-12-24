@@ -26,6 +26,22 @@ fn main() {
     };
     let tool = CanalTool { spine: CircleSpine { centre: c, axis: [0.0, 0.0, 1.0], radius: 1.0 }, r };
     let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], ka).turn(q, u, kb);
+    if let Ok(spec) = std::env::var("POINTS") {
+        // POINTS=patch;u,v;u,v;... : the patch's points, normals and |Pu x Pv|
+        let mut it = spec.split(';');
+        let pi: usize = it.next().unwrap().parse().unwrap();
+        let shell = occt_envelope::canal::raw_shell(&tool, &m, d0.to_radians(), d1.to_radians(), &|_| (192, 96, 16)).unwrap().0;
+        let p = &shell.patches[pi];
+        println!("domain {:?} size {}", p.domain(), shell.size);
+        for uv in it {
+            let w: Vec<f64> = uv.split(',').map(|x| x.parse().unwrap()).collect();
+            let (pu, pv) = occt_envelope::patch::derivs(&**p, w[0], w[1]);
+            let c = [pu[1] * pv[2] - pu[2] * pv[1], pu[2] * pv[0] - pu[0] * pv[2], pu[0] * pv[1] - pu[1] * pv[0]];
+            let n = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            println!("uv {w:?}: x {:?} |Pu| {:.3e} |Pv| {:.3e} |PuxPv| {:.3e}", p.eval(w[0], w[1]), n(pu), n(pv), n(c));
+        }
+        return;
+    }
     if let Ok(spec) = std::env::var("PROBE") {
         // PROBE=patch,u : the patch's derivatives along v at u
         let mut it = spec.split(',');
