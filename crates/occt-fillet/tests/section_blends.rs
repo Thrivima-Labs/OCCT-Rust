@@ -10,7 +10,7 @@ use std::sync::Arc;
 use occt_brepbuilder::{MakeEdge, MakeFace, MakeWire};
 use occt_check::Analyzer;
 use occt_bop::{Common, Cut};
-use occt_fillet::{BlendSection, MakeFillet, VariableSection};
+use occt_fillet::{BlendSection, FilletShape, MakeFillet, VariableSection};
 use occt_geom::{GeomCurve, Plane, Surface};
 use occt_gp::{Ax2, Ax3, Dir, Pnt, Vec3};
 use occt_gprop::brep_gprop;
@@ -363,3 +363,21 @@ fn envelope_needs_a_linear_radius_on_a_straight_edge() {
     assert!(!mk.is_done());
 }
 
+
+
+#[test]
+fn fillet_shape_modes_are_occts_circle() {
+    // OCCT 8.0.2 golden (BRepFilletAPI_MakeFillet(box 20×10×10, mode).Add(3, top/end edge)): all three
+    // ChFi3d_FilletShape modes approximate the same circular section and give the same solid.
+    for mode in [FilletShape::Rational, FilletShape::QuasiAngular, FilletShape::Polynomial] {
+        let b = block();
+        let e = edge_at(&b, Pnt::new(20.0, 5.0, 10.0));
+        let mut mk = MakeFillet::with_shape(b, mode);
+        mk.add_radius(3.0, &e);
+        mk.build();
+        assert!(mk.is_done());
+        let (v, a) = vol_area(mk.shape().unwrap());
+        assert_close("mode volume", v, 1_980.685_834_705_77, 1e-11);
+        assert_close("mode area", a, 983.261_056_745_001, 1e-11);
+    }
+}
