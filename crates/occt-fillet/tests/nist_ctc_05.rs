@@ -148,7 +148,7 @@ fn rounds_around_the_bar_top_cross_over_its_creases() {
     let part = pre_fillet_body();
     let edges = hub_top_edges(&part, |_, _, _| true);
     assert_eq!(edges.len(), 6);
-    let s = rounds_add(&part, &edges, (2281.662_309_685, -688.680_018_401));
+    let s = rounds_add(&part, &edges, (2_281.662_309_685, -688.680_018_401));
     // One face for each round; the faces around them are retrimmed, not split.
     assert_eq!(face_count(&s), 18 + 6);
 }
