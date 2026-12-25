@@ -348,9 +348,10 @@ pub(crate) fn trace(
             // back at the start: a closed curve
             let pn = tl.faces[fa].point(yn[0], yn[1]);
             if out.len() > 4 && norm(sub(pn, p_start)) < 0.5 * h {
-                return Err(SweepError::Envelope(
-                    "the tool's start and end places meet along a closed curve, which the layered sweep does not take yet".into(),
-                ));
+                return Err(SweepError::Envelope(format!(
+                    "{}, which the layered sweep does not take yet",
+                    crate::layered::CLOSED_MEET
+                )));
             }
             out.push(yn);
             y = yn;

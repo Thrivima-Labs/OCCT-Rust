@@ -141,6 +141,28 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   at a seam or a pole are one wall. A ball-end mill slid aslant is now 9 faces with no fitted surface (3 cylinders,
   3 planes, 2 sphere pieces, 1 extrusion; was 12 with 5 B-splines), 14–28 ms CPU a move (was 30–62): the shadow
   measure (~9 ms) and the volume certificate (~8 ms) are most of it.
+- **Seams only where a face spans its period (round 5):** a characteristic curve is cut at a seam of its face
+  only when the face spans the whole period there. On a corner's quarter torus (`v` from −π/2 to 0) a curve ends
+  on the bottom circle a rounding below −π/2, and that was read as crossing the torus's `v` seam, which the face
+  does not span ("crosses a seam no edge lies on"): a bull-nose slid in some directions, and the bull-nose along
+  the looping spline at t = 127/128, were refused. Now its copy of the period is the one nearest the face's
+  middle. `tests/axial_slides.rs` `bull_nose_slid_level_where_a_curve_ends_a_rounding_off_its_face` (closed
+  form, 1e-9). The looping spline now reaches its real limit: the sheet of the inner contact folds where the
+  curve turns tighter than the mill (radius 1.79 < 2).
+- **Closed meet loops refused for that reason (round 5):** a tool with a cavity slid by less than the cavity's
+  width (a hollow ball) leaves a void bounded where its start and end places meet along a closed curve that
+  touches no contour or edge. The tracer starts from arcs and finds such a loop only when it comes close to one;
+  otherwise the build failed for another reason (the shell did not close). Now a failed layered build looks for a
+  meet curve inside a cell before it reports: paths of a grid are followed until a gap between crossings, less the
+  motion's length, changes sign or the crossings change; a sign change first, crossed by no traced meet curve, is
+  such a loop, and the refusal names it. Only on the failure path (no cost to a sweep that builds). A loop smaller
+  than the grid (1/24 of the window) can still be refused for the other reason; nothing is returned either way.
+  `tests/closed_forms.rs` `hollow_ball_slid_less_than_its_cavity_is_refused_for_its_closed_meet` (lengths 0.3 to
+  3.9 in two directions refused for that reason; 4.5 the slid ball's closed form).
+- band.rs takes an edge's direction in a wire from the edge's own orientation, not from
+  `WireExplorer::orientation` (the current vertex's in the edge, which says nothing for an edge closed on one
+  vertex). No band wire holds such an edge yet (a region closing round the axis is refused before), so nothing
+  changes now.
 - **Cylinders slid along their axes (round 5):** the steady slide refused any face sliding within itself that was not
   flat (a ball-end mill's shank plunged or raised). A face on a cylinder whose axis runs along the slide now sweeps
   its region of the cylinder, built in the face's own parameters (the slide shifts `v` only) as a flat face's region
@@ -589,6 +611,17 @@ scale/plate-drilled-with-ten-thousand-holes (the exact area integral, not the me
   the volume swept, `v · ∫ n dA` with the vector area ½∮ p × dp, decides instead. Prisms of faces whose middle
   is on them are unchanged (prim_prism goldens bit-identical); `occt-prim/tests/prism.rs`
   `prism_of_a_face_whose_uv_middle_is_off_it`. The revolution sweep keeps OCCT's rule.
+- prim (58f7be5, bench/a4): `canonical_extrusion` makes the extrusion of a Bezier or B-spline curve a plane when
+  the curve lies in a plane holding the direction (every pole within `CONFUSION` of it) and runs across the
+  direction without turning back; OCCT's GeomAdaptor_SurfaceOfLinearExtrusion keeps every such extrusion a
+  SurfaceOfLinearExtrusion. Kept because `fillet/bezier-dome-one-edge` (a column cut from a Bezier patch, its
+  side to fillet) needs the plane: with OCCT's rule it is refused. The plane is built from the poles (through
+  the first, `d` and the pole furthest from that line; x along the curve's progress across `d`, normal that ×
+  `d`), no longer from the curve's tangent at its start: a profile piece of a drum's end shadow seen almost edge
+  on (an ellipse 2.3e-7 wide, `swept/drum-pushed-aslant-through-plate` at seed 15's sizes) starts square to its
+  plane, the plane through that tangent stood square to the piece, and the slot failed the B-rep check. A
+  curve spread across `d` by `CONFUSION` or less stays an extrusion. `occt-prim/tests/prism.rs`
+  `prism_of_a_spline_turning_sharply_at_its_start`; prim_prism goldens unchanged (the same 37 known failures).
 - brepalgoapi (PR #1): `build()` after `new()` does not run the boolean a second time (`Built::holds` in
   `algo.rs`, `boolean_op.rs`, `section.rs`). OCCT reruns it on arguments whose tolerances the first run raised;
   `integration/nist-ctc-05` gets 729 STEP edges instead of 725 and a 1.2e-12 volume difference. No golden covers it.
