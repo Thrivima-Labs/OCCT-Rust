@@ -40,12 +40,15 @@
 //!   `v ⊥ n`), and the flux is taken with the potential `A = ψ n`, square to their planes, so their
 //!   edges, which bound the leading side too, add nothing to it;
 //! - a face that lies along the motion at an end of the range only (a box's side where the path
-//!   starts along it) is classed as it is just inside the range, by the twist's rate of change:
-//!   it must lie wholly on one side then. Anywhere else such an instant changes the arrangement,
-//!   and is refused.
+//!   starts along it, or where a following frame stops turning at an inflection, which
+//!   [`RigidMotion::breaks`] makes an end) is taken as it is just inside the range, where its
+//!   contact function is `±δ` times that of the twist's rate of change: split by that frame's
+//!   characteristic curves (the limit of its curves from inside) when it has any, otherwise
+//!   classed whole by its sign. Anywhere else such an instant changes the arrangement, and is
+//!   refused.
 
 use crate::contact::{boundary_roots, contact_g, contact_gn, trace_face, ContactCurve};
-use crate::envelope::{on_an_edge, pieces, sew_solid, split_tool, Piece, Split};
+use crate::envelope::{on_an_edge, pieces, sew_solid, Piece, Split};
 use crate::error::{cons, Result, SweepError};
 use crate::motion::{frame_of_twist, Frame};
 use crate::tool::{uv_d1, uv_on, Tool};
@@ -160,6 +163,9 @@ struct Analysis {
     /// Faces that slide within themselves at this end instant only, classed as they are just
     /// inside the motion's range: the sign of the leading side (see [`Ctx`]).
     class: Vec<Option<f64>>,
+    /// Faces that slide within themselves at this end instant only but are split just inside
+    /// it: split by the characteristic curves of the twist's rate (see [`end_rate`]).
+    over: Vec<Option<Frame>>,
 }
 
 /// What every instant of one sweep shares.
@@ -258,6 +264,7 @@ fn analyse(tl: &Tool, m: &dyn RigidMotion, t: f64, ctx: &Ctx) -> Result<Analysis
     let (pose, tw, fr) = instant(m, t, scale)?;
     let mut curves = Vec::new();
     let mut class: Vec<Option<f64>> = vec![None; tl.faces.len()];
+    let mut over: Vec<Option<Frame>> = vec![None; tl.faces.len()];
     for (fi, cl) in class.iter_mut().enumerate() {
         let inert = crate::contact::inert(tl, &fr, fi);
         if ctx.flat[fi] {
@@ -269,6 +276,18 @@ fn analyse(tl: &Tool, m: &dyn RigidMotion, t: f64, ctx: &Ctx) -> Result<Analysis
             continue;
         }
         if inert {
+            if let Some(fr1) = end_rate(tl, m, t, &pose, fi, ctx) {
+                let roots = boundary_roots(tl, &fr1, fi);
+                let traced = trace_face(tl, &fr1, fi, &roots);
+                if !traced.is_empty() {
+                    curves.extend(traced.into_iter().map(|mut c| {
+                        c.own = Some(fr1);
+                        c
+                    }));
+                    over[fi] = Some(fr1);
+                    continue;
+                }
+            }
             *cl = Some(end_class(tl, m, t, &pose, fi, ctx)?);
             continue;
         }
@@ -580,6 +599,7 @@ fn analyse(tl: &Tool, m: &dyn RigidMotion, t: f64, ctx: &Ctx) -> Result<Analysis
         chains,
         sources: Vec::new(),
         class,
+        over,
     };
     a.sources = sources(tl, &a, ctx)?;
     Ok(a)
@@ -591,6 +611,33 @@ fn analyse(tl: &Tool, m: &dyn RigidMotion, t: f64, ctx: &Ctx) -> Result<Analysis
 /// vanishes, and just inside the range it is `±δ` times that of the twist's rate of change
 /// (`ξ(t₀ + δ) = ξ(t₀) + δ ξ̇(t₀)`, in the tool's frame): the face must lie wholly on one side of
 /// it, with no characteristic curve, and is classed by its sign.
+/// The frame of the twist's rate at an end instant, turned to point into the range: just inside
+/// the end, a face that slides within itself at the end has the contact function `±δ` times that
+/// frame's, so its characteristic curves there are the limit of the face's curves from inside.
+/// `None` away from the ends, or where the rate does not move the face off itself either.
+fn end_rate(
+    tl: &Tool,
+    m: &dyn RigidMotion,
+    t: f64,
+    pose: &Pose,
+    fi: usize,
+    ctx: &Ctx,
+) -> Option<Frame> {
+    let inward = if t == ctx.t0 {
+        1.0
+    } else if t == ctx.t1 {
+        -1.0
+    } else {
+        return None;
+    };
+    let d = m.twist_d1(t).in_body(pose);
+    let fr1 = frame_of_twist(mul(d.w, inward), mul(d.v, inward), tl.scale).ok()?;
+    if crate::contact::inert(tl, &fr1, fi) {
+        return None;
+    }
+    Some(fr1)
+}
+
 fn end_class(
     tl: &Tool,
     m: &dyn RigidMotion,
@@ -729,7 +776,7 @@ fn sources(tl: &Tool, a: &Analysis, ctx: &Ctx) -> Result<Vec<(Key, Source)>> {
                 return s;
             }
             let uv = uv_on(pc, t);
-            contact_gn(&tl.faces[fi], &a.fr, uv[0], uv[1])
+            contact_gn(&tl.faces[fi], a.frame_of(fi), uv[0], uv[1])
         };
         let mut ranges: Vec<(f64, EndKey, f64, EndKey, usize)> = Vec::new();
         for w in bounds.windows(2) {
@@ -788,6 +835,11 @@ fn sources(tl: &Tool, a: &Analysis, ctx: &Ctx) -> Result<Vec<(Key, Source)>> {
 }
 
 impl Analysis {
+    /// The frame whose characteristic curves split face `fi` at this instant.
+    fn frame_of(&self, fi: usize) -> &Frame {
+        self.over[fi].as_ref().unwrap_or(&self.fr)
+    }
+
     /// The exact point of chain `ci` at arc length `l` (wrapping round a closed chain): its uv,
     /// point, and the face's unit outward normal there.
     fn chain_point(&self, tl: &Tool, ci: usize, l: f64) -> (V2, V3, V3) {
@@ -919,7 +971,7 @@ impl Analysis {
                     self.chain_point(tl, *chain, lm + h).1,
                     self.chain_point(tl, *chain, lm - h).1,
                 );
-                let (_, dg, _) = contact_g(f, &self.fr, uv[0], uv[1]);
+                let (_, dg, _) = contact_g(f, self.frame_of(ch.face), uv[0], uv[1]);
                 let (_, su, sv) = f.d1(uv[0], uv[1]);
                 // the surface gradient of g: J (JᵀJ)⁻¹ ∇g
                 let (e, ff, gg) = (dot(su, su), dot(su, sv), dot(sv, sv));
@@ -1802,12 +1854,12 @@ pub(crate) fn general_solid(
             mut trailing,
             max_tol: tol0,
             ..
-        } = split_tool(tl, &s0.fr, true)?;
+        } = crate::envelope::split_tool_over(tl, &s0.fr, true, &s0.over)?;
         let Split {
             mut leading,
             max_tol: tol1,
             ..
-        } = split_tool(tl, &s1.fr, true)?;
+        } = crate::envelope::split_tool_over(tl, &s1.fr, true, &s1.over)?;
         for (fi, fg) in tl.faces.iter().enumerate() {
             if s0.class[fi].is_some_and(|c| c < 0.0) {
                 trailing.push((fg.face.clone(), fi));
