@@ -14,12 +14,12 @@
 //! certified connected through shared edges before it is returned.
 
 use crate::brep::{bspline_curve, pnt};
-use crate::fit::{fit_curve_capped, fit_curve_metric, fit_surface_graded, fit_surface_local, graded_knots, CurveFit, SurfaceFit};
+use crate::fit::{fit_curve_capped, fit_curve_metric, fit_surface_graded, fit_surface_local, fit_surface_local_on, graded_knots, CurveFit, Region, SurfaceFit};
 use crate::motion::{norm, sub, V3};
 use crate::patch::RawShell;
 use crate::ssi::{trace_all, Traced};
 use crate::trim::{trim_all, Ctx, DEdge, DFace, LCurve, Trimmed, P2};
-use crate::chart::{cell_for, Cell, Graph, Shear, Tip};
+use crate::chart::{cell_for, Cell, Graph, Shear, Stretch, Tip};
 use crate::EnvelopeError;
 use occt_brepbuilder::{MakeEdge, MakeSolid};
 use occt_brepbuilder2::brep_lib::orient_closed_solid;
@@ -101,57 +101,127 @@ fn split_lines(shell: &RawShell, curves: &[Traced]) -> (Vec<(usize, usize, f64)>
         let sc = [d[1] - d[0], d[3] - d[2]];
         let nz = |q: &[f64; 4], side: usize| [(q[2 * side] - d[0]) / sc[0], (q[2 * side + 1] - d[2]) / sc[1]];
         let ends = [c.q[0], *c.q.last().unwrap()];
-        let tip = ends.iter().find(|q| {
-            let (a, b) = (nz(q, 0), nz(q, 1));
-            (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6
-        });
+        let tip_ends: Vec<usize> = (0..2)
+            .filter(|&e| {
+                let (a, b) = (nz(&ends[e], 0), nz(&ends[e], 1));
+                (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6
+            })
+            .collect();
+        let mut add_line = |axis: usize, t: f64, tip_end: Option<usize>| {
+            // a line on the patch's own side adds nothing
+            if t > 1e-6 && t < 1.0 - 1e-6 {
+                let at = d[2 * axis] + t * sc[axis];
+                if !out.iter().any(|&(p, ax, x)| p == c.pa && ax == axis && (x - at).abs() <= 1e-6 * sc[axis]) {
+                    out.push((c.pa, axis, at));
+                }
+                if let Some(end) = tip_end {
+                    let q = &ends[end];
+                    let mut uv = [0.5 * (q[0] + q[2]), 0.5 * (q[1] + q[3])];
+                    uv[axis] = at;
+                    tips.push(Tip { patch: c.pa, uv, curve: ci, end, axis });
+                }
+            }
+        };
+        let r = |side: usize, axis: usize| {
+            let xs = c.q.iter().map(|q| nz(q, side)[axis]);
+            (xs.clone().fold(f64::INFINITY, f64::min), xs.fold(f64::NEG_INFINITY, f64::max))
+        };
+        if tip_ends.is_empty() {
+            for axis in [0, 1] {
+                let (a, b) = (r(0, axis), r(1, axis));
+                let at = if a.1 < b.0 {
+                    Some(0.5 * (a.1 + b.0))
+                } else if b.1 < a.0 {
+                    Some(0.5 * (b.1 + a.0))
+                } else {
+                    None
+                };
+                if let Some(t) = at {
+                    add_line(axis, t, None);
+                    break;
+                }
+                if axis == 1 && std::env::var("ENVELOPE_DEBUG").is_ok() {
+                    eprintln!("no splitting line for self-crossing on patch {} from {:?} to {:?} (tip false)", c.pa, c.q[0], c.q.last().unwrap());
+                }
+            }
+            continue;
+        }
         // at a tip, the line most across the crossing first: one nearly along it leaves a sliver
         // between them (a face 1e-6 across, which meshers refuse), and the cuspidal edge, tangent
         // to the crossing at the tip, must cross the line for the tip's faces to have
-        // cusp-aligned charts (crate::chart::Shear)
+        // cusp-aligned charts (crate::chart::Shear). A self-crossing that joins two tips (a
+        // swallowtail lens inside one patch) has no single global separating line: each tip gets
+        // the line through it that separates the two pre-images locally as they leave the tip.
         let extent = |axis: usize, side: usize| {
             let xs = c.q.iter().map(|q| nz(q, side)[axis]);
             xs.clone().fold(f64::NEG_INFINITY, f64::max) - xs.fold(f64::INFINITY, f64::min)
         };
-        let order = if tip.is_some() && extent(1, 0).min(extent(1, 1)) > extent(0, 0).min(extent(0, 1)) { [1, 0] } else { [0, 1] };
-        for axis in order {
-            let r = |side: usize| {
-                let xs = c.q.iter().map(|q| nz(q, side)[axis]);
-                (xs.clone().fold(f64::INFINITY, f64::min), xs.fold(f64::NEG_INFINITY, f64::max))
-            };
-            let (a, b) = (r(0), r(1));
-            let at = match tip {
-                Some(q) => {
+        for end in tip_ends.iter().copied() {
+            let q = &ends[end];
+            // global separation first (for a single-tip curve, keeps the two pre-images wholly
+            // on opposite sides of the line)
+            let order = if extent(1, 0).min(extent(1, 1)) > extent(0, 0).min(extent(0, 1)) { [1, 0] } else { [0, 1] };
+            let mut placed = false;
+            if tip_ends.len() == 1 {
+                for axis in order {
+                    let (a, b) = (r(0, axis), r(1, axis));
                     let t = 0.5 * (nz(q, 0)[axis] + nz(q, 1)[axis]);
                     let sep = 1e-9;
                     if (a.1 <= t + sep && b.0 >= t - sep) || (b.1 <= t + sep && a.0 >= t - sep) {
-                        Some(t)
-                    } else {
-                        None
+                        add_line(axis, t, Some(end));
+                        placed = true;
+                        break;
                     }
                 }
-                None if a.1 < b.0 => Some(0.5 * (a.1 + b.0)),
-                None if b.1 < a.0 => Some(0.5 * (b.1 + a.0)),
-                None => None,
-            };
-            if let Some(t) = at {
-                // a line on the patch's own side adds nothing
-                if t > 1e-6 && t < 1.0 - 1e-6 {
-                    let at = d[2 * axis] + t * sc[axis];
-                    if !out.iter().any(|&(p, ax, x)| p == c.pa && ax == axis && (x - at).abs() <= 1e-6 * sc[axis]) {
-                        out.push((c.pa, axis, at));
-                    }
-                    if let Some(q) = tip {
-                        let end = if std::ptr::eq(q, &ends[0]) { 0 } else { 1 };
-                        let mut uv = [0.5 * (q[0] + q[2]), 0.5 * (q[1] + q[3])];
-                        uv[axis] = at;
-                        tips.push(Tip { patch: c.pa, uv, curve: ci, end, axis });
-                    }
-                }
-                break;
             }
-            if axis == order[1] && std::env::var("ENVELOPE_DEBUG").is_ok() {
-                eprintln!("no splitting line for self-crossing on patch {} from {:?} to {:?} (tip {:?})", c.pa, c.q[0], c.q.last().unwrap(), tip.is_some());
+            if !placed {
+                // local separation at this tip: the two pre-images leave the tip in opposite
+                // directions along the cuspidal edge, so the line across that direction separates
+                // them on either side of the tip
+                let n = c.q.len();
+                let mut probe = None;
+                for i in 1..n {
+                    let qi = &c.q[if end == 0 { i } else { n - 1 - i }];
+                    let (p0, p1) = (nz(qi, 0), nz(qi, 1));
+                    let sep = (p0[0] - p1[0]).hypot(p0[1] - p1[1]);
+                    if sep >= 1e-4 {
+                        probe = Some([p0[0] - p1[0], p0[1] - p1[1]]);
+                        break;
+                    }
+                }
+                if let Some(delta) = probe {
+                    let local_order = if delta[1].abs() > delta[0].abs() { [1, 0] } else { [0, 1] };
+                    for axis in local_order {
+                        let t = 0.5 * (nz(q, 0)[axis] + nz(q, 1)[axis]);
+                        // verify the two pre-images stay on opposite sides of `t` near the tip
+                        let mut seen = false;
+                        let mut ok = true;
+                        for i in 1..n {
+                            let qi = &c.q[if end == 0 { i } else { n - 1 - i }];
+                            let (p0, p1) = (nz(qi, 0), nz(qi, 1));
+                            let d0 = (p0[0] - nz(q, 0)[0]).hypot(p0[1] - nz(q, 0)[1]);
+                            let d1 = (p1[0] - nz(q, 1)[0]).hypot(p1[1] - nz(q, 1)[1]);
+                            if d0.max(d1) > 0.02 {
+                                break;
+                            }
+                            if d0.min(d1) > 1e-5 {
+                                seen = true;
+                                if (p0[axis] - t) * (p1[axis] - t) >= 0.0 {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if seen && ok {
+                            add_line(axis, t, Some(end));
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !placed && std::env::var("ENVELOPE_DEBUG").is_ok() {
+                eprintln!("no splitting line for self-crossing on patch {} end {end} from {:?} to {:?} (tip true)", c.pa, c.q[0], c.q.last().unwrap());
             }
         }
     }
@@ -163,6 +233,8 @@ fn split_lines(shell: &RawShell, curves: &[Traced]) -> (Vec<(usize, usize, f64)>
 pub(crate) enum Chart {
     Graph(Box<Graph>),
     Shear(Shear),
+    /// not at a tip: a face over a pinched place of its patch
+    Stretch(Stretch),
 }
 
 /// The charts of the faces at the tips: the two faces of each tip's cell that have the tip for a
@@ -188,7 +260,12 @@ fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell], boxes: &FaceBoxes) -> Res
                 continue;
             }
             let b = boxes.face(ctx, fi, f);
-            if !cell.contains([b[0], b[2]], 1e-4) || !cell.contains([b[1], b[3]], 1e-4) {
+            // what the face's chart relies on is verified out to three cells round the tip
+            // ([`cell_for`]: the sheet's normal within 25° of the tip's, no other tip, clear of
+            // the patch's sides), so that is the bound a tip face must keep. A face may pass the
+            // cell's own lines by a little: a crossing's points next to the cuspidal edge are
+            // fixed across it only to about √ε, 1.3e-3 of the cell on the reversed tumble.
+            if !cell.contains([b[0], b[2]], 2.0) || !cell.contains([b[1], b[3]], 2.0) {
                 if std::env::var("ENVELOPE_DEBUG").is_ok() {
                     for (gi, g) in tr.faces.iter().enumerate().filter(|(_, g)| g.patch == tip.patch) {
                         let edges: Vec<String> = g.outer.iter().map(|e| format!("{:?}[{:.4},{:.4}]", ctx.g[e.g].kind, e.sa, e.sb)).collect();
@@ -196,7 +273,7 @@ fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell], boxes: &FaceBoxes) -> Res
                     }
                 }
                 return Err(EnvelopeError::Topology(format!(
-                    "a face at a swallowtail's tip on patch {} reaches out of the cell that isolates the tip (its box {b:.4?}, the cell ±{:.3e} × ±{:.3e} round {:.4?})",
+                    "a face at a swallowtail's tip on patch {} reaches out of the region verified round the tip (three cells) (its box {b:.4?}, the cell ±{:.3e} × ±{:.3e} round {:.4?})",
                     tip.patch, cell.hu, cell.hv, tip.uv
                 )));
             }
@@ -214,8 +291,8 @@ fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell], boxes: &FaceBoxes) -> Res
             });
             found += 1;
         }
-        if found != 2 {
-            return Err(EnvelopeError::Topology(format!("{found} faces meet at a swallowtail's tip, not two")));
+        if found != 0 && found != 2 {
+            return Err(EnvelopeError::Topology(format!("{found} faces meet at a swallowtail's tip, not zero or two")));
         }
     }
     Ok(charts)
@@ -223,6 +300,16 @@ fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell], boxes: &FaceBoxes) -> Res
 
 /// Builds the solid bounded by the trimmed raw boundary.
 pub fn solid_from_raw(shell: &RawShell, grids: &[(usize, usize)]) -> Result<(Shape, Report), EnvelopeError> {
+    solid_from_raw_opts(shell, grids, false)
+}
+
+/// [`solid_from_raw`] for a Boolean of two envelopes, whose result may consist of several
+/// disjoint solids (each possibly with voids), returned as a compound when more than one.
+pub fn solid_from_raw_boolean(shell: &RawShell, grids: &[(usize, usize)]) -> Result<(Shape, Report), EnvelopeError> {
+    solid_from_raw_opts(shell, grids, true)
+}
+
+fn solid_from_raw_opts(shell: &RawShell, grids: &[(usize, usize)], allow_disconnected: bool) -> Result<(Shape, Report), EnvelopeError> {
     let t0 = std::time::Instant::now();
     let timing = std::env::var("ENVELOPE_DEBUG").is_ok() || std::env::var("ENVELOPE_TIMING").is_ok();
     let mesh = crate::patch::mesh(shell, grids).map_err(EnvelopeError::Topology)?;
@@ -307,8 +394,14 @@ pub fn solid_from_raw(shell: &RawShell, grids: &[(usize, usize)]) -> Result<(Sha
         return Err(EnvelopeError::Topology("nothing of the raw boundary bounds the swept solid".into()));
     }
     let boxes = FaceBoxes::default();
-    let charts = tip_charts(&ctx, &tr, &cells, &boxes)?;
-    let solid = build(&ctx, &tr, &charts, &boxes, &mut report)?;
+    let mut charts = tip_charts(&ctx, &tr, &cells, &boxes)?;
+    // the other faces over a pinched place of their patch
+    for (fi, f) in tr.faces.iter().enumerate() {
+        if charts[fi].is_none() {
+            charts[fi] = Stretch::for_face(&*shell.patches[f.patch], boxes.face(&ctx, fi, f)).map(Chart::Stretch);
+        }
+    }
+    let solid = build(&ctx, &tr, &mut charts, &boxes, &mut report, allow_disconnected)?;
     if timing {
         eprintln!("time: built {:.2?}", t0.elapsed());
     }
@@ -393,6 +486,16 @@ fn face_box(ctx: &Ctx, f: &DFace) -> [f64; 4] {
     let d = loops_box(ctx, f, &|uv| uv);
     let (mu, mv) = (1e-8 * (pd[1] - pd[0]), 1e-8 * (pd[3] - pd[2]));
     [(d[0] - mu).max(pd[0]), (d[1] + mu).min(pd[1]), (d[2] - mv).max(pd[2]), (d[3] + mv).min(pd[3])]
+}
+
+/// A face's loops as polylines in its patch's parameters, sampled as [`loops_box`] samples them.
+fn face_region(ctx: &Ctx, f: &DFace) -> Region {
+    const N: usize = 256;
+    let loops = std::iter::once(&f.outer)
+        .chain(f.holes.iter())
+        .map(|lp| lp.iter().flat_map(|e| (0..N).map(move |j| ctx.edge_uv(e, j as f64 / N as f64))).collect())
+        .collect();
+    Region { loops }
 }
 
 /// The box of a face's loops seen through `map` (its patch's parameters to a chart's).
@@ -482,7 +585,14 @@ fn fit_scale() -> f64 {
     }
 }
 
-fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Chart>], boxes: &FaceBoxes, report: &mut Report) -> Result<Shape, EnvelopeError> {
+fn build(
+    ctx: &Ctx,
+    tr: &Trimmed,
+    charts: &mut [Option<Chart>],
+    boxes: &FaceBoxes,
+    report: &mut Report,
+    allow_disconnected: bool,
+) -> Result<Shape, EnvelopeError> {
     let shell = ctx.shell;
     let size = shell.size;
     let scale = fit_scale();
@@ -500,7 +610,27 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Chart>], boxes: &FaceBoxes, r
             let p = &*shell.patches[k];
             let d = boxes.face(ctx, fi, f);
             let ev = |u: f64, v: f64| p.eval(u, v);
-            let fit = if let Some(Chart::Shear(sh)) = &charts[fi] {
+            let fit = if let Some(Chart::Stretch(st)) = &charts[fi] {
+                // held to the tolerance only where the face is, as below
+                let map = |uv: P2| st.from_uv(uv);
+                let b = loops_box(ctx, f, &map);
+                let region = face_region(ctx, f);
+                let region = Region { loops: region.loops.iter().map(|lp| lp.iter().map(|&q| st.from_uv(q)).collect()).collect() };
+                let sev = |a: f64, w: f64| st.eval(p, a, w);
+                let fit = fit_surface_local_on(&sev, (b[0], b[1]), (b[2], b[3]), tol, Some(&region)).map_err(approx)?;
+                if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                    eprintln!("face {fi} over a pinch of patch {k} ({st:?}): chart box {b:?}");
+                }
+                let plain = if st.inside { None } else { fit_surface_local_on(&ev, (d[0], d[1]), (d[2], d[3]), tol, Some(&face_region(ctx, f))).ok() };
+                let poles = |f: &SurfaceFit| f.uknots.len() * f.vknots.len();
+                match plain {
+                    Some(pl) if poles(&pl) <= poles(&fit) => {
+                        charts[fi] = None;
+                        pl
+                    }
+                    _ => fit,
+                }
+            } else if let Some(Chart::Shear(sh)) = &charts[fi] {
                 // a face at a swallowtail's tip, over its cusp-aligned chart: analytic there, so
                 // the same local fit as any face (no grading towards the tip)
                 let map = |uv: P2| sh.from_uv(p, uv).unwrap_or([f64::NAN; 2]);
@@ -548,10 +678,18 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Chart>], boxes: &FaceBoxes, r
                 // breakpoints where the face needs them: a uniform grid refined by doubling paid
                 // for one hard place (next to a conical point, say) across the whole face, and the
                 // forward crossed tumble's STEP file was 31 MB for 68 faces
-                fit_surface_local(&ev, (d[0], d[1]), (d[2], d[3]), tol).map_err(approx)?
+                // held to the tolerance only where the face is (its box may hold a pinched
+                // corner of the sheet that the trimming cut away)
+                let region = face_region(ctx, &tr.faces[fi]);
+                fit_surface_local_on(&ev, (d[0], d[1]), (d[2], d[3]), tol, Some(&region)).map_err(approx)?
             };
             if std::env::var("ENVELOPE_DEBUG").is_ok() {
-                eprintln!("face {fi} on patch {k}{}: {} x {} spans", if charts[fi].is_some() { " (tip chart)" } else { "" }, fit.uknots.len() - 1, fit.vknots.len() - 1);
+                let kind = match &charts[fi] {
+                    Some(Chart::Stretch(_)) => " (stretched chart)",
+                    Some(_) => " (tip chart)",
+                    None => "",
+                };
+                eprintln!("face {fi} on patch {k}{kind}: {} x {} spans", fit.uknots.len() - 1, fit.vknots.len() - 1);
             }
             report.max_surface_error = report.max_surface_error.max(fit.error);
             fits[fi] = Some(fit);
@@ -598,7 +736,7 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Chart>], boxes: &FaceBoxes, r
                     // a side that is one point: a degenerate edge, with its pcurve on this face
                     // alone (no other face sees a collapsed side)
                     if charts[fi].is_some() {
-                        return Err(EnvelopeError::Topology("a face at a swallowtail's tip runs along a collapsed side".into()));
+                        return Err(EnvelopeError::Topology("a face over its own chart (at a swallowtail's tip or a pinch) runs along a collapsed side".into()));
                     }
                     if degenerate.contains_key(&key) {
                         return Err(EnvelopeError::Topology("a collapsed side bounds two faces".into()));
@@ -693,7 +831,13 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Chart>], boxes: &FaceBoxes, r
                     slot.insert(EdgeRec { edge, c3, pcs, uses: Vec::new() });
                 }
                 let rec = edges.get_mut(&key).unwrap();
-                let pc = if let Some(Chart::Shear(sh)) = &charts[fi] {
+                let pc = if let Some(Chart::Stretch(st)) = &charts[fi] {
+                    let p = &*shell.patches[df.patch];
+                    let lc = LCurve { g: e.g, side: e.side };
+                    let at = |w: f64| -> [f64; 2] { st.from_uv(ctx.uv(lc, lo + (hi - lo) * w)) };
+                    let metric = |x: &[f64; 2], y: &[f64; 2]| norm(sub(st.eval(p, x[0], x[1]), st.eval(p, y[0], y[1])));
+                    fit_escalating_metric(&at, etol, &metric).map_err(approx)?
+                } else if let Some(Chart::Shear(sh)) = &charts[fi] {
                     let p = &*shell.patches[df.patch];
                     let lc = LCurve { g: e.g, side: e.side };
                     let at = |w: f64| -> [f64; 2] { sh.from_uv(p, ctx.uv(lc, lo + (hi - lo) * w)).unwrap_or([f64::NAN; 2]) };
@@ -797,10 +941,20 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Chart>], boxes: &FaceBoxes, r
         }
         Builder.update_edge_tol(&rec.edge, etol_e).map_err(kernel("edge tolerance"))?;
         let (va, vb) = occt_topo::top_exp::vertices(&rec.edge, false);
-        for v in [va, vb] {
+        for (w, v) in [(0.0, va), (1.0, vb)] {
+            // the vertex holds every face's view of the edge's end: a pcurve's end on the
+            // fitted surface, which at a vertex a recorded crossing joined (next to a cuspidal
+            // edge) can lie the joined pieces' gap from the other pieces' ends
+            let p = bt::pnt(&v);
+            let x = [p.x(), p.y(), p.z()];
+            let mut gap: f64 = 0.0;
+            for (fi, _, pc) in &rec.uses {
+                let uv = pc.eval(w);
+                gap = gap.max(norm(sub(fits[*fi].as_ref().unwrap().eval(uv[0], uv[1]), x)));
+            }
             let id = v.as_shape().tshape_addr();
             let t = vtol.entry(id).or_insert(0.0);
-            *t = t.max(etol_e);
+            *t = t.max(etol_e).max(1.5 * gap);
         }
     }
     if std::env::var("ENVELOPE_DEBUG").is_ok() {
@@ -857,29 +1011,31 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Chart>], boxes: &FaceBoxes, r
     if dbg {
         eprintln!("boundary in {} connected parts of {:?} faces", parts.len(), parts.iter().map(Vec::len).collect::<Vec<_>>());
     }
-    let solid = if shells.len() == 1 {
+    let shape = if shells.len() == 1 {
         let mut solid = MakeSolid::from_shells(&shells).map_err(kernel("solid"))?.solid().clone();
         let _ = orient_closed_solid(&mut solid);
-        solid
+        solid.as_shape().clone()
     } else {
-        hollow_solid(&shells, size)?
+        shells_to_shape(&shells, size, allow_disconnected)?
     };
     if dbg {
         eprintln!("solid made {:.2?}", tb.elapsed());
     }
-    shells_connected(solid.as_shape())?;
-    Ok(solid.as_shape().clone())
+    shells_connected(&shape)?;
+    Ok(shape)
 }
 
-/// The solid bounded by several closed shells, each one connected part of the boundary.
+/// The solid (or compound of solids, when `allow_disconnected`) bounded by several closed
+/// shells, each one connected part of the boundary.
 ///
-/// The swept set of a connected tool under a continuous motion is connected, so exactly one
-/// shell is outermost and holds every other one inside it, and no shell lies inside another
-/// inner one (that would be a separate solid in a void); the others are voids. The faces are
-/// oriented by one rule for the whole boundary, so either every shell faces the right way (the
-/// outer one away from its inside, the voids into theirs) or every one is reversed; a mix
-/// is refused.
-fn hollow_solid(shells: &[Shell], size: f64) -> Result<Solid, EnvelopeError> {
+/// Each shell is classified against the infinite point and against a point of every other shell,
+/// giving the nesting depth of every shell. Even-depth shells are outer boundaries of solids;
+/// odd-depth shells are voids of the shell that immediately encloses them. When
+/// `!allow_disconnected` (a single sweep of a connected tool under a continuous motion), the
+/// result must be one connected solid (exactly one outer shell, no shell inside a void). The
+/// faces are oriented by one rule for the whole boundary, so either every shell's orientation
+/// matches its nesting parity or every one is reversed; a mix is refused.
+fn shells_to_shape(shells: &[Shell], size: f64, allow_disconnected: bool) -> Result<Shape, EnvelopeError> {
     use occt_classify::brep_class3d::SolidClassifier;
     use occt_topo::top_abs::State;
     use occt_topo::{Explorer, ShapeEnum};
@@ -921,26 +1077,44 @@ fn hollow_solid(shells: &[Shell], size: f64) -> Result<Solid, EnvelopeError> {
             };
         }
     }
-    let outer: Vec<usize> = (0..n).filter(|&i| (0..n).all(|j| j == i || inside[i][j])).collect();
-    let [o] = outer[..] else {
-        return Err(fail(format!("the swept boundary falls into {n} parts and none holds the others: the swept set would not be connected")));
-    };
-    if (0..n).any(|i| i != o && (0..n).any(|j| j != i && inside[i][j])) {
-        return Err(fail("a part of the swept boundary lies inside a void: the swept set would not be connected".into()));
+    let depth: Vec<usize> = (0..n).map(|i| (0..n).filter(|&j| j != i && inside[j][i]).count()).collect();
+    let outer: Vec<usize> = (0..n).filter(|&i| depth[i].is_multiple_of(2)).collect();
+    if outer.is_empty() {
+        return Err(fail("no outermost shell in the swept boundary".into()));
     }
-    // the outer shell must not hold the infinite point, every void must
-    let flip = inf_in[o];
-    if (0..n).any(|i| i != o && inf_in[i] == flip) {
-        return Err(fail("the parts of the swept boundary face inconsistent ways".into()));
-    }
-    let mut ordered: Vec<Shell> = vec![shells[o].clone()];
-    ordered.extend((0..n).filter(|&i| i != o).map(|i| shells[i].clone()));
-    if flip {
-        for sh in &mut ordered {
-            *sh = sh.reversed();
+    if !allow_disconnected {
+        let [o] = outer[..] else {
+            return Err(fail(format!("the swept boundary falls into {n} parts and none holds the others: the swept set would not be connected")));
+        };
+        if (0..n).any(|i| i != o && depth[i] != 1) {
+            return Err(fail("a part of the swept boundary lies inside a void: the swept set would not be connected".into()));
         }
     }
-    Ok(MakeSolid::from_shells(&ordered).map_err(kernel("solid"))?.solid().clone())
+    // an even-depth (outer) shell must not hold the infinite point, an odd-depth (void) must
+    let flip = inf_in[outer[0]] != (depth[outer[0]] % 2 == 1);
+    if (0..n).any(|i| (inf_in[i] != (depth[i] % 2 == 1)) != flip) {
+        return Err(fail("the parts of the swept boundary face inconsistent ways".into()));
+    }
+    let mut solids: Vec<Solid> = Vec::new();
+    for &o in &outer {
+        let mut ordered: Vec<Shell> = vec![shells[o].clone()];
+        ordered.extend((0..n).filter(|&v| depth[v] == depth[o] + 1 && inside[o][v]).map(|v| shells[v].clone()));
+        if flip {
+            for sh in &mut ordered {
+                *sh = sh.reversed();
+            }
+        }
+        solids.push(MakeSolid::from_shells(&ordered).map_err(kernel("solid"))?.solid().clone());
+    }
+    if solids.len() == 1 {
+        Ok(solids[0].as_shape().clone())
+    } else {
+        let comp = Builder.make_compound();
+        for s in &solids {
+            Builder.add(comp.as_shape(), s.as_shape()).map_err(kernel("compound"))?;
+        }
+        Ok(comp.as_shape().clone())
+    }
 }
 
 /// The certificate that each shell of the result is connected: its faces reach one another

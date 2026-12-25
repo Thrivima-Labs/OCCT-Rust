@@ -38,9 +38,19 @@
 //! crossing's end is placed to 1e-6), so no point of it is a second pre-image of the face's
 //! points.
 
+//!
+//! Faces over a place where a sheet's parametrisation is pinched ([`Patch::pinches`]: next to a
+//! near-singular point of the spine's swept surface the sheet's normal turns through a large
+//! angle within a hundredth of the parameter box) get the chart [`Stretch`]: each parameter
+//! stretched by `asinh` round the place, on the scale of the pinch. The sheet's normal there is
+//! `N/|N|` with `N ≈ N0 + J·Δ`, a function of `Δ` on the scale `|N0|/|J|`, and once both
+//! parameters are stretched it depends on them through `tanh`-like and ratio terms with bounded
+//! derivatives everywhere, so a face is fitted on breakpoints spread evenly in the chart instead
+//! of the thousands a tensor grid of the patch's own parameters needs round one point.
+
 use crate::fit::{basis, find_span, fit_curve, flat, CurveFit};
 use crate::motion::{cross, dot, norm, scale, sub, unit, V3};
-use crate::patch::{derivs, Patch, RawShell};
+use crate::patch::{derivs, Patch, Pinch, RawShell};
 use crate::ssi::Traced;
 use crate::trim::P2;
 use std::collections::HashMap;
@@ -121,6 +131,52 @@ pub fn cell_for(p: &dyn Patch, crossing: &Traced, tip: Tip, others: &[Tip]) -> R
         return Ok(Cell { tip, hu, hv });
     }
     Err("no cell round a swallowtail's tip is small enough to be a graph".into())
+}
+
+/// A face's chart round a pinched place of its patch (see the module's comment): the
+/// parameters `(u, v) = P0 + sd·sinh(a)·d + se·sinh(b)·e` in the pinch's own directions, each
+/// stretched on its scale (along a valley `sd` is large and the stretch nearly linear). Analytic
+/// and one to one on the whole plane, orientation kept (`det[d e] > 0`).
+#[derive(Clone, Copy, Debug)]
+pub struct Stretch {
+    pub p: Pinch,
+    /// whether the pinch lies in the face's box (else only near it, and the face is fitted
+    /// both ways, the chart kept if it takes fewer poles)
+    pub inside: bool,
+}
+
+impl Stretch {
+    /// The chart of a face over `bx` (its box in the patch's parameters) on patch `p`: of the
+    /// pinches within half the box's size of it, the sharpest (smallest `se`). A pinch outside
+    /// the box still bends the sheet over it (its derivatives fall off as the distance), so a
+    /// face near one is offered the chart too.
+    pub fn for_face(p: &dyn Patch, bx: [f64; 4]) -> Option<Stretch> {
+        let (wu, wv) = (bx[1] - bx[0], bx[3] - bx[2]);
+        p.pinches()
+            .into_iter()
+            .filter(|q| q.u0 >= bx[0] - 0.5 * wu && q.u0 <= bx[1] + 0.5 * wu && q.v0 >= bx[2] - 0.5 * wv && q.v0 <= bx[3] + 0.5 * wv)
+            .min_by(|x, y| x.se.total_cmp(&y.se))
+            .map(|p| Stretch { p, inside: p.u0 >= bx[0] && p.u0 <= bx[1] && p.v0 >= bx[2] && p.v0 <= bx[3] })
+    }
+
+    pub fn from_uv(&self, uv: P2) -> P2 {
+        let q = &self.p;
+        let (du, dv) = (uv[0] - q.u0, uv[1] - q.v0);
+        // [d e] is a rotation (orthonormal, det 1): its inverse is its transpose
+        let (sd, se) = (du * q.d[0] + dv * q.d[1], du * q.e[0] + dv * q.e[1]);
+        [(sd / q.sd).asinh(), (se / q.se).asinh()]
+    }
+
+    pub fn to_uv(&self, ab: P2) -> P2 {
+        let q = &self.p;
+        let (sd, se) = (q.sd * ab[0].sinh(), q.se * ab[1].sinh());
+        [q.u0 + sd * q.d[0] + se * q.e[0], q.v0 + sd * q.d[1] + se * q.e[1]]
+    }
+
+    pub fn eval(&self, p: &dyn Patch, a: f64, b: f64) -> V3 {
+        let uv = self.to_uv([a, b]);
+        p.eval(uv[0], uv[1])
+    }
 }
 
 /// The regular chart of one face at a tip (see the module's comment).
@@ -848,5 +904,53 @@ mod tests {
         let h = 0.1;
         let cell = Cell { tip: Tip { patch: 0, uv: [0.0, 0.0], curve: 0, end: 0, axis: 0 }, hu: h, hv: h };
         assert!(Shear::new(&sh, &cell, &face(h)).is_err());
+    }
+
+    #[test]
+    fn a_stretched_chart_round_trips_keeps_orientation_and_fits_a_pinch_on_few_spans() {
+        // a sheet whose normal turns across a tilted valley on the scale se = 2e-4
+        let ang = 0.15f64;
+        let d = [ang.cos(), ang.sin()];
+        let e = [-ang.sin(), ang.cos()];
+        let se = 2e-4;
+        let p = Pinch { u0: 0.3, v0: 0.4, d, e, sd: 0.8, se };
+        let st = Stretch { p, inside: true };
+        for &(u, v) in &[(0.3, 0.4), (0.0, 0.0), (1.0, 0.8), (0.31, 0.399)] {
+            let ab = st.from_uv([u, v]);
+            let back = st.to_uv(ab);
+            assert!((back[0] - u).abs() <= 1e-14 && (back[1] - v).abs() <= 1e-14, "{u},{v} -> {back:?}");
+        }
+        // positive Jacobian determinant (orientation preserved)
+        let a0 = st.from_uv([0.5, 0.5]);
+        let h = 1e-7;
+        let au = st.from_uv([0.5 + h, 0.5]);
+        let av = st.from_uv([0.5, 0.5 + h]);
+        let det = (au[0] - a0[0]) * (av[1] - a0[1]) - (au[1] - a0[1]) * (av[0] - a0[0]);
+        assert!(det > 0.0, "orientation {det:e}");
+        // a sharp tanh transition across the valley is smooth in the stretched chart
+        struct Pinched {
+            u0: f64,
+            v0: f64,
+            e: [f64; 2],
+            se: f64,
+        }
+        impl Patch for Pinched {
+            fn eval(&self, u: f64, v: f64) -> V3 {
+                let s = ((u - self.u0) * self.e[0] + (v - self.v0) * self.e[1]) / self.se;
+                [u, v, s / (1.0 + s * s).sqrt()]
+            }
+            fn domain(&self) -> [f64; 4] {
+                [0.0, 1.0, 0.0, 1.0]
+            }
+        }
+        let pat = Pinched { u0: p.u0, v0: p.v0, e, se };
+        let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut bx = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+        for c in corners {
+            let ab = st.from_uv(c);
+            bx = [bx[0].min(ab[0]), bx[1].max(ab[0]), bx[2].min(ab[1]), bx[3].max(ab[1])];
+        }
+        let fit = fit_surface_local(&|a, b| st.eval(&pat, a, b), (bx[0], bx[1]), (bx[2], bx[3]), 1e-9).unwrap();
+        assert!(fit.uknots.len() <= 16 && fit.vknots.len() <= 128, "{} x {} spans", fit.uknots.len() - 1, fit.vknots.len() - 1);
     }
 }

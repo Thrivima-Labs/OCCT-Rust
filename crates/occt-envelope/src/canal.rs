@@ -19,7 +19,7 @@
 //! The membership test is exact too: `x` is swept iff `min_t dist(M(t)⁻¹ x, C) ≤ r`.
 
 use crate::motion::{add, cross, dot, norm, scale, sub, unit, CompoundMotion, V3};
-use crate::patch::{Glue, Patch, RawShell, Side};
+use crate::patch::{Glue, Patch, Pinch, RawShell, Side};
 use crate::poly::pull_velocity;
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -75,6 +75,8 @@ struct Ctx {
     t1: f64,
     /// Which context this is, for the per-thread pose cache.
     id: u64,
+    /// The spine's swept surface's near-singular places `(θ, t)`, found once.
+    pinches: std::sync::OnceLock<Vec<(f64, f64)>>,
 }
 
 static NEXT_CTX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -87,7 +89,7 @@ thread_local! {
 
 impl Ctx {
     fn new(tool: CanalTool, motion: CompoundMotion, t0: f64, t1: f64) -> Ctx {
-        Ctx { tool, motion, t0, t1, id: NEXT_CTX.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+        Ctx { tool, motion, t0, t1, id: NEXT_CTX.fetch_add(1, std::sync::atomic::Ordering::Relaxed), pinches: std::sync::OnceLock::new() }
     }
 
     /// σ, σ_θ, σ_t, the unit normal n and the unit in-section velocity direction w.
@@ -128,6 +130,19 @@ impl Sheet {
 }
 
 impl Patch for Sheet {
+    fn pinches(&self) -> Vec<Pinch> {
+        self.c
+            .pinches
+            .get_or_init(|| near_singular_points(&self.c))
+            .iter()
+            .map(|&(th, t)| {
+                let span = self.c.t1 - self.c.t0;
+                let (v, dtdv) = if self.sign > 0.0 { ((t - self.c.t0) / span, span) } else { ((self.c.t1 - t) / span, -span) };
+                let (n, n_th, n_t, _) = self.c.n_d1(th, t);
+                Pinch::from_jacobian(th, v, norm(n), n_th, scale(n_t, dtdv))
+            })
+            .collect()
+    }
     fn eval(&self, u: f64, v: f64) -> V3 {
         let t = self.time(v).0;
         let (s, n, _) = self.c.frame(u, t);
@@ -363,6 +378,85 @@ fn singular_points(c: &Ctx) -> Result<Vec<(f64, f64)>, String> {
     Ok(found)
 }
 
+/// The places where the spine's swept surface is nearly singular: local minima of
+/// `|σθ × σt| / (|σθ||σt|)` on the grid [`singular_points`] searches, polished by the same
+/// Gauss–Newton (which settles on the least-squares minimum of `|N|` when there is no zero),
+/// and kept when `N` is not zero there (zeros are conical points, blown up) and the scale over
+/// which the normal turns, `εθ = |N| / |N_θ|` or `εt = |N| / |N_t|`, is under a hundredth of its
+/// range. Where `N`'s derivative is nearly of rank one the minima lie along a valley, and the
+/// polish stops anywhere on it: of places within a few of their across-valley scales of one
+/// another only the one with the smallest `|N|` is kept.
+fn near_singular_points(c: &Ctx) -> Vec<(f64, f64)> {
+    let (nu, nv) = (256usize, ((128.0 * (c.t1 - c.t0).abs()) as usize).clamp(128, 2048));
+    let g = |i: usize, j: usize| {
+        let th = 2.0 * PI * i as f64 / nu as f64;
+        let t = c.t0 + (c.t1 - c.t0) * j as f64 / nv as f64;
+        let (n, _, _, sc) = c.n_d1(th, t);
+        norm(n) / sc.max(1e-300)
+    };
+    let vals: Vec<Vec<f64>> = (0..nu).map(|i| (0..=nv).map(|j| g(i, j)).collect()).collect();
+    let mut found: Vec<(f64, f64, f64)> = Vec::new();
+    for i in 0..nu {
+        for j in 1..nv {
+            let x = vals[i][j];
+            if x > 0.25 {
+                continue;
+            }
+            let is_min = [-1i64, 0, 1].iter().all(|&di| {
+                [-1i64, 0, 1].iter().all(|&dj| {
+                    let (ii, jj) = ((i as i64 + di).rem_euclid(nu as i64) as usize, (j as i64 + dj) as usize);
+                    (di, dj) == (0, 0) || vals[ii][jj] >= x
+                })
+            });
+            if !is_min {
+                continue;
+            }
+            let (mut th, mut t) = (2.0 * PI * i as f64 / nu as f64, c.t0 + (c.t1 - c.t0) * j as f64 / nv as f64);
+            for _ in 0..60 {
+                let (n, a, b, _) = c.n_d1(th, t);
+                let (aa, ab, bb) = (dot(a, a), dot(a, b), dot(b, b));
+                let det = aa * bb - ab * ab;
+                if det <= 1e-30 * aa * bb {
+                    break;
+                }
+                let (ra, rb) = (-dot(a, n), -dot(b, n));
+                let (dth, dt) = ((bb * ra - ab * rb) / det, (aa * rb - ab * ra) / det);
+                th += dth;
+                t += dt;
+                if dth.abs() < 1e-15 && dt.abs() < 1e-15 * (c.t1 - c.t0).abs() {
+                    break;
+                }
+            }
+            if t <= c.t0.min(c.t1) || t >= c.t0.max(c.t1) {
+                continue;
+            }
+            let (n, a, b, sc) = c.n_d1(th, t);
+            if norm(n) / sc < 1e-12 {
+                continue;
+            }
+            let (eth, et) = (norm(n) / norm(a).max(1e-300), norm(n) / norm(b).max(1e-300));
+            if eth >= 0.01 * 2.0 * PI && et >= 0.01 * (c.t1 - c.t0).abs() {
+                continue;
+            }
+            found.push((th.rem_euclid(2.0 * PI), t, norm(n)));
+        }
+    }
+    // the deepest first, and no other place within a twentieth of the ranges of a kept one (the
+    // places a valley's polish stops at lie within a hundredth of one another)
+    found.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut kept: Vec<(f64, f64)> = Vec::new();
+    for &(th, t, _) in &found {
+        let near = |&(a, b): &(f64, f64)| ((a - th + PI).rem_euclid(2.0 * PI) - PI).abs() / (2.0 * PI) + (b - t).abs() / (c.t1 - c.t0).abs() < 0.05;
+        if !kept.iter().any(near) {
+            kept.push((th, t));
+        }
+    }
+    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+        eprintln!("near-singular places of the spine's swept surface (θ, t): {kept:?} of {found:?}");
+    }
+    kept
+}
+
 /// What a canal sweep needs checked before its raw boundary can be trusted: the conical points
 /// it has (points where a spine point moves along the spine), each with the half-widths `(hu, hv)` of the parameter cell
 /// blown up round it, or why the sweep is refused.
@@ -440,6 +534,16 @@ impl Patch for Sub {
     }
     fn cusp(&self, u: f64, v: f64) -> Option<f64> {
         self.inner.cusp(u, v)
+    }
+    fn pinches(&self) -> Vec<Pinch> {
+        // θ is periodic: the copy of each place nearest this piece's columns
+        let d = self.dom;
+        let mid = 0.5 * (d[0] + d[1]);
+        self.inner
+            .pinches()
+            .into_iter()
+            .map(|p| Pinch { u0: p.u0 + (2.0 * PI) * ((mid - p.u0) / (2.0 * PI)).round(), ..p })
+            .collect()
     }
 }
 

@@ -590,6 +590,59 @@ tumble's volume is unchanged (13.512480204729 by occt-gprop at 1e-9). It is now 
 outer shell and a void, valid under occt-check as built (test
 `a_hollow_swept_body_is_one_solid_with_a_connected_shell_per_boundary`).
 
+## Reverse crossed tumble and exact envelope Booleans (round 11)
+
+*Verdict inheritance along regular joins (`ssi::Join`, `trim::inherit_verdicts`).* On the reverse
+crossed tumble, curve 28 (a self-crossing on patch 1 hugging the cuspidal edge) could not be
+classified by off-curve probes on patch 1 alone, while its continuation across the glue (curve 2)
+is well-conditioned. `ssi::trace_all` now records every glue continuation (`Traced::joins`), and
+`trim::inherit_verdicts` propagates verdicts across regular joins (unique continuation, no third
+curve crossing at the node, regular transversal sheets, matching curve tangents and surface frames),
+refusing if two classified sides ever disagree. Recorded crossing events also join loop pieces up
+to `EVENT_GAP = 1e-5` normalized next to cuspidal edges, with vertex tolerances covering the
+measured 3D gap.
+
+*Region-masked fits and stretched charts over near-singular valleys (`fit::Region`, `patch::Pinch`,
+`chart::Stretch`).* Where the spine's swept surface is nearly singular (`|σ_θ × σ_t|` small along a
+valley, `canal::near_singular_points`), the offset sheet's normal turns steeply on the scale
+`se = |N|/|J e|`, blowing up tensor-product B-spline grids to over 1400 × 1800 spans. Faces are now
+checked against `tol` only on cells meeting their trimmed region (`fit::fit_surface_local_on`), and
+faces over or near a pinch are offered an `asinh`-stretched chart (`chart::Stretch`) in the pinch's
+principal directions `(d, e)`.
+
+*Double-tip self-crossing lenses (`assemble::split_lines`).* Curve 25 on patch 17 joins two
+swallowtail tips at `(7.3033, 0.4003)` and `(7.7215, 0.4537)`, forming an eye-shaped hole inside
+one face with no single global separating parameter line. `split_lines` now detects all tips of a
+self-crossing and, where no global line separates the two pre-images, places a local separating
+parameter line through each tip. Both tips get `Shear` charts (8 × 8 spans each), no face holds
+both pre-images, `occt-check::Analyzer` passes (`valid = true`), `harness/mass` drops from 64 s to
+~3 s, and its STEP volume (`13.789847360777`) and area (`66.748390283531`) agree with `occt-gprop`
+(`13.789847360875` / `66.748390284248`) to 1e-11 relative.
+
+*Exact canal Booleans and tangential saddle snapping (`sweep_canal_boolean`, `ssi::snap_saddles`).*
+Intersecting the fitted 68-face and 160-face B-spline solids via `occt-bop` exceeded 120 s.
+`sweep_canal_boolean` combines two canal sweeps directly on their closed-form `RawShell`s with the
+exact combined membership oracle (`Op::Fuse`, `Op::Common`, `Op::Cut`), allowing multiple disjoint
+solids (`assemble::solid_from_raw_boolean` / `shells_to_shape`). Because both sweeps share the
+initial torus at `t = 0`, eight pairs of envelope sheets meet at tangential saddle points
+(`n_a × n_b = 0`) where 4×4 crossing Newton has a `√ε` floor. `ssi::snap_saddles` solves the
+5-equation tangency system `[P_a − P_b, n_a·P_{b,u}, n_a·P_{b,v}] = 0` by Gauss–Newton to `1e-12`
+and inserts the exact saddle node into both curves. All four crossed cases build valid closed B-reps
+in 6–11 s:
+
+| Case | Time | STEP | Solids / Shells / Faces | Volume (harness, STEP) | Area (harness, STEP) |
+|---|---|---|---|---:|---:|
+| `tumbling-torus-crossed-forward` | 2.0 s | 5.6 MB | 1 / 1 / 68 | 16.610999810155 | 79.331896409545 |
+| `tumbling-torus-crossed-reverse` | 6.8 s | 9.3 MB | 1 / 1 / 160 | 13.789847360777 | 66.748390283531 |
+| `tumbling-torus-crossed-union` | 10.2 s | 12 MB | 1 / 2 / 226 | 25.784268145712 | 109.216276562519 |
+| `tumbling-torus-crossed-intersection` | 11.0 s | 7.9 MB | 1 / 1 / 195 | 4.616579023555 | 36.864010133426 |
+| `tumbling-torus-crossed-difference` | 9.9 s | 11 MB | 4 / 4 / 225 | 11.994420785697 | 78.854772182781 |
+
+Inclusion–exclusion through STEP holds to 5.5e-11 relative in volume (`union + intersection` vs
+`forward + reverse`, and `difference + intersection` vs `forward`) and 1.0e-11 relative in area.
+An independent slice-quadrature checker (`slices.rs`, using no B-rep or envelope) confirms the
+reverse volume.
+
 ## Open
 
 - The crossed tumbles: see the section above. Their degenerate ends are now placed, with nodes and uncertainty measured in
