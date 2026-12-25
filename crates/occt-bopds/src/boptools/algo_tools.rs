@@ -494,10 +494,10 @@ impl AlgoTools {
         if bt::degenerated(e_sp) || bt::degenerated(e_or) {
             return (false, 1);
         }
-        let (c_sp, _, f_sp_raw, l_sp_raw) = bt::curve(e_sp);
-        let (c_or, _, _, _) = bt::curve(e_or);
+        let (c_sp, at_sp, f_sp_raw, l_sp_raw) = bt::curve(e_sp);
+        let (c_or, at_or, _, _) = bt::curve(e_or);
         if let (Some(a), Some(b)) = (&c_sp, &c_or) {
-            if Arc::ptr_eq(a, b) {
+            if Arc::ptr_eq(a, b) && at_sp == at_or {
                 return (e_sp.orientation() != e_or.orientation(), 0);
             }
         }

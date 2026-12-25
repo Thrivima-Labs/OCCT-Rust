@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
+use occt_bop::ShapeKey;
 use occt_brepbuilder::{MakeFace, MakeWire};
 use occt_geom::geom2d::{BSplineCurve2d, Curve2d};
 use occt_geom::{
@@ -279,7 +280,7 @@ pub(crate) fn try_build_convex_polyhedron_all_edges_fillet(
     }
 
     // Verify ALL non-degenerate edges of `input` are in `specs`.
-    let spec_keys: HashSet<usize> = specs
+    let spec_keys: HashSet<ShapeKey> = specs
         .iter()
         .map(|s| FilletHistory::key(s.edge.as_shape()))
         .collect();
@@ -1539,7 +1540,7 @@ pub(crate) fn try_build_nonconvex_drafted_polyhedron_all_edges_fillet(
     }
 
     // Verify ALL non-degenerate edges of `input` are in `specs`.
-    let spec_keys: HashSet<usize> = specs
+    let spec_keys: HashSet<ShapeKey> = specs
         .iter()
         .map(|s| FilletHistory::key(s.edge.as_shape()))
         .collect();
@@ -3106,7 +3107,7 @@ pub(crate) fn try_build_minkowski_prism_fillet(
     }
     let plane_faces = unique_planes;
 
-    let spec_keys: HashSet<usize> = specs.iter().map(|s| FilletHistory::key(s.edge.as_shape())).collect();
+    let spec_keys: HashSet<ShapeKey> = specs.iter().map(|s| FilletHistory::key(s.edge.as_shape())).collect();
 
     // --- Case 1: Circular-segment / half-cylinder (3 unique planes + 1 cylinder, all boundary edges selected) ---
     if plane_faces.len() == 3 && cyl_faces.len() == 1 {

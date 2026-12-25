@@ -57,7 +57,7 @@ Speed ratios are OCCT time ÷ Rust time where the reports give them that way; se
 
 | Crate | What | Tests | Report |
 |---|---|---|---|
-| occt-envelope | Solids swept by a tool under a compound rigid motion (turns about fixed, possibly skew lines and slides, one parameter) and their Booleans with a workpiece. Prisms of polygons under planar motions (exact section-by-section Booleans); convex polyhedra and ring tori under any compound motion: closed-form offset sheets of the spine's swept surface, conical points blown up, self-crossings traced exactly, global trimming against the exact swept set, shared-edge B-rep with measured tolerances (surfaces 1e-10, curves 1e-10 of the size); the faces meeting at a swallowtail's tip rebuilt over regular graph charts, so readers of the STEP file (brep-bench's harness/mass) agree with occt-gprop to 1e-9. Entry point `sweep_solid(tool: &Shape, motion: &CompoundMotion, t0, t1)`; refusals are `EnvelopeError` with a message for the user. brep-bench: tumbling-torus half-turn and thin pass, torus and full-turn built (unsettled; agree with leancad to 6e-10), near-orthogonal tumbles built (small-angle crossings certified in space), crossed tumbles refused; worm wheel hobbed by its worm passes (`sweep_hob`, 1e-9 of the two-kernel mean), helicon and spiroid face gears built (`sweep_tapered_hob`, the contact charted along the worm; volumes within 2e-9 of an integral without envelopes); a tapered worm's thread swept as a solid in mesh built (`sweep_thread`, its raw boundary a graph whose nodes are proved complete; volume within 5e-9 of an integral without envelopes); steady compound motions (coaxial turns) reduced to one step; convex polyhedra under any compound motion (`sweep_polyhedron`: face, edge and vertex sheets, collapsed patch sides, a membership walk certified by tangent parabolas): tumbling cube passes; a blank of revolution cut by one (`cut_revolved_blank`: tool parts certified never to reach the blank are not swept): hypoid passes (4e-10 through STEP), straight bevel built (unsettled); planar candidates overlapping along a stretch (a symmetric tool's corners on one circle) cut and merged, steady turns as exact arcs; steady motions of other B-rep tools handed to occt-solidsweep; membership walks with proved motion bounds (hypoid 1.2 s) | 68 pass | [occt-envelope.md](occt-envelope.md) |
+| occt-envelope | Solids swept by a tool under a compound rigid motion (turns about fixed, possibly skew lines and slides, one parameter) and their Booleans with a workpiece. Prisms of polygons under planar motions (exact section-by-section Booleans); convex polyhedra and ring tori under any compound motion: closed-form offset sheets of the spine's swept surface, conical points blown up, self-crossings traced exactly, global trimming against the exact swept set, shared-edge B-rep with measured tolerances (surfaces 1e-10, curves 1e-10 of the size); the faces meeting at a swallowtail's tip rebuilt over cusp-aligned charts (the patch's parameters sheared along the cuspidal edge, solved exactly: analytic, 8 × 8 spans a face; graph charts where a patch has no closed-form cusp function), so readers of the STEP file (brep-bench's harness/mass) agree with occt-gprop to 1e-9. Entry point `sweep_solid(tool: &Shape, motion: &CompoundMotion, t0, t1)`; refusals are `EnvelopeError` with a message for the user. brep-bench: tumbling-torus half-turn and thin pass, torus and full-turn built (unsettled; agree with leancad to 6e-10), near-orthogonal tumbles built (small-angle crossings certified in space; a hollow result is one solid with a connected shell per boundary part, the voids classified against the outer one), crossed tumbles refused; worm wheel hobbed by its worm passes (`sweep_hob`, 1e-9 of the two-kernel mean), helicon and spiroid face gears built (`sweep_tapered_hob`, the contact charted along the worm; volumes within 2e-9 of an integral without envelopes); a tapered worm's thread swept as a solid in mesh built (`sweep_thread`, its raw boundary a graph whose nodes are proved complete; volume within 5e-9 of an integral without envelopes); steady compound motions (coaxial turns) reduced to one step; convex polyhedra under any compound motion (`sweep_polyhedron`: face, edge and vertex sheets, collapsed patch sides, a membership walk certified by tangent parabolas): tumbling cube passes; a blank of revolution cut by one (`cut_revolved_blank`: tool parts certified never to reach the blank are not swept): hypoid passes (4e-10 through STEP), straight bevel built (unsettled); planar candidates overlapping along a stretch (a symmetric tool's corners on one circle) cut and merged, steady turns as exact arcs; steady motions of other B-rep tools handed to occt-solidsweep; membership walks with proved motion bounds (hypoid 1.2 s) | 72 pass | [occt-envelope.md](occt-envelope.md) |
 
 ## Running
 
@@ -141,6 +141,41 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   at a seam or a pole are one wall. A ball-end mill slid aslant is now 9 faces with no fitted surface (3 cylinders,
   3 planes, 2 sphere pieces, 1 extrusion; was 12 with 5 B-splines), 14–28 ms CPU a move (was 30–62): the shadow
   measure (~9 ms) and the volume certificate (~8 ms) are most of it.
+- **Seams only where a face spans its period (round 5):** a characteristic curve is cut at a seam of its face
+  only when the face spans the whole period there. On a corner's quarter torus (`v` from −π/2 to 0) a curve ends
+  on the bottom circle a rounding below −π/2, and that was read as crossing the torus's `v` seam, which the face
+  does not span ("crosses a seam no edge lies on"): a bull-nose slid in some directions, and the bull-nose along
+  the looping spline at t = 127/128, were refused. Now its copy of the period is the one nearest the face's
+  middle. `tests/axial_slides.rs` `bull_nose_slid_level_where_a_curve_ends_a_rounding_off_its_face` (closed
+  form, 1e-9). The looping spline now reaches its real limit: the sheet of the inner contact folds where the
+  curve turns tighter than the mill (radius 1.79 < 2).
+- **Closed meet loops refused for that reason (round 5):** a tool with a cavity slid by less than the cavity's
+  width (a hollow ball) leaves a void bounded where its start and end places meet along a closed curve that
+  touches no contour or edge. The tracer starts from arcs and finds such a loop only when it comes close to one;
+  otherwise the build failed for another reason (the shell did not close). Now a failed layered build looks for a
+  meet curve inside a cell before it reports: paths of a grid are followed until a gap between crossings, less the
+  motion's length, changes sign or the crossings change; a sign change first, crossed by no traced meet curve, is
+  such a loop, and the refusal names it. Only on the failure path (no cost to a sweep that builds). A loop smaller
+  than the grid (1/24 of the window) can still be refused for the other reason; nothing is returned either way.
+  `tests/closed_forms.rs` `hollow_ball_slid_less_than_its_cavity_is_refused_for_its_closed_meet` (lengths 0.3 to
+  3.9 in two directions refused for that reason; 4.5 the slid ball's closed form).
+- **Contact on one side of an edge (round 5):** an edge along which `g ≡ 0` on one face only (a half ring cut
+  by a plane through its axis that holds the turn's axis: the cut circle is a characteristic curve of the torus,
+  the flat cut leads or trails whole) was taken as no contact edge, since that needed `g ≡ 0` on every side. The
+  torus's roots were then read off `g` itself along the circle, zero to rounding, and a sharp edge's lead/trail
+  sign likewise: the envelope route returned a wrong envelope its volume certificate caught, and the general
+  route found saddles that end nowhere or an arrangement that "changes". Now a face takes such an edge as its
+  own contact edge (`contact_side`), its roots where `g`'s derivative across it changes sign, and the general
+  route's silhouette ranges read the sign of that derivative into the face. An edge with `g ≡ 0` on neither side
+  takes the same path as before; on both sides its roots are as before, and a sharp one's lead/trail sign comes
+  from the derivative instead of from rounding. `tests/half_rings.rs`: half rings turned and
+  carried round an arc against the closed-form swing (radii 1.5/0.5, 1.5/1.2, 2/0.3, both halves, 1e-7; the
+  built sheets are fitted, the flux agrees to 6e-11), and both halves along the S at equal volumes by the
+  path's symmetry. These are the pieces of the ring carried along a spline (its union is open).
+- band.rs takes an edge's direction in a wire from the edge's own orientation, not from
+  `WireExplorer::orientation` (the current vertex's in the edge, which says nothing for an edge closed on one
+  vertex). No band wire holds such an edge yet (a region closing round the axis is refused before), so nothing
+  changes now.
 - **Cylinders slid along their axes (round 5):** the steady slide refused any face sliding within itself that was not
   flat (a ball-end mill's shank plunged or raised). A face on a cylinder whose axis runs along the slide now sweeps
   its region of the cylinder, built in the face's own parameters (the slide shifts `v` only) as a flat face's region
@@ -283,6 +318,32 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 
 ## Open follow-ups across crates
 
+- bopds/bop (General Fuse with many overlapping tools), open, write_exact dumps that read back bit for bit in
+  `/data/occt-bench/a3-scratch/open/` (NOTES.txt there gives each one's replay and numbers). Expected: one valid solid.
+  - `cnc/ball-end-surface-raster` chunk 5 (block plus 48 sweep pieces): valid but 10 solids. It is the first wrong
+    chunk; chunks 6, 7 and 11 build on its output (22 solids at a negative volume, 117 solids invalid, then the
+    occt-math panic below).
+  - `cnc/five-axis-dome` chunk 0 is valid, but leaves vertices at 1e-3 to 6.6e-3. Three sources: PerformEF grows a
+    pave vertex towards the touch point of a circle grazing a curved face (OCCT's on-pave rule; along a tangential
+    contact that point is determined only to about the square root of the tolerance, 1e-5 to 7.5e-4 from a vertex
+    already on the face); MakeBlocks `make_edge`; and `attach_existing_pcurve` (9.1e-4). Chunk 1 then fails:
+    24 solids, invalid, a vertex at 12.1. Its single-tool minimum (block plus tool 2) is invalid in OCCT 8.0.2 too.
+  - Both cases are also too slow for the 60 s limit with the current runner, even before these failures
+    (67 and about 50 chunks of 2–20 s each).
+- occt-math: `NewtonMinimum` met a NaN Hessian in raster chunk 11 and panicked indexing the eigenvalues. It now
+  returns `FunctionError` (`tests/newton_non_finite.rs`). Which caller produced the NaN is not traced yet.
+- occt-solidsweep, a groove that crosses itself and folds (`swept/bull-nose-along-a-looping-spline`, a convex
+  bull-nose translated along a looping Bezier): plan, not started. (1) Passing a point twice: `sweep(K, ∪ Iᵢ) =
+  ∪ sweep(K, Iᵢ)` exactly, so cut the motion into intervals none of which passes a point twice (cut between the two
+  times of each self-crossing of the groove), sweep and certify each by its own flux, unite them through BOP, and
+  certify the union too (`vol(A) + vol(B) = vol(A ∪ B) + vol(A ∩ B)` and an independent total), since BOP can lose
+  volume at tangent joints. (2) The fold: where the curve's radius ρ(t) is below the tool's radius r(z) at some
+  height (1.79 against 2 here), the inner contact's sheet reverses between the two cusp times of the inner offset
+  (a swallowtail). Per height slice, for a disc of radius r on an arc of radius ρ < r, every point of the reversed
+  inner offset lies inside the disc at either end of the stretch (`|q(t) − p(a)|² = ρ² + (r−ρ)² + 2ρ(r−ρ)cos Δ ≤
+  r²`), so over such a stretch the sweep is the outer sheet closed by the tool's two end places, the end places
+  trimmed against each other; the stretch of heights that fold changes with t, which is what makes this a
+  construction of its own. Until then it is refused (the sheet's normal turns over).
 - Performance, all crates: small occt-gp accessors are not inlined across crates without LTO. Benchmark with `cargo run --release --config profile.release.lto="fat" --example bench`, and consider `#[inline]` on gp accessors (side card S1).
 - occt-gp: add unchecked Circ/Elips/Hypr/Parab constructors and an unchecked `Vec2d::angle` (occt-intana needs OCCT's accept-anything behaviour there); `elslib::*_d2/_d3` lack `#[inline]` (occt-geom elementary-surface D2 is 0.74–0.92x without LTO);
   Trsf multiply tuning; NaN-vs-Err cases not in goldens (`Pln(A,B,C,D)` with A=B=C=0, three 2D degenerate inputs);
@@ -342,7 +403,7 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 - occt-feat: PerformFromEnd, the gluing GlobalPerform (unreachable in 8.0.2), LocOpe_Revol's angledec and the other features (MakeDPrism, LinearForm, RevolutionForm, RibSlot, Gluer, SplitShape) not ported. MakeDPrism needs LocOpe_DPrism, which builds its draft with BRepFill_Evolved / OffsetWire (MAT, bisectors: not ported); LinearForm and RevolutionForm are BRepFeat_RibSlot (about 2,700 lines) plus LocOpe_Gluer, BRepAlgoAPI_Section and BRepExtrema_ExtCF; the 2e-7 vs 1e-7 Boolean tolerance follow-up shows in 20 of the 30 prism shapes and most revol shapes. MakePipe's up-to forms fail as in OCCT (GeomConvert refuses an unbounded line; PipeLine along an arc is null in OCCT and in the port).
 - occt-offset: ~~upstream panic caught in `occt-classify` (`brep_class3d.rs:1449-1450`)~~ (**fixed in `0d41be6`**; follow-up: add `SolidClassifier::load` and call it in `occt-bop/src/bopalgo/builder_solid.rs:343`); `DraftAngle`/`MakeDraft`/`MiddlePath`/`MakePipe` deferred; `MakeWireOffset` covers closed planar Line/Circle contours (spline/open awaits `BRepFill_OffsetWire`); `box_10x20x30 +2.0 arc` matches `26/48/24` and `1.28e-14` Hausdorff but `occt-check` flags `valid = false` on trimmed pole wire; 2 minor error quirks (`cyl -12`, `box_top_open -6`). The shape recognizers of `curved_offsets.rs` (spheroids, slant-cut cylinders, ...) are shortcuts, not OCCT ports; the spheroid one now reads the ellipse through the Geom_TrimmedCurve a faithful BRepSweep_Rotation puts under the surface of revolution (it declined every revolved spheroid after the MakeRevol port).
 - occt-hlr: `HLRTopoBRep`, exact curved-surface hiding / `HLRBRep_CInter` / `InterCSurf`, iso-line generation, `MoveOrInsertPoint` surface re-projection on coarse meshes, dual-polygon seam export in `oracle/hlr_poly.cpp`, and `prism oblique` exact hiding deferred; 13/35 poly bucket counts exact (box 5/5, prism 5/5).
-- occt-shapeupgrade: Bezier conversion classes, `FixSmallCurves`/`FixSmallBezierCurves`, `RemoveLocations`, `ShellSewing` deferred; `UnifySameDomain` `f_mod` counts slightly below OCCT in `safe_input_mode`; non-cylindrical periodic unification deferred; `divide_angle` keeps original cap circle edges on cyl/cone (exact F and area); `tilted_plate` and `offset_step` goldens ready to add to tests.
+- occt-shapeupgrade: Bezier conversion classes, `FixSmallCurves`/`FixSmallBezierCurves`, `RemoveLocations`, `ShellSewing` deferred; `UnifySameDomain` `f_mod` counts slightly below OCCT in `safe_input_mode`; a full ring of a cone, torus or sphere in pieces stays in pieces (its new seam is not made); `divide_angle` keeps original cap circle edges on cyl/cone (exact F and area); `tilted_plate` and `offset_step` goldens ready to add to tests.
 - occt-fillet: the general builder still integrates the whole solid after each step (half of integration/nist-ctc-02 before 5f6c9b2, a third after). Keeping each face's volume term across steps would cut that, but a term depends on the reference point (the solid's rough barycentre), and terms about one fixed point differ from it by up to 1e-7 relative: exact reuse needs Gauss to return each face's vector area as well, so the terms can be moved to the new point. `MakeFillet2d` and general freeform multi-stripe `TopOpeBRepDS` reconstruction deferred; extend `solid_builder.rs` to non-axis-aligned prisms, multi-edge var-radius chains, arbitrary `Law_Function`, and asymmetric 3-edge box chamfers; replace sampled sphere-arc cubic Hermite pcurves with exact analytic projection; extend `occt-blend::chfikpart::fcts::proj_pc` to `Circle`/`Ellipse`.
 - occt-envelope, a face gear the worm only just begins to undercut: the public spiroid with its taper between 2.7°
   and 3.9° is refused (2.6° and 4° build). The undercut starts at the blank's inner rim there, and the flank's cusp
@@ -456,17 +517,88 @@ its triangles instead of its STEP file, 76 of brep-bench's 705 cases failed; fou
   the writer drops only a triangle two of whose corners are written as one point. A departure: OCCT keeps the flat
   triangles, without a normal.
 - **Two faces joining the same two points of their shared rim** (tangent sheets, as in Viviani's cut) put four
-  triangles on one segment: `tidy::part_shared_chords` cuts all but one of them. A departure.
+  triangles on one segment, and so does one face folded at its pole, or a chord along an edge that is one segment:
+  `tidy::part_shared_chords` cuts all but one of them. Two edges between the same two points that are one segment each
+  would be the same segment: `model_healer::part_doubled_edges` cuts all but one. Departures.
+- **A face that does not end on its rim** (an ear left out beside an arc, a face narrower than its parameter tolerance
+  or whose rim crosses itself as chords; OCCT 7.9.3 leaves the same holes, and marks the last kind failed):
+  `rim_cover::cover_rim` compares each face's triangles with its rim, segment by segment, and fills what is missing;
+  where next to nothing usable was made it triangulates the face from the rim alone (ears, holes bridged) and refines
+  that to the surface. A face that already ends on its rim keeps its triangles as they are. A departure.
+- **`ShapeFixWire::fix_shifted` was a shortened version** that wrote the range of a reversed edge back to front and
+  lost one pcurve of a seam. It is now the whole of OCCT's, and the grown Reuleaux and Meissner bodies use it: each of
+  their torus patches had one pcurve a period away from the rest of its wire.
 
-Still open, 15 of the 76 (`int-scratch/meshbad.sh` in the benchmark notes): plane faces whose chords cross because the
-face is narrower than the deflection, or with an ear left out beside an arc (cnc/flat-end-mill-profile,
-swept/key-carried-along-a-spline, cnc/pocket-with-an-island; OCCT 7.9.3 leaves the same holes), a face that fails
-outright (fillet/variable-radius-to-a-point), trimmed tori (offset/reuleaux-tetrahedron-grown, offset/meissner-body-grown),
-fillet/nurbs-cylinder-rim, fillet/drafted-cross-inside-corners-run-into-its-rounds, swept/tumbling-cube, and solids
-thinner than the deflection asked for.
+Still open, 6 of the 76 (`int-scratch/meshbad.sh` in the benchmark notes): scale/micron-cylinders-crossed (its integrated volume, not its triangles), singular/block-partitioned-by-saddle-and-plane
+(a partition: more than two faces on an edge), tangent/thin-lens (half a micron thick, against the smallest deflection
+of 2e-7), and three that take over a minute at the deflection that would do: tangent/pole-cap-a-ten-thousandth-high (the
+sphere's grid has as many columns beside the pole as on the equator, as in OCCT), sweep/helical-pipe-forty-turns
+(1.25 million triangles: the search for the circles round a new point grows with their number) and
+scale/plate-drilled-with-ten-thousand-holes (the exact area integral, not the mesh).
+
+## Parts that stand somewhere else
+
+A shape is moved by a `Location` on it; its geometry stays where it was made, and every reader has to apply the
+placement. `occt-shadow/tests/moved_shapes.rs` runs each operation on a part at rest and on the same part turned and
+shifted and holds the two results to be one. Of 58 operations 13 differed (a moved part refused, or a wrong result),
+of the round-edge blends added later another one; none differ now. Two kinds of fault, all porting mistakes:
+
+- **Geometry read without its placement.** `brep::tool::curve(e)` and `tool::surface(f)` return the geometry *and* a
+  location (`BRep_Tool::Curve(E, L, f, l)`); `curve_transformed` and `surface_transformed` are OCCT's other form, with
+  the location applied. Callers that dropped the location now use the second: occt-brepfill (location and section
+  laws, placement of sections, sweep, corners, compatible wires, pipe), occt-inttools, occt-offset (engine, faces to
+  draft, analysis, 2D offsets), occt-shapefix, occt-shapeanalysis, occt-shapeupgrade and the cone seam of occt-mesh.
+  `BOPTools`' test for one curve under two edges takes the placements into account too.
+- **Tables keyed by the body alone.** The top of an extrusion is its bottom moved: one body, two faces, two edges.
+  A table keyed by the body's address takes one for the other; OCCT's `IsSame` maps do not. Now keyed by body and
+  placement: the fillets' and chamfers' history (`Generated(top edge)` gave the bottom edge's face), lofts, pipes and
+  sweeps, and the polyhedral hidden-line algorithm (it dropped the top face of an extrusion).
+
+And three things found with them:
+
+- **A smooth loft's edges kept the tolerance they were made with.** OCCT ends `BRepOffsetAPI_ThruSections` with
+  `BRepLib::SameParameter` and `UpdateTolerances`; the port ran the first on copies it then dropped. It now works on
+  the loft itself, and an error there is an error of the loft.
+- **The ball at a corner of a rounded offset lacked its degenerated edge at the pole** in two of the builders, on
+  purpose: the wire did not close in the parameter plane, and nine of brep-bench's offsets failed BRepCheck in memory
+  (they read back valid).
+- **`UnifySameDomain` lost or moved material**, see below.
+
+New: `occt_brepbuilder2::modifier::Unplaced`, a copy of a shape with every placement worked into its geometry, with
+the way from the old shapes to the new. All curves and point records are kept; a mirrored or scaled placement is
+refused. The fillet and chamfer builders work on such a copy when their input is placed.
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- shapeupgrade (`UnifySameDomain`): what is merged must cover what was there. The merged edge is one curve through
+  the whole chain, checked against every piece of it and against each face to within the edge's tolerance; every
+  merged face must have the area of the faces it replaces and enclose nothing between itself and them
+  (`union_edge::same_cover`, measured at 1e-8), and so must the shape as a whole. A merge that fails is taken back,
+  with the vertices it removed, and the rest is merged again; at worst the shape comes back as it was. OCCT has
+  no such check, and without it this port's faults passed unseen: a cone slid into itself and fused (339.47) came
+  back as 264.54. Curves of the merged face are brought onto one turn of a periodic surface, holes included, on a surface of the face's own, and the wire
+  fixer's `FixShifted` is off when the faces' edges are merged: it moves each wire into the surface's own range by
+  itself, and so a hole away from the edge round it. A ring merged from pieces of a cone, a torus or a sphere all the
+  way round would need a new seam; it stays in pieces (`occt-shapeupgrade/tests/union_edges.rs`).
+- offset (`MakeOffsetShape`, `MakeThickSolid`): when the offset of a placed part is refused, it is tried once more in
+  the part's own axes and the result moved back, with its history (`own_frame`). Some of the exact builders know
+  only faces square to the axes; what is possible for a part at rest is now possible for it anywhere. OCCT has no
+  such builders.
+- intana (IntAna_QuadQuadGeo, cylinder/sphere): the geometric case, where the sphere is centred on the cylinder's
+  axis, takes a centre within the tolerance of the axis (the IntPatch tangential tolerance, the faces' own) as on
+  it, and the circles are centred on the axis itself. Radii within that tolerance of each other give the one
+  circle the two surfaces touch along. OCCT asks for distance 0.0 exactly and for the sphere to be exactly at
+  least as wide. A ball-end mill slid along a raster pass meets the next move's ball, centred on the swept
+  cylinder's axis only to rounding, along such a circle. OCCT sent that pair to the marching code, which gave a
+  section curve of tolerance 4.59. PutPaveOnCurve grew a vertex on it to 4.24, the stick-vertex merge swallowed
+  38 vertices, and the multi-tool Cut of the plate by three moves came out invalid (occt-rs before; OCCT gives
+  the same curve and only escapes this by which end of the curve it picks). Now the pair gives the exact circle,
+  and the Cut at once matches the cuts one at a time (`occt-bop/tests/ball_joint_sweeps.rs`;
+  `occt-intana/tests/cylinder_sphere_tolerant.rs`, which keeps centres off the axis by more than the tolerance on
+  the general path). With a tolerance of 0 the old exact test applies. The OCCT goldens that fall inside this
+  domain are checked with tolerance 0 (`occt-intana/tests/quad_quad_geo.rs`) or counted apart
+  (`occt-intss/tests/intss_impimp.rs`, 14 of 1440); `occt-inttools/tests/ff_sampled_analytic.rs` now expects the
+  exact arc where OCCT approximated a loop (2.9e-4) and two arcs (8.06e-5) along the same contact.
 - bopds (PaveFiller MakeBlocks): a section pave block whose ends lie on an existing ON/IN edge (its vertices, or on
   it within tolerance) is taken for that edge when `IsExistingPaveBlock`'s middle-point test rejects it but the edge,
   end to end, lies on both faces' surfaces and the strip between the section line and the edge (points a quarter,
@@ -587,6 +719,17 @@ thinner than the deflection asked for.
   the volume swept, `v · ∫ n dA` with the vector area ½∮ p × dp, decides instead. Prisms of faces whose middle
   is on them are unchanged (prim_prism goldens bit-identical); `occt-prim/tests/prism.rs`
   `prism_of_a_face_whose_uv_middle_is_off_it`. The revolution sweep keeps OCCT's rule.
+- prim (58f7be5, bench/a4): `canonical_extrusion` makes the extrusion of a Bezier or B-spline curve a plane when
+  the curve lies in a plane holding the direction (every pole within `CONFUSION` of it) and runs across the
+  direction without turning back; OCCT's GeomAdaptor_SurfaceOfLinearExtrusion keeps every such extrusion a
+  SurfaceOfLinearExtrusion. Kept because `fillet/bezier-dome-one-edge` (a column cut from a Bezier patch, its
+  side to fillet) needs the plane: with OCCT's rule it is refused. The plane is built from the poles (through
+  the first, `d` and the pole furthest from that line; x along the curve's progress across `d`, normal that ×
+  `d`), no longer from the curve's tangent at its start: a profile piece of a drum's end shadow seen almost edge
+  on (an ellipse 2.3e-7 wide, `swept/drum-pushed-aslant-through-plate` at seed 15's sizes) starts square to its
+  plane, the plane through that tangent stood square to the piece, and the slot failed the B-rep check. A
+  curve spread across `d` by `CONFUSION` or less stays an extrusion. `occt-prim/tests/prism.rs`
+  `prism_of_a_spline_turning_sharply_at_its_start`; prim_prism goldens unchanged (the same 37 known failures).
 - brepalgoapi (PR #1): `build()` after `new()` does not run the boolean a second time (`Built::holds` in
   `algo.rs`, `boolean_op.rs`, `section.rs`). OCCT reruns it on arguments whose tolerances the first run raised;
   `integration/nist-ctc-05` gets 729 STEP edges instead of 725 and a 1.2e-12 volume difference. No golden covers it.

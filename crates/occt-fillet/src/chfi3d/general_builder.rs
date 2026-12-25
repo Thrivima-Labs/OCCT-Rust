@@ -27,6 +27,7 @@ use occt_blend::chfids::ChamfMethod;
 use occt_bop::{Common, Cut, Fuse};
 use occt_brepadaptor::{BRepAdaptorCurve, BRepAdaptorSurface};
 use occt_brepbuilder::MakeSolid;
+use occt_brepbuilder2::modifier::Unplaced;
 use occt_check::Analyzer;
 use occt_classify::brep_class3d::SolidClassifier;
 use occt_geom::geom2d::{BezierCurve2d, Circle2d, Curve2d, Line2d};
@@ -42,10 +43,10 @@ use occt_sewing::Sewing;
 use occt_topo::brep::tool as brep_tool;
 use occt_topo::top_abs::State;
 use occt_topo::top_exp;
-use occt_topo::topods::{edge as to_edge, face as to_face, shell as to_shell, Iterator as TIterator};
+use occt_topo::topods::{edge as to_edge, face as to_face, shell as to_shell};
 use occt_topo::{
-    Builder as BRepBuilder, Edge, Face, IndexedDataMapOfShape, IndexedDataMapOfShapeListOfShape,
-    IndexedMapOfShape, Location, Orientation, Shape, ShapeEnum, Vertex,
+    Builder as BRepBuilder, Edge, Face, IndexedDataMapOfShapeListOfShape, IndexedMapOfShape,
+    Orientation, Shape, ShapeEnum, Vertex,
 };
 
 use crate::chfi3d::corner_network;
@@ -3653,15 +3654,9 @@ fn build_step_tool(
             let mut blend_face = revol.generated(blend_edge.as_shape()).into_iter().next();
 
             if !*is_full {
-                let (baked_tool, fmap) = bake_non_identity_locations(&tool)?;
-                tool = baked_tool;
-                if let Some(ref bf) = blend_face {
-                    let mut k = bf.clone();
-                    k.set_orientation(Orientation::Forward);
-                    if let Some(mapped) = fmap.seek(&k) {
-                        blend_face = Some(mapped.clone());
-                    }
-                }
+                let flat = without_placements(&tool)?;
+                tool = flat.shape().clone();
+                blend_face = blend_face.map(|f| flat.copy_of(&f).unwrap_or(f));
             }
 
             if shape_volume(&tool) < 0.0 {
@@ -3700,212 +3695,9 @@ fn advance_history_shapes(
     *tracked = next;
 }
 
-/// Rebuild a solid/shape baking every accumulated `Location` directly into unique
-/// identity-location TShapes (vertices, edges, wires, faces, shells, solids).
-///
-/// This decouples prisms created with `MakePrism(..., copy = false)` whose top and bottom
-/// caps share one `TShape` with different `Location` translations, so `occt_bop` always
-/// sees distinct identity-location faces and edges.
-fn bake_non_identity_locations(s: &Shape) -> Result<(Shape, IndexedDataMapOfShape<Shape>)> {
-    let mut has_loc = !s.location().is_identity();
-    if !has_loc {
-        let mut ex = occt_topo::Explorer::find(s, ShapeEnum::Face);
-        while ex.more() {
-            if !ex.current().location().is_identity() {
-                has_loc = true;
-                break;
-            }
-            ex.next();
-        }
-    }
-    if !has_loc {
-        let mut ex = occt_topo::Explorer::find(s, ShapeEnum::Edge);
-        while ex.more() {
-            if !ex.current().location().is_identity() {
-                has_loc = true;
-                break;
-            }
-            ex.next();
-        }
-    }
-    let mut face_map: IndexedDataMapOfShape<Shape> = IndexedDataMapOfShape::new();
-    if !has_loc {
-        return Ok((s.clone(), face_map));
-    }
-
-    let bb = BRepBuilder;
-    let mut vert_map: IndexedDataMapOfShape<Vertex> = IndexedDataMapOfShape::new();
-    let mut edge_map: IndexedDataMapOfShape<Edge> = IndexedDataMapOfShape::new();
-
-    // Helper: key shape with Forward orientation and accumulated location.
-    let key_of = |sh: &Shape, loc: &Location| -> Shape {
-        let mut k = sh.located(loc.clone());
-        k.set_orientation(Orientation::Forward);
-        k
-    };
-
-    let rebuild_vertex = |v_sh: &Shape,
-                          parent_loc: &Location,
-                          vmap: &mut IndexedDataMapOfShape<Vertex>|
-     -> Vertex {
-        let acc = parent_loc.multiplied(v_sh.location());
-        let k = key_of(v_sh, &acc);
-        if let Some(nv) = vmap.seek(&k) {
-            return nv.clone();
-        }
-        let v_at = occt_topo::topods::vertex(&k).unwrap();
-        let p = brep_tool::pnt(&v_at);
-        let tol = brep_tool::tolerance_vertex(&v_at);
-        let nv = bb.make_vertex(&p, tol);
-        vmap.add(&k, nv.clone());
-        nv
-    };
-
-    let rebuild_edge = |e_sh: &Shape,
-                        parent_loc: &Location,
-                        vmap: &mut IndexedDataMapOfShape<Vertex>,
-                        emap: &mut IndexedDataMapOfShape<Edge>|
-     -> Result<Edge> {
-        let acc = parent_loc.multiplied(e_sh.location());
-        let k = key_of(e_sh, &acc);
-        if let Some(ne) = emap.seek(&k) {
-            return Ok(ne.clone());
-        }
-        let e_at = to_edge(&k)?;
-        let tol = brep_tool::tolerance_edge(&e_at);
-        let (c_opt, c_loc, first, last) = brep_tool::curve(&e_at);
-        let new_c = match c_opt {
-            Some(c) => Some(Arc::new(c.transformed(c_loc.transformation())?)),
-            None => None,
-        };
-        let ne = bb.make_edge(new_c, tol);
-        if brep_tool::degenerated(&e_at) {
-            bb.degenerated(&ne, true)?;
-        }
-        let _ = bb.same_parameter(&ne, brep_tool::same_parameter(&e_at));
-        let _ = bb.same_range(&ne, brep_tool::same_range(&e_at));
-
-        let mut it_v = TIterator::new(e_sh, false, false);
-        while it_v.more() {
-            let v_child = it_v.value();
-            let v_ori = v_child.orientation();
-            let nv = rebuild_vertex(v_child, &acc, vmap);
-            let nv_ori = nv.oriented(v_ori);
-            bb.add(&ne, &nv_ori)?;
-            let v_at_in_e = occt_topo::topods::vertex(&v_child.located(acc.multiplied(v_child.location())))?
-                .oriented(v_ori);
-            if let Ok(par) = brep_tool::parameter(&v_at_in_e, &e_at) {
-                let _ = bb.update_vertex_on_edge(&nv_ori, par, &ne, tol);
-            }
-            it_v.next();
-        }
-        if first <= last && first.is_finite() && last.is_finite() {
-            let _ = bb.range(&ne, first, last, false);
-        }
-        emap.add(&k, ne.clone());
-        Ok(ne)
-    };
-
-    let rebuild_face = |f_sh: &Shape,
-                        parent_loc: &Location,
-                        vmap: &mut IndexedDataMapOfShape<Vertex>,
-                        emap: &mut IndexedDataMapOfShape<Edge>,
-                        fmap: &mut IndexedDataMapOfShape<Shape>|
-     -> Result<Face> {
-        let acc = parent_loc.multiplied(f_sh.location());
-        let k = key_of(f_sh, &acc);
-        if let Some(nf_sh) = fmap.seek(&k) {
-            return Ok(to_face(nf_sh)?);
-        }
-        let f_at = to_face(&k)?;
-        let tol = brep_tool::tolerance_face(&f_at);
-        let (s_opt, s_loc) = brep_tool::surface(&f_at);
-        let new_s = match s_opt {
-            Some(s) => Some(Arc::new(s.transformed(s_loc.transformation())?)),
-            None => None,
-        };
-        let nf = bb.make_face(new_s, tol);
-
-        let mut it_w = TIterator::new(f_sh, false, false);
-        while it_w.more() {
-            let w_child = it_w.value();
-            let w_ori = w_child.orientation();
-            let w_acc = acc.multiplied(w_child.location());
-            let nw = bb.make_wire();
-            let mut it_e = TIterator::new(w_child, false, false);
-            while it_e.more() {
-                let e_child = it_e.value();
-                let e_ori = e_child.orientation();
-                let ne = rebuild_edge(e_child, &w_acc, vmap, emap)?;
-
-                // Copy pcurve(s) for this edge on this face (unchanged under rigid surface transform).
-                let e_at_k = key_of(e_child, &w_acc.multiplied(e_child.location()));
-                let e_at = to_edge(&e_at_k)?;
-                let e_tol = brep_tool::tolerance_edge(&e_at);
-                if brep_tool::is_closed_on_face(&e_at, &f_at) {
-                    let ef = e_at.oriented(Orientation::Forward);
-                    let er = e_at.oriented(Orientation::Reversed);
-                    let (c1, _, _, _) = brep_tool::curve_on_surface(&ef, &f_at);
-                    let (c2, _, _, _) = brep_tool::curve_on_surface(&er, &f_at);
-                    if c1.is_some() || c2.is_some() {
-                        let _ = bb.update_edge_pcurves_face(&ne, c1, c2, &nf, e_tol);
-                    }
-                } else {
-                    let (pc, fp, lp, _) = brep_tool::curve_on_surface(&e_at, &f_at);
-                    if let Some(pc) = pc {
-                        let _ = bb.update_edge_pcurve_face(&ne, Some(pc), &nf, e_tol);
-                        if fp <= lp && fp.is_finite() && lp.is_finite() {
-                            let _ = bb.range(&ne, fp, lp, false);
-                        }
-                    }
-                }
-
-                bb.add(&nw, &ne.oriented(e_ori))?;
-                it_e.next();
-            }
-            nw.set_closed(w_child.closed());
-            bb.add(&nf, &nw.oriented(w_ori))?;
-            it_w.next();
-        }
-        fmap.add(&k, nf.as_shape().clone());
-        Ok(nf)
-    };
-
-    let root_loc = s.location().clone();
-    let rebuild_shell = |sh_shape: &Shape,
-                         parent_loc: &Location,
-                         vmap: &mut IndexedDataMapOfShape<Vertex>,
-                         emap: &mut IndexedDataMapOfShape<Edge>,
-                         fmap: &mut IndexedDataMapOfShape<Shape>|
-     -> Result<Shape> {
-        let acc = parent_loc.multiplied(sh_shape.location());
-        let nsh = bb.make_shell();
-        let mut it_f = TIterator::new(sh_shape, false, false);
-        while it_f.more() {
-            let f_child = it_f.value();
-            let f_ori = f_child.orientation();
-            let nf = rebuild_face(f_child, &acc, vmap, emap, fmap)?;
-            bb.add(&nsh, &nf.oriented(f_ori))?;
-            it_f.next();
-        }
-        nsh.set_closed(sh_shape.closed());
-        Ok(nsh.into_shape())
-    };
-
-    if s.shape_type() == ShapeEnum::Solid {
-        let nsol = bb.make_solid();
-        let mut it_sh = TIterator::new(s, false, false);
-        while it_sh.more() {
-            let sh_child = it_sh.value();
-            let sh_ori = sh_child.orientation();
-            let nsh = rebuild_shell(sh_child, &root_loc, &mut vert_map, &mut edge_map, &mut face_map)?;
-            bb.add(&nsol, &nsh.oriented(sh_ori))?;
-            it_sh.next();
-        }
-        Ok((nsol.into_shape().oriented(s.orientation()), face_map))
-    } else {
-        Ok((s.clone(), face_map))
-    }
+/// The tools below are swept solids, whose ends share one body.
+fn without_placements(s: &Shape) -> Result<Unplaced> {
+    Unplaced::new(s).map_err(|e| Error::Message(e.to_string()))
 }
 
 /// A single oriented segment in a planar tangent chain on common planar face `F_p`.
@@ -5141,14 +4933,9 @@ fn build_tangent_chain_tool(
                 let raw_last = revol.last_shape().cloned();
                 let raw_bf = revol.generated(blend_edge.as_shape()).into_iter().next();
 
-                let (mut seg_solid, fmap) = bake_non_identity_locations(revol.shape())?;
-                let map_f = |opt: Option<Shape>| -> Option<Shape> {
-                    opt.map(|s| {
-                        let mut k = s.clone();
-                        k.set_orientation(Orientation::Forward);
-                        fmap.seek(&k).cloned().unwrap_or(s)
-                    })
-                };
+                let flat = without_placements(revol.shape())?;
+                let mut seg_solid = flat.shape().clone();
+                let map_f = |opt: Option<Shape>| opt.map(|s| flat.copy_of(&s).unwrap_or(s));
                 let f_first = map_f(raw_first);
                 let f_last = map_f(raw_last);
                 let bf_opt = map_f(raw_bf);
@@ -5698,7 +5485,7 @@ fn run_general_ops(
     }
 
     let unwrapped = unwrap_single_solid(input.clone())?;
-    let (mut current, baked_faces) = bake_non_identity_locations(&unwrapped)?;
+    let mut current = unwrapped.clone();
     let mut gen_tracks: Vec<(Shape, Vec<Shape>)> = Vec::new();
     let mut mod_tracks: Vec<(Shape, Vec<Shape>)> = Vec::new();
 
@@ -5708,13 +5495,7 @@ fn run_general_ops(
         for f in [&sp.orig_f1, &sp.orig_f2] {
             if tracked_face_keys.find_index(f.as_shape()) == 0 {
                 tracked_face_keys.add(f.as_shape());
-                let mut k = f.as_shape().clone();
-                k.set_orientation(Orientation::Forward);
-                let mapped = baked_faces
-                    .seek(&k)
-                    .cloned()
-                    .unwrap_or_else(|| f.as_shape().clone());
-                mod_tracks.push((f.as_shape().clone(), vec![mapped]));
+                mod_tracks.push((f.as_shape().clone(), vec![f.as_shape().clone()]));
             }
         }
     }
@@ -6384,8 +6165,7 @@ pub(crate) fn build_general_variable_chamfer(
             "variable-distance chamfer on this edge",
         ));
     };
-    let unwrapped = unwrap_single_solid(input.clone())?;
-    let (current, _) = bake_non_identity_locations(&unwrapped)?;
+    let current = unwrap_single_solid(input.clone())?;
     let vol_before = shape_volume(&current);
 
     let refused = || {

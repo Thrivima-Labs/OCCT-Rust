@@ -57,7 +57,7 @@ fn make_wire_from_edges(edges: &[Edge], rangdeb: usize, forward: bool) -> Result
 
 fn cut_edge(current_edge: &Edge, param: f64, v_ref: &Vertex) -> Result<(Edge, Edge)> {
     let b = Builder;
-    let (c_opt, _loc, first, last) = tool::curve(current_edge);
+    let (c_opt, first, last) = tool::curve_transformed(current_edge)?;
     let c = c_opt.ok_or(Error::NullObject("BRepFill CutEdge: null curve"))?;
     let p = c.value(param)?;
     let vi = b.make_vertex(&p, confusion());
@@ -82,7 +82,7 @@ fn trim_edge(
 ) -> Result<Vec<Edge>> {
     let mut s = Vec::new();
     let ndec = cut_values.len();
-    let (c_opt, _loc, first, last) = tool::curve(current_edge);
+    let (c_opt, first, last) = tool::curve_transformed(current_edge)?;
     let c = c_opt.ok_or(Error::NullObject("BRepFill TrimEdge: null curve"))?;
     let (vf, vl) = top_exp::vertices(current_edge, false);
     let current_orient = current_edge.orientation();

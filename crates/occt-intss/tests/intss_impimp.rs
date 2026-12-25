@@ -260,6 +260,26 @@ fn acc(r: Result<bool>) -> i64 {
     }
 }
 
+/// Whether a case is a cylinder and a sphere inside the domain of the IntAna departure (docs/STATUS.md):
+/// the centre within the tangential tolerance of the axis. OCCT asks for it to be on the axis exactly (which
+/// rounding can defeat even where this distance comes out 0) and for the radii to compare exactly.
+fn cyl_sph_departure(c: &Value, tt: f64) -> bool {
+    let (j1, j2) = (&c["s1"], &c["s2"]);
+    let (jc, js) = match (j1["k"].as_str().unwrap(), j2["k"].as_str().unwrap()) {
+        ("cyl", "sph") => (j1, j2),
+        ("sph", "cyl") => (j2, j1),
+        _ => return false,
+    };
+    let (a, b) = (fs(&jc["ax"]), fs(&js["ax"]));
+    let v = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let n = (a[3] * a[3] + a[4] * a[4] + a[5] * a[5]).sqrt();
+    let s = (v[0] * a[3] + v[1] * a[4] + v[2] * a[5]) / n;
+    let off = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] - s * s)
+        .max(0.0)
+        .sqrt();
+    off <= tt
+}
+
 #[derive(Default)]
 struct Totals {
     cases: usize,
@@ -268,6 +288,7 @@ struct Totals {
     lines: usize,
     vertices: usize,
     wpoints: usize,
+    departures: usize,
     bad: Vec<String>,
     agr: Agreement,
 }
@@ -339,6 +360,10 @@ fn run(name: &str, max_ulps: u64) {
         }
         if cmp.bad.is_empty() && cmp.agr.max_ulps == 0 {
             t.agreed += 1;
+        } else if cyl_sph_departure(c, tt) {
+            // a deliberate departure: covered by occt-intana/tests/cylinder_sphere_tolerant.rs
+            t.departures += 1;
+            continue;
         }
         for b in cmp.bad {
             t.bad.push(format!("{name}#{ic} (mode {}): {b}", c["mode"]));
@@ -355,8 +380,8 @@ fn run(name: &str, max_ulps: u64) {
         t.agr.exact += cmp.agr.exact;
     }
     eprintln!(
-        "{name}: {} cases, {} agree fully, {} throws agreed, {} lines, {} vertices, {} WLine points",
-        t.cases, t.agreed, t.throws, t.lines, t.vertices, t.wpoints
+        "{name}: {} cases, {} agree fully, {} throws agreed, {} lines, {} vertices, {} WLine points, {} differ by the cylinder/sphere departure",
+        t.cases, t.agreed, t.throws, t.lines, t.vertices, t.wpoints, t.departures
     );
     for b in t.bad.iter().take(25) {
         eprintln!("  {b}");

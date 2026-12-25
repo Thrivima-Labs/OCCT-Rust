@@ -556,7 +556,7 @@ impl TransferParametersProj {
         }
         let (c1, from_loc_raw, f1, l1) = bt::curve(fromedge);
         let from_loc = from_loc_raw.predivided(the_v.as_shape().location());
-        let (c2, _, f2, l2) = bt::curve(toedge);
+        let (c2, f2, l2) = bt::curve_transformed(toedge).unwrap_or((None, 0.0, 0.0));
 
         let anew_v = the_v.as_shape().empty_copied().clone().try_into().ok().unwrap();
         let apv = bt::pnt(&anew_v);

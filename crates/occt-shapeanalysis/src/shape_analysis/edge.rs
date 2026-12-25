@@ -736,7 +736,7 @@ fn is_overlap_part_edges(
     if step <= 0.0 {
         return true;
     }
-    let (Some(c3d), _, f, l) = bt::curve(first_edge) else { return false };
+    let Ok((Some(c3d), f, l)) = bt::curve_transformed(first_edge) else { return false };
     let Ok(gac) = GeomAdaptorCurve::with_bounds(&c3d, f, l) else { return false };
     let mut min_dist = DistShapeShape::default();
     min_dist.load_s1(sec_edge.as_shape());

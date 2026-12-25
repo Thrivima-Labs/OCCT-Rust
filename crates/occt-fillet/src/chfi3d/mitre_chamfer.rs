@@ -30,7 +30,7 @@ use occt_topo::{
     Explorer, Face, IndexedDataMapOfShapeListOfShape, Orientation, Shape, ShapeEnum, Vertex,
 };
 
-use crate::chfi3d::solid_builder::{ChamferEdgeSpec, FilletHistory};
+use crate::chfi3d::solid_builder::{build_without_placements, ChamferEdgeSpec, FilletHistory};
 use crate::error::{Error, Result};
 
 /// A planar face's outward normal and a point on it.
@@ -239,6 +239,10 @@ pub(crate) fn build_mitred_chamfer(
     input: &Shape,
     specs: &[ChamferEdgeSpec],
 ) -> Result<(Shape, FilletHistory)> {
+    build_without_placements(input, specs, mitred_chamfer)
+}
+
+fn mitred_chamfer(input: &Shape, specs: &[ChamferEdgeSpec]) -> Result<(Shape, FilletHistory)> {
     if specs.iter().any(|sp| sp.law.is_some()) {
         return Err(Error::NotImplemented(
             "a mitred chamfer of varying distance",

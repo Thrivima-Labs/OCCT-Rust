@@ -85,7 +85,7 @@ pub fn same_parameter(shape: &Shape, enforce: bool, preci: f64) -> bool {
     let mut exp = Explorer::find(shape, ShapeEnum::Face);
     while exp.more() {
         if let Ok(face) = Face::try_from(exp.current().clone()) {
-            if let (Some(surf), _) = bt::surface(&face) {
+            if let Ok(Some(surf)) = bt::surface_transformed(&face) {
                 let plane_surf = match surf.as_ref() {
                     Surface::Plane(_) => Some(surf.clone()),
                     Surface::RectangularTrimmed(rts) => match rts.basis_surface().as_ref() {
@@ -99,7 +99,7 @@ pub fn same_parameter(shape: &Shape, enforce: bool, preci: f64) -> bool {
                         let mut ed = Explorer::find(face.as_shape(), ShapeEnum::Edge);
                         while ed.more() {
                             if let Ok(edge) = Edge::try_from(ed.current().clone()) {
-                                let (c3d, _, f, l) = bt::curve(&edge);
+                                let (c3d, f, l) = bt::curve_transformed(&edge).unwrap_or((None, 0.0, 0.0));
                                 if let Some(crv) = c3d {
                                     let (c2d, _, _, _) = bt::curve_on_surface(&edge, &face);
                                     if let Some(c2d) = c2d {
@@ -261,7 +261,7 @@ fn get_nearest_edges(
     let edge1 = temp_list.remove(0);
     let (v11, v12) = top_exp::vertices(&edge1, false);
     map_edges.insert(shape_key(edge1.as_shape()));
-    let (Some(c1), _, f1, l1) = bt::curve(&edge1) else {
+    let Ok((Some(c1), f1, l1)) = bt::curve_transformed(&edge1) else {
         return false;
     };
     let is_first1 = vert.as_shape().is_same(v11.as_shape());
@@ -308,7 +308,7 @@ fn get_nearest_edges(
             continue;
         }
         map_edges.insert(shape_key(edge.as_shape()));
-        let (c, _, f, l) = bt::curve(&edge);
+        let (c, f, l) = bt::curve_transformed(&edge).unwrap_or((None, 0.0, 0.0));
         if let Some(curve) = c {
             let p1 = if is_first {
                 curve.value(f).unwrap_or_default()
@@ -464,7 +464,7 @@ pub fn fix_vertex_position(
                 continue;
             };
             let (v1n, v2n) = top_exp::vertices(&edge, false);
-            let (Some(curve), _, f, l) = bt::curve(&edge) else {
+            let Ok((Some(curve), f, l)) = bt::curve_transformed(&edge) else {
                 continue;
             };
             let (Ok(p1), Ok(p2)) = (curve.value(f), curve.value(l)) else {
@@ -523,7 +523,7 @@ pub fn fix_vertex_position(
             let Ok(edge) = Edge::try_from(applied) else {
                 continue;
             };
-            let (Some(curve), _, f, l) = bt::curve(&edge) else {
+            let Ok((Some(curve), f, l)) = bt::curve_transformed(&edge) else {
                 continue;
             };
             let (Ok(p1), Ok(p2)) = (curve.value(f), curve.value(l)) else {
@@ -558,7 +558,7 @@ pub fn least_edge_size(shape: &Shape) -> f64 {
     let mut exp = Explorer::find(shape, ShapeEnum::Edge);
     while exp.more() {
         if let Ok(edge) = Edge::try_from(exp.current().clone()) {
-            let (c3d, _, first, last) = bt::curve(&edge);
+            let (c3d, first, last) = bt::curve_transformed(&edge).unwrap_or((None, 0.0, 0.0));
             if let Some(c) = c3d {
                 let mut bb = BndBox::new();
                 if let Ok(p) = c.value(first) {

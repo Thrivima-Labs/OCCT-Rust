@@ -189,6 +189,54 @@ impl MakeOffset {
     }
 
     pub fn make_offset_shape(&mut self) {
+        self.offset_as_placed();
+        self.retry_along_own_axes(Self::offset_as_placed);
+    }
+
+    /// Runs `build` again on the part laid along its own axes, when it was refused as it stands,
+    /// and turns what comes back to where the part is.
+    fn retry_along_own_axes(&mut self, build: fn(&mut Self)) {
+        if self.done || self.shape_in.is_null() || self.error == OffsetError::NullOffset {
+            return;
+        }
+        let Some(turn) = crate::own_frame::to_own_axes(&self.shape_in) else { return };
+        let back = turn.inverted();
+        let mut laid = MakeOffset::new();
+        laid.initialize(
+            &self.shape_in.moved(&turn),
+            self.offset,
+            self.tol,
+            self.mode,
+            self.inter,
+            self.self_inter,
+            self.join,
+            self.thickening,
+            self.remove_int_edges,
+        );
+        laid.face_offset =
+            self.face_offset.iter().map(|(f, d)| (ShapeKey(f.0.moved(&turn)), *d)).collect();
+        laid.faces = self.faces.iter().map(|f| f.moved(&turn)).collect();
+        build(&mut laid);
+        if !laid.done {
+            return;
+        }
+        for (to, from) in [
+            (&mut self.init_offset_face, &laid.init_offset_face),
+            (&mut self.init_offset_edge, &laid.init_offset_edge),
+            (&mut self.image_init, &laid.image_init),
+        ] {
+            to.clear();
+            for root in from.roots() {
+                let images: Vec<Shape> = from.image(root).iter().map(|s| s.moved(&back)).collect();
+                let _ = to.bind_list(&root.moved(&back), &images);
+            }
+        }
+        self.offset_shape = laid.offset_shape.moved(&back);
+        self.error = OffsetError::NoError;
+        self.done = true;
+    }
+
+    fn offset_as_placed(&mut self) {
         self.done = false;
         self.error = OffsetError::NoError;
         self.offset_shape = Shape::default();
@@ -678,6 +726,11 @@ impl MakeOffset {
     }
 
     pub fn make_thick_solid(&mut self) {
+        self.thicken_as_placed();
+        self.retry_along_own_axes(Self::thicken_as_placed);
+    }
+
+    fn thicken_as_placed(&mut self) {
         self.done = false;
         self.error = OffsetError::NoError;
         self.offset_shape = Shape::default();
@@ -696,7 +749,7 @@ impl MakeOffset {
         }
         if self.faces.is_empty() {
             // No closing faces: behaves identically to MakeOffsetShape.
-            self.make_offset_shape();
+            self.offset_as_placed();
             return;
         }
 

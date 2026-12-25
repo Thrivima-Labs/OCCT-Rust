@@ -110,10 +110,10 @@ impl ShapeFixFixSmallFace {
         if long_edges.len() == 2 {
             let e1 = &long_edges[0];
             let e2 = &long_edges[1];
-            let (Some(c1), _, f1, l1) = bt::curve(e1) else {
+            let Ok((Some(c1), f1, l1)) = bt::curve_transformed(e1) else {
                 return None;
             };
-            let (Some(c2), _, f2, l2) = bt::curve(e2) else {
+            let Ok((Some(c2), f2, l2)) = bt::curve_transformed(e2) else {
                 return None;
             };
             let (Ok(p1a), Ok(p1b), Ok(p2a), Ok(p2b)) =

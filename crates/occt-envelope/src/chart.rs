@@ -26,6 +26,17 @@
 //! A point of the chart is found on the sheet by Newton's method in `(u, v)`, kept on the
 //! face's side of the split line, from the nearest of a table of seeds that excludes the sheet
 //! beyond its fold (where the projection turns over, the sign of its Jacobian changes).
+//!
+//! Where the patch gives its cusp function in closed form ([`Patch::cusp`]: the canal's sheets
+//! and the wedges round their conical points) each face gets the cusp-aligned chart [`Shear`]
+//! instead: the patch's own parameters sheared so that the cuspidal edge through the tip is
+//! `b = 0`. The sheet is analytic there (the graph's `dist^{4/3}` is gone), so a face is fitted
+//! on a few breakpoints (on the forward crossed tumble 8 × 8 spans where the graph charts took
+//! up to 98 × 152), and it is evaluated without a Newton inversion. Its parametrisation stays
+//! singular on `b = 0`, which bounds the face's box and touches the face at the tip alone, and
+//! the box crosses neither the split line nor the edge (but for the tip's own rounding: the
+//! crossing's end is placed to 1e-6), so no point of it is a second pre-image of the face's
+//! points.
 
 use crate::fit::{basis, find_span, fit_curve, flat, CurveFit};
 use crate::motion::{cross, dot, norm, scale, sub, unit, V3};
@@ -554,5 +565,288 @@ impl Graph {
         }
         let c = -dot(nx, inplane) / den;
         Some([x[0] + inplane[0] + c * nt[0], x[1] + inplane[1] + c * nt[1], x[2] + inplane[2] + c * nt[2]])
+    }
+}
+
+/// The cusp-aligned chart of one face at a tip: `(a, b) ↦ uv` with `uv[axis] = sa·a` (the split
+/// line is `a = sa·at`) and `uv[1 − axis] = g(sa·a) + sb·b`, `g` the sheet's cuspidal edge (`D = 0`,
+/// [`Patch::cusp`]) through the tip, solved exactly at every `a`.
+///
+/// The sheet is analytic in `(a, b)`: unlike the graph chart, whose height grows as the distance
+/// to the tip to the power 4/3 and whose fits need knots graded thousands deep to tighten, this
+/// one is fitted on a few breakpoints. Its parametrisation is singular on `b = 0` only (the
+/// cuspidal edge, where `Pu × Pv = 0`), which bounds the face's box and touches the face at the
+/// tip alone; `b ≥ 0` keeps the box on the face's side of the edge, and the split line keeps the
+/// crossing's other pre-image out of it. Points are evaluated directly, and edges map into the
+/// chart from the patch's parameters without inverting anything in space. The signs keep the
+/// face on `b ≥ 0` and the patch's orientation.
+pub struct Shear {
+    pub patch: usize,
+    axis: usize,
+    sa: f64,
+    sb: f64,
+    tip: P2,
+    slope: f64,
+    h: f64,
+    room: [f64; 4],
+    cache: std::sync::Mutex<HashMap<u64, Option<f64>>>,
+}
+
+impl Shear {
+    /// The chart of the face of `cell` whose loops pass through `face` (points in the patch's
+    /// parameters).
+    pub fn new(shell: &RawShell, cell: &Cell, face: &[P2]) -> Result<Shear, String> {
+        let tip = cell.tip;
+        let p = &*shell.patches[tip.patch];
+        if p.cusp(tip.uv[0], tip.uv[1]).is_none() {
+            return Err("the sheet at a swallowtail's tip has no closed-form cusp function to place its cuspidal edge by".into());
+        }
+        let axis = tip.axis;
+        let (ha, h) = if axis == 0 { (cell.hu, cell.hv) } else { (cell.hv, cell.hu) };
+        let fd = p.domain();
+        let mut sh = Shear {
+            patch: tip.patch,
+            axis,
+            sa: 1.0,
+            sb: 1.0,
+            tip: tip.uv,
+            slope: 0.0,
+            h,
+            room: [fd[0] - cell.hu, fd[1] + cell.hu, fd[2] - cell.hv, fd[3] + cell.hv],
+            cache: std::sync::Mutex::new(HashMap::new()),
+        };
+        // the edge's slope at the tip, from D's gradient: it must cross the split line
+        let (ea, ey) = (1e-6 * ha, 1e-6 * h);
+        let (a0, y0) = (tip.uv[axis], tip.uv[1 - axis]);
+        let d = |a: f64, y: f64| sh.d(p, sh.uv_of(a, y)).ok_or("the sheet's cusp function cannot be evaluated next to a swallowtail's tip");
+        let da = (d(a0 + ea, y0)? - d(a0 - ea, y0)?) / (2.0 * ea);
+        let dy = (d(a0, y0 + ey)? - d(a0, y0 - ey)?) / (2.0 * ey);
+        // (in the cell's proportions: the edge runs at most four cells across per cell along)
+        if dy.is_nan() || da.is_nan() || dy.abs() * h <= 0.25 * da.abs() * ha {
+            return Err(format!("the cuspidal edge at a swallowtail's tip runs along its split line (D_a {da:.3e}, D_y {dy:.3e})"));
+        }
+        sh.slope = -da / dy;
+        // the face's side of the edge: where its loops go farthest from it
+        let off: Vec<f64> = face.iter().map(|uv| sh.g(p, uv[axis]).map(|g| uv[1 - axis] - g)).collect::<Option<_>>().ok_or("the cuspidal edge cannot be placed along a face at a swallowtail's tip")?;
+        let far = off.iter().copied().max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
+        if far == 0.0 {
+            return Err("a face at a swallowtail's tip lies on its cuspidal edge".into());
+        }
+        sh.sb = far.signum();
+        // ∂(a, b)/∂(u, v) has determinant sa·sb for axis 0 and −sa·sb for axis 1
+        sh.sa = if axis == 0 { sh.sb } else { -sh.sb };
+        // the tip itself may sit a rounding of the crossing's end off the edge
+        if let Some(worst) = off.iter().map(|o| o * sh.sb).filter(|o| *o < -1e-6 * h).reduce(f64::min) {
+            return Err(format!("a face at a swallowtail's tip crosses its cuspidal edge (by {worst:.3e}, the cell {h:.3e})"));
+        }
+        Ok(sh)
+    }
+
+    fn uv_of(&self, a: f64, y: f64) -> P2 {
+        if self.axis == 0 {
+            [a, y]
+        } else {
+            [y, a]
+        }
+    }
+
+    fn d(&self, p: &dyn Patch, uv: P2) -> Option<f64> {
+        p.cusp(uv[0], uv[1])
+    }
+
+    /// The cuspidal edge's other coordinate at `a`: the root of `D(a, ·)` nearest the edge's
+    /// tangent line at the tip, bracketed outwards from there and closed by regula falsi
+    /// (Illinois) to the rounding. The result depends on `a` alone.
+    fn g(&self, p: &dyn Patch, a: f64) -> Option<f64> {
+        if let Some(y) = self.cache.lock().ok()?.get(&a.to_bits()) {
+            return *y;
+        }
+        let y = self.solve_g(p, a);
+        self.cache.lock().ok()?.insert(a.to_bits(), y);
+        y
+    }
+
+    fn solve_g(&self, p: &dyn Patch, a: f64) -> Option<f64> {
+        let f = |y: f64| self.d(p, self.uv_of(a, y));
+        let y0 = self.tip[1 - self.axis] + self.slope * (a - self.tip[self.axis]);
+        let f0 = f(y0)?;
+        if f0 == 0.0 {
+            return Some(y0);
+        }
+        let mut step = 1e-6 * self.h;
+        let (mut lo, mut flo, mut hi, mut fhi) = loop {
+            if step > 3.0 * self.h {
+                return None;
+            }
+            let ym = y0 - step;
+            let fm = f(ym)?;
+            if fm * f0 <= 0.0 {
+                break (ym, fm, y0, f0);
+            }
+            let yp = y0 + step;
+            let fp = f(yp)?;
+            if fp * f0 <= 0.0 {
+                break (y0, f0, yp, fp);
+            }
+            step *= 2.0;
+        };
+        let mut side = 0i32;
+        for _ in 0..200 {
+            if flo == 0.0 {
+                return Some(lo);
+            }
+            if fhi == 0.0 {
+                return Some(hi);
+            }
+            if hi - lo <= 4.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(self.h) {
+                break;
+            }
+            let mut y = (lo * fhi - hi * flo) / (fhi - flo);
+            if !(y > lo && y < hi) {
+                y = 0.5 * (lo + hi);
+            }
+            let fy = f(y)?;
+            if fy * flo > 0.0 {
+                lo = y;
+                flo = fy;
+                if side == -1 {
+                    fhi *= 0.5;
+                }
+                side = -1;
+            } else {
+                hi = y;
+                fhi = fy;
+                if side == 1 {
+                    flo *= 0.5;
+                }
+                side = 1;
+            }
+        }
+        Some(if flo.abs() <= fhi.abs() { lo } else { hi })
+    }
+
+    /// The chart's coordinates of a point of the patch.
+    pub fn from_uv(&self, p: &dyn Patch, uv: P2) -> Option<P2> {
+        let x = uv[self.axis];
+        Some([self.sa * x, self.sb * (uv[1 - self.axis] - self.g(p, x)?)])
+    }
+
+    /// The patch's parameters at chart coordinates `(a, b)`.
+    pub fn to_uv(&self, p: &dyn Patch, a: f64, b: f64) -> Option<P2> {
+        let x = self.sa * a;
+        let uv = self.uv_of(x, self.g(p, x)? + self.sb * b);
+        (uv[0] >= self.room[0] && uv[0] <= self.room[1] && uv[1] >= self.room[2] && uv[1] <= self.room[3]).then_some(uv)
+    }
+
+    /// The point of the sheet at chart coordinates `(a, b)`.
+    pub fn eval(&self, p: &dyn Patch, a: f64, b: f64) -> Option<V3> {
+        let uv = self.to_uv(p, a, b)?;
+        Some(p.eval(uv[0], uv[1]))
+    }
+
+    /// Whether the cusp function keeps one sign over the chart's box away from `b = 0` (no
+    /// second cuspidal edge in it), sampled on a grid.
+    pub fn box_is_regular(&self, p: &dyn Patch, b: [f64; 4]) -> bool {
+        let mut sign = 0.0;
+        for i in 0..=16 {
+            for j in 1..=16 {
+                let (a, w) = (b[0] + (b[1] - b[0]) * i as f64 / 16.0, b[2].max(0.0) + (b[3] - b[2].max(0.0)) * j as f64 / 16.0);
+                if w <= 1e-3 * b[3] {
+                    continue;
+                }
+                let Some(uv) = self.to_uv(p, a, w) else { return false };
+                let Some(d) = self.d(p, uv) else { return false };
+                if d == 0.0 || (sign != 0.0 && d.signum() != sign) {
+                    return false;
+                }
+                sign = d.signum();
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fit::fit_surface_local;
+
+    /// The swallowtail's normal form `(u, v) ↦ (u, −4v³ − 2uv, 3v⁴ + uv²)`: `Pu × Pv` is
+    /// `(12v² + 2u)(−v², −v, −1)`, so the cuspidal edge is `u = −6v²`; the self-crossing's
+    /// pre-images are `(−2v², ±v)`, tangent at the tip `(0, 0)` to the line `u = 0`.
+    struct Swallowtail;
+
+    impl Patch for Swallowtail {
+        fn eval(&self, u: f64, v: f64) -> V3 {
+            [u, -4.0 * v * v * v - 2.0 * u * v, 3.0 * v * v * v * v + u * v * v]
+        }
+        fn domain(&self) -> [f64; 4] {
+            [-1.0, 1.0, -1.0, 1.0]
+        }
+        fn cusp(&self, u: f64, v: f64) -> Option<f64> {
+            Some(-(12.0 * v * v + 2.0 * u) * (v * v * v * v + v * v + 1.0).sqrt())
+        }
+    }
+
+    fn shell() -> RawShell<'static> {
+        RawShell { patches: vec![Box::new(Swallowtail)], glue: vec![], inside: Box::new(|_| 1.0), size: 1.0, free: vec![], collapsed: vec![], work_sd: None, embedded: 0..0 }
+    }
+
+    /// The face on `v ≥ 0` outside the swallowtail: from the tip along the crossing's pre-image
+    /// to `v = h`, then round the cell's corner and back along the split line `v = 0`.
+    fn face(h: f64) -> Vec<P2> {
+        let mut f: Vec<P2> = (0..=16).map(|k| h * k as f64 / 16.0).map(|v| [-2.0 * v * v, v]).collect();
+        f.extend((0..=16).map(|k| [-2.0 * h * h + (h + 2.0 * h * h) * k as f64 / 16.0, h]));
+        f.extend((0..=16).map(|k| [h, h - h * k as f64 / 16.0]));
+        f.extend((0..=16).map(|k| [h - h * k as f64 / 16.0, 0.0]));
+        f
+    }
+
+    #[test]
+    fn a_cusp_aligned_chart_follows_the_cuspidal_edge_and_is_fitted_on_few_spans() {
+        let sh = shell();
+        let h = 0.1;
+        let cell = Cell { tip: Tip { patch: 0, uv: [0.0, 0.0], curve: 0, end: 0, axis: 1 }, hu: h, hv: h };
+        let f = face(h);
+        let c = Shear::new(&sh, &cell, &f).unwrap();
+        let p = &*sh.patches[0];
+        for k in 0..=20 {
+            let v = h * (k as f64 / 10.0 - 1.0);
+            let g = c.g(p, v).unwrap();
+            assert!((g + 6.0 * v * v).abs() <= 1e-15, "edge at v = {v}: {g} against {}", -6.0 * v * v);
+        }
+        // the face lies on b ≥ 0, touching b = 0 at the tip alone, and the chart round-trips
+        for uv in &f {
+            let ab = c.from_uv(p, *uv).unwrap();
+            assert!(ab[1] >= -1e-15, "{uv:?} at b = {}", ab[1]);
+            assert!(ab[1] >= 3.9 * uv[1] * uv[1] - 1e-15, "{uv:?} at b = {}", ab[1]);
+            let back = c.to_uv(p, ab[0], ab[1]).unwrap();
+            assert!((back[0] - uv[0]).abs() <= 1e-15 && (back[1] - uv[1]).abs() <= 1e-15);
+        }
+        // it keeps the patch's orientation
+        let (a0, b0) = (c.from_uv(p, [0.05, 0.05]).unwrap(), [1e-7, 0.0]);
+        let (au, av) = (c.from_uv(p, [0.05 + b0[0], 0.05]).unwrap(), c.from_uv(p, [0.05, 0.05 + b0[0]]).unwrap());
+        let det = (au[0] - a0[0]) * (av[1] - a0[1]) - (au[1] - a0[1]) * (av[0] - a0[0]);
+        assert!(det > 0.0, "orientation {det:e}");
+        let mut bx = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+        for uv in &f {
+            let ab = c.from_uv(p, *uv).unwrap();
+            bx = [bx[0].min(ab[0]), bx[1].max(ab[0]), bx[2].min(ab[1]), bx[3].max(ab[1])];
+        }
+        assert!(c.box_is_regular(p, bx));
+        // the sheet over the chart is a polynomial: a few spans fit it to the rounding, where a
+        // graph over the tangent plane goes as the distance to the power 4/3 at the tip
+        let fit = fit_surface_local(&|a, b| c.eval(p, a, b).unwrap(), (bx[0], bx[1]), (bx[2], bx[3]), 1e-13).unwrap();
+        assert!(fit.uknots.len() <= 17 && fit.vknots.len() <= 17, "{} x {} spans", fit.uknots.len() - 1, fit.vknots.len() - 1);
+    }
+
+    #[test]
+    fn a_split_line_along_the_cuspidal_edge_gets_no_cusp_aligned_chart() {
+        // split by u = 0, nearly along the crossing and the edge: the faces either side are
+        // slivers, and the edge cannot be a graph over the line's normal
+        let sh = shell();
+        let h = 0.1;
+        let cell = Cell { tip: Tip { patch: 0, uv: [0.0, 0.0], curve: 0, end: 0, axis: 0 }, hu: h, hv: h };
+        assert!(Shear::new(&sh, &cell, &face(h)).is_err());
     }
 }

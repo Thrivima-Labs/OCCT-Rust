@@ -517,6 +517,11 @@ mod tests {
     /// set its graph chart's side was placed by the cell's size and missed it, and the chart took
     /// the far side of the crossing (1678 of 1681 grid points unevaluable). The side now comes
     /// from the face's own loop. It builds, every surface and curve fitted to its tolerance.
+    ///
+    /// Its tips' faces had graph charts graded towards the tip (up to 98 × 152 spans each, 52000
+    /// poles for four), and two were slivers between the crossing and a split line nearly along
+    /// it, which the mesher refused. Split across the crossing and fitted over cusp-aligned
+    /// charts, each tip face takes 8 × 8 spans and every face meshes.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
     fn the_forward_crossed_tumble_builds() {
@@ -544,7 +549,16 @@ mod tests {
                 }
             }
         }
-        assert!(poles < 110_000, "{poles} poles");
+        assert!(poles < 60_000, "{poles} poles");
+        let mesh = occt_mesh::IncrementalMesh::new(&s, 5e-3, false, 0.2);
+        let mut ex = occt_topo::top_exp::Explorer::find(&s, occt_topo::ShapeEnum::Face);
+        let mut k = 0;
+        while ex.more() {
+            let f = occt_topo::Face::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            assert!(mesh.result().triangulation_for_face(&f).is_some(), "face {k} has no triangulation");
+            k += 1;
+        }
     }
 
     /// On the reverse crossed tumble a continuation came back across the glue it had left by and
@@ -619,6 +633,37 @@ mod tests {
             }
             Err(e) => eprintln!("reverse: refused ({e}) {:.1} s", t0.elapsed().as_secs_f64()),
         }
+    }
+
+    /// A full turn of the near-orthogonal tumble sweeps a thick hollow body: its boundary is two
+    /// closed parts, the outer one round a void. Each is its own connected shell of one solid
+    /// (they were once put in one shell, which the checker rejects as not connected), and the
+    /// solid is valid as built, not only after a STEP round trip.
+    #[test]
+    fn a_hollow_swept_body_is_one_solid_with_a_connected_shell_per_boundary() {
+        use occt_topo::{Explorer, ShapeEnum};
+        let (l, a) = (1f64.to_radians(), 89f64.to_radians());
+        let u = [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()];
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [2.02, 0.0, 1.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.08 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.01).turn([0.0; 3], u, -1.0);
+        let s = sweep_canal(&tool, &m, -std::f64::consts::PI, std::f64::consts::PI).unwrap();
+        let mut solids = Explorer::find(&s, ShapeEnum::Solid);
+        let solid = solids.current().clone();
+        solids.next();
+        assert!(!solids.more(), "one solid");
+        let mut shells = Vec::new();
+        let mut ex = Explorer::find(&solid, ShapeEnum::Shell);
+        while ex.more() {
+            shells.push(ex.current().clone());
+            ex.next();
+        }
+        assert_eq!(shells.len(), 2, "an outer shell and a void");
+        assert!(occt_check::Analyzer::new(&s, true).and_then(|a| a.is_valid_shape()).unwrap(), "valid as built");
+        // the outer shell alone bounds more than the solid: the second shell is a void
+        let total = occt_gprop::brep_gprop::volume_properties(&s, false, false).unwrap().mass();
+        let outer = occt_brepbuilder::MakeSolid::from_shells(&[occt_topo::Shell::from_shape_unchecked(shells[0].clone())]).unwrap().solid().clone();
+        let vo = occt_gprop::brep_gprop::volume_properties(outer.as_shape(), false, false).unwrap().mass();
+        assert!(total > 0.0 && vo > total + 1.0, "outer {vo} total {total}");
     }
 
     /// The convergence study behind the crossed tumbles' accuracy (docs/occt-envelope.md): the

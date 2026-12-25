@@ -203,7 +203,7 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 
 ## Tests
 
-`cargo test --release -p occt-envelope`: 68 pass (a cylinder under a steady turn through occt-solidsweep; the pulled-back derivatives against differences and their proved bounds; a centred box turned about an outside axis, one
+`cargo test --release -p occt-envelope`: 72 pass, 3 studies ignored (a cylinder under a steady turn through occt-solidsweep; the pulled-back derivatives against differences and their proved bounds; a centred box turned about an outside axis, one
 turn and coaxial turns, and the same overlap through the general planar route, against the closed
 form; the torus tumble at tube ×1.105, and at ×1.11, ×1.13, ×1.15 on
 the fine scan; the bevel and hypoid gears cut from their blanks; the tumbling cube, directly and through
@@ -393,9 +393,12 @@ where they cannot (β²Lr > 1/4) decides nothing. One root is a regular point of
 on one branch, so two traces through it are one branch; a node saying two and none saying one
 makes two curves; anything else is refused. On reverse the double trace runs wholly next to the
 tip (β 1e6 to 2e7 at its inner nodes): it is decided at its glue end (β 8e4, d 4e-11 against
-δ 4e-9 and a uniqueness radius 6e-7). Tests: the double trace on reverse, two crossings 1e-5
-apart kept as two, one traced twice taken as one, and crossings 1e-12 apart (too near tangent)
-refused.
+δ 4e-9 and a uniqueness radius 6e-7). L is measured by differences (over 1e-7 along each
+parameter, both ways) and doubled, not bounded: the test is strong numerical evidence, not a
+proof. The polylines' own test (each within 1e-3, normalised, of the other along its whole
+length) only rejects; ends that differ by up to that much are the junction step's to settle
+(below), not this test's. Tests: the double trace on reverse, two crossings 1e-5 apart kept as
+two, one traced twice taken as one, and crossings 1e-12 apart (too near tangent) refused.
 
 *Reverse's junction (round 9).* The next refusal was "a crossing curve on patch 16 ends inside it
 (curve 22 side 0 at (8.0922, 0.1863))": curve 22 runs from the tip at (θ 1.8311, t 1.0781) to the
@@ -405,7 +408,8 @@ are ill conditioned (β ≈ 8e4), and the march's tolerance, 1e-12 of the size, 
 in the parameters (the point in space is fixed far better). Where a continuation turns out to
 double a curve traced before, the junction is now solved on the glue from the crossing's own
 equations (`ssi::junction`: the three equations and the side's parameter, Newton then polishing
-down to the evaluation noise, accepted when Kantorovich certifies the one root near, β²Lr ≤ 1/4,
+down to the evaluation noise, accepted when Kantorovich's test passes, β²Lr ≤ 1/4 with L measured
+by differences and doubled (numerical evidence, as above),
 and the point in space is placed to `NODE_ACCURACY`), and both curves take it, carried across the
 glue the way the exit was. On the reverse tumble curve 22's end moves 5.8e-11 and curve 24's
 5.8e-8. (Solving every glue end again this way moved the tumbling cube's ends by up to 6e-11, and
@@ -472,7 +476,7 @@ tolerance, same checks. Forward, spans per face (u × v), before → after:
 | 1 | 1 | 136 × 40 | 72 × 20 |
 | 23 | 10 | 146 × 32 | 83 × 16 |
 | 51 | 26 | 94 × 52 | 56 × 26 |
-| 38, 57, 12, 5 | tip charts | 98 × 152, 84 × 152, 70 × 76, 61 × 76 | unchanged |
+| 38, 57, 12, 5 | tip charts | 98 × 152, 84 × 152, 70 × 76, 61 × 76 | unchanged (8 × 8 each since round 10, below) |
 
 Total 313077 → 100473 poles; STEP 30.9 → 10.1 MB; the measurer 30.8 → 14.6 s CPU; volume
 16.61099981025777 → 16.610999810120692 (1.4e-10 apart, within the fit tolerance); build 31 → 21 s
@@ -495,6 +499,104 @@ product) closes the cube's STL but for one folded sliver face (2 edges used twic
 Of the 88 swept cases that pass, 37 have open STLs this way, envelope or not (box-slid-any-way
 among them, STL volume 1002.7 against 812.0), so this is the mesher and the writer, not the
 envelope.
+
+## Cusp-aligned charts at the tips (round 10)
+
+*The chart.* The graph charts (round 1) made the tip faces regular, but the sheet over them is a
+height that goes as the distance to the tip to the power 4/3: their fits were graded towards the
+tip and still took up to 98 × 152 spans (52000 poles for the forward tumble's four), and asked to
+fit 4 times tighter one needed 5364 × 152 and refused. A tip face now gets the patch's own
+parameters sheared along the cuspidal edge through its tip (`chart::Shear`): with the split line
+`uv[axis] = at`, `(a, b) ↦ uv[axis] = sa·a`, `uv[1−axis] = g(sa·a) + sb·b`, where `g` is the
+edge, the root of the patch's cusp function at each `a` (bracketed outwards from the edge's
+tangent at the tip, closed by regula falsi to the rounding; the root depends on `a` alone). The
+signs put the face on `b ≥ 0` and keep the patch's orientation. The sheet is analytic in `(a, b)`.
+Its parametrisation is singular on `b = 0` only, which bounds the face's box and meets the face
+at the tip alone (the tip, the crossing's end, sits up to 1e-6 off the edge: a box may cross it
+by that much, and a cusp, unlike a fold, gives no point a second pre-image there). The split line
+keeps the crossing's other pre-image out of the box, and the box is checked to hold no second
+cuspidal edge (the cusp function keeps one sign on a 17 × 16 grid off `b = 0`). Points are
+evaluated directly, without Newton's method; edges map into the chart from the patch's
+parameters, and their pcurves are fitted with the error measured in space.
+
+The cusp function is a new `Patch::cusp`, closed-form where it is given: the canal's sheets (`D`
+of `canal/cusp.rs`), their sub-rectangles, and the wedges round the conical points (the sheet's
+`D` at the point the wedge maps to: off the conical point a wedge is a regular reparametrisation
+of the sheet, so the two have one cuspidal edge). A patch without one keeps the graph chart.
+
+*The split line across the crossing.* Two of the forward tumble's tips lie in wedges (patches 4
+and 6), where the crossing runs almost along `ρ` (direction `(6.9e-4, −0.02)` in `(s, ρ)`). The
+split line was the first separating parameter line tried, `s = const`, nearly along the crossing:
+faces 7 and 14 were slivers 1.1e-6 across between the two, which the mesher refused (the STL's
+six open edges, round 9), and the cuspidal edge, tangent to the crossing at the tip, ran along the
+line, so it was no graph over the line's normal. At a tip the line most across the crossing (the
+larger of the two pre-images' least extents along it) is now taken first.
+
+*Forward crossed tumble, before → after:*
+
+| | round 9 | round 10 |
+|---|---|---|
+| tip faces, spans (u × v) | 61 × 76, 35 × 19, 70 × 76, 37 × 19, 98 × 152, 84 × 152 and two smaller | 8 × 8 each (eight faces) |
+| poles | 100473 | 54038 |
+| STEP file | 10.1 MB | 5.63 MB |
+| build (wall, `meshprobe`) | 20 s | 3.9 s |
+| faces without a triangulation | 2 (7, 14) | 0 |
+| volume (harness/mass, STEP) | 16.610999810120692 | 16.610999810154574 |
+
+*Tighter.* The crate's `forward_crossed_tumble_tightening` study (fit tolerances ÷ k, volume and
+area by occt-gprop at eps 1e-9) now builds at every k:
+
+| k | volume | area | surface error | curve error |
+|---|---|---|---|---|
+| 1 | 16.610999810540 | 79.331896410944 | 5.7e-10 | 1.0e-9 |
+| 4 | 16.610999810909 | 79.331896411117 | 1.8e-10 | 1.0e-9 |
+| 16 | 16.610999810895 | 79.331896411651 | 4.1e-11 | 1.0e-9 |
+
+(In round 9, k = 4 and 16 refused at the graded tip fits.) The volume moves 3.7e-10 from k = 1 to
+16 and 1.4e-11 from 4 to 16. The curve error stays at 1.0e-9 absolute (1e-10 of the size): the
+trimming curves' fits escalate their tolerance where the traced crossing next to a degenerate end
+is known no better, and the report gives what was measured.
+
+*The measurer's time.* The benchmark's `harness/mass` timed face by face (one thread, a copy of the
+harness with a timer, machine load 14 on 16 cores): 12.8 s in all for the round-10 file against
+17.5 s for round 9's in the same run. The tip faces are out of the top ten. What is left is the
+sheet faces beside the conical points' cells: face 22 (92 × 101 spans, 2.9 s) and face 3 (49 × 84,
+2.2 s). Their own curve fits disagree across the face: on face 22, lines in `v` need 84 spans at
+the cell's side and 16 to 27 past `u = 14.5`, lines in `u` 27 at `v = 0` and 89 next to the
+cell's row. That is the conical point's `1/distance` curvature, a corner singularity that a
+tensor-product grid pays for across the whole face. So the STEP file is still over 5 MB and the
+measurer over 5 s; the next step there is to cut such faces where their line fits disagree by a
+large factor (more faces, fewer poles), or to widen the conical cells.
+
+Tests: the swallowtail's normal form `(u, −4v³ − 2uv, 3v⁴ + uv²)` (edge `u = −6v²`, crossing
+`u = −2v²`): the chart follows the edge to 1e-15, the face lies on `b ≥ 3.9v²`, the chart
+round-trips and keeps the orientation, and its sheet is fitted on at most 16 × 16 spans to 1e-13.
+A split line along the edge gets no chart. On the forward tumble: under 60000 poles, every face
+meshed.
+
+## Hollow bodies: one shell per boundary part
+
+A full turn can sweep a thick hollow body. The near-orthogonal tumbles (−180° to 180°) do: the
+tube's circle sweeps a closed surface, and thickening it by r gives an outer boundary round a void.
+The trimmed faces then fall into two closed parts that share no edge (6 and 4 faces there). Before
+this they were put into one shell, so the in-memory solid failed the checker with `NotConnected`
+(Shell on Shell, Shell on Solid). It passed the bench only because the STEP reader rebuilds the
+shells.
+
+The assembly now gives each connected part of the faces its own shell, connected through edges that
+are one TShape. With more than one part it assigns their roles from the geometry, never from the
+face counts. Each part's shell is classified against the infinite point and against a point of
+every other part. Because the swept set of a connected tool under a continuous motion is connected,
+exactly one part must hold all the others, and no part may lie inside an inner one (that would be a
+separate solid in a void). The others are voids.
+
+The faces are oriented by one rule for the whole boundary, so either every shell faces the right way
+or every one is reversed. If the outer shell holds the infinite point, all of them are reversed
+together. A mix is refused. As a last certificate, every shell of the result must be connected
+through shared edges (`shells_connected`), and a result that is not is refused. The near-orthogonal
+tumble's volume is unchanged (13.512480204729 by occt-gprop at 1e-9). It is now one solid with an
+outer shell and a void, valid under occt-check as built (test
+`a_hollow_swept_body_is_one_solid_with_a_connected_shell_per_boundary`).
 
 ## Open
 

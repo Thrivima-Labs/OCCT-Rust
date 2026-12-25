@@ -238,3 +238,20 @@ fn hlr_poly_end_to_end_occt_mesh() {
     assert_eq!(v.len(), 9);
     assert_eq!(h.len(), 3);
 }
+
+/// The top of an extruded box is its bottom moved: the same body, and still another face.
+#[test]
+fn an_extrusion_keeps_its_top() {
+    let plane = occt_geom::Plane::from_pnt_dir(occt_gp::Pnt::new(0.0, 0.0, 0.0), occt_gp::Dir::DZ);
+    let plane = std::sync::Arc::new(occt_geom::Surface::Plane(plane));
+    let base = occt_brepbuilder::MakeFace::surface_bounds(&plane, 0.0, 10.0, 0.0, 20.0, 1e-7).unwrap();
+    let base = base.face_result().unwrap().as_shape().clone();
+    let up = occt_gp::Vec3::new(0.0, 0.0, 30.0);
+    let mut algo = HlrPolyAlgo::new();
+    algo.set_projector(make_proj("iso"));
+    algo.load(occt_prim::prism::MakePrism::new(&base, &up, false, true).unwrap().shape.clone());
+    algo.update();
+    let mut h2s = PolyHlrToShape::new();
+    h2s.update(&mut algo);
+    assert_eq!((h2s.v_compound().len(), h2s.h_compound().len()), (9, 3));
+}

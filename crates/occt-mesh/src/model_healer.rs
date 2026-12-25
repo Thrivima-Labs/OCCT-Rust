@@ -18,6 +18,7 @@ use occt_topo::top_abs::Orientation;
 use occt_topo::top_exp;
 use occt_topo::topods::Vertex;
 
+use crate::tidy::key;
 use crate::data::{
     EdgeData, FaceData, ModelData, Parameters, STATUS_FAILURE, STATUS_OPEN_WIRE,
     STATUS_SELF_INTERSECTING_WIRE,
@@ -377,7 +378,12 @@ fn process_face(
 }
 
 fn amplify_edge(model: &mut ModelData, edge_idx: usize, params: &Parameters) {
-    let mut points_nb = model.edges[edge_idx].curve.len() as i32;
+    let points_nb = model.edges[edge_idx].curve.len() as i32;
+    cut_again(model, edge_idx, params, points_nb);
+}
+
+/// Cuts an edge again, finer and into at least `points_nb` points (one more on the rim of a two-sided face).
+fn cut_again(model: &mut ModelData, edge_idx: usize, params: &Parameters, mut points_nb: i32) {
     model.edges[edge_idx].clear(true);
     let new_defl = (model.edges[edge_idx].deflection / 3.0).max(precision::confusion());
     model.edges[edge_idx].deflection = new_defl;
@@ -412,6 +418,22 @@ fn amplify_edge(model: &mut ModelData, edge_idx: usize, params: &Parameters) {
     if let Ok(tess) = tess_res {
         tessellate_3d(&mut model.edges[edge_idx], &tess, false);
         tessellate_2d(&mut model.edges[edge_idx], &model.faces, false);
+    }
+}
+
+/// Two edges between the same two points that are one segment each would be the same segment, and the shell folded
+/// along it: all but one of them are cut in the middle. (Not in OCCT.)
+fn part_doubled_edges(model: &mut ModelData, params: &Parameters) {
+    let mut seen = std::collections::HashSet::new();
+    for ei in 0..model.edges.len() {
+        let e = &model.edges[ei];
+        if e.pcurves.is_empty() || e.curve.points.len() != 2 {
+            continue;
+        }
+        let (a, b) = (key(&e.curve.points[0]), key(&e.curve.points[1]));
+        if a != b && !seen.insert((a.min(b), a.max(b))) {
+            cut_again(model, ei, params, 3);
+        }
     }
 }
 
@@ -454,6 +476,57 @@ pub fn heal_model(model: &mut ModelData, params: &Parameters) -> bool {
             model.faces[fi].set_status(STATUS_FAILURE);
         }
     }
+    part_doubled_edges(model, &heal_params);
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use occt_brepbuilder::{MakeEdge, MakeFace, MakeVertex, MakeWire};
+    use occt_geom::{BezierCurve, Curve, Plane, Surface};
+    use occt_gp::{Ax2, Ax3, Dir, Pnt, Vec3};
+    use occt_prim::prism::MakePrism;
+
+    use crate::incremental_mesh::MeshContext;
+
+    /// A line and a flat arch join the same two points, each of them one segment at this deflection.
+    #[test]
+    fn two_edges_between_the_same_points_are_parted() {
+        let dir = |x: f64, y: f64, z: f64| Dir::new(x, y, z).unwrap();
+        let frame = Ax2::new(Pnt::new(0.0, 0.0, 0.0), dir(0.0, 0.0, 1.0), dir(1.0, 0.0, 0.0)).unwrap();
+        let (pa, pb) = (Pnt::new(0.0, 0.0, 0.0), Pnt::new(1.0, 0.0, 0.0));
+        let arch = Arc::new(Curve::Bezier(BezierCurve::new(vec![pb, Pnt::new(0.5, 0.01, 0.0), pa]).unwrap()));
+        let (a, b) = (MakeVertex::new(&pa), MakeVertex::new(&pb));
+        let arc = MakeEdge::curve_vertices(&arch, &b, &a).unwrap().edge().unwrap().clone();
+        let chord = MakeEdge::from_vertices(&a, &b).unwrap().edge().unwrap().clone();
+        let wire = MakeWire::from_edges(&[chord, arc]).unwrap().wire().unwrap().clone();
+        let plane = Arc::new(Surface::Plane(Plane::new(Ax3::from_ax2(&frame))));
+        let face = MakeFace::surface_wire(&plane, &wire, true).unwrap().face_result().unwrap().clone();
+        let solid = MakePrism::new(face.as_shape(), &Vec3::new(0.0, 0.0, 1.0), false, true).unwrap().prism.shape().unwrap();
+        let mut p = Parameters { deflection: 0.05, angle: 0.5, ..Parameters::default() };
+        p.init();
+        let mut c = MeshContext::new(solid, p.clone());
+        assert!(c.build_model() && c.discretize_edges());
+        let mut m = c.model.take().unwrap();
+        let doubled = |m: &ModelData| {
+            let ends = |e: &crate::data::EdgeData| {
+                let (a, b) = (key(&e.curve.points[0]), key(e.curve.points.last().unwrap()));
+                (e.curve.points.len() == 2 && a != b).then(|| (a.min(b), a.max(b)))
+            };
+            let all: Vec<_> = m.edges.iter().filter_map(ends).collect();
+            all.len() - all.iter().collect::<std::collections::HashSet<_>>().len()
+        };
+        assert_eq!(doubled(&m), 2, "the case has lost its point");
+        part_doubled_edges(&mut m, &p);
+        assert_eq!(doubled(&m), 0);
+        for e in &m.edges {
+            for pc in &e.pcurves {
+                assert_eq!(pc.points.len(), e.curve.points.len());
+            }
+        }
+    }
 }

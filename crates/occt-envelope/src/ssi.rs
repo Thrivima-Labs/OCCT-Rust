@@ -2081,6 +2081,9 @@ fn exit_point(pair: &Pair, inq: &[f64; 4], outq: &[f64; 4], tol: f64) -> Option<
 /// one regular root are one branch wherever both run. The curves are one when a node says one
 /// and none says two, two when a node says two and none says one, and anything else (no node
 /// decides, or the traces part) is refused.
+///
+/// `L` is measured by differences, not bounded, so this is strong numerical evidence rather than
+/// a proof. Ends that differ by up to `NEAR` are left to the junction step ([`junction`]).
 pub(crate) fn same_curve(shell: &RawShell, a: &Traced, b: &Traced) -> Result<bool, String> {
     const NEAR: f64 = 1e-3;
     if (a.pa, a.pb) != (b.pa, b.pb) || a.q.len() < 2 || b.q.len() < 2 {

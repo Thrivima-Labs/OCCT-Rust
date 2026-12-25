@@ -796,19 +796,42 @@ fn sources(tl: &Tool, a: &Analysis, ctx: &Ctx) -> Result<Vec<(Key, Source)>> {
             }
         }
         bounds.push((hi, EndKey::Vertex(ei, 1)));
-        let lead = |fi: usize, pc: &occt_geom::geom2d::HCurve2d, t: f64| -> f64 {
+        // a side along which `g ≡ 0` (its characteristic set runs along the edge) leads or
+        // trails as `g` does just inside it: the sign of `g`'s derivative into the face
+        let on_side: Vec<bool> = g
+            .sides
+            .iter()
+            .map(|(fi, _)| crate::contact::contact_side(tl, a.frame_of(*fi), ei, *fi))
+            .collect();
+        let lead = |k: usize, t: f64| -> f64 {
+            let (fi, pc) = (g.sides[k].0, &g.sides[k].1);
             if let Some(s) = a.class[fi] {
                 return s;
             }
+            let f = &tl.faces[fi];
+            let fr = a.frame_of(fi);
             let uv = uv_on(pc, t);
-            contact_gn(&tl.faces[fi], a.frame_of(fi), uv[0], uv[1])
+            if !on_side[k] {
+                return contact_gn(f, fr, uv[0], uv[1]);
+            }
+            let h = 1e-6 * (hi - lo);
+            let tan = sub2(uv_on(pc, (t + h).min(hi)), uv_on(pc, (t - h).max(lo)));
+            let perp = [-tan[1], tan[0]];
+            let (_, dg, _) = crate::contact::contact_g(f, fr, uv[0], uv[1]);
+            let [u0, u1, v0, v1] = f.ub;
+            let step = 1e-6 * (u1 - u0).abs().max((v1 - v0).abs()) / norm2(perp).max(1e-300);
+            let inward = if f.inside(uv[0] + step * perp[0], uv[1] + step * perp[1]) {
+                1.0
+            } else {
+                -1.0
+            };
+            inward * (dg[0] * perp[0] + dg[1] * perp[1])
         };
         let mut ranges: Vec<(f64, EndKey, f64, EndKey, usize)> = Vec::new();
         for w in bounds.windows(2) {
             let mid = 0.5 * (w[0].0 + w[1].0);
-            let (fa, ca) = (&g.sides[0].0, &g.sides[0].1);
-            let (fb, cb) = (&g.sides[1].0, &g.sides[1].1);
-            let (ga, gb) = (lead(*fa, ca, mid), lead(*fb, cb, mid));
+            let (fa, fb) = (&g.sides[0].0, &g.sides[1].0);
+            let (ga, gb) = (lead(0, mid), lead(1, mid));
             if ga.is_nan() || gb.is_nan() {
                 return Err(SweepError::Construction(
                     "the contact function is undefined on a sharp edge".into(),
