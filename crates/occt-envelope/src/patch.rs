@@ -85,6 +85,10 @@ pub struct RawShell<'a> {
     pub inside: Box<dyn Fn(V3) -> f64 + Sync + 'a>,
     /// The size of the problem.
     pub size: f64,
+    /// Sides glued to nothing. A raw boundary need not close where it lies wholly outside the
+    /// solid (a sheet carried past a workpiece it cuts): nothing of it is kept there, and a kept
+    /// face that reached such a side would leave its loop open and be refused.
+    pub free: Vec<(usize, Side)>,
 }
 
 /// A triangulation of the raw boundary with glued vertices shared.

@@ -23,18 +23,47 @@ pub fn sweep_prism_with(tool: &PrismTool, motion: &CompoundMotion, t0: f64, t1: 
 pub fn sweep_canal(tool: &canal::CanalTool, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError>;
 pub fn sweep_canal_report(tool: &canal::CanalTool, motion: &CompoundMotion, t0: f64, t1: f64)
     -> Result<(Shape, assemble::Report), EnvelopeError>;
+// a blank of revolution about z cut by a worm's thread turning in mesh with it, over whole turns
+pub fn sweep_hob(h: &hob::Hob) -> Result<Shape, EnvelopeError>;
+pub fn sweep_hob_report(h: &hob::Hob) -> Result<(Shape, assemble::Report), EnvelopeError>;
+pub struct hob::Worm { axis_y, axis_z, lead_per_radian, r_root, r_tip, r_pitch, half_width,
+                       flank_angle, x0, x1: f64 }      // axis along x through (0, axis_y, axis_z)
+pub struct hob::Hob { worm: Worm, teeth: usize, blank: Vec<[f64; 2]> /* (ρ, z) polygon */, t0, t1: f64 }
 
 // the motion: plain numbers, steps applied in order, one parameter t
 CompoundMotion::new().turn(origin: V3, axis: V3, rate: f64)   // turn by rate·t about the line
                      .slide(per_unit: V3)                      // move by per_unit·t
 // a gear pair: two turns whose rates are in the gear ratio; a screw: a turn and a slide along its axis
+CompoundMotion::simplified(&self) -> CompoundMotion // a steady motion in one step (or none)
 
 pub enum EnvelopeError { Unsupported(String), Topology(String), Approximation(String), Kernel(String) }
 ```
 
 Every downstream step only evaluates `CompoundMotion::apply_d1`/`apply_d2` (placement, velocity,
-acceleration) and `inverse`, so any rigid motion given as placement plus velocity at `t` can replace it
-(for example `occt-solidsweep`'s motions). No dependency on serde or occt-shadow.
+acceleration) and `inverse`, so any rigid motion given as placement plus velocity at `t` can replace it.
+No dependency on serde or occt-shadow.
+
+`CompoundMotion` implements `occt_motion::RigidMotion`, the trait shared with `occt-solidsweep`:
+
+- `pose(t)`;
+- `twist(t)` and `twist_d1(t)`, both in closed form, composed step by step;
+- `steady()`, which is `occt-motion`'s own classifier run on the equivalent `Composed`
+  (`CompoundMotion::composed()`). It recognises a single step, slides only, and a turn with slides
+  along its axis. Opposite turns about parallel, distinct lines are a translation round a circle,
+  so they are not steady.
+- `inverse_point`;
+- every entry point runs on `CompoundMotion::simplified()`: a steady motion (turns about one line,
+  slides along it) becomes one turn, a screw or a slide, so coaxial turns are not traced as two
+  motions; `sweep_solid` returns the tool itself when the steps cancel;
+- `speed_bound(y, t0, t1)`, the tighter of this crate's bound (`CompoundMotion::speed_bound`) and
+  `Composed`'s. The planar classification's certified scan uses it.
+
+```rust
+impl occt_motion::RigidMotion for CompoundMotion { /* pose, twist, twist_d1, steady, inverse_point, speed_bound */ }
+CompoundMotion::twist_d1(&self, t) -> ((V3, V3), (V3, V3))      // (ω, v₀), (ω̇, v̇₀)
+CompoundMotion::composed(&self) -> Option<occt_motion::Composed>
+CompoundMotion::speed_bound(&self, x: V3, tmax: f64) -> f64
+```
 
 ## Method
 
@@ -116,12 +145,14 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 | prism of a polygon, planar motion (turns about parallel lines, slides square to them) | reliable; Booleans with a prism workpiece exact |
 | ring torus, any compound motion, transversal self-crossings, swallowtail tips | built when every step is vouched for |
 | ring torus with simple conical points | the raw boundary is built (blown up); the crossed tumbles are still refused at a swallowtail tip beside the conical point whose continuation is not accurate enough |
-| ring torus whose sheets meet tangentially (grazing self-crossing) | refused (`near-orthogonal` tumbles) |
-| polyhedra other than prisms under non-planar motions (tumbling cube), worms, gear blanks, threads | refused (`Unsupported`) |
+| ring torus whose sheets cross at small angles (down to sin ≈ 1e-6) | built when the crossing is certified in space (`near-orthogonal` tumbles) |
+| blank of revolution hobbed by a worm whose flanks' contact stays finite over the blank (worm wheel) | built, matches two kernels to 1e-9 |
+| hob whose flanks' contact runs off to infinity across the blank (helicon) | refused |
+| polyhedra other than prisms under non-planar motions (tumbling cube, prisms under crossed axes), bevel/hypoid/spiroid gears, tapered threads | refused (`Unsupported`) |
 
 ## Tests
 
-`cargo test --release -p occt-envelope`: 20 pass — known volumes for prisms turned about a corner and
+`cargo test --release -p occt-envelope`: 31 pass (worm wheel against the two-kernel mean, coaxial turns, near-orthogonal and the tube ×1.1 tumbles included) — known volumes for prisms turned about a corner and
 about an outside axis, a plate cut by a turning bar (compound of two solids), a torus slid along its
 axis (volume and area to 1e-8, also through `sweep_solid` from an `occt-prim` torus), the motion's
 second derivative, the sheets' closed-form derivatives, the conical-point layout of the crossed tumble
@@ -133,17 +164,68 @@ two-kernel consensus to 1e-9 (optimised builds only: about 3 minutes unoptimised
 
 | Case | Result | Time |
 |---|---|---|
-| swept/tumbling-torus-half-turn | pass | 0.43 s |
-| swept/tumbling-torus-thin | pass | 2.2 s |
-| swept/tumbling-torus | built (unsettled) | 2.1 s |
-| swept/tumbling-torus-full-turn | built (unsettled) | 3.1 s |
-| swept/tumbling-torus-crossed-forward, -reverse, -union, -intersection, -difference | refused (tip beside a conical point) | 0.4–0.9 s |
-| swept/tumbling-torus-near-orthogonal, -thick | refused (grazing self-crossing) | 0.4 s |
+| swept/tumbling-torus-half-turn | pass | 0.9 s |
+| swept/tumbling-torus-thin | pass | 2.5 s |
+| swept/tumbling-torus | built (unsettled; agrees with leancad to 6e-10) | 2.2 s |
+| swept/tumbling-torus-full-turn | built (unsettled; agrees with leancad to 7e-11) | 3.9 s |
+| swept/tumbling-torus-crossed-forward, -union, -intersection, -difference | refused (a tip face leaves its cell: the sheet is near-singular along the whole crossing) | 1.0 s |
+| swept/tumbling-torus-crossed-reverse | refused (a trimming-curve piece classifies inconsistently) | 1.0 s |
+| swept/tumbling-torus-near-orthogonal, -thick | built (unsettled; agree with leancad to 2e-11 / 5e-11 through STEP) | 1 s |
+| swept/worm-wheel-hobbed-by-its-worm | pass (volume 8.8e-10, area 1.5e-9 from the two-kernel mean, through STEP) | 7 s |
+| swept/helicon-face-gear-hobbed-by-its-worm | refused (flank contact runs off to infinity across the ring) | 0.1 s |
+| swept/plus-cut-wheel (planar, prism Boolean) | pass | 0.6 s (was 9.7 s) |
+
+Times come from a shared machine under load (load average 12 to 20 on 16 cores). The tip charts
+and the exact solves on soft crossing segments cost about 0.3 to 1 s per tumbling case. Planar
+classification asks only the sign of the swept set's signed distance. Its scan over `t` is
+certified by `CompoundMotion::speed_bound` (a bound on the pulled-back point's speed), so where
+the distance is positive it steps ahead as far as the bound proves the distance stays positive.
+
+## Robustness round the public numbers
+
+None of the bench's occt-envelope cases is parameterized, so none has probes or a secret set. The
+tumbling tori were swept by hand instead. Each of the four was run at tube radius ×0.9, ×1.1 and
+×1.0000001, and at motion range ×0.93 and ×1.07 (the tumble example's `TUBE=` and `SPAN=`), which
+is 20 variants. All 20 now build. The last refusal was a crossing at sin 9.9e-4 (the torus at tube
+×1.1); it built once small-angle crossings were certified in space, and its volume is smooth in the
+tube radius to 5e-10 (second differences over steps of 5e-4). Tube ×1.09, ×1.105 and ×1.11 (not
+bench numbers) still refuse: a degenerate end of a crossing whose continuation is uncertain to
+1–2.6e-8.
+
+The sweep found three refusals with general causes, now fixed:
+
+- Classification samples whose verdict depends on the step size are skipped.
+- The vertex pool merged within 1e-6 of the size; it now merges within 1e-8.
+- Pre-image crossings are accepted where the two points meet in space.
+
+`tumbles_round_their_public_numbers` locks the first two in.
 
 ## Open
 
-- The crossed tumbles: a swallowtail tip next to a conical point, where a cuspidal edge of the sheet
-  also runs; the tip's continuation needs a better-conditioned end condition (or tracing in the
-  blown-up wedge with exact derivatives).
-- Grazing self-crossings (`near-orthogonal`): two sheets tangent along a curve.
-- Polyhedral tools under spatial motions (tumbling cube) need face/edge/vertex envelope sheets.
+- The crossed tumbles. Their degenerate ends are now placed, with nodes and uncertainty measured in
+  space. But the swallowtail is thin (crossing angle about 0.1·ρ), and its crossing hugs the
+  cuspidal edges along its whole length. There the sheet's parameters are fixed only to about
+  √ε, the guide polynomial misses by 1e-7, and the faces beside it are near-singular well outside
+  the tip's cell. They need a parametrisation that stays regular across the cuspidal edge (a chart
+  along the whole cusp-adjacent stretch, not only at the tip), with the cusp edge and the tip
+  solved from their own equations.
+- Small-angle crossings are certified, not avoided: below sin 2e-3 a crossing point is polished
+  with a row fixing its course and accepted only if `space_sensitivity · residual` places it to
+  2e-9 of the size; seeds at a fold's end (also just past a periodic seam, `fold_near`) are left to
+  the march. Classification steps along the normal no farther than a quarter of the distance to
+  the crossing's partner sheet, so a probe cannot land on the other sheet.
+- Hobbing. The worm's thread is a screw's, so seen from the gear the motion is planar (a rack slid
+  while the gear turns) and every sheet is closed-form: flank at contact
+  `l t* = p_x − n_x (p_y − N l)/n_y`, tip edge between its two contacts, tip torus. Sheets carried
+  past the blank end on free sides (`RawShell::free`), checked outside it by bisected chord tests.
+  The helicon's flanks have a curve `n_y = 0` across the ring where the contact runs to infinity.
+  Splitting the flank there is not enough (tried: the strips beside it can be dropped, the sheet
+  leaves through the ring's outer radius): where that curve meets the tip edge, the flank's sheet
+  near one point covers the edge's whole path, so the tip edge's ribbon jumps from `[t_c, ∞)` to
+  `(−∞, t_c]` and has to be glued to the flank blown up at that point, as the canal's conical
+  points are. Spiroid and tapered threads need tapered worms, bevel and hypoid the polyhedral
+  sheets below.
+- Polyhedral tools under spatial motions (tumbling cube, a prism under crossed axes, the bevel and
+  hypoid cutters) need face/edge/vertex envelope sheets: on a planar face the characteristic line
+  is linear in the point, so face sheets are ruled between vertex events, edge sheets are the
+  edges' line-swept envelopes and vertex sheets their paths; births need collapsed patch sides.

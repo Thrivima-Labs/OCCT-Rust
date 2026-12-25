@@ -188,6 +188,11 @@ fn tool_for(tool: &Shape, motion: &CompoundMotion) -> Result<Tool, EnvelopeError
 /// The motion is any composition of turns about fixed lines and slides
 /// ([`CompoundMotion`]); what is handled depends on the tool (see the module's notes).
 pub fn sweep_solid(tool: &Shape, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError> {
+    let motion = &motion.simplified();
+    if motion.steps.is_empty() {
+        // the steps cancel: the tool stays where it is
+        return Ok(tool.clone());
+    }
     match tool_for(tool, motion)? {
         Tool::Prism(p) => sweep_prism(&p, motion, t0, t1),
         Tool::Torus(c) => sweep_canal(&c, motion, t0, t1),
@@ -208,6 +213,7 @@ pub fn sweep_solid_with(
     work: &Shape,
     op: Op,
 ) -> Result<Shape, EnvelopeError> {
+    let motion = &motion.simplified();
     if let Tool::Prism(p) = tool_for(tool, motion)? {
         let w = prisms(&faces(work)).unwrap_or_default().into_iter().find(|w| norm(cross(p.frame.normal, w.frame.normal)) < 1e-9);
         if let Some(w) = w.filter(|_| motion.is_planar(p.frame.normal)) {
@@ -280,6 +286,35 @@ mod tests {
         let v = volume_properties(&s, false, false).unwrap().mass();
         let expect = 3.0 * (0.5 * PI + 1.0);
         assert!((v - expect).abs() < 1e-9 * expect, "{v} vs {expect}");
+    }
+
+    /// Two turns about one line are one turn at the rates' sum (Thrivima's two-turn motion with
+    /// both axes the same); they once ran as two motions and traced their curves twice over.
+    /// Turns that cancel leave the tool where it is.
+    #[test]
+    fn turns_about_one_line_are_one_turn() {
+        let tool = MakeBox::new(1.0, 1.0, 3.0).solid().unwrap().into_shape();
+        let m = CompoundMotion::new().turn([0.0; 3], [0.0, 0.0, 1.0], 1.6).turn([0.0, 0.0, 5.0], [0.0, 0.0, -1.0], 0.6);
+        let s = sweep_solid(&tool, &m, 0.0, 0.5 * PI).unwrap();
+        let v = volume_properties(&s, false, false).unwrap().mass();
+        let expect = 3.0 * (0.5 * PI + 1.0);
+        assert!((v - expect).abs() < 1e-9 * expect, "{v} vs {expect}");
+        let work = MakeBox::from_pnt(&occt_gp::Pnt::new(-5.0, -5.0, 0.0), 10.0, 10.0, 1.0).solid().unwrap().into_shape();
+        let s = sweep_solid_with(&tool, &m, 0.0, 0.5 * PI, &work, Op::Common).unwrap();
+        let v = volume_properties(&s, false, false).unwrap().mass();
+        assert!((v - expect / 3.0).abs() < 1e-9 * expect, "{v} vs {}", expect / 3.0);
+        // a torus turned and turned back about a line across it
+        let torus = MakeOneAxis::torus(2.0, 0.5).solid().unwrap().into_shape();
+        let m = CompoundMotion::new().turn([0.0, 3.0, 0.0], [1.0, 0.0, 0.0], 0.5).turn([4.0, 3.0, 0.0], [1.0, 0.0, 0.0], 0.5);
+        let s = sweep_solid(&torus, &m, 0.0, 0.5).unwrap();
+        let single = sweep_solid(&torus, &CompoundMotion::new().turn([0.0, 3.0, 0.0], [1.0, 0.0, 0.0], 1.0), 0.0, 0.5).unwrap();
+        let (v, vs) = (volume_properties(&s, false, false).unwrap().mass(), volume_properties(&single, false, false).unwrap().mass());
+        assert!((v - vs).abs() < 1e-12 * vs, "{v} vs {vs}");
+        // turns that cancel: the tool itself
+        let m = CompoundMotion::new().turn([0.0; 3], [0.0, 0.0, 1.0], 1.0).turn([0.0; 3], [0.0, 0.0, 1.0], -1.0);
+        let s = sweep_solid(&tool, &m, 0.0, 2.0).unwrap();
+        let v = volume_properties(&s, false, false).unwrap().mass();
+        assert!((v - 3.0).abs() < 1e-12, "{v}");
     }
 
     #[test]

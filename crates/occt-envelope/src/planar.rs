@@ -798,9 +798,8 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
     // only the sign is asked for: whether the point is in the swept set (the tool's signed
     // distance dips below zero at some t; the pulled-back point moves no faster than the speed
     // bound, and the signed distance is 1-Lipschitz in it), then in the result
-    let tmax = t0.abs().max(t1.abs());
     let swept_in = |x: P2| {
-        let lip = m.motion.speed_bound(m.frame.to3(x), tmax);
+        let lip = occt_motion::RigidMotion::speed_bound(&m.motion, m.frame.to3(x), t0, t1).unwrap_or(f64::INFINITY);
         dips_below_zero(&|t| polygon_sd(tool, m.inverse(t, x)), t0, t1, ctx.samples.min(20000), lip)
     };
     let region_in = |x: P2| -> bool {

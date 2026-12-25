@@ -14,6 +14,7 @@
 //! of the patch's trimmed faces. The side of the normal the solid lies on is recorded, so each
 //! face is oriented outward.
 
+use crate::motion::{norm, sub};
 use crate::patch::{normal, Side};
 use crate::ssi::Traced;
 use std::f64::consts::PI;
@@ -224,14 +225,44 @@ fn kept(ctx: &Ctx, k: usize, uv: P2, eps: f64) -> Option<bool> {
     }
 }
 
+/// The distance from `y` to the patch near its point `uv0`: the foot of the perpendicular by
+/// Gauss–Newton, then the offset along the normal there. None if the foot is not found.
+fn sheet_distance(p: &dyn crate::patch::Patch, uv0: P2, y: crate::motion::V3) -> Option<f64> {
+    use crate::motion::dot;
+    let mut uv = uv0;
+    for _ in 0..30 {
+        let (pu, pv) = crate::patch::derivs(p, uv[0], uv[1]);
+        let r = sub(y, p.eval(uv[0], uv[1]));
+        let (a, b, c) = (dot(pu, pu), dot(pu, pv), dot(pv, pv));
+        let (ru, rv) = (dot(pu, r), dot(pv, r));
+        let det = a * c - b * b;
+        // a singular foot (or NaN) gives no distance
+        if det.is_nan() || det <= 0.0 {
+            return None;
+        }
+        let du = (c * ru - b * rv) / det;
+        let dv = (a * rv - b * ru) / det;
+        uv = [uv[0] + du, uv[1] + dv];
+        let moved = (du * du * a + 2.0 * du * dv * b + dv * dv * c).max(0.0).sqrt();
+        if moved <= 1e-15 * (1.0 + norm(y)) {
+            let n = normal(p, uv[0], uv[1]);
+            return (norm(n) > 0.0).then(|| dot(sub(y, p.eval(uv[0], uv[1])), n).abs());
+        }
+    }
+    None
+}
+
 /// Trims the whole raw boundary.
 pub fn trim_all(ctx: &Ctx) -> Result<Trimmed, String> {
     let shell = ctx.shell;
-    // the raw boundary must be closed: every side glued exactly once
+    // the raw boundary must be closed: every side glued exactly once, or declared free
     let mut count = std::collections::HashMap::new();
     for gl in &shell.glue {
         *count.entry((gl.pa, gl.a)).or_insert(0) += 1;
         *count.entry((gl.pb, gl.b)).or_insert(0) += 1;
+    }
+    for &(k, sd) in &shell.free {
+        *count.entry((k, sd)).or_insert(0) += 1;
     }
     for k in 0..shell.patches.len() {
         for sd in [Side::U0, Side::U1, Side::V0, Side::V1] {
@@ -366,7 +397,19 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize,
                             }
                         })
                 });
-                if !twin {
+                // or where it runs off a side that is glued to nothing (outside the solid, so
+                // nothing kept reaches it)
+                let at_free = (0..2).any(|side| {
+                    let v = LCurve { g: lc.g, side };
+                    let pk = ctx.patch_of(v);
+                    let uv = ctx.uv(v, s);
+                    let d = ctx.shell.patches[pk].domain();
+                    let n = [(uv[0] - d[0]) / (d[1] - d[0]), (uv[1] - d[2]) / (d[3] - d[2])];
+                    [(Side::U0, n[0]), (Side::U1, 1.0 - n[0]), (Side::V0, n[1]), (Side::V1, 1.0 - n[1])]
+                        .iter()
+                        .any(|&(sd, gap)| gap.abs() <= side_tol && ctx.shell.free.contains(&(pk, sd)))
+                });
+                if !twin && !at_free {
                     return Err(format!("a crossing curve on patch {k} ends inside it (curve {} side {} at {:?})", lc.g, lc.side, ctx.uv(*lc, s)));
                 }
             }
@@ -439,6 +482,12 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize,
                 let mut sb = b0.0 + (b1.0 - b0.0) * v;
                 // Newton on the exact pre-images
                 let mut ok = false;
+                // next to a cuspidal edge a crossing curve's parameters are known only along
+                // the direction the patch keeps (across it they are fixed to about √ε, while the
+                // point in space is fixed to rounding): failing the parameters' test, the
+                // crossing is where the two points meet in space
+                let pat = &*ctx.shell.patches[k];
+                let mut best = (f64::INFINITY, sa, sb);
                 for _ in 0..30 {
                     let pa = norm2(ctx.uv(la, sa));
                     let pb = norm2(ctx.uv(lb, sb));
@@ -446,6 +495,11 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize,
                     if f[0].hypot(f[1]) < 1e-12 {
                         ok = true;
                         break;
+                    }
+                    let (ua, ub) = (ctx.uv(la, sa), ctx.uv(lb, sb));
+                    let gap = norm(sub(pat.eval(ua[0], ua[1]), pat.eval(ub[0], ub[1])));
+                    if gap < best.0 {
+                        best = (gap, sa, sb);
                     }
                     let ta = ctx.d1(la, sa);
                     let tb = ctx.d1(lb, sb);
@@ -460,6 +514,9 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize,
                     let dsb = (ta[0] * -f[1] - ta[1] * -f[0]) / det;
                     sa += dsa;
                     sb += dsb;
+                }
+                if !ok && best.0 <= 1e-12 * ctx.shell.size {
+                    (ok, sa, sb) = (true, best.1, best.2);
                 }
                 if !ok {
                     continue;
@@ -494,9 +551,9 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
     let norm2 = |p: P2| [(p[0] - d[0]) / sc[0], (p[1] - d[2]) / sc[1]];
     let lcs = ctx.local(k);
     // classify the pieces: the step off the piece (in the parameter plane) must stay clear of
-    // other curves, and the step along the normal must be much smaller than the in-plane one
-    // times the sine of the crossing's angle (at least 2e-3, see ssi), or the normal step would
-    // reach the other sheet
+    // other curves, and the step along the normal must stay well short of the crossing's other
+    // sheet, which is only the in-plane step times the sine of their angle away (measured at
+    // each sample, see below)
     let eps = 1e-10 * ctx.shell.size;
     struct Sub {
         lc: LCurve,
@@ -568,20 +625,53 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                     continue;
                 }
                 let nl = [-tn[1] / l, tn[0] / l];
-                let left = [p[0] + delta * nl[0] * sc[0], p[1] + delta * nl[1] * sc[1]];
-                let right = [p[0] - delta * nl[0] * sc[0], p[1] - delta * nl[1] * sc[1]];
-                let kl = kept(ctx, k, left, eps);
-                let kr = kept(ctx, k, right, eps);
-                verdicts.push(match (kl, kr) {
-                    (Some(sl), None) => (1, sl),
-                    (None, Some(sr)) => (-1, sr),
-                    (Some(sl), Some(sr)) if sl != sr => (2, sl),
-                    (Some(sl), Some(_)) if is_iso => (3, sl),
-                    _ => (0, false),
-                });
+                // the other sheet of a crossing: at a grazing angle it passes within the normal
+                // step of the in-plane one, and the step must stay well short of it
+                let partner = match ctx.g[lc.g].kind {
+                    GKind::Pre { c } => {
+                        let q = ctx.curves[c].eval(ctx.shell, s);
+                        let tc = &ctx.curves[c];
+                        Some(if lc.side == 0 { (tc.pb, [q[2], q[3]]) } else { (tc.pa, [q[0], q[1]]) })
+                    }
+                    _ => None,
+                };
+                let verdict = |delta: f64| {
+                    let left = [p[0] + delta * nl[0] * sc[0], p[1] + delta * nl[1] * sc[1]];
+                    let right = [p[0] - delta * nl[0] * sc[0], p[1] - delta * nl[1] * sc[1]];
+                    let mut eps = eps;
+                    if let Some((pp, puv)) = partner {
+                        let sheet = &*ctx.shell.patches[pp];
+                        for probe in [left, right] {
+                            let y = ctx.shell.patches[k].eval(probe[0], probe[1]);
+                            match sheet_distance(sheet, puv, y) {
+                                Some(dist) => eps = eps.min(0.25 * dist),
+                                None => return None,
+                            }
+                        }
+                        // the membership test cannot resolve a smaller step
+                        if eps < 1e-13 * ctx.shell.size {
+                            return None;
+                        }
+                    }
+                    Some(match (kept(ctx, k, left, eps), kept(ctx, k, right, eps)) {
+                        (Some(sl), None) => (1, sl),
+                        (None, Some(sr)) => (-1, sr),
+                        (Some(sl), Some(sr)) if sl != sr => (2, sl),
+                        (Some(sl), Some(_)) if is_iso => (3, sl),
+                        _ => (0, false),
+                    })
+                };
+                // a verdict that changes with the step is ill-conditioned there (next to a
+                // degenerate end the other sheet is within the normal step of the in-plane
+                // one): such a sample is left out, and the others decide
+                let (Some(v), Some(v4)) = (verdict(delta), verdict(4.0 * delta)) else { continue };
+                if v != v4 {
+                    continue;
+                }
+                verdicts.push(v);
             }
             if verdicts.is_empty() {
-                continue;
+                return Err(format!("a piece of a trimming curve on patch {k} cannot be classified anywhere along its length"));
             }
             if verdicts.iter().any(|v| v.0 != verdicts[0].0 || (v.0 != 0 && v.1 != verdicts[0].1)) {
                 if std::env::var("ENVELOPE_DEBUG").is_ok() {
@@ -640,7 +730,15 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
             }
             let cands: Vec<usize> = (0..kept_subs.len()).filter(|&j| !used[j] && dist(ends[j].0, e) < tol).collect();
             let next = match cands.len() {
-                0 => return Err(format!("a trimmed face's boundary on patch {k} does not close")),
+                0 => {
+                    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                        for (j, s) in kept_subs.iter().enumerate() {
+                            eprintln!("  sub {j} {:?} side {} {} -> {} sense {} ends {:?} used {}", ctx.g[s.lc.g].kind, s.lc.side, s.sa, s.sb, s.sense, ends[j], used[j]);
+                        }
+                        eprintln!("  stuck at {e:?} in loop {lp:?}");
+                    }
+                    return Err(format!("a trimmed face's boundary on patch {k} does not close"));
+                }
                 1 => cands[0],
                 _ => {
                     let din = dir_at(&kept_subs[cur], false);

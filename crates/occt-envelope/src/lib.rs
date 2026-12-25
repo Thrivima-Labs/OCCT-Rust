@@ -11,7 +11,8 @@
 //!   reads it as a prism of a polygon or as a ring torus. [`sweep_solid_with`] combines the sweep
 //!   with a workpiece ([`Op::Cut`], [`Op::Common`], [`Op::Fuse`]).
 //! * [`sweep_prism`] / [`sweep_prism_with`] and [`sweep_canal`] / [`sweep_canal_report`] take the
-//!   tool as numbers.
+//!   tool as numbers; [`sweep_hob`] / [`sweep_hob_report`] cut a blank of revolution with a worm's
+//!   thread turning in mesh with it ([`hob::Hob`]).
 //! * The motion is plain data: [`CompoundMotion::new`]`().turn(origin, axis, rate).slide(v)…`,
 //!   applied in order, every step driven by the same `t` (a gear pair is two turns whose rates are
 //!   in the gear ratio). Any rigid motion given as a placement and velocity at `t` fits the same
@@ -70,9 +71,12 @@
 //! * Prisms of polygons under planar motions: reliable (exact arcs and fitted envelope curves).
 //! * Ring tori under any compound motion whose envelope has transversal self-crossings,
 //!   swallowtail tips, and simple conical points: built when every step can be vouched for.
-//! * Refused: other tool shapes (cubes under non-planar motions, worms, gear blanks), tori whose
-//!   sheets meet tangentially (grazing self-crossings), conical points too near an end pose or
-//!   degenerate, and ends of crossings whose continuation is not accurate to 1e-6.
+//! * Blanks of revolution hobbed by a worm ([`hob`]) whose flanks' contact stays finite over the
+//!   blank (worm wheels).
+//! * Refused: other tool shapes (polyhedra under non-planar motions, tapered worms, bevel
+//!   cutters), hobs whose flanks' contact runs off to infinity over the blank (helicons), small-
+//!   angle crossings not certified in space, conical points too near an end pose or degenerate,
+//!   and ends of crossings whose continuation is not accurate to 1e-6.
 //!
 //! Diagnostics: `ENVELOPE_DEBUG=1` prints the trace, trim and fit steps with timings;
 //! `ENVELOPE_CHECK=n` compares every patch's trimmed faces with the oracle on an n×n grid.
@@ -86,6 +90,7 @@ pub mod brep;
 pub mod canal;
 pub mod chart;
 pub mod fit;
+pub mod hob;
 pub mod motion;
 pub mod patch;
 pub mod planar;
@@ -183,6 +188,10 @@ pub fn sweep_prism_with(
     work: &PrismWork,
     op: Op,
 ) -> Result<Shape, EnvelopeError> {
+    let motion = &motion.simplified();
+    if motion.steps.is_empty() {
+        return Err(EnvelopeError::Unsupported("the motion's steps cancel: the tool does not move".into()));
+    }
     let m = planar_motion(tool, motion)?;
     let (lo, hi) = (tool.z0.min(tool.z1), tool.z0.max(tool.z1));
     let (wlo, whi) = (work.z0.min(work.z1), work.z0.max(work.z1));
@@ -227,6 +236,10 @@ pub fn sweep_canal_report(
     if t1 <= t0 {
         return Err(EnvelopeError::Unsupported("the motion's range is empty".into()));
     }
+    let motion = &motion.simplified();
+    if motion.steps.is_empty() {
+        return Err(EnvelopeError::Unsupported("the motion's steps cancel: the tool does not move".into()));
+    }
     if tool.r <= 0.0 || tool.r >= tool.spine.radius {
         return Err(EnvelopeError::Unsupported("only ring tori (tube radius under the spine's) are swept".into()));
     }
@@ -238,6 +251,19 @@ pub fn sweep_canal_report(
         (nth, nt, ((8.0 + ratio.sqrt()) as usize).clamp(12, 64))
     };
     let (raw, grids) = canal::raw_shell(tool, motion, t0, t1, &base).map_err(EnvelopeError::Unsupported)?;
+    assemble::solid_from_raw(&raw, &grids)
+}
+
+/// A blank of revolution about z less everything a cylindrical worm's thread passes through as
+/// the worm turns `t` about its axis (along x) and the blank `t / teeth` about z, over whole
+/// turns of the blank: a worm wheel or face gear cut by its worm as a hob cuts (see [`hob`]).
+pub fn sweep_hob(h: &hob::Hob) -> Result<Shape, EnvelopeError> {
+    sweep_hob_report(h).map(|x| x.0)
+}
+
+/// [`sweep_hob`] with what the construction measured.
+pub fn sweep_hob_report(h: &hob::Hob) -> Result<(Shape, assemble::Report), EnvelopeError> {
+    let (raw, grids) = hob::raw_shell(h).map_err(EnvelopeError::Unsupported)?;
     assemble::solid_from_raw(&raw, &grids)
 }
 
@@ -305,6 +331,62 @@ mod tests {
         let (ev, ea) = (12.2377154880, 79.6439923576);
         assert!((v - ev).abs() < 1e-9 * ev, "volume {v} vs {ev} ({rep:?})");
         assert!((ar - ea).abs() < 1e-9 * ea, "area {ar} vs {ea} ({rep:?})");
+    }
+
+    /// Two turns about nearly perpendicular axes at nearly equal rates over a whole turn: the
+    /// sweep nearly closes on itself, and its sheets from the first and the last poses cross at
+    /// sin ≈ 1e-3 along curves 0.7 long. The crossings are certified in space and classified with
+    /// a normal step short of the other sheet. No closed form exists; the reference is brep-bench
+    /// `swept/tumbling-torus-near-orthogonal`, where leancad and this crate (through STEP) agree to
+    /// 2e-11: 13.5124802045 / 168.9055193511.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "minutes unoptimised (1 s optimised): cargo test --release")]
+    fn torus_tumbled_about_near_perpendicular_axes() {
+        let (l, a) = (1f64.to_radians(), 89f64.to_radians());
+        let tool = canal::CanalTool {
+            spine: canal::CircleSpine { centre: [2.02, 0.0, 1.0], axis: [0.0, 0.0, 1.0], radius: 1.0 },
+            r: 0.08,
+        };
+        let m = CompoundMotion::new()
+            .turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.01)
+            .turn([0.0, 0.0, 0.0], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()], -1.0);
+        let (s, rep) = sweep_canal_report(&tool, &m, -PI, PI).unwrap();
+        let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+        let ar = occt_gprop::brep_gprop::surface_properties_eps(&s, 1e-9, false).unwrap().0.mass();
+        let (ev, ea) = (13.5124802045, 168.9055193511);
+        assert!((v - ev).abs() < 1e-9 * ev, "volume {v} vs {ev} ({rep:?})");
+        assert!((ar - ea).abs() < 1e-9 * ea, "area {ar} vs {ea} ({rep:?})");
+    }
+
+    /// Regressions found by sweeping the tumbling tori round their public numbers: a short piece
+    /// between two near cuts (the half-turn's range ×1.07) once folded into one vertex, and a
+    /// classification sample next to a degenerate end (the tumbling torus's tube ×0.9) once
+    /// stepped onto the other sheet; and at the tumbling torus's tube ×1.1 a crossing that runs
+    /// into a fold's end just past a periodic seam was once taken for two sheets grazing. All
+    /// must build, to occt-gprop's own agreement with itself (the eps 1e-9 values when they were
+    /// fixed; the last is smooth in the tube radius to 1e-10 round it).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "minutes unoptimised: cargo test --release")]
+    fn tumbles_round_their_public_numbers() {
+        // the benchmark's own number, not 1/√2
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let lean = |l: f64, a: f64, h: f64| {
+            let (l, a) = (l.to_radians(), a.to_radians());
+            ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()])
+        };
+        let cases: [(f64, ([f64; 3], [f64; 3]), f64, f64, f64); 3] = [
+            (0.16, lean(30.0, 20.0, h), 0.375, 1.07 * 90.0, 13.054625336040),
+            (0.45, ([0.0, 0.5, 0.5], [1.0, 0.0, 0.0]), 0.25, 75.0, 22.391421603051),
+            (0.55, ([0.0, 0.5, 0.5], [1.0, 0.0, 0.0]), 0.25, 75.0, 28.310894048704),
+        ];
+        for (r, (q, u), ka, deg, ev) in cases {
+            let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r };
+            let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], ka).turn(q, u, -1.0);
+            let (s, rep) = sweep_canal_report(&tool, &m, -deg.to_radians(), deg.to_radians()).unwrap();
+            let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+            assert!((v - ev).abs() < 1e-9 * ev, "volume {v} vs {ev} ({rep:?})");
+        }
     }
 
     #[test]

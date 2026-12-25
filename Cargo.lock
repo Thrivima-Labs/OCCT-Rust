@@ -292,6 +292,7 @@ dependencies = [
  "occt-geom",
  "occt-gp",
  "occt-gprop",
+ "occt-motion",
  "occt-parallel",
  "occt-prim",
  "occt-topo",
