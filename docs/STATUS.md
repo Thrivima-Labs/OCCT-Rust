@@ -817,6 +817,15 @@ thinner than the deflection asked for.
   cylinder tangent to the ball at its end: 3.2e-3 for 2.9e-4) and left a stray solid in a multi-tool Cut
   (`occt-inttools/tests/ff_sampled_analytic.rs`, `raster_sweeps_cut_at_once_leave_one_solid`); on such lines
   the port now matches OCCT exactly.
+- bopds (bench/a3): `PerformNewVertices` (`pave_filler_3.rs`) propagates each new vertex lying on a pave
+  block that belongs to a common block to the other pave blocks of that common block, leaving `ComputeVE`
+  to check whether the vertex actually lies on each edge. OCCT 8.0.2 puts the vertex on the pair's own pave
+  blocks only: when a third edge meets a common block in its interior (a disc turned about an upright line
+  through its rim, where the turned rim touches the start rim at the axis on the meridian shared with the
+  swept face), the common block splits on one side and comes apart, leaving the flat face with an unsplit
+  2-edge rim, one revolution face with a 4-edge wire doubling back along the meridian, and a
+  `SelfIntersectingWire` when the rim is nudged by 1e-8. Regression test:
+  `occt-bop/tests/common_block_vertex.rs`.
 - gprop: `volume_properties_full` (`vinert_full.rs`, not a port) computes the volume, centre and matrix of
   inertia in one adaptive Gauss–Kronrod pass. `volume_properties_gk` stays bit-identical to OCCT's
   `VolumePropertiesGK`, so the departures are those of the new function against OCCT's rule:
