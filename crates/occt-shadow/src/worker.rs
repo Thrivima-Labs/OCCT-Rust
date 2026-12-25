@@ -573,6 +573,52 @@ fn compute_bbox(shape: &Shape) -> Option<([f64; 3], [f64; 3])> {
     }
 }
 
+/// A solid's volume integrals, and its volume, as exact as Thrivima's OCCT path takes them
+/// (gc-occt `solid_volume_props`), so a body reads the same volume from either kernel. The
+/// fixed-order Gauss rule is exact on planes, cylinders, cones, spheres and tori and is kept for
+/// bodies made of those alone (it is the cheapest); a body with any other face (a revolved arc, a
+/// swept B-spline: the fixed rule is ~1e-5 off there) takes its integrals adaptively to 1e-9 and
+/// its volume by Gauss–Kronrod split at the knot spans. That rule runs for the volume alone: with
+/// the centre of mass and inertia as well it is orders slower here.
+fn body_volume_props(shape: &Shape) -> Option<(occt_gprop::GProps, f64)> {
+    const MASS_EPS: f64 = 1e-9;
+    let mut freeform = false;
+    let mut ex = occt_topo::Explorer::find(shape, ShapeEnum::Face);
+    while ex.more() && !freeform {
+        let face = Face::from_shape_unchecked(ex.current().clone());
+        freeform = match bt::surface_transformed(&face).ok().flatten().as_deref() {
+            Some(raw) => !matches!(
+                unwrap_surface(raw),
+                Surface::Plane(_)
+                    | Surface::Cylinder(_)
+                    | Surface::Cone(_)
+                    | Surface::Sphere(_)
+                    | Surface::Torus(_)
+            ),
+            None => true,
+        };
+        ex.next();
+    }
+    let fixed = || {
+        let p = volume_properties(shape, false, false).ok()?;
+        let v = p.mass();
+        Some((p, v))
+    };
+    if !freeform {
+        return fixed();
+    }
+    let Ok((props, _)) =
+        occt_gprop::brep_gprop::volume_properties_eps(shape, MASS_EPS, false, false)
+    else {
+        return fixed();
+    };
+    let volume = occt_gprop::brep_gprop::volume_properties_gk(
+        shape, MASS_EPS, false, true, false, false, false,
+    )
+    .map(|(p, _)| p.mass())
+    .unwrap_or_else(|_| props.mass());
+    Some((props, volume))
+}
 fn unwrap_surface(mut s: &Surface) -> &Surface {
     while let Surface::RectangularTrimmed(rt) = s {
         s = rt.basis_surface().as_ref();
@@ -1327,12 +1373,11 @@ fn build_body_prepared(
     let sp = surface_properties(&body.shape, false).ok();
     let area = sp.as_ref().map(|p| p.mass()).unwrap_or(0.0);
     let vp = if is_solid {
-        volume_properties(&body.shape, false, false).ok()
+        body_volume_props(&body.shape)
     } else {
         None
     };
-    let mass_json = if let Some(vp) = vp {
-        let vol = vp.mass();
+    let mass_json = if let Some((vp, vol)) = vp {
         let com = vp.centre_of_mass();
         let mut mj = json!({
             "volume": vol,
@@ -2403,5 +2448,73 @@ mod tests {
         assert_eq!(r2_hit["result"]["timings"]["cache"], "hit");
         let r1_miss = build_worker_response_cached(&st1, "draft", &cache);
         assert_eq!(r1_miss["result"]["timings"]["cache"], "miss");
+    }
+
+    /// A motion sweep's solid has free-form faces (helicoids here): its volume must read as
+    /// exactly as Thrivima's OCCT path reads it, not to the fixed Gauss rule's ~1e-4.
+    #[test]
+    fn a_swept_solid_reports_its_exact_volume() {
+        // A pin r = 2 at R = 10 (z −5 to 15), screwed half a turn about z rising 4 per turn, kept
+        // as a new body: a point of the annulus 8 < r < 12 is covered over an angle interval of
+        // length L, at heights spanning 20 + 4·L/2π. Integrated, ∫ r·(20·(π + 2α) + 4α) dr with
+        // ∫ 2α·r dr = 4π (the pin's disk) is 888π.
+        let studio = json!({
+            "type": "part_studio",
+            "variables": {},
+            "features": {
+                "sk_pin": {
+                    "id": "sk_pin", "name": "Pin", "kind": "sketch", "order": "a1",
+                    "params": {
+                        "plane": { "t": "refs", "v": ["frame:0,0,-5;0,0,1;1,0,0"] },
+                        "geometry": { "t": "json", "v": {
+                            "points": [{ "id": "c", "x": 10.0, "y": 0.0 }],
+                            "entities": [{ "id": "c1", "type": "circle", "center": "c", "r": 2.0 }]
+                        }}
+                    }
+                },
+                "pin": {
+                    "id": "pin", "name": "Pin", "kind": "extrude", "order": "a2",
+                    "params": {
+                        "depth": { "t": "expr", "v": "20 mm" },
+                        "operation": { "t": "choice", "v": "new" },
+                        "profiles": { "t": "refs", "v": ["region:sk_pin:c1"] }
+                    }
+                },
+                "ms": {
+                    "id": "ms", "name": "Motion sweep", "kind": "motion_sweep", "order": "a3",
+                    "params": {
+                        "tool": { "t": "refs", "v": ["body:pin"] },
+                        "motion": { "t": "choice", "v": "screw" },
+                        "axis": { "t": "refs", "v": ["axis:z"] },
+                        "angle": { "t": "expr", "v": "180 deg" },
+                        "pitch": { "t": "expr", "v": "4 mm" },
+                        "operation": { "t": "choice", "v": "new" },
+                        "keep_tool": { "t": "bool", "v": true }
+                    }
+                }
+            }
+        });
+        let resp = build_worker_response(&studio, "draft");
+        assert_eq!(resp["eligible"], true, "{resp}");
+        let res = &resp["result"];
+        assert_eq!(
+            res["features"]["ms"]["status"], "ok",
+            "{}",
+            res["features"]["ms"]
+        );
+        let bodies = res["bodies"].as_array().unwrap();
+        let swept = bodies
+            .iter()
+            .find(|b| b["id"] == "ms")
+            .expect("the swept body");
+        let v = swept["mass"]["volume"].as_f64().unwrap();
+        let want = 888.0 * std::f64::consts::PI;
+        assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
+        let pin = bodies
+            .iter()
+            .find(|b| b["id"] == "pin")
+            .expect("the pin is kept");
+        let vp = pin["mass"]["volume"].as_f64().unwrap();
+        assert!((vp - 80.0 * std::f64::consts::PI).abs() < 1e-9 * vp, "{vp}");
     }
 }
