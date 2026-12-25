@@ -242,6 +242,13 @@
 //! | brep-bench's bull-nose along a line, an arc and a line, as one following path (joined) | 7.8e-12 (cut) | |
 //! | ball screwed one and a half turns at a lead growing 0.6 a turn ([`VariableScrew`]: tube) | 1.3e-8 | |
 //!
+//! | half ring (cut through its axis) round an arc, three proportions, both halves (closed-form swing) | < 1e-7 | |
+//!
+//! A half ring's cut circle is a characteristic curve of the torus face only (`g ≡ 0` on that side,
+//! the flat cut leading or trailing whole): a face takes an edge as its own contact edge when `g`
+//! vanishes along it on that face, whatever the other side does, and reads roots and lead/trail
+//! there from `g`'s derivative into the face.
+//!
 //! A ball whose path comes back over itself is refused, as it must be. Times: 0.6–1.3 s for these;
 //! on brep-bench, ball-turned-while-slid takes 0.9–1.4 s and the bull-nose mill along a spline (cut)
 //! 1.8–3.3 s.

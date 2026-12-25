@@ -340,6 +340,14 @@ pub struct FixedAxis {
     pub slides: bool,
 }
 
+/// A plane fixed in the body that holds the motion's instantaneous axis at every instant of a
+/// range (see [`RigidMotion::axis_plane`]), in the body's own coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct AxisPlane {
+    pub point: Pnt,
+    pub normal: Dir,
+}
+
 /// A rigid motion driven by one parameter: the body point `x` is at `pose(t)·x` in the world.
 pub trait RigidMotion {
     /// The placement at `t`.
@@ -421,6 +429,19 @@ pub trait RigidMotion {
     /// cylinder about it by any. `None` (the default) when the motion has no such line or does
     /// not know it.
     fn fixed_axis(&self) -> Option<FixedAxis> {
+        None
+    }
+
+    /// A plane, fixed in the body, that holds the instantaneous axis of the motion at every
+    /// instant of `[t0, t1]`, with no slide along that axis: every body point on the plane moves
+    /// square to it, always. A surface of revolution whose axis lies in the plane then keeps its
+    /// meridian there in its contact set throughout (its normals there lie in the plane). Known
+    /// from the motion's form, not from samples: a path in a plane square to `up` under the
+    /// frame that follows it turns about `up` through the centre of curvature, a line square to
+    /// the tangent, so the body plane through the path's start square to its tangent holds it.
+    /// `None` (the default) when the motion has no such plane or does not know it.
+    fn axis_plane(&self, t0: f64, t1: f64) -> Option<AxisPlane> {
+        let _ = (t0, t1);
         None
     }
 
@@ -979,9 +1000,72 @@ impl RigidMotion for PathMotion {
         }
         self.steady_stretch(t0, t1, Pose::identity())
     }
+
+    fn axis_plane(&self, t0: f64, t1: f64) -> Option<AxisPlane> {
+        let _ = (t0, t1);
+        let PathOrientation::Follow { up } = self.orientation else {
+            return None;
+        };
+        if !self.in_plane_square_to(of_dir(&up)) {
+            return None;
+        }
+        // the body is drawn in the frame at `start`: the plane through the curve's point there,
+        // square to its tangent
+        let d = self.curve.d1(self.start).ok()?;
+        let n = Dir::new(d.d1.x(), d.d1.y(), d.d1.z()).ok()?;
+        Some(AxisPlane {
+            point: d.p,
+            normal: n,
+        })
+    }
 }
 
 impl PathMotion {
+    /// Whether the curve lies in a plane square to `u`, from its definition: a line square to
+    /// `u`, a circle about `u`, a B-spline or Bézier whose poles all have one height along `u`
+    /// (the curve lies in its poles' hull, weights or not), to `1e-12` of the poles' extent plus
+    /// the rounding of the heights themselves (a few ulps of the poles' distance from the
+    /// origin, so that a path far from it is judged by its own size).
+    fn in_plane_square_to(&self, u: V3) -> bool {
+        let mut c: &Curve = &self.curve;
+        loop {
+            match c {
+                Curve::Trimmed(tc) => c = tc.basis_curve(),
+                Curve::Line(l) => {
+                    return dot(of_dir(l.position().direction()), u).abs() <= 1e-12;
+                }
+                Curve::Circle(ci) => {
+                    return (dot(of_dir(ci.circ().axis().direction()), u).abs() - 1.0).abs()
+                        <= 1e-12;
+                }
+                Curve::BSpline(_) | Curve::Bezier(_) => {
+                    let poles: Vec<V3> = match c {
+                        Curve::BSpline(b) => b.poles().iter().map(of_pnt).collect(),
+                        Curve::Bezier(b) => b.poles().iter().map(of_pnt).collect(),
+                        _ => unreachable!(),
+                    };
+                    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                    let mut far = 0.0f64;
+                    for p in &poles {
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(p[k]);
+                            hi[k] = hi[k].max(p[k]);
+                        }
+                        far = far.max(norm(*p));
+                    }
+                    let extent = norm(sub(hi, lo));
+                    if extent.is_nan() || extent <= 0.0 {
+                        return false;
+                    }
+                    let tol = 1e-12 * extent + 8.0 * f64::EPSILON * far;
+                    let h0 = dot(poles[0], u);
+                    return poles.iter().all(|p| (dot(*p, u) - h0).abs() <= tol);
+                }
+                _ => return false,
+            }
+        }
+    }
+
     /// The curve as a B-spline in its own parameter, if it is one (or a trim of one that keeps its
     /// parameter).
     fn bspline(&self) -> Option<std::borrow::Cow<'_, occt_geom::BSplineCurve>> {
@@ -1304,6 +1388,17 @@ impl RigidMotion for PathPiece {
     fn steady_on(&self, t0: f64, t1: f64) -> Option<SteadyPiece> {
         self.inner.steady_stretch(t0, t1, self.base)
     }
+    fn axis_plane(&self, t0: f64, t1: f64) -> Option<AxisPlane> {
+        // the inner motion's body is the world at the piece's start, `base` of the whole body
+        let ap = self.inner.axis_plane(t0, t1)?;
+        let inv = self.base.inverse();
+        let q = inv.apply(of_pnt(&ap.point));
+        let n = inv.rotate(of_dir(&ap.normal));
+        Some(AxisPlane {
+            point: Pnt::new(q[0], q[1], q[2]),
+            normal: Dir::new(n[0], n[1], n[2]).ok()?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1342,6 +1437,100 @@ mod tests {
             );
             assert!(close(m.inverse_point(y, t), x, 1e-12));
         }
+    }
+
+    /// The S under the following frame: body points on the plane through the start square to
+    /// the tangent move square to it at every instant; a curve lifted off its plane, or the
+    /// fixed frame, has no such plane.
+    #[test]
+    fn path_in_a_plane_square_to_up_has_its_axis_plane() {
+        let pts = |lift: f64| -> HCurve {
+            let poles = [
+                (0.0, 0.0, 0.0),
+                (10.0, 0.0, 0.0),
+                (20.0, 20.0, lift),
+                (30.0, 20.0, 0.0),
+            ]
+            .iter()
+            .map(|&(x, y, z)| Pnt::new(x, y, z))
+            .collect();
+            Arc::new(Curve::Bezier(BezierCurve::new(poles).unwrap()))
+        };
+        let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+        let m = PathMotion::new(pts(0.0), PathOrientation::Follow { up });
+        let ap = m.axis_plane(0.0, 1.0).expect("a plane");
+        let (q, n) = (of_pnt(&ap.point), of_dir(&ap.normal));
+        assert!(close(q, [0.0; 3], 1e-15) && close(n, [1.0, 0.0, 0.0], 1e-15));
+        for k in 0..=40 {
+            let t = k as f64 / 40.0;
+            let (pose, tw) = (m.pose(t), m.twist(t));
+            let nt = pose.rotate(n);
+            assert!(dot(tw.w, nt).abs() <= 1e-12 * (1.0 + norm(tw.w)), "t {t}");
+            for p in [[0.0, 3.0, 1.0], [0.0, -2.0, -4.0], [0.0, 0.0, 7.0]] {
+                let v = tw.velocity(pose.apply(add(q, p)));
+                assert!(
+                    norm(cross(v, nt)) <= 1e-11 * (1.0 + norm(v)),
+                    "t {t}: {v:?}"
+                );
+            }
+        }
+        assert!(PathMotion::new(pts(1.0), PathOrientation::Follow { up })
+            .axis_plane(0.0, 1.0)
+            .is_none());
+        // the same S moved far off and turned out of the axes' planes, with its up turned too
+        let mut tr = Trsf::new();
+        tr.set_rotation(
+            &Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(1.0, 2.0, 3.0).unwrap()),
+            0.7,
+        );
+        let mut sh = Trsf::new();
+        sh.set_translation(&Vec3::new(4.0e4, -2.5e4, 1.3e4));
+        let tr = sh.multiplied(&tr);
+        let moved = |lift: f64| -> HCurve {
+            let poles = [
+                (0.0, 0.0, 0.0),
+                (10.0, 0.0, 0.0),
+                (20.0, 20.0, lift),
+                (30.0, 20.0, 0.0),
+            ]
+            .iter()
+            .map(|&(x, y, z)| Pnt::new(x, y, z).transformed(&tr))
+            .collect();
+            Arc::new(Curve::Bezier(BezierCurve::new(poles).unwrap()))
+        };
+        let up2 = up.transformed(&tr);
+        let m2 = PathMotion::new(moved(0.0), PathOrientation::Follow { up: up2 });
+        let ap2 = m2.axis_plane(0.0, 1.0).expect("a plane for the moved S");
+        let (q2, n2) = (of_pnt(&ap2.point), of_dir(&ap2.normal));
+        let x2 = of_dir(&Dir::new(1.0, 0.0, 0.0).unwrap().transformed(&tr));
+        // the poles far off carry ulps of 4e4: the tangent is good to about 1e-12
+        assert!(close(n2, x2, 1e-11));
+        for k in 0..=40 {
+            let t = k as f64 / 40.0;
+            let (pose, tw) = (m2.pose(t), m2.twist(t));
+            let nt = pose.rotate(n2);
+            assert!(
+                dot(tw.w, nt).abs() <= 1e-10 * (1.0 + norm(tw.w)),
+                "moved, t {t}"
+            );
+            for p in [[0.0, 3.0, 1.0], [0.0, -2.0, -4.0]] {
+                // a point of the plane: q2 plus a vector square to its normal
+                let d = sub(p, mul(n2, dot(p, n2)));
+                let v = tw.velocity(pose.apply(add(q2, d)));
+                assert!(
+                    norm(cross(v, nt)) <= 1e-9 * (1.0 + norm(v)),
+                    "moved, t {t}: {v:?}"
+                );
+            }
+        }
+        assert!(
+            PathMotion::new(moved(1e-6), PathOrientation::Follow { up: up2 })
+                .axis_plane(0.0, 1.0)
+                .is_none()
+        );
+        assert!(PathMotion::new(pts(0.0), PathOrientation::Fixed)
+            .axis_plane(0.0, 1.0)
+            .is_none());
     }
 
     #[test]

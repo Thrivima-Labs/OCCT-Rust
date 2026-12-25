@@ -159,6 +159,19 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   than the grid (1/24 of the window) can still be refused for the other reason; nothing is returned either way.
   `tests/closed_forms.rs` `hollow_ball_slid_less_than_its_cavity_is_refused_for_its_closed_meet` (lengths 0.3 to
   3.9 in two directions refused for that reason; 4.5 the slid ball's closed form).
+- **Contact on one side of an edge (round 5):** an edge along which `g ≡ 0` on one face only (a half ring cut
+  by a plane through its axis that holds the turn's axis: the cut circle is a characteristic curve of the torus,
+  the flat cut leads or trails whole) was taken as no contact edge, since that needed `g ≡ 0` on every side. The
+  torus's roots were then read off `g` itself along the circle, zero to rounding, and a sharp edge's lead/trail
+  sign likewise: the envelope route returned a wrong envelope its volume certificate caught, and the general
+  route found saddles that end nowhere or an arrangement that "changes". Now a face takes such an edge as its
+  own contact edge (`contact_side`), its roots where `g`'s derivative across it changes sign, and the general
+  route's silhouette ranges read the sign of that derivative into the face. An edge with `g ≡ 0` on neither side
+  takes the same path as before; on both sides its roots are as before, and a sharp one's lead/trail sign comes
+  from the derivative instead of from rounding. `tests/half_rings.rs`: half rings turned and
+  carried round an arc against the closed-form swing (radii 1.5/0.5, 1.5/1.2, 2/0.3, both halves, 1e-7; the
+  built sheets are fitted, the flux agrees to 6e-11), and both halves along the S at equal volumes by the
+  path's symmetry. These are the pieces of the ring carried along a spline (its union is open).
 - band.rs takes an edge's direction in a wire from the edge's own orientation, not from
   `WireExplorer::orientation` (the current vertex's in the edge, which says nothing for an edge closed on one
   vertex). No band wire holds such an edge yet (a region closing round the axis is refused before), so nothing
@@ -319,6 +332,18 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     (67 and about 50 chunks of 2–20 s each).
 - occt-math: `NewtonMinimum` met a NaN Hessian in raster chunk 11 and panicked indexing the eigenvalues. It now
   returns `FunctionError` (`tests/newton_non_finite.rs`). Which caller produced the NaN is not traced yet.
+- occt-solidsweep, a groove that crosses itself and folds (`swept/bull-nose-along-a-looping-spline`, a convex
+  bull-nose translated along a looping Bezier): plan, not started. (1) Passing a point twice: `sweep(K, ∪ Iᵢ) =
+  ∪ sweep(K, Iᵢ)` exactly, so cut the motion into intervals none of which passes a point twice (cut between the two
+  times of each self-crossing of the groove), sweep and certify each by its own flux, unite them through BOP, and
+  certify the union too (`vol(A) + vol(B) = vol(A ∪ B) + vol(A ∩ B)` and an independent total), since BOP can lose
+  volume at tangent joints. (2) The fold: where the curve's radius ρ(t) is below the tool's radius r(z) at some
+  height (1.79 against 2 here), the inner contact's sheet reverses between the two cusp times of the inner offset
+  (a swallowtail). Per height slice, for a disc of radius r on an arc of radius ρ < r, every point of the reversed
+  inner offset lies inside the disc at either end of the stretch (`|q(t) − p(a)|² = ρ² + (r−ρ)² + 2ρ(r−ρ)cos Δ ≤
+  r²`), so over such a stretch the sweep is the outer sheet closed by the tool's two end places, the end places
+  trimmed against each other; the stretch of heights that fold changes with t, which is what makes this a
+  construction of its own. Until then it is refused (the sheet's normal turns over).
 - Performance, all crates: small occt-gp accessors are not inlined across crates without LTO. Benchmark with `cargo run --release --config profile.release.lto="fat" --example bench`, and consider `#[inline]` on gp accessors (side card S1).
 - occt-gp: add unchecked Circ/Elips/Hypr/Parab constructors and an unchecked `Vec2d::angle` (occt-intana needs OCCT's accept-anything behaviour there); `elslib::*_d2/_d3` lack `#[inline]` (occt-geom elementary-surface D2 is 0.74–0.92x without LTO);
   Trsf multiply tuning; NaN-vs-Err cases not in goldens (`Pln(A,B,C,D)` with A=B=C=0, three 2D degenerate inputs);
