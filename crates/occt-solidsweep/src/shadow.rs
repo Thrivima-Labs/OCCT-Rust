@@ -803,6 +803,9 @@ fn build<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4], full: bool) -> Result<
                     }
                 }
             }
+            // (a mirror as near a split or cusp as a cusp's own error is that split: on a
+            // closed edge whose ends sit at a cusp, the end's image is the other end)
+            more.retain(|m| base.iter().all(|t| (t - m).abs() > near));
             ts.extend(cusps);
             ts.extend(more);
         }

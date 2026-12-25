@@ -914,7 +914,9 @@ pub(crate) fn envelope_solid(
         walls_from,
         wall_samples,
         max_tol,
-    } = split_tool(tl, fr, false)?;
+    } = split_tool(tl, fr, true)?;
+    // faces sliding within themselves: their swept regions in their own planes
+    let flat = crate::inert::swept_inert_faces(tl, fr, t0, t1)?;
     // 5b. a slide whose paths meet the tool more than once: some piece is hidden behind
     //     another part of the tool, and its sweep is not on the boundary (the certificate below
     //     would refuse it too; this says why, before the work of building it)
@@ -949,6 +951,7 @@ pub(crate) fn envelope_solid(
     for (f, _) in &leading {
         faces.push(f.as_shape().moved(&loc1));
     }
+    faces.extend(flat);
     // turns and screws: walls in quarter turns, as the steady solids
     let cuts: Vec<f64> = match fr {
         Frame::Linear { .. } => vec![t0, t1],

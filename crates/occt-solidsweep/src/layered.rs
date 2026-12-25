@@ -393,15 +393,18 @@ fn cand_point(sh: &Shadow, curves: &[ContactCurve], c: &Cand, t: f64) -> Result<
 /// over the same piece of shadow, and the candidates whose shadows coincide with its own.
 fn contour_sources(sh: &Shadow, ai: usize) -> Vec<(Cand, f64, f64)> {
     let arc = &sh.all_arcs[ai];
-    let mut out = vec![(sh.cands[arc.cand].clone(), arc.s0, arc.s1)];
-    for b in &sh.arc_aliases[ai] {
+    let mut out = Vec::new();
+    // each arc over this piece of shadow, with the candidates dropped as coinciding with its own
+    // (a face made of paths has several edges over one shadow: the arc of one of them can stand
+    // for an edge whose own candidate was dropped as an alias of another arc's)
+    for b in std::iter::once(arc).chain(&sh.arc_aliases[ai]) {
         out.push((sh.cands[b.cand].clone(), b.s0, b.s1));
-    }
-    let (a0, a1) = sh.cands[arc.cand].range();
-    for c in &sh.aliases[arc.cand] {
-        let (b0, b1) = c.range();
-        let at = |s: f64| b0 + (b1 - b0) * (s - a0) / (a1 - a0);
-        out.push((c.clone(), at(arc.s0), at(arc.s1)));
+        let (a0, a1) = sh.cands[b.cand].range();
+        for c in &sh.aliases[b.cand] {
+            let (c0, c1) = c.range();
+            let at = |s: f64| c0 + (c1 - c0) * (s - a0) / (a1 - a0);
+            out.push((c.clone(), at(b.s0), at(b.s1)));
+        }
     }
     out
 }
