@@ -471,6 +471,21 @@ thinner than the deflection asked for.
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- intana (IntAna_QuadQuadGeo, cylinder/sphere): the geometric case, where the sphere is centred on the cylinder's
+  axis, takes a centre within the tolerance of the axis (the IntPatch tangential tolerance, the faces' own) as on
+  it, and the circles are centred on the axis itself. Radii within that tolerance of each other give the one
+  circle the two surfaces touch along. OCCT asks for distance 0.0 exactly and for the sphere to be exactly at
+  least as wide. A ball-end mill slid along a raster pass meets the next move's ball, centred on the swept
+  cylinder's axis only to rounding, along such a circle. OCCT sent that pair to the marching code, which gave a
+  section curve of tolerance 4.59. PutPaveOnCurve grew a vertex on it to 4.24, the stick-vertex merge swallowed
+  38 vertices, and the multi-tool Cut of the plate by three moves came out invalid (occt-rs before; OCCT gives
+  the same curve and only escapes this by which end of the curve it picks). Now the pair gives the exact circle,
+  and the Cut at once matches the cuts one at a time (`occt-bop/tests/ball_joint_sweeps.rs`;
+  `occt-intana/tests/cylinder_sphere_tolerant.rs`, which keeps centres off the axis by more than the tolerance on
+  the general path). With a tolerance of 0 the old exact test applies. The OCCT goldens that fall inside this
+  domain are checked with tolerance 0 (`occt-intana/tests/quad_quad_geo.rs`) or counted apart
+  (`occt-intss/tests/intss_impimp.rs`, 14 of 1440); `occt-inttools/tests/ff_sampled_analytic.rs` now expects the
+  exact arc where OCCT approximated a loop (2.9e-4) and two arcs (8.06e-5) along the same contact.
 - bopds (PaveFiller MakeBlocks): a section pave block whose ends lie on an existing ON/IN edge (its vertices, or on
   it within tolerance) is taken for that edge when `IsExistingPaveBlock`'s middle-point test rejects it but the edge,
   end to end, lies on both faces' surfaces and the strip between the section line and the edge (points a quarter,

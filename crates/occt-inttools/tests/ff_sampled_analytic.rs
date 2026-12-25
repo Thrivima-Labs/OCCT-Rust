@@ -2,7 +2,9 @@
 //! sweep ends: IntPatch returns the section as analytic lines, which ALineToWLine samples into
 //! walking lines. Their points are exact, so the tangency passes that make up for the walk's
 //! uncertainty must leave them alone; when they thinned the points near the tangent ends the
-//! approximation came out ten times looser than OCCT's (3.2e-3 for 2.9e-4).
+//! approximation came out ten times looser than OCCT's (3.2e-3 for 2.9e-4). Since the IntAna
+//! cylinder/sphere departure (docs/STATUS.md) the first two inputs, centred on the axis to
+//! rounding, give the exact circle instead; the last one still takes the sampled path.
 
 use occt_inttools::{Context, FaceFace};
 use occt_topo::{Face, Shape};
@@ -26,22 +28,24 @@ fn curve_tolerances(text: &str) -> Vec<f64> {
     ff.lines().unwrap().iter().map(|c| c.tolerance()).collect()
 }
 
-/// A closed section: OCCT 8.0.2 approximates it to 2.899e-4.
+/// The sphere is centred on the cylinder's axis to rounding, so the two touch along a circle.
+/// OCCT 8.0.2 asks for the centre to be on the axis exactly, marches the pair instead, and
+/// approximates the section as a closed loop out and back along that circle, to 2.899e-4. With
+/// the IntAna departure (docs/STATUS.md) the section is the circle's arc, exact.
 #[test]
 fn sampled_analytic_loop_keeps_its_points() {
     let tols = curve_tolerances(include_str!("data/sweep_end_sphere_loop.brep"));
     assert_eq!(tols.len(), 1);
-    assert!(tols[0] < 3.0e-4, "tolerance {:e}", tols[0]);
+    assert!(tols[0] < 2.0e-7, "tolerance {:e}", tols[0]);
 }
 
-/// Two arcs between the same two points: OCCT 8.0.2 gives 8.06e-5 for both.
+/// The same contact: OCCT 8.0.2 gives two approximated arcs between the same two points, each to
+/// 8.06e-5; occt-rs gives the circle's arc once, exact.
 #[test]
 fn sampled_analytic_arcs_keep_their_points() {
     let tols = curve_tolerances(include_str!("data/sweep_end_sphere_pair.brep"));
-    assert_eq!(tols.len(), 2);
-    for t in tols {
-        assert!(t < 9.0e-5, "tolerance {t:e}");
-    }
+    assert_eq!(tols.len(), 1);
+    assert!(tols[0] < 2.0e-7, "tolerance {:e}", tols[0]);
 }
 
 /// A cylinder and a sphere meeting near the sphere's pole, along a curve that runs nearly along
