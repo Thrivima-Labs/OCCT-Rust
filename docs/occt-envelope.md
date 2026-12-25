@@ -367,9 +367,12 @@ where they cannot (β²Lr > 1/4) decides nothing. One root is a regular point of
 on one branch, so two traces through it are one branch; a node saying two and none saying one
 makes two curves; anything else is refused. On reverse the double trace runs wholly next to the
 tip (β 1e6 to 2e7 at its inner nodes): it is decided at its glue end (β 8e4, d 4e-11 against
-δ 4e-9 and a uniqueness radius 6e-7). Tests: the double trace on reverse, two crossings 1e-5
-apart kept as two, one traced twice taken as one, and crossings 1e-12 apart (too near tangent)
-refused.
+δ 4e-9 and a uniqueness radius 6e-7). L is measured by differences (over 1e-7 along each
+parameter, both ways) and doubled, not bounded: the test is strong numerical evidence, not a
+proof. The polylines' own test (each within 1e-3, normalised, of the other along its whole
+length) only rejects; ends that differ by up to that much are the junction step's to settle
+(below), not this test's. Tests: the double trace on reverse, two crossings 1e-5 apart kept as
+two, one traced twice taken as one, and crossings 1e-12 apart (too near tangent) refused.
 
 *Reverse's junction (round 9).* The next refusal was "a crossing curve on patch 16 ends inside it
 (curve 22 side 0 at (8.0922, 0.1863))": curve 22 runs from the tip at (θ 1.8311, t 1.0781) to the
@@ -379,7 +382,8 @@ are ill conditioned (β ≈ 8e4), and the march's tolerance, 1e-12 of the size, 
 in the parameters (the point in space is fixed far better). Where a continuation turns out to
 double a curve traced before, the junction is now solved on the glue from the crossing's own
 equations (`ssi::junction`: the three equations and the side's parameter, Newton then polishing
-down to the evaluation noise, accepted when Kantorovich certifies the one root near, β²Lr ≤ 1/4,
+down to the evaluation noise, accepted when Kantorovich's test passes, β²Lr ≤ 1/4 with L measured
+by differences and doubled (numerical evidence, as above),
 and the point in space is placed to `NODE_ACCURACY`), and both curves take it, carried across the
 glue the way the exit was. On the reverse tumble curve 22's end moves 5.8e-11 and curve 24's
 5.8e-8. (Solving every glue end again this way moved the tumbling cube's ends by up to 6e-11, and
