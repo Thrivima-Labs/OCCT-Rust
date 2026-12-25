@@ -180,7 +180,9 @@
 //! stretch or arc, followed about its axis, run once whatever the curve's parameterization) goes to
 //! the steady routes above. A motion with breaks (`breaks`: a path of a line and an arc as one
 //! B-spline, its speed or curvature jumping at the joint) is swept piece by piece, each smooth
-//! piece by its own route. Where the pieces' envelopes run on through a joint (the characteristic
+//! piece by its own route; so is one that stops turning for an instant (`stops`: an inflection
+//! under the following frame) when the tool has a face the bare slide there keeps within itself
+//! (a flat side along the path), and not otherwise ([`general_cuts`] names the cuts). Where the pieces' envelopes run on through a joint (the characteristic
 //! curves of the two instants the same: a round mill along a path whose pieces meet tangent), the
 //! caps there are dropped, the planar regions in the planes of the tool's flat faces at the
 //! joints are made again from the edges left free, and the rest is sewn: no Boolean. Otherwise
@@ -292,7 +294,8 @@
 //!   workpiece (the through route when it applies, else the envelope, else the layered sweep).
 //! - [`sweep_cut`]`(workpiece, tool, motion, t0, t1)`: the workpiece less the sweep.
 //! - [`sweep_solid_general`] and [`sweep_cut_general`]: the same for any [`RigidMotion`], with
-//!   the steady routes behind `steady()` and the general route otherwise.
+//!   the steady routes behind `steady()` and the general route otherwise; [`general_cuts`]: the
+//!   instants they cut the motion at.
 //!
 //! [`Motion`] is plain data: `Slide { direction }`, `Turn { axis }`, `Screw { axis, lead }`;
 //! `t` is the slide's fraction of `direction`, or the angle in radians for turns and screws.
@@ -317,7 +320,9 @@ mod v3;
 mod valid;
 mod volume;
 
-pub use api::{sweep_cut, sweep_cut_general, sweep_solid, sweep_solid_general, sweep_within};
+pub use api::{
+    general_cuts, sweep_cut, sweep_cut_general, sweep_solid, sweep_solid_general, sweep_within,
+};
 pub use error::{Result, SweepError};
 pub use motion::Motion;
 pub use occt_motion::{
