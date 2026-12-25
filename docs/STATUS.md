@@ -280,6 +280,21 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- inttools: the coaxial path (`coaxial.rs`) now also takes a surface of revolution whose basis curve leaves the
+  meridian plane (the seam circle of a ball-end cutter, square to its axis, swung about a line across it). Its
+  meridian is the image of the basis curve under p -> (|radial(p)|, h(p)), with the basis parameter; it is fitted by a
+  C1 piecewise cubic Hermite B-spline through exact values and derivatives, every span checked against the exact image
+  at seven interior points to 1/1000 of the tolerance (halved until it passes; refused past 4096 spans or within the
+  tolerance of the axis). Crossings found on the fit are refined by Newton on the exact images (kept only when the gap
+  shrinks, skipped near tangency), the circle is placed through the exact image, and its pcurve on such a face is the
+  exact iso-line v = w with the u origin at the angle of the basis point at w. Fitted meridians that run together (a
+  tangent zone, found on samples before the 2D intersector, which is slow on long coincident fits) go to the walk as
+  before. OCCT walks these pairs: on the five-axis
+  dome a torus face left by one ball-end pass and the swung seam of a later pass meet only along their common bounding
+  parallel, tangentially, and OCCT returns eight curves, five out of tolerance by 0.02 to 21.6 mm (a dozen vertices
+  then merge into one of tolerance 58, and our faithful port gave an empty result). Here: one circle, tolerance
+  2.7e-14. `occt-inttools/tests/ff_coaxial_fitted_meridian.rs` (that face pair), `occt-bop/tests/
+  coaxial_off_plane_meridian.rs` (closed-form volumes of the turned off-plane half disc against the torus it touches).
 - bopds: the pave filler checks, as its last step, that each section edge ends where a section can end
   (`PaveFiller::check_section_ends`, pave_filler_section_ends.rs). A curve where two faces cross runs until it leaves one
   of them, where a boundary edge of that face crosses the other face, so its end is on a split of that edge, on an edge

@@ -281,7 +281,9 @@ impl FaceFace {
                         }
                         let (hs, w) = if k == 0 { (&hs1, p.s1) } else { (&hs2, p.s2) };
                         let c2d = match rev[k] {
-                            Some((xr, sg)) => Some(coaxial::iso_pcurve(&axis, x, xr, sg, w)?),
+                            Some((xr, sg)) => {
+                                Some(coaxial::iso_pcurve(&axis, x, p.xr[k].unwrap_or(xr), sg, w)?)
+                            }
                             None => {
                                 let mut tol_pc = self.my_tol_approx;
                                 let mut c2d = None;
