@@ -1077,7 +1077,6 @@ fn build_convex_prism_arc(
     }
 
     // 4. Per-vertex vertical cylinder fillets + top & bottom spherical corner patches.
-    let bb = Builder;
     for i in 0..m {
         let prev = (i + m - 1) % m;
         let delta = wrap_ccw_pos(n2s[i].angle() - n2s[prev].angle());
@@ -1098,7 +1097,8 @@ fn build_convex_prism_arc(
             }
         }
 
-        // Top & bottom spherical corner patches (drop degenerated pole edge).
+        // Top & bottom spherical corner patches, each with its degenerated pole edge: without it the
+        // wire does not close in UV and the face is not valid.
         for (z_pos, v0, v1) in [(z1, 0.0, FRAC_PI_2), (z0, -FRAC_PI_2, 0.0)] {
             let ax_s = Ax3::new(frame.unproject(p, z_pos), zdir, x_start)
                 .map_err(|_| OffsetError::UnknownError)?;
@@ -1106,25 +1106,7 @@ fn build_convex_prism_arc(
             let surf_s: Arc<Surface> = Arc::new(Surface::Sphere(sph));
             if let Ok(mf) = MakeFace::surface_bounds(&surf_s, 0.0, delta, v0, v1, edge_tol) {
                 if let Ok(f) = mf.face_result() {
-                    let clean_f = bb.make_face(Some(Arc::clone(&surf_s)), edge_tol);
-                    let mut exp_w = Explorer::find(f.as_shape(), ShapeEnum::Wire);
-                    while exp_w.more() {
-                        let new_w = bb.make_wire();
-                        let mut exp_e = Explorer::find(exp_w.current(), ShapeEnum::Edge);
-                        while exp_e.more() {
-                            if let Ok(e) = Edge::try_from(exp_e.current().clone()) {
-                                if !bt::degenerated(&e) {
-                                    let _ = bb.add(new_w.as_shape(), e.as_shape());
-                                }
-                            }
-                            exp_e.next();
-                        }
-                        let ws = new_w.as_shape().clone();
-                        ws.set_closed(true);
-                        let _ = bb.add(clean_f.as_shape(), new_w.as_shape());
-                        exp_w.next();
-                    }
-                    let _ = sewing.add(clean_f.as_shape());
+                    let _ = sewing.add(f.as_shape());
                 }
             }
         }

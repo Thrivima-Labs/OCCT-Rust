@@ -91,7 +91,7 @@ fn split_curve_2d(curve: &occt_geom::geom2d::HCurve2d, data: &mut crate::data::P
 fn split_cone_seam_edge(model: &mut ModelData, edge_idx: usize, face_idx: usize, du: f64) -> bool {
     let e = model.edges[edge_idx].edge.clone();
     let f = model.faces[face_idx].face.clone();
-    let (Some(hc), _, fparam, lparam) = bt::curve(&e) else {
+    let Ok((Some(hc), fparam, lparam)) = bt::curve_transformed(&e) else {
         return false;
     };
     if model.edges[edge_idx].pcurves.len() < 2 {

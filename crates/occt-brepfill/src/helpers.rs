@@ -36,12 +36,13 @@ use crate::{Error, Result};
 // Shape identity key (for HashMaps / deduplication)
 // ---------------------------------------------------------------------------
 
+/// A sub-shape as it stands (TopTools_ShapeMapHasher): its body and its placement. One section
+/// lofted three times, or the two ends of an extrusion, share a body.
+pub(crate) type ShapeKey = (usize, u64);
+
 #[inline]
-pub(crate) fn tshape_key(s: &Shape) -> usize {
-    match s.tshape() {
-        Some(t) => Arc::as_ptr(t) as usize,
-        None => 0,
-    }
+pub(crate) fn shape_key(s: &Shape) -> ShapeKey {
+    (s.tshape_addr(), s.location().hash_code())
 }
 
 // ---------------------------------------------------------------------------
@@ -172,7 +173,7 @@ pub(crate) fn remove_locations_compound(shape: &Shape) -> Result<Shape> {
     if shape.is_null() {
         return Ok(shape.clone());
     }
-    let mut map: HashMap<usize, Shape> = HashMap::new();
+    let mut map: HashMap<ShapeKey, Shape> = HashMap::new();
     let st = shape.shape_type();
     let is_remove_loc = ShapeEnum::Compound as i32 <= st as i32;
     let (_, res) = make_new_shape_no_loc(shape, None, is_remove_loc, &mut map)?;
@@ -183,7 +184,7 @@ fn make_new_shape_no_loc(
     shape: &Shape,
     anc_shape: Option<&Face>,
     the_remove_loc: bool,
-    map: &mut HashMap<usize, Shape>,
+    map: &mut HashMap<ShapeKey, Shape>,
 ) -> Result<(bool, Shape)> {
     if shape.is_null() {
         return Ok((false, shape.clone()));
@@ -194,7 +195,7 @@ fn make_new_shape_no_loc(
     if !the_remove_loc && !shape.location().is_identity() {
         a_shape = shape.located(Location::default());
     }
-    let key = tshape_key(&a_shape);
+    let key = shape_key(&a_shape);
     let is_bound = map.contains_key(&key);
     let mut a_new_shape = if is_bound {
         let mut s = map[&key].clone();
@@ -270,7 +271,7 @@ fn make_new_shape_no_loc(
                 ne
             };
             if let Some(f) = anc_for_children {
-                let fk = tshape_key(f.as_shape());
+                let fk = shape_key(f.as_shape());
                 let new_face = map
                     .get(&fk)
                     .and_then(|s| occt_topo::topods::face(s).ok())

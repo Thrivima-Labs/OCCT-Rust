@@ -120,7 +120,7 @@ impl EdgeDivide {
         let mut tol_v1 = self.tool.limit_tolerance(tool::tolerance_vertex(&v1));
         tol_v1 *= tol_v1;
 
-        let (curve3d, _loc, f, l) = tool::curve(edge);
+        let (curve3d, f, l) = tool::curve_transformed(edge).unwrap_or((None, 0.0, 0.0));
         self.has_curve3d = curve3d.is_some();
         let (pcurve1, f2d, l2d) = if let Some(ref face) = self.face {
             sae.pcurve_face(edge, face, false)
@@ -158,8 +158,7 @@ impl EdgeDivide {
         }
 
         if let (Some(c2d), Some(ref face)) = (pcurve1, &self.face) {
-            let (surf, _) = tool::surface(face);
-            if let Some(s) = surf {
+            if let Ok(Some(s)) = tool::surface_transformed(face) {
                 let mut max_par = f2d;
                 let mut d_max = 0.0_f64;
                 let step = (l2d - f2d) / (NB_POINTS - 1) as f64;

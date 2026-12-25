@@ -42,10 +42,10 @@ pub fn define_connect_type(edge: &Edge, f1: &Face, f2: &Face, sin_tol: f64) -> T
     let (Some(c2), _, _, _) = bt::curve_on_surface(edge, f2) else {
         return TypeOfConcavity::Other;
     };
-    let (Some(surf1), _) = bt::surface(f1) else {
+    let Ok(Some(surf1)) = bt::surface_transformed(f1) else {
         return TypeOfConcavity::Other;
     };
-    let (Some(surf2), _) = bt::surface(f2) else {
+    let Ok(Some(surf2)) = bt::surface_transformed(f2) else {
         return TypeOfConcavity::Other;
     };
     let Ok(s1) = GeomAdaptorSurface::new(&surf1) else {
@@ -55,7 +55,7 @@ pub fn define_connect_type(edge: &Edge, f1: &Face, f2: &Face, sin_tol: f64) -> T
         return TypeOfConcavity::Other;
     };
 
-    let (c3d_opt, _, cf, cl) = bt::curve(edge);
+    let (c3d_opt, cf, cl) = bt::curve_transformed(edge).unwrap_or((None, 0.0, 0.0));
     let (f, l) = if c3d_opt.is_some() { (cf, cl) } else { (f1_u, l1_u) };
     let mut par_on_c = 0.5 * (f + l);
     let gp_res = occt_gp::gp::resolution();
@@ -158,10 +158,10 @@ pub fn is_tangent_faces(edge: &Edge, f1: &Face, f2: &Face) -> bool {
     let (Some(c2), _, _, _) = bt::curve_on_surface(&e2, f2) else {
         return false;
     };
-    let (Some(surf1), _) = bt::surface(f1) else {
+    let Ok(Some(surf1)) = bt::surface_transformed(f1) else {
         return false;
     };
-    let (Some(surf2), _) = bt::surface(f2) else {
+    let Ok(Some(surf2)) = bt::surface_transformed(f2) else {
         return false;
     };
     let (Ok(s1), Ok(s2)) = (GeomAdaptorSurface::new(&surf1), GeomAdaptorSurface::new(&surf2))
@@ -227,10 +227,10 @@ fn check_mixed_continuity(edge: &Edge, f1: &Face, f2: &Face, ang_tol: f64) -> bo
     let (Some(c2), _, _, _) = bt::curve_on_surface(&e2, f2) else {
         return false;
     };
-    let (Some(surf1), _) = bt::surface(f1) else {
+    let Ok(Some(surf1)) = bt::surface_transformed(f1) else {
         return false;
     };
-    let (Some(surf2), _) = bt::surface(f2) else {
+    let Ok(Some(surf2)) = bt::surface_transformed(f2) else {
         return false;
     };
     let (Ok(s1), Ok(s2)) = (GeomAdaptorSurface::new(&surf1), GeomAdaptorSurface::new(&surf2))
@@ -500,7 +500,7 @@ impl Analyse {
         let Ok(u_ref) = bt::parameter(vertex, edge) else {
             return out;
         };
-        let (Some(c_ref), _, f_ref, l_ref) = bt::curve(edge) else {
+        let Ok((Some(c_ref), f_ref, l_ref)) = bt::curve_transformed(edge) else {
             return out;
         };
         let Ok(ca_ref) = GeomAdaptorCurve::with_bounds(&c_ref, f_ref, l_ref) else {
@@ -522,7 +522,7 @@ impl Analyse {
                 let Ok(u) = bt::parameter(vertex, &cur_e) else {
                     continue;
                 };
-                let (Some(c), _, f, l) = bt::curve(&cur_e) else {
+                let Ok((Some(c), f, l)) = bt::curve_transformed(&cur_e) else {
                     continue;
                 };
                 let Ok(ca) = GeomAdaptorCurve::with_bounds(&c, f, l) else {
@@ -705,7 +705,7 @@ pub(crate) fn normal_to_face_on_edge(
     edge: &Edge,
     face: &Face,
 ) -> Option<occt_gp::Dir> {
-    let (Some(surf), _) = bt::surface(face) else {
+    let Ok(Some(surf)) = bt::surface_transformed(face) else {
         return None;
     };
     let (Some(c2d), f, l, _) = bt::curve_on_surface(edge, face) else {

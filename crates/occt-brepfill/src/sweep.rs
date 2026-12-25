@@ -45,7 +45,7 @@ use occt_topo::top_loc::Location;
 use occt_topo::topods::{self, Builder, Edge, Face, Iterator as TIterator, Shape, Shell, Vertex, Wire};
 
 use crate::enums::TransitionStyle;
-use crate::helpers::tshape_key;
+use crate::helpers::{shape_key, ShapeKey};
 use crate::location_law::LocationLaw;
 use crate::section_law::SectionLaw;
 use crate::{Error, Result};
@@ -95,9 +95,9 @@ impl ShapeGrid {
 }
 
 /// Tape/rail auxiliary maps matching OCCT `Tapes` and `Rails`.
-pub type TapeMap = HashMap<usize, ShapeGrid>;
+pub type TapeMap = HashMap<ShapeKey, ShapeGrid>;
 /// Rail auxiliary map matching OCCT `Rails`.
-pub type RailMap = HashMap<usize, ShapeGrid>;
+pub type RailMap = HashMap<ShapeKey, ShapeGrid>;
 
 // ---------------------------------------------------------------------------
 // Private helpers matching anonymous functions in BRepFill_Sweep.cxx
@@ -265,7 +265,7 @@ fn same_parameter_sweep(
     surf: &HSurface,
     tol3d: f64,
 ) -> (bool, f64) {
-    let (c3d_opt, _, f, l) = tool::curve(e);
+    let (c3d_opt, f, l) = tool::curve_transformed(e).unwrap_or((None, 0.0, 0.0));
     let c3d = match c3d_opt {
         Some(c) => c,
         None => return (false, tol3d),
@@ -349,7 +349,7 @@ fn correct_same_parameter(edge: &Edge, face1: Option<&Face>, face2: Option<&Face
     if tool::degenerated(edge) {
         return;
     }
-    let (c3d_opt, _, fpar, lpar) = tool::curve(edge);
+    let (c3d_opt, fpar, lpar) = tool::curve_transformed(edge).unwrap_or((None, 0.0, 0.0));
     let c3d = match c3d_opt {
         Some(c) => c,
         None => return,
@@ -636,7 +636,7 @@ fn build_face_sweep(
     e2_in: &Edge,
     e3_in: &Edge,
     e4_in: &Edge,
-    ee_map: &mut HashMap<usize, (Edge, Edge)>,
+    ee_map: &mut HashMap<ShapeKey, (Edge, Edge)>,
     exch_uv: bool,
     u_reverse: bool,
 ) -> Result<Face> {
@@ -709,7 +709,7 @@ fn build_face_sweep(
                 }
                 if !new_edge.is_null() && !e2.as_shape().is_same(&new_edge) {
                     if let Ok(ne) = topods::edge(&new_edge) {
-                        ee_map.insert(tshape_key(e2.as_shape()), (e2.clone(), ne));
+                        ee_map.insert(shape_key(e2.as_shape()), (e2.clone(), ne));
                     }
                 }
             }
@@ -735,7 +735,7 @@ fn build_face_sweep(
                 }
                 if !new_edge.is_null() && !e.as_shape().is_same(&new_edge) {
                     if let Ok(ne) = topods::edge(&new_edge) {
-                        ee_map.insert(tshape_key(e.as_shape()), (e.clone(), ne));
+                        ee_map.insert(shape_key(e.as_shape()), (e.clone(), ne));
                     }
                 }
             }
@@ -761,7 +761,7 @@ fn build_face_sweep(
                 }
                 if !new_edge.is_null() && !e.as_shape().is_same(&new_edge) {
                     if let Ok(ne) = topods::edge(&new_edge) {
-                        ee_map.insert(tshape_key(e.as_shape()), (e.clone(), ne));
+                        ee_map.insert(shape_key(e.as_shape()), (e.clone(), ne));
                     }
                 }
             }
@@ -1138,7 +1138,7 @@ fn reverse_edge_in_wire(wire: &mut Wire, edge: &Shape) {
 }
 
 /// `ReverseModifiedEdges` in `BRepFill_Sweep.cxx`.
-fn reverse_modified_edges(wire: &mut Wire, emap: &HashSet<usize>) {
+fn reverse_modified_edges(wire: &mut Wire, emap: &HashSet<ShapeKey>) {
     if wire.as_shape().is_null() || emap.is_empty() {
         return;
     }
@@ -1154,7 +1154,7 @@ fn reverse_modified_edges(wire: &mut Wire, emap: &HashSet<usize>) {
         let _ = bb.remove(wire.as_shape(), e);
     }
     for mut e in ledges {
-        if emap.contains(&tshape_key(&e)) {
+        if emap.contains(&shape_key(&e)) {
             e = e.reversed();
         }
         let _ = bb.add(wire.as_shape(), &e);
@@ -1194,7 +1194,7 @@ pub struct Sweep<'a> {
     my_u_edges: ShapeGrid,
     my_v_edges: ShapeGrid,
     my_tapes: Vec<Shell>,
-    my_v_edges_modified: HashMap<usize, (Edge, Edge)>,
+    my_v_edges_modified: HashMap<ShapeKey, (Edge, Edge)>,
     my_tol3d: f64,
     my_bound_tol: f64,
     my_tol2d: f64,
@@ -1393,7 +1393,7 @@ impl<'a> Sweep<'a> {
         &self,
         a_new_edge: &Edge,
         an_edge: &mut Edge,
-        reversed_edges: &mut HashSet<usize>,
+        reversed_edges: &mut HashSet<ShapeKey>,
     ) -> Result<()> {
         let (a_new_curve, _, mut fpar, mut lpar) = tool::curve(a_new_edge);
         let id = Location::default();
@@ -1421,7 +1421,7 @@ impl<'a> Sweep<'a> {
                     }
                 }
             } else {
-                let (old_c, _, old_f, old_l) = tool::curve(an_edge);
+                let (old_c, old_f, old_l) = tool::curve_transformed(an_edge)?;
                 if let (Some(oc), Some(nc)) = (old_c, a_new_curve.as_ref()) {
                     let od1 = oc.d1(0.5 * (old_f + old_l))?;
                     let nd1 = nc.d1(0.5 * (fpar + lpar))?;
@@ -1494,7 +1494,7 @@ impl<'a> Sweep<'a> {
         bb.add(e_fwd.as_shape(), v2.as_shape())?;
         if to_reverse {
             *an_edge = an_edge.reversed();
-            reversed_edges.insert(tshape_key(an_edge.as_shape()));
+            reversed_edges.insert(shape_key(an_edge.as_shape()));
         }
         bb.degenerated(an_edge, is_degen)?;
         Ok(())
@@ -1502,7 +1502,7 @@ impl<'a> Sweep<'a> {
 
     pub fn build(
         &mut self,
-        reversed_edges: &mut HashSet<usize>,
+        reversed_edges: &mut HashSet<ShapeKey>,
         tapes: &mut TapeMap,
         rails: &mut RailMap,
         transition: TransitionStyle,
@@ -1829,7 +1829,7 @@ impl<'a> Sweep<'a> {
         &mut self,
         i_first: usize,
         i_last: usize,
-        reversed_edges: &mut HashSet<usize>,
+        reversed_edges: &mut HashSet<ShapeKey>,
         tapes: &mut TapeMap,
         rails: &mut RailMap,
     ) -> Result<bool> {
@@ -1946,7 +1946,7 @@ impl<'a> Sweep<'a> {
                 self.update_vertex(i_first - 1, isec + 1, err1, vi[0], &v_next)?;
 
                 start_edges[isec - 1] = e.clone();
-                let e_key = tshape_key(e.as_shape());
+                let e_key = shape_key(e.as_shape());
                 if let Some(tape) = tapes.get(&e_key) {
                     is_built[isec - 1] = true;
                     for j in 1..=nb_path + 1 {
@@ -1982,7 +1982,7 @@ impl<'a> Sweep<'a> {
                     }
                 } else {
                     tapes.insert(e_key, ShapeGrid::new(6, nb_path + 1));
-                    let vf_key = tshape_key(vf.as_shape());
+                    let vf_key = shape_key(vf.as_shape());
                     if let Some(rail) = rails.get(&vf_key) {
                         let ind = if e.as_shape().orientation() == Orientation::Reversed {
                             isec + 1
@@ -1996,7 +1996,7 @@ impl<'a> Sweep<'a> {
                             vertex.set(ind, j, rail.get(2, j).clone());
                         }
                     }
-                    let vl_key = tshape_key(vl.as_shape());
+                    let vl_key = shape_key(vl.as_shape());
                     if let Some(rail) = rails.get(&vl_key) {
                         let ind = if e.as_shape().orientation() == Orientation::Forward {
                             isec + 1
@@ -2336,7 +2336,7 @@ impl<'a> Sweep<'a> {
                                 &mut ve,
                                 reversed_edges,
                             )?;
-                            if reversed_edges.contains(&tshape_key(ve.as_shape())) {
+                            if reversed_edges.contains(&shape_key(ve.as_shape())) {
                                 reverse_edge_in_wire(&mut self.first_shape, ve.as_shape());
                                 start_edges[isec - 1] = start_edges[isec - 1].reversed();
                             }
@@ -2383,7 +2383,7 @@ impl<'a> Sweep<'a> {
                             &mut ve,
                             reversed_edges,
                         )?;
-                        if reversed_edges.contains(&tshape_key(ve.as_shape())) {
+                        if reversed_edges.contains(&shape_key(ve.as_shape())) {
                             reverse_edge_in_wire(&mut self.last_shape, ve.as_shape());
                         }
                         v_edge.set(isec, ipath + 1, ve.into_shape());
@@ -2525,7 +2525,7 @@ impl<'a> Sweep<'a> {
         if i_first == 1 && !tapes.is_empty() {
             for isec in 1..=nb_law {
                 let se = &start_edges[isec - 1];
-                let se_key = tshape_key(se.as_shape());
+                let se_key = shape_key(se.as_shape());
                 if let Some(t) = tapes.get_mut(&se_key) {
                     for j in 1..=nb_path + 1 {
                         t.set(1, j, self.my_v_edges.get(isec, j).clone());
@@ -2539,7 +2539,7 @@ impl<'a> Sweep<'a> {
                     }
                 }
                 let (vf, vl) = top_exp::vertices(se, true);
-                let vf_key = tshape_key(vf.as_shape());
+                let vf_key = shape_key(vf.as_shape());
                 if let std::collections::hash_map::Entry::Vacant(e) = rails.entry(vf_key) {
                     let mut arr = ShapeGrid::new(2, nb_path + 1);
                     for j in 1..=nb_path {
@@ -2550,7 +2550,7 @@ impl<'a> Sweep<'a> {
                     }
                     e.insert(arr);
                 }
-                let vl_key = tshape_key(vl.as_shape());
+                let vl_key = shape_key(vl.as_shape());
                 if let std::collections::hash_map::Entry::Vacant(e) = rails.entry(vl_key) {
                     let mut arr = ShapeGrid::new(2, nb_path + 1);
                     for j in 1..=nb_path {

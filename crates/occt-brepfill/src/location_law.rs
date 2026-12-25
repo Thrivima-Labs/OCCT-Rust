@@ -227,7 +227,7 @@ impl LocationLaw {
                 continue;
             }
             slf.my_edges.push(e.clone());
-            let (c_opt, _loc, mut first, mut last) = tool::curve(&e);
+            let (c_opt, mut first, mut last) = tool::curve_transformed(&e)?;
             let mut c: HCurve =
                 c_opt.ok_or(Error::NullObject("BRepFill_Edge3DLaw: null 3D curve"))?;
             if e.orientation() == Orientation::Reversed {

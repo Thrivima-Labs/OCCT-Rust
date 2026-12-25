@@ -31,7 +31,7 @@ use occt_topo::topods::{self, Builder, Edge, Iterator as TIterator, Shape, Verte
 
 use crate::compatible_wires::CompatibleWires;
 use crate::enums::{TransitionStyle, TypeOfContact};
-use crate::helpers::{orient_closed_solid_shell, tshape_key};
+use crate::helpers::{orient_closed_solid_shell, shape_key, ShapeKey};
 use crate::location_law::{LocationLaw, LocationLawKind};
 use crate::section::Section;
 use crate::section_law::{NSections, SectionLaw, ShapeLaw};
@@ -183,8 +183,8 @@ pub struct PipeShell {
     my_seq: Vec<Section>,
     w_seq: Vec<Wire>,
     my_ind_of_sec: Vec<usize>,
-    my_edge_new_edges: HashMap<usize, Vec<Edge>>,
-    my_gen_map: HashMap<usize, Vec<Shape>>,
+    my_edge_new_edges: HashMap<ShapeKey, Vec<Edge>>,
+    my_gen_map: HashMap<ShapeKey, Vec<Shape>>,
     my_tol3d: f64,
     my_bound_tol: f64,
     my_tol_angular: f64,
@@ -433,7 +433,7 @@ impl PipeShell {
 
     pub fn generated(&self, s: &Shape) -> &[Shape] {
         self.my_gen_map
-            .get(&tshape_key(s))
+            .get(&shape_key(s))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -542,7 +542,7 @@ impl PipeShell {
             while itw.more() {
                 if let Ok(e) = topods::edge(itw.value()) {
                     self.my_edge_new_edges
-                        .insert(tshape_key(e.as_shape()), vec![e]);
+                        .insert(shape_key(e.as_shape()), vec![e]);
                 }
                 itw.next();
             }
@@ -654,7 +654,7 @@ impl PipeShell {
                             .filter_map(|s| topods::edge(s).ok())
                             .collect();
                         self.my_edge_new_edges
-                            .insert(tshape_key(e.as_shape()), new_edges);
+                            .insert(shape_key(e.as_shape()), new_edges);
                     }
                     explo.next();
                 }
@@ -747,7 +747,7 @@ impl PipeShell {
             GeomShape::C2
         };
 
-        let mut dummy: HashSet<usize> = HashSet::new();
+        let mut dummy: HashSet<ShapeKey> = HashSet::new();
         let mut dummy2: TapeMap = HashMap::new();
         let mut dummy3: RailMap = HashMap::new();
 
@@ -910,7 +910,7 @@ impl PipeShell {
                         elist.push(an_u_edges.get(i, j).clone());
                     }
                 }
-                self.my_gen_map.insert(tshape_key(orig_sec), elist);
+                self.my_gen_map.insert(shape_key(orig_sec), elist);
                 continue;
             }
             let a_section = topods::wire(orig_sec)?;
@@ -946,7 +946,7 @@ impl PipeShell {
                     let _ = wexp.next();
                 }
 
-                let new_edges = match self.my_edge_new_edges.get(&tshape_key(the_edge.as_shape())) {
+                let new_edges = match self.my_edge_new_edges.get(&shape_key(the_edge.as_shape())) {
                     Some(v) if !v.is_empty() => v,
                     _ => {
                         inde += 1;
@@ -1008,7 +1008,7 @@ impl PipeShell {
                 }
 
                 for (kk, v) in [v0, v1].iter().enumerate() {
-                    let vk = tshape_key(v.as_shape());
+                    let vk = shape_key(v.as_shape());
                     if self.my_gen_map.contains_key(&vk) {
                         continue;
                     }
@@ -1038,7 +1038,7 @@ impl PipeShell {
                     itsh.next();
                 }
                 self.my_gen_map
-                    .insert(tshape_key(an_orig_edge.as_shape()), flist);
+                    .insert(shape_key(an_orig_edge.as_shape()), flist);
 
                 inde += 1;
                 let _ = wexp_sec.next();
@@ -1060,7 +1060,7 @@ impl PipeShell {
                         flist.push(af.clone());
                     }
                 }
-                self.my_gen_map.insert(tshape_key(e_spine.as_shape()), flist);
+                self.my_gen_map.insert(shape_key(e_spine.as_shape()), flist);
             }
             if !to_exit && inde <= a_v_edges.nb_cols() {
                 let v_spine = wexp.current_vertex().clone();
@@ -1091,7 +1091,7 @@ impl PipeShell {
                         }
                     }
                 }
-                self.my_gen_map.insert(tshape_key(v_spine.as_shape()), vlist);
+                self.my_gen_map.insert(shape_key(v_spine.as_shape()), vlist);
             }
             if to_exit {
                 break;

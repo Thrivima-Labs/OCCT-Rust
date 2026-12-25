@@ -369,8 +369,8 @@ impl MakeSimpleOffset {
         }
 
         // Fallback: ruled surface via GeomFill_Generator.
-        let (ec, _, fpar, lpar) = bt::curve(orig_edge);
-        let (oc, _, fpar_oe, lpar_oe) = bt::curve(&new_edge);
+        let (ec, fpar, lpar) = bt::curve_transformed(orig_edge).ok()?;
+        let (oc, fpar_oe, lpar_oe) = bt::curve_transformed(&new_edge).ok()?;
         let (ec, oc) = (ec?, oc?);
         let tr_e = Arc::new(Curve::Trimmed(
             TrimmedCurve::with_defaults(ec, fpar, lpar).ok()?,

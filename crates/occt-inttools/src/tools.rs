@@ -129,11 +129,11 @@ impl Tools {
 
     pub fn is_middle_points_equal(e1: &Edge, e2: &Edge) -> Result<bool> {
         let tol1 = bt::tolerance_edge(e1);
-        let (c1, _, f1, l1) = bt::curve(e1);
+        let (c1, f1, l1) = bt::curve_transformed(e1)?;
         let c1 = c1.ok_or(crate::error::Error::NoSuchObject("IsMiddlePointsEqual: null C1"))?;
         let p1 = c1.d0(0.5 * (f1 + l1))?;
         let tol2 = bt::tolerance_edge(e2);
-        let (c2, _, f2, l2) = bt::curve(e2);
+        let (c2, f2, l2) = bt::curve_transformed(e2)?;
         let c2 = c2.ok_or(crate::error::Error::NoSuchObject("IsMiddlePointsEqual: null C2"))?;
         let p2 = c2.d0(0.5 * (f2 + l2))?;
         let sum_tol = tol1 + tol2;

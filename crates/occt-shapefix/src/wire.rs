@@ -920,15 +920,7 @@ impl ShapeFixWire {
                         let wd = self.wire_data_mut().unwrap();
                         (wd.edge(i), wd.is_seam(i))
                     };
-                    let mut sas = ShapeAnalysisSurface::new(surf.clone());
-                    self.fix_edge.fix_add_pcurve_sas(
-                        &edge,
-                        &surf,
-                        &loc,
-                        is_seam,
-                        &mut sas,
-                        self.precision(),
-                    );
+                    self.fix_edge.fix_add_pcurve(&edge, &surf, &loc, is_seam, self.precision());
                     if self.fix_edge.status(Status::Done) {
                         self.status_edge_curves |= encode_status(Status::Done3);
                     }
@@ -1019,15 +1011,7 @@ impl ShapeFixWire {
                             let (surf_opt, loc) = bt::surface(&face);
                             if let Some(surf) = surf_opt {
                                 ShapeBuildEdge.remove_pcurve_surface(&edge, &surf, &loc);
-                                let mut sas = ShapeAnalysisSurface::new(surf.clone());
-                                self.fix_edge.fix_add_pcurve_sas(
-                                    &edge,
-                                    &surf,
-                                    &loc,
-                                    is_seam,
-                                    &mut sas,
-                                    self.precision(),
-                                );
+                                self.fix_edge.fix_add_pcurve(&edge, &surf, &loc, is_seam, self.precision());
                                 if self.fix_edge.status(Status::Done) {
                                     self.status_edge_curves |= encode_status(Status::Done3);
                                 }
@@ -1650,10 +1634,10 @@ impl ShapeFixWire {
         let n1 = if n2 > 1 { n2 - 1 } else { nb };
         let e1 = self.wire_data().unwrap().edge(n1);
         let e2 = self.wire_data().unwrap().edge(n2);
-        let (Some(c1), _, f1, l1) = bt::curve(&e1) else {
+        let Ok((Some(c1), f1, l1)) = bt::curve_transformed(&e1) else {
             return false;
         };
-        let (Some(c2), _, f2, l2) = bt::curve(&e2) else {
+        let Ok((Some(c2), f2, l2)) = bt::curve_transformed(&e2) else {
             return false;
         };
         let p1 = if e1.as_shape().orientation() == Orientation::Reversed {

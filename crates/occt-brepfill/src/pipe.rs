@@ -23,15 +23,15 @@ use occt_topo::topods::{self, Builder, Edge, Face, Iterator as TIterator, Shape,
 use occt_brepadaptor::wire_explorer::WireExplorer;
 
 use crate::enums::TransitionStyle;
-use crate::helpers::{orient_closed_solid_shell, remove_locations_compound, trsf_from_mat_vec, tshape_key};
+use crate::helpers::{orient_closed_solid_shell, remove_locations_compound, trsf_from_mat_vec, shape_key, ShapeKey};
 use crate::location_law::{LocationLaw, LocationLawKind};
 use crate::section_law::{SectionLaw, ShapeLaw};
 use crate::section_placement::SectionPlacement;
 use crate::sweep::{RailMap, ShapeGrid, Sweep, TapeMap};
 use crate::{Error, Result};
 
-fn update_map(key: &Shape, value: &Shape, map: &mut HashMap<usize, Vec<Shape>>) -> bool {
-    let list = map.entry(tshape_key(key)).or_default();
+fn update_map(key: &Shape, value: &Shape, map: &mut HashMap<ShapeKey, Vec<Shape>>) -> bool {
+    let list = map.entry(shape_key(key)).or_default();
     let found = list.iter().any(|s| s.is_same(value));
     if !found {
         list.push(value.clone());
@@ -45,16 +45,12 @@ fn update_tol_from_top_or_bottom_pcurve(face: &Face, edge: &Edge) {
         Some(c) => c,
         None => return,
     };
-    let (curve_opt, _, _, _) = tool::curve(edge);
+    let (curve_opt, _, _) = tool::curve_transformed(edge).unwrap_or((None, 0.0, 0.0));
     let curve = match curve_opt {
         Some(c) => c,
         None => return,
     };
-    let (surf_opt, _) = tool::surface(face);
-    let surf = match surf_opt {
-        Some(s) => s,
-        None => return,
-    };
+    let Ok(Some(surf)) = tool::surface_transformed(face) else { return };
     let ga_c2d = match Geom2dAdaptorCurve::with_bounds(&pcurve, fpar, lpar) {
         Ok(g) => g,
         Err(_) => return,
@@ -119,7 +115,7 @@ pub struct Pipe {
     my_sections: Option<ShapeGrid>,
     my_faces: Option<ShapeGrid>,
     my_edges: Option<ShapeGrid>,
-    my_reversed_edges: HashSet<usize>,
+    my_reversed_edges: HashSet<ShapeKey>,
     my_tapes: TapeMap,
     my_rails: RailMap,
     my_cur_index_of_section_edge: usize,
@@ -131,7 +127,7 @@ pub struct Pipe {
     my_mode: TrihedronKind,
     my_force_approx_c1: bool,
     my_error_on_surf: f64,
-    my_gen_map: HashMap<usize, Vec<Shape>>,
+    my_gen_map: HashMap<ShapeKey, Vec<Shape>>,
 }
 
 impl Default for Pipe {
@@ -292,7 +288,7 @@ impl Pipe {
 
     pub fn generated(&self, s: &Shape) -> &[Shape] {
         self.my_gen_map
-            .get(&tshape_key(s))
+            .get(&shape_key(s))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -805,7 +801,7 @@ impl Pipe {
                         if tool::degenerated(&an_edge) {
                             continue;
                         }
-                        if self.my_gen_map.contains_key(&tshape_key(an_edge.as_shape())) {
+                        if self.my_gen_map.contains_key(&shape_key(an_edge.as_shape())) {
                             continue;
                         }
                         let (v0, v1) = top_exp::vertices(&an_edge, false);
@@ -814,7 +810,7 @@ impl Pipe {
                             u_idx.swap(0, 1);
                         }
                         for (kk, v) in [v0, v1].iter().enumerate() {
-                            let vk = tshape_key(v.as_shape());
+                            let vk = shape_key(v.as_shape());
                             if self.my_gen_map.contains_key(&vk) {
                                 continue;
                             }
@@ -835,7 +831,7 @@ impl Pipe {
                                 itsh.next();
                             }
                         }
-                        self.my_gen_map.insert(tshape_key(an_edge.as_shape()), flist);
+                        self.my_gen_map.insert(shape_key(an_edge.as_shape()), flist);
                     }
                 }
             }

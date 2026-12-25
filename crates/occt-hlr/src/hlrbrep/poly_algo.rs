@@ -726,7 +726,7 @@ impl HlrPolyAlgo {
             while f_exp.more() {
                 if f_exp.current().shape_type() == ShapeEnum::Face {
                     let f = Face::from_shape_unchecked(f_exp.current().clone());
-                    if seen_faces.insert(f.tshape_addr()) {
+                    if seen_faces.insert((f.tshape_addr(), f.location().hash_code())) {
                         faces_in_shell.push(f);
                     }
                 }
@@ -744,7 +744,7 @@ impl HlrPolyAlgo {
         while f_exp.more() {
             if f_exp.current().shape_type() == ShapeEnum::Face {
                 let f = Face::from_shape_unchecked(f_exp.current().clone());
-                if seen_faces.insert(f.tshape_addr()) {
+                if seen_faces.insert((f.tshape_addr(), f.location().hash_code())) {
                     iso_faces.push(f);
                 }
             }
@@ -917,13 +917,13 @@ fn is_shell_closed(sh: &Shape) -> bool {
     if sh.closed() {
         return true;
     }
-    let mut counts: HashMap<usize, i32> = HashMap::new();
+    let mut counts: HashMap<(usize, u64), i32> = HashMap::new();
     let mut exp = TopExpExplorer::new(sh, ShapeEnum::Edge, ShapeEnum::Vertex);
     while exp.more() {
         if exp.current().shape_type() == ShapeEnum::Edge {
             let e = Edge::from_shape_unchecked(exp.current().clone());
             if !tool::degenerated(&e) {
-                let c = counts.entry(e.tshape_addr()).or_insert(0);
+                let c = counts.entry((e.tshape_addr(), e.location().hash_code())).or_insert(0);
                 match e.orientation() {
                     Orientation::Forward => *c += 1,
                     Orientation::Reversed => *c -= 1,

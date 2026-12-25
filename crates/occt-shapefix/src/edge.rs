@@ -180,7 +180,7 @@ impl ShapeFixEdge {
         } else {
             bt::tolerance_edge(edge)
         };
-        let (Some(c3d), _, first, last) = bt::curve(edge) else {
+        let Ok((Some(c3d), first, last)) = bt::curve_transformed(edge) else {
             self.status |= encode_status(Status::Fail1);
             return false;
         };

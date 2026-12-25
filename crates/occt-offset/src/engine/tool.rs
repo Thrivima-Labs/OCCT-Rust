@@ -661,7 +661,7 @@ pub(crate) fn build_pcurves(e: &Edge, f: &Face) -> Result<()> {
     if bt::curve_on_surface(e, f).0.is_some() {
         return Ok(());
     }
-    let (c, _, a, b) = bt::curve(e);
+    let (c, a, b) = bt::curve_transformed(e)?;
     let c = c.ok_or(crate::error::Error::Construction(
         "BRepOffset_Tool::BuildPCurves",
     ))?;
@@ -674,8 +674,8 @@ pub(crate) fn build_pcurves(e: &Edge, f: &Face) -> Result<()> {
 
 /// `BRepOffset_Tool::PipeInter`: the intersection of two tubes (offsets of edges).
 pub fn pipe_inter(f1: &Face, f2: &Face, side: Side) -> Result<(Vec<Shape>, Vec<Shape>)> {
-    let (s1, _) = bt::surface(f1);
-    let (s2, _) = bt::surface(f2);
+    let s1 = bt::surface_transformed(f1)?;
+    let s2 = bt::surface_transformed(f2)?;
     let (Some(s1), Some(s2)) = (s1, s2) else {
         return Ok((vec![], vec![]));
     };

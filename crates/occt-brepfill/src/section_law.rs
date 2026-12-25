@@ -31,7 +31,7 @@ use occt_topo::top_abs::Orientation;
 use occt_topo::top_exp;
 use occt_topo::topods::{Builder, Edge, Shape, Vertex, Wire};
 
-use crate::helpers::{brep_lprop_continuity, edge_to_bspline, tshape_key, wire_edges};
+use crate::helpers::{brep_lprop_continuity, edge_to_bspline, shape_key, ShapeKey, wire_edges};
 use crate::{Error, Result};
 
 /// Trait porting `BRepFill_SectionLaw`.
@@ -147,7 +147,7 @@ pub struct ShapeLaw {
     my_shape: Shape,
     my_laws: Vec<Box<dyn GeomSectionLaw>>,
     my_edges: Vec<Shape>,
-    my_indices: HashMap<usize, i32>,
+    my_indices: HashMap<ShapeKey, i32>,
     the_law: Option<LawFunc>,
     uclosed: bool,
     vclosed: bool,
@@ -208,7 +208,7 @@ impl ShapeLaw {
             };
             ii += 1;
             my_edges.push(e.as_shape().clone());
-            my_indices.insert(tshape_key(e.as_shape()), ii as i32);
+            my_indices.insert(shape_key(e.as_shape()), ii as i32);
             if build {
                 if e.orientation() == Orientation::Reversed {
                     let mut cbis = (*c).clone();
@@ -284,7 +284,7 @@ impl SectionLaw for ShapeLaw {
     }
 
     fn index_of_edge(&self, edge: &Edge) -> Option<i32> {
-        self.my_indices.get(&tshape_key(edge.as_shape())).copied()
+        self.my_indices.get(&shape_key(edge.as_shape())).copied()
     }
 
     fn is_u_closed(&self) -> bool {
@@ -354,7 +354,7 @@ impl SectionLaw for ShapeLaw {
         }
         if occt_topo::topods::wire(&self.my_shape).is_ok() && !self.my_edges.is_empty() {
             let e1 = occt_topo::topods::edge(&self.my_edges[0])?;
-            let (c_opt, _l, f, l) = tool::curve(&e1);
+            let (c_opt, f, l) = tool::curve_transformed(&e1)?;
             let c = c_opt.ok_or(Error::NullObject("ShapeLaw::ConcatenedLaw"))?;
             let tc = Curve::Trimmed(TrimmedCurve::new(c, f, l, true, false)?);
             let mut concat = CompCurveToBSplineCurve::new(ParameterisationType::RationalC1);
@@ -362,7 +362,7 @@ impl SectionLaw for ShapeLaw {
             for ii in 1..self.my_edges.len() {
                 let prev = occt_topo::topods::edge(&self.my_edges[ii - 1])?;
                 let cur = occt_topo::topods::edge(&self.my_edges[ii])?;
-                let (c_opt, _l, f, l) = tool::curve(&cur);
+                let (c_opt, f, l) = tool::curve_transformed(&cur)?;
                 let c = c_opt.ok_or(Error::NullObject("ShapeLaw::ConcatenedLaw"))?;
                 let tc = Curve::Trimmed(TrimmedCurve::new(c, f, l, true, false)?);
                 let eps_v = match top_exp::common_vertex(&prev, &cur) {
@@ -653,7 +653,7 @@ pub struct NSections {
     my_surface: Option<BSplineSurface>,
     my_edges: Vec<Vec<Edge>>, // [nb_edges][nb_sects]
     my_laws: Vec<Box<dyn GeomSectionLaw>>,
-    my_indices: HashMap<usize, i32>,
+    my_indices: HashMap<ShapeKey, i32>,
     uclosed: bool,
     vclosed: bool,
     my_done: bool,
@@ -759,7 +759,7 @@ impl NSections {
                     } else {
                         -((ii + 1) as i32)
                     };
-                    self.my_indices.insert(tshape_key(e.as_shape()), sign);
+                    self.my_indices.insert(shape_key(e.as_shape()), sign);
                 }
                 ii += 1;
             }
@@ -813,7 +813,7 @@ impl NSections {
                         let mults = vec![2, 2];
                         Curve::BSpline(BSplineCurve::new(poles, knots, mults, 1, false)?)
                     } else {
-                        let (c_opt, _l, mut first, mut last) = tool::curve(e);
+                        let (c_opt, mut first, mut last) = tool::curve_transformed(e)?;
                         let mut cv = c_opt.ok_or(Error::NullObject("NSections: null curve"))?;
                         if e.orientation() == Orientation::Reversed {
                             let mut cbis = (*cv).clone();
@@ -874,7 +874,7 @@ impl SectionLaw for NSections {
     }
 
     fn index_of_edge(&self, edge: &Edge) -> Option<i32> {
-        self.my_indices.get(&tshape_key(edge.as_shape())).copied()
+        self.my_indices.get(&shape_key(edge.as_shape())).copied()
     }
 
     fn is_u_closed(&self) -> bool {
