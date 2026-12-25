@@ -71,9 +71,12 @@
 //! * Prisms of polygons under planar motions: reliable (exact arcs and fitted envelope curves).
 //! * Ring tori under any compound motion whose envelope has transversal self-crossings,
 //!   swallowtail tips, and simple conical points: built when every step can be vouched for.
-//! * Refused: other tool shapes (cubes under non-planar motions, worms, gear blanks), tori whose
-//!   sheets meet tangentially (grazing self-crossings), conical points too near an end pose or
-//!   degenerate, and ends of crossings whose continuation is not accurate to 1e-6.
+//! * Blanks of revolution hobbed by a worm ([`hob`]) whose flanks' contact stays finite over the
+//!   blank (worm wheels).
+//! * Refused: other tool shapes (polyhedra under non-planar motions, tapered worms, bevel
+//!   cutters), hobs whose flanks' contact runs off to infinity over the blank (helicons), small-
+//!   angle crossings not certified in space, conical points too near an end pose or degenerate,
+//!   and ends of crossings whose continuation is not accurate to 1e-6.
 //!
 //! Diagnostics: `ENVELOPE_DEBUG=1` prints the trace, trim and fit steps with timings;
 //! `ENVELOPE_CHECK=n` compares every patch's trimmed faces with the oracle on an n×n grid.
