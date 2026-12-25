@@ -159,6 +159,10 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   than the grid (1/24 of the window) can still be refused for the other reason; nothing is returned either way.
   `tests/closed_forms.rs` `hollow_ball_slid_less_than_its_cavity_is_refused_for_its_closed_meet` (lengths 0.3 to
   3.9 in two directions refused for that reason; 4.5 the slid ball's closed form).
+- band.rs takes an edge's direction in a wire from the edge's own orientation, not from
+  `WireExplorer::orientation` (the current vertex's in the edge, which says nothing for an edge closed on one
+  vertex). No band wire holds such an edge yet (a region closing round the axis is refused before), so nothing
+  changes now.
 - **Cylinders slid along their axes (round 5):** the steady slide refused any face sliding within itself that was not
   flat (a ball-end mill's shank plunged or raised). A face on a cylinder whose axis runs along the slide now sweeps
   its region of the cylinder, built in the face's own parameters (the slide shifts `v` only) as a flat face's region
