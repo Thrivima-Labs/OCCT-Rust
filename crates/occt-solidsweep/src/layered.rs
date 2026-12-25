@@ -445,6 +445,14 @@ fn contour_point(
         }
     }
     let guess = if same >= 0.0 { g1 } else { g2 };
+    // Contours that coincide at proportional parameters (the two ends of a box about a turn's
+    // axis through its middle) are met there exactly. Newton is not needed, and where the
+    // shadow runs back on itself (its speed zero at the end of an arc) it would settle only to
+    // the square root of the precision and leave the samples too rough to fit.
+    let pg = cand_point(sh, curves, al, guess)?;
+    if dist2(sh.fr.project(pg, sh.sref).0, q) <= 1e-13 * sh.tool.scale {
+        return Ok(pg);
+    }
     let mut x = guess;
     let (lo, hi) = (b0.min(b1), b0.max(b1));
     let h = 1e-7 * (hi - lo);
@@ -597,7 +605,28 @@ fn fit(
         };
         let ((ta2, ta3), (tb2, tb3)) = match ends {
             Some(((ua, pa), (ub, pb))) => ((Some(ua), pa), (Some(ub), pb)),
-            None => (tangent(0, 1, 2, d), tangent(m - 1, m - 2, m - 3, -d)),
+            None => {
+                // where the curve stops at the end (its speed in the arc's parameter zero: an
+                // alias that runs on past the fold of the arc's own contour), the three-point
+                // derivative is noise of either sign; the way in is then the chord to the next
+                // sample, `p(a + d) − p(a)` being `p″d²/2` there
+                let mean = norm(sub(all[m - 1].1, all[0].1)) / (b - a);
+                let robust = |t: (Option<V2>, V3), i0: usize, i1: usize, h: f64| {
+                    if norm(t.1) > 1e-4 * mean {
+                        return t;
+                    }
+                    let p = mul(sub(all[i1].1, all[i0].1), 1.0 / h);
+                    let uv = match (uv_of(i0), uv_of(i1)) {
+                        (Some(x), Some(y)) => Some([(y[0] - x[0]) / h, (y[1] - x[1]) / h]),
+                        _ => None,
+                    };
+                    (uv, p)
+                };
+                (
+                    robust(tangent(0, 1, 2, d), 0, 1, d),
+                    robust(tangent(m - 1, m - 2, m - 3, -d), m - 1, m - 2, -d),
+                )
+            }
         };
         // the samples proper: a, grid, b
         let skip = if ends.is_none() { 3 } else { 1 };

@@ -187,6 +187,15 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     1.15 s -> 0.62 s at 3 threads (paths certified 634 -> 180 ms; 450 ms on one core);
     square-bar-screwed 550 -> 417 ms, pin-screwed-whole-turn 739 -> 537 ms. Repro statuses and
     volumes unchanged.
+  - **Tools built any way (a1's prism box).** A box from a sketch and an extrude (MakePrism) turned
+    about an axis through its middle was refused: two bottom edges whose shadows coincide run
+    opposite ways, and the layered route matched them at proportional parameters as if they ran
+    the same way. Aliases are now stored running alongside the arc they stand for, and an alias
+    stopping at the arc's end (speed zero there) gets its end tangent from the chord, not from a
+    three-point derivative of noise. tests/tool_construction.rs sweeps one box built four ways
+    (MakeBox, prism up, prism down from a reversed sketch, six faces sewn with scrambled wires)
+    under a slide, a slide along its faces, a turn, a screw and a path, all equal (2e-10 against
+    the turn's closed form).
   - **Paths joined without Booleans.** Pieces whose envelopes run on through a joint (a round mill
     along a tangent line-arc-line) are sewn: caps at the joints dropped, planar regions in the tool's
     flat planes rebuilt from the free edges. Steady pieces' volumes (and the union's) use the boundary
