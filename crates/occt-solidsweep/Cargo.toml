@@ -27,4 +27,5 @@ occt-motion = { path = "../occt-motion" }
 occt-check = { path = "../occt-check" }
 
 [dev-dependencies]
+occt-io = { path = "../occt-io" }
 occt-offset = { path = "../occt-offset" }
