@@ -5440,17 +5440,19 @@ fn apply_direct_mod_tracks(
     gen_tracks: &mut [(Shape, Vec<Shape>)],
     mod_tracks: &mut [(Shape, Vec<Shape>)],
     mod_pairs: &[(Shape, Shape)],
+    gone: Option<&Shape>,
 ) {
     // A face may have fallen into several.
     let lookup = |s: &Shape| -> Vec<Shape> {
         let of = mod_pairs.iter().filter(|(old_f, _)| s.is_same(old_f));
         of.map(|(_, new_f)| new_f.clone()).collect()
     };
+    let gone = |s: &Shape| gone.is_some_and(|f| s.is_same(f));
     for (_, shapes) in gen_tracks {
-        advance_history_shapes(shapes, lookup, |_| false);
+        advance_history_shapes(shapes, lookup, gone);
     }
     for (_, shapes) in mod_tracks {
-        advance_history_shapes(shapes, lookup, |_| false);
+        advance_history_shapes(shapes, lookup, gone);
     }
 }
 
@@ -5678,7 +5680,7 @@ fn round_corner_networks(
             }
             return Err(Error::NotDone("concave fillet/chamfer did not add material"));
         }
-        apply_direct_mod_tracks(gen_tracks, mod_tracks, &out.modified);
+        apply_direct_mod_tracks(gen_tracks, mod_tracks, &out.modified, out.gone.as_ref());
         for (&i, blend) in specs.iter().zip(&out.blends) {
             built.push(i);
             gen_tracks.push((prepared[i].orig_edge.as_shape().clone(), blend.clone()));
@@ -5830,7 +5832,7 @@ fn run_general_ops(
                 if !*is_convex && vol_after <= vol_before + 1e-12 {
                     return Err(Error::NotDone("concave rolling-ball fillet/chamfer did not add material"));
                 }
-                apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                 for &sp_idx in spec_indices {
                     gen_tracks.push((prepared[sp_idx].orig_edge.as_shape().clone(), blends.clone()));
                 }
@@ -5869,7 +5871,7 @@ fn run_general_ops(
                         && ((*is_convex && vol_after < vol_before - 1e-12)
                             || (!*is_convex && vol_after > vol_before + 1e-12));
                     if vol_ok {
-                        apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                        apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                         for &sp_idx in spec_indices {
                             gen_tracks.push((
                                 prepared[sp_idx].orig_edge.as_shape().clone(),
@@ -5898,7 +5900,7 @@ fn run_general_ops(
                 {
                     let vol_after = shape_volume(&next);
                     if vol_after.is_finite() && vol_after > vol_before + 1e-12 {
-                        apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                        apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                         gen_tracks.push((sp.orig_edge.as_shape().clone(), blends));
                         current_vol = Some(vol_after);
                         current = next;
@@ -5997,7 +5999,7 @@ fn run_general_ops(
                     if !is_convex && vol_after <= vol_before + 1e-12 {
                         return Err(Error::NotDone("concave variable-radius fillet did not add material"));
                     }
-                    apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                    apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                     gen_tracks.push((sp.orig_edge.as_shape().clone(), blends));
                     current_vol = Some(vol_after);
                     current = next;

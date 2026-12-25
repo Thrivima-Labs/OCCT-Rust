@@ -47,11 +47,13 @@ mod body;
 mod canal;
 mod cuts;
 mod fit;
+mod swallow;
 
 use self::body::{Body, BodyEdge, Spot};
 use self::canal::{natural, Path, RoundSurface, Station, Support};
 use self::cuts::{rest_on, two_cut, wall_cut, Arm};
 use self::fit::*;
+use self::swallow::Ring;
 use crate::error::{Error, Result};
 
 const TOL: f64 = 1e-7;
@@ -80,6 +82,8 @@ pub(crate) struct Rounded {
     pub patches: Vec<(Shape, Shape)>,
     /// Old face and new; an old one comes once for each of the faces it has fallen into.
     pub modified: Vec<(Shape, Shape)>,
+    /// The face a ring of rounds has swallowed.
+    pub gone: Option<Shape>,
 }
 
 #[derive(Clone)]
@@ -117,15 +121,21 @@ impl Round {
 }
 
 /// Where the ball goes over from one round (its index, which end, the arc length there) into the
-/// next, and the edges it crosses there, each with the side of the first round it is on and, away
-/// from the edge's ends, its parameter there.
+/// next, and the edges it crosses there, each with the side of the first round it is on.
 #[derive(Clone)]
 struct Passage {
-    /// The vertex it is at, if it is at one.
-    v: Option<usize>,
     from: (usize, usize, f64),
     to: (usize, usize, f64),
-    over: Vec<(usize, usize, Option<f64>)>,
+    over: Vec<(usize, usize, Over)>,
+}
+
+/// Where a contact goes over an edge.
+#[derive(Clone, Copy)]
+enum Over {
+    /// Next to the edge's end at this vertex, which is cut off there.
+    End(usize),
+    /// At this parameter, away from its ends.
+    At(f64),
 }
 
 /// The connected groups of `wanted` (concave edges, or `convex` ones, each with the constant radius
@@ -208,8 +218,9 @@ pub(crate) fn networks(
         };
         match spots {
             Some(spots) if !spots.iter().any(Spot::is_corner) => {
-                // Unless they go aside: those steps' tools end where the flat face does.
-                let aside = goes_aside(&body, &rounds, r);
+                // Unless they go aside, or swallow it: those steps' tools end where it does.
+                let aside = goes_aside(&body, &rounds, r)
+                    || swallow::swallowed(&body, &rounds, &spots, r).is_some();
                 if aside || !ruled || !body.edges[rounds[0]].faces.iter().any(|f| flat(f.0)) {
                     out.push(Network {
                         edges: group,
@@ -271,6 +282,7 @@ pub(crate) fn round_network(
             .into_iter()
             .map(|(a, b)| (a.reversed(), b.reversed()))
             .collect(),
+        gone: out.gone.map(|f| f.reversed()),
     })
 }
 
@@ -325,6 +337,16 @@ fn round_concave(solid: &Shape, wanted: &[(Shape, f64)]) -> Result<Rounded> {
             (be.range[0], be.range[1]),
             fades,
         )?);
+    }
+    let kinds: Vec<Spot> = spots.iter().map(|s| s.1.clone()).collect();
+    if let Some(f) = swallow::swallowed(&body, &idx, &kinds, rounds[0].r) {
+        if rounds.iter().any(|q| q.r != rounds[0].r) {
+            return Err(Error::NotImplemented(
+                "rounds of different radii swallow a face",
+            ));
+        }
+        let ring = swallow::ring(&body, &idx, f, rounds[0].r)?;
+        return Build::of_ring(solid, &body, &spots, ring, idx)?.run();
     }
     let mut last = None;
     for k in CARRY_ON {
@@ -413,6 +435,10 @@ struct Build<'b> {
     /// the fourth and so on there is no edge left.
     splits: HashMap<usize, Vec<(f64, Vertex)>>,
     patches: Vec<(Shape, Face)>,
+    /// The rounded edges, in the order asked for.
+    asked: Vec<usize>,
+    /// The face the rounds have swallowed and its edges.
+    gone: Option<(usize, Vec<usize>)>,
 }
 
 type Ends = [Option<(Option<f64>, Vertex)>; 2];
@@ -564,8 +590,9 @@ fn go_over(
         }
     }
     hits.sort_by(|p, q| (way * p.0).total_cmp(&(way * q.0)));
-    let over =
-        |h: &[(f64, usize, usize)]| -> Vec<_> { h.iter().map(|&(_, s, o)| (o, s, None)).collect() };
+    let over = |h: &[(f64, usize, usize)]| -> Vec<_> {
+        h.iter().map(|&(_, s, o)| (o, s, Over::End(v))).collect()
+    };
     // Where the next round's ball is the one that rests at `s`.
     let arrive = |paths: &mut Vec<Path>, s: &Station| -> Result<f64> {
         let a = paths[kb].passing(s.c).ok_or_else(uneven)?;
@@ -584,7 +611,6 @@ fn go_over(
     if hits.len() < 2 || way * (hits[1].0 - hits[0].0) < 10.0 * TOL {
         let b = arrive(paths, &ball)?;
         return Ok(vec![Passage {
-            v: Some(v),
             from: (ka, ea, a),
             to: (kb, eb, b),
             over: over(&hits),
@@ -603,7 +629,7 @@ fn go_over(
         q.near[s] = body.edges[q.beside[s]].beside(ball.p[s])?;
     }
     sup[ahead] = paths[kb].sup[ts[ahead]].clone();
-    let mut path = Path::from_ball(sup, paths[ka].r, &ball, ahead, way)?;
+    let mut path = Path::from_ball(sup, paths[ka].r, &ball, [ahead == 0, ahead == 1], way)?;
     let o = &body.edges[hits[1].2];
     let end = o.end_at(v).ok_or_else(uneven)?;
     let far = way * (hits[1].0 - hits[0].0);
@@ -618,13 +644,11 @@ fn go_over(
     paths.push(path);
     Ok(vec![
         Passage {
-            v: Some(v),
             from: (ka, ea, a),
             to: (k, 0, 0.0),
             over: over(&hits[..1]),
         },
         Passage {
-            v: Some(v),
             from: (k, 1, len),
             to: (kb, eb, b),
             over: over(&hits[1..]),
@@ -915,10 +939,9 @@ fn go_aside(
             let i = parts.len();
             parts.push((own.clone(), part));
             over.push(Passage {
-                v: None,
                 from: (index(i), 1, a),
                 to: (index(i + 1), 0, 0.0),
-                over: vec![(st.over, side, Some(t))],
+                over: vec![(st.over, side, Over::At(t))],
             });
             from = Some(a);
         }
@@ -928,7 +951,7 @@ fn go_aside(
             to => to,
         };
         let zero = from.or(to.map(|t| t.0)).ok_or_else(uneven)?;
-        let mut path = Path::from_ball(sup, q.r, &whole.at(zero)?, side, 1.0)?;
+        let mut path = Path::from_ball(sup, q.r, &whole.at(zero)?, [side == 0, side == 1], 1.0)?;
         let to = match to {
             Some((b, u)) if from.is_some() => Some(crossing(&mut path, side, o, u, b - zero)?),
             to => to.map(|t| (0.0, t.1)),
@@ -947,10 +970,9 @@ fn go_aside(
             let b = whole.passing(path.at(len)?.c).ok_or_else(uneven)?;
             back = Some((b, b));
             over.push(Passage {
-                v: None,
                 from: (index(i), 1, len),
                 to: (index(i + 1), 0, b),
-                over: vec![(st.over, side, Some(u))],
+                over: vec![(st.over, side, Over::At(u))],
             });
         }
         parts.push((q, path));
@@ -977,6 +999,29 @@ fn go_aside(
     Ok((last, over))
 }
 
+/// The surface of round `k`, its path ending where the ball goes over into the next one. It may have
+/// been followed further, to see where, on to where it folds.
+fn up_to_passages<'p>(
+    k: usize,
+    path: &mut Path,
+    passages: impl Iterator<Item = &'p Passage>,
+) -> Result<RoundSurface> {
+    let (mut lo, mut hi) = path.range();
+    for q in passages {
+        for (_, end, a) in [q.from, q.to].into_iter().filter(|e| e.0 == k) {
+            if end == 0 {
+                lo = a;
+            } else {
+                hi = a;
+            }
+        }
+    }
+    if (lo, hi) != path.range() {
+        path.keep((lo, hi), path.at_vertex)?;
+    }
+    RoundSurface::of(path)
+}
+
 impl<'b> Build<'b> {
     fn new(
         solid: &'b Shape,
@@ -986,6 +1031,7 @@ impl<'b> Build<'b> {
         paths: &[Path],
         carry: f64,
     ) -> Result<Build<'b>> {
+        let asked = rounds.iter().filter_map(|q| q.e).collect();
         let mut on = vec![[false; 2]; rounds.len()];
         for (_, s) in spots {
             if s.carries_on() {
@@ -1039,23 +1085,12 @@ impl<'b> Build<'b> {
                 ));
             }
         }
-        // Where a round goes over into the next one it ends in the section there. Its ball may have
-        // been followed further, to see where, on to where it folds.
         for (k, p) in paths.iter_mut().enumerate() {
-            let (mut lo, mut hi) = p.range();
-            for q in passages.iter().flatten().chain(&asides) {
-                for (_, end, a) in [q.from, q.to].into_iter().filter(|e| e.0 == k) {
-                    if end == 0 {
-                        lo = a;
-                    } else {
-                        hi = a;
-                    }
-                }
-            }
-            if (lo, hi) != p.range() {
-                p.keep((lo, hi), p.at_vertex)?;
-            }
-            surfs.push(RoundSurface::of(p)?);
+            surfs.push(up_to_passages(
+                k,
+                p,
+                passages.iter().flatten().chain(&asides),
+            )?);
         }
         Ok(Build {
             bb: BRepBuilder,
@@ -1073,6 +1108,8 @@ impl<'b> Build<'b> {
             trims: HashMap::new(),
             splits: HashMap::new(),
             patches: Vec::new(),
+            asked,
+            gone: None,
         })
     }
 
@@ -1174,11 +1211,50 @@ impl<'b> Build<'b> {
         )))
     }
 
+    /// The rounds of a ring that swallows the face at one side of its edges `asked`.
+    fn of_ring(
+        solid: &'b Shape,
+        body: &'b Body,
+        spots: &'b [(Vertex, Spot)],
+        ring: Ring,
+        asked: Vec<usize>,
+    ) -> Result<Build<'b>> {
+        let Ring {
+            rounds,
+            mut paths,
+            passages,
+            gone,
+        } = ring;
+        let mut surfs = Vec::with_capacity(paths.len());
+        for (k, p) in paths.iter_mut().enumerate() {
+            surfs.push(up_to_passages(k, p, passages.iter())?);
+        }
+        Ok(Build {
+            bb: BRepBuilder,
+            solid,
+            body,
+            last: (0..rounds.len()).collect(),
+            rounds,
+            spots,
+            passages: vec![Vec::new(); spots.len()],
+            asides: passages,
+            ends: vec![Default::default(); paths.len()],
+            paths,
+            surfs,
+            inserts: Vec::new(),
+            trims: HashMap::new(),
+            splits: HashMap::new(),
+            patches: Vec::new(),
+            asked,
+            gone: Some(gone),
+        })
+    }
+
     fn run(mut self) -> Result<Rounded> {
         let spots = self.spots;
         let last = self.last.clone();
         let at = |(k, end): (usize, usize)| (if end == 1 { last[k] } else { k }, end);
-        for p in std::mem::take(&mut self.asides) {
+        for p in self.asides.clone() {
             self.pass(&p)?;
         }
         for (i, (v, s)) in spots.iter().enumerate() {
@@ -1693,20 +1769,23 @@ impl<'b> Build<'b> {
             b.cut = backward(&b.cut);
         }
         self.ends[kb][eb] = b;
-        for &(o, side, t) in &p.over {
-            if let Some(t) = t {
-                let d = dist(from_pnt(&body.edges[o].curve.d0(t)?), sa.p[side]);
-                if 1.1 * d > brep_tool::tolerance_vertex(&vs[side]) {
-                    self.bb.update_vertex_tol(&vs[side], 1.1 * d)?;
+        for &(o, side, at) in &p.over {
+            let v = match at {
+                Over::End(v) => v,
+                Over::At(t) => {
+                    let d = dist(from_pnt(&body.edges[o].curve.d0(t)?), sa.p[side]);
+                    if 1.1 * d > brep_tool::tolerance_vertex(&vs[side]) {
+                        self.bb.update_vertex_tol(&vs[side], 1.1 * d)?;
+                    }
+                    self.splits
+                        .entry(o)
+                        .or_default()
+                        .push((t, vs[side].clone()));
+                    continue;
                 }
-                self.splits
-                    .entry(o)
-                    .or_default()
-                    .push((t, vs[side].clone()));
-                continue;
-            }
-            let end = p.v.and_then(|v| body.edges[o].end_at(v));
-            self.trim(o, end.ok_or_else(uneven)?, &vs[side])?;
+            };
+            let end = body.edges[o].end_at(v).ok_or_else(uneven)?;
+            self.trim(o, end, &vs[side])?;
         }
         Ok(())
     }
@@ -2077,11 +2156,16 @@ impl<'b> Build<'b> {
         let mut touched: Vec<usize> = Vec::new();
         let rounded = self.rounds.iter().filter_map(|q| q.e);
         let cut = self.trims.keys().chain(self.splits.keys()).copied();
-        for e in rounded.chain(cut) {
+        let (lost, gone) = match &self.gone {
+            Some((f, edges)) => (Some(*f), &edges[..]),
+            None => (None, &[][..]),
+        };
+        for e in rounded.chain(cut).chain(gone.iter().copied()) {
             touched.extend(body.edges[e].faces.iter().map(|f| f.0));
         }
         touched.sort_unstable();
         touched.dedup();
+        touched.retain(|&f| Some(f) != lost);
         let mut used = 0;
         let mut modified = Vec::with_capacity(touched.len());
         for &fi in &touched {
@@ -2092,7 +2176,7 @@ impl<'b> Build<'b> {
             );
             // A face whose edge is parted may fall apart: its loops are put together anew.
             let parted = |e: &usize| body.edges[*e].has_face(fi);
-            let mut loose = self.splits.keys().any(parted).then(Vec::new);
+            let mut loose = (lost.is_some() || self.splits.keys().any(parted)).then(Vec::new);
             let mut it = TIterator::new(old.as_shape(), true, true);
             while it.more() {
                 let wire = it.value().clone();
@@ -2109,6 +2193,9 @@ impl<'b> Build<'b> {
                         bb.add(w.as_shape(), e.as_shape())?;
                         continue;
                     };
+                    if gone.contains(&ei) {
+                        continue;
+                    }
                     // A rounded edge's contacts here, part by part.
                     let parts = self.rounds.iter().zip(&contacts);
                     let parts = parts.filter(|(q, _)| q.e == Some(ei));
@@ -2186,7 +2273,8 @@ impl<'b> Build<'b> {
             }
             used += inserts.iter().filter(|q| q.face == fi).count();
             for (k, q) in self.rounds.iter().enumerate() {
-                for side in (0..2).filter(|&s| q.faces[s] == fi && q.e != Some(q.beside[s])) {
+                let stands = |s: usize| lost.is_none() && q.e == Some(q.beside[s]);
+                for side in (0..2).filter(|&s| q.faces[s] == fi && !stands(s)) {
                     let fwd = self.runs_as_its_face(k, side)? == (way == Orientation::Forward);
                     loose.extend(contacts[k][side].all().map(|c| oriented(c, fwd)));
                 }
@@ -2249,7 +2337,7 @@ impl<'b> Build<'b> {
                     bb.add(shell.as_shape(), &nf.as_shape().oriented(f.orientation()))?;
                     kept = false;
                 }
-                if kept {
+                if kept && (fi.is_none() || fi != lost) {
                     bb.add(shell.as_shape(), &f)?;
                 }
             }
@@ -2297,14 +2385,15 @@ impl<'b> Build<'b> {
                     q.e.is_none().then(|| (v.clone(), f.as_shape().clone()))
                 }))
                 .collect(),
-            blends: self.rounds[..self.last.len()]
+            blends: self
+                .asked
                 .iter()
                 .map(|own| {
                     let parts = self
                         .rounds
                         .iter()
                         .zip(&blends)
-                        .filter(|(q, _)| q.e == own.e);
+                        .filter(|(q, _)| q.e == Some(*own));
                     parts.map(|(_, f)| f.as_shape().clone()).collect()
                 })
                 .collect(),
@@ -2312,6 +2401,7 @@ impl<'b> Build<'b> {
                 .into_iter()
                 .map(|(fi, nf)| (body.faces[fi].as_shape().clone(), nf.into_shape()))
                 .collect(),
+            gone: lost.map(|f| body.faces[f].as_shape().clone()),
         })
     }
 
@@ -2451,6 +2541,16 @@ impl<'b> Build<'b> {
                 .filter(|q| q.e.is_some() && q.e == self.rounds[k].e);
             own.extend(parts.flat_map(|q| q.faces));
             own.extend(at(k).into_iter().flat_map(|v| body.faces_at(v)));
+            // A ring goes over from face to face away from its edges' ends.
+            if let Some((f, _)) = &self.gone {
+                own.push(*f);
+                for p in &self.asides {
+                    if p.from.0 == k || p.to.0 == k {
+                        own.extend(self.rounds[p.from.0].faces);
+                        own.extend(self.rounds[p.to.0].faces);
+                    }
+                }
+            }
             new.push((f, boxed(f)?, own, at(k).to_vec()));
         }
         for (v, f) in &self.patches {

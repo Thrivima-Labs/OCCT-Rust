@@ -571,7 +571,7 @@ impl Path {
         sup: [Support; 2],
         r: f64,
         from: &Station,
-        side: usize,
+        moves: [bool; 2],
         way: f64,
     ) -> Result<Path> {
         let lost = || Error::NotDone("a round could not be followed on to the next face");
@@ -584,7 +584,10 @@ impl Path {
             at_vertex: [0.0; 2],
         };
         let mut x = from.x;
-        (x[2 * side], x[2 * side + 1]) = path.sup[side].project(from.p[side]).ok_or_else(lost)?;
+        for side in (0..2).filter(|&s| moves[s]) {
+            (x[2 * side], x[2 * side + 1]) =
+                path.sup[side].project(from.p[side]).ok_or_else(lost)?;
+        }
         let t = mul(from.t, way);
         let first = path.station(x, from.c, t, 0.0).ok_or_else(lost)?;
         if dot(first.t, t) < 0.0 {

@@ -214,6 +214,13 @@ impl Body {
             .flat_map(|&e| self.edges[e].faces.iter().map(|f| f.0))
     }
 
+    /// The edge between two faces that ends at the vertex `v`.
+    pub(super) fn between(&self, v: usize, f: usize, g: usize) -> Option<usize> {
+        self.edges
+            .iter()
+            .position(|e| f != g && e.end_at(v).is_some() && e.has_face(f) && e.has_face(g))
+    }
+
     /// The sine of the turn from one face to the other across an edge: positive when the edge is
     /// convex, negative when concave.
     pub(super) fn turn(&self, e: usize) -> Option<f64> {

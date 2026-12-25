@@ -709,6 +709,12 @@ One rule, for every builder that grows or shrinks a solid around a hole or a rou
     edges"), as was any ring next to a face whose surface is placed inside the face (a Boolean leaves a prism's moved
     cap so): such places are now baked in first, like those of the faces themselves. Edges of the solid not marked as
     running along their curves on the faces at the same parameters are made to first, as a Boolean does.
+  - a ring round a narrow face may swallow it: where the smooth edges at the face's other side are nearer than the
+    ball's contacts would be, the ball is followed on the faces beyond it, all the way round, and the face is no more
+    (a lid's lower edge, the lid hardly standing out over a post with a round under it). Its contacts change faces in
+    turn at either side; a ring that would swallow only part of the face is refused. It was built as if
+    the face went on, valid and wrong (2.1968 less). Against a closed form 1.063352966 (OCCT 8.0.2 1.063270711), on a strip of uneven width against
+    quadrature 1.348992226 (OCCT 1.348658525), within 1e-7. tests/swallowed_face.rs, tests/data/swallowed_face*.
   Exact: a mitre's crease takes 0.436655316 (quadrature; OCCT 8.0.2 0.43856), a drum over a floor and a ramp with all
   edges rounded has 3290.513243 (Steiner's formula; OCCT 3290.5156), the ring round a post with elliptic corners adds
   12.290011494 (Steiner; OCCT 12.290011163), all within 1e-7. tests/fading_rounds.rs,
