@@ -1935,3 +1935,27 @@ fn half_cylinder_every_edge_and_l_prism_convex_edges() {
         );
     }
 }
+
+/// A round that shrinks to a point at one end of a box edge: its face comes to a point there, on an edge without
+/// length that needs its place in the face's parameters like any other.
+#[test]
+fn round_shrinking_to_a_point_is_valid() {
+    let (a, b, c) = (10.0, 12.0, 14.0);
+    let count = all_edges(&MakeBox::new(a, b, c).solid().unwrap().into_shape()).len();
+    for i in 0..count {
+        for (r1, r2) in [(2.0, 0.0), (0.0, 2.0)] {
+            let block = MakeBox::new(a, b, c).solid().unwrap().into_shape();
+            let e = all_edges(&block).swap_remove(i);
+            let ad = BRepAdaptorCurve::new(&e).unwrap();
+            let len = ad.d0(ad.first_parameter()).unwrap().distance(&ad.d0(ad.last_parameter()).unwrap());
+            let mut mk = MakeFillet::new(block);
+            mk.add_variable(r1, r2, &e);
+            mk.build();
+            assert!(mk.is_done(), "edge {i}: {:?}", mk.last_error());
+            let res = mk.shape().unwrap();
+            let label = format!("edge {i}, {r1} to {r2}");
+            assert_valid(&label, res);
+            assert_vol(&label, res, a * b * c - len * (1.0 - PI / 4.0) * 4.0 / 3.0, 1e-6);
+        }
+    }
+}

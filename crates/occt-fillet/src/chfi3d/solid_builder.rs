@@ -439,10 +439,12 @@ pub(crate) fn attach_line_pcurve(
     uv1: Pnt2d,
     uv2: Pnt2d,
 ) -> Result<()> {
-    let (t1, t2) = brep_tool::range(e);
     let len2d = uv1.distance(&uv2);
+    // a degenerate edge has no range before it has a pcurve
+    let degenerate = brep_tool::degenerated(e);
+    let (t1, t2) = if degenerate { (0.0, len2d) } else { brep_tool::range(e) };
     if len2d < 1e-12 || (t2 - t1).abs() < 1e-12 {
-        return Ok(());
+        return Err(Error::Construction("an edge without extent in its face's parameters"));
     }
     let pc = Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
         vec![uv1, uv2],
@@ -452,6 +454,9 @@ pub(crate) fn attach_line_pcurve(
         false,
     )?));
     bb.update_edge_pcurve_face(e, Some(pc), face, TOL)?;
+    if degenerate {
+        bb.range_face(e, face, t1, t2)?;
+    }
     bb.same_parameter(e, true)?;
     bb.same_range(e, true)?;
     Ok(())
