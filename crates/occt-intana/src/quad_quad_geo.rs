@@ -908,15 +908,42 @@ impl QuadQuadGeo {
     }
 
     /// Perform(gp_Cylinder, gp_Sphere, Tol): only a sphere centred on the axis is geometric.
-    pub fn perform_cylinder_sphere(&mut self, cyl: &Cylinder, sph: &Sphere, _tol: f64) {
+    ///
+    /// Departure from OCCT 8.0.2, which asks for the centre to be on the axis exactly
+    /// (distance 0.0) and for the sphere to be at least as wide as the cylinder exactly: a
+    /// centre within `tol` of the axis counts as on it, and radii within `tol` of each other
+    /// give the one circle the two touch along. A ball slid along a path meets the next
+    /// move's ball, centred on its own axis only to rounding, along such a circle; the exact
+    /// test sent that pair to the marching code, which made a curve of tolerance 4.6 there.
+    pub fn perform_cylinder_sphere(&mut self, cyl: &Cylinder, sph: &Sphere, tol: f64) {
         self.done = true;
-        let pt = *sph.location();
+        let mut pt = *sph.location();
         let a1a2 = AxeOperator::with_defaults(cyl.axis(), sph.position().axis());
-        if (a1a2.intersect() && pt.distance(&a1a2.ptintersect) == 0.0) || a1a2.same() {
-            if sph.radius() < cyl.radius() {
+        let on_axis = (a1a2.intersect() && pt.distance(&a1a2.ptintersect) == 0.0) || a1a2.same();
+        let near_axis = !on_axis && tol > 0.0 && Lin::new(*cyl.axis()).distance(&pt) <= tol;
+        if on_axis || near_axis {
+            if near_axis {
+                // centre the circles on the axis, so that they lie on the cylinder
+                let d = cyl.position().direction();
+                let loc = cyl.location();
+                let s = (pt.x() - loc.x()) * d.x()
+                    + (pt.y() - loc.y()) * d.y()
+                    + (pt.z() - loc.z()) * d.z();
+                pt = Pnt::new(
+                    loc.x() + s * d.x(),
+                    loc.y() + s * d.y(),
+                    loc.z() + s * d.z(),
+                );
+            }
+            let touching = (sph.radius() - cyl.radius()).abs() <= tol;
+            if sph.radius() < cyl.radius() && !touching {
                 self.typeres = ResultType::Empty;
             } else {
-                let dist = (sph.radius() * sph.radius() - cyl.radius() * cyl.radius()).sqrt();
+                let dist = if touching {
+                    0.0
+                } else {
+                    (sph.radius() * sph.radius() - cyl.radius() * cyl.radius()).sqrt()
+                };
                 let d = *cyl.position().direction();
                 self.dir1 = d;
                 self.dir2 = d;

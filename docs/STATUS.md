@@ -305,6 +305,20 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 
 ## Open follow-ups across crates
 
+- bopds/bop (General Fuse with many overlapping tools), open, write_exact dumps that read back bit for bit in
+  `/data/occt-bench/a3-scratch/open/` (NOTES.txt there gives each one's replay and numbers). Expected: one valid solid.
+  - `cnc/ball-end-surface-raster` chunk 5 (block plus 48 sweep pieces): valid but 10 solids. It is the first wrong
+    chunk; chunks 6, 7 and 11 build on its output (22 solids at a negative volume, 117 solids invalid, then the
+    occt-math panic below).
+  - `cnc/five-axis-dome` chunk 0 is valid, but leaves vertices at 1e-3 to 6.6e-3. Three sources: PerformEF grows a
+    pave vertex towards the touch point of a circle grazing a curved face (OCCT's on-pave rule; along a tangential
+    contact that point is determined only to about the square root of the tolerance, 1e-5 to 7.5e-4 from a vertex
+    already on the face); MakeBlocks `make_edge`; and `attach_existing_pcurve` (9.1e-4). Chunk 1 then fails:
+    24 solids, invalid, a vertex at 12.1. Its single-tool minimum (block plus tool 2) is invalid in OCCT 8.0.2 too.
+  - Both cases are also too slow for the 60 s limit with the current runner, even before these failures
+    (67 and about 50 chunks of 2–20 s each).
+- occt-math: `NewtonMinimum` met a NaN Hessian in raster chunk 11 and panicked indexing the eigenvalues. It now
+  returns `FunctionError` (`tests/newton_non_finite.rs`). Which caller produced the NaN is not traced yet.
 - Performance, all crates: small occt-gp accessors are not inlined across crates without LTO. Benchmark with `cargo run --release --config profile.release.lto="fat" --example bench`, and consider `#[inline]` on gp accessors (side card S1).
 - occt-gp: add unchecked Circ/Elips/Hypr/Parab constructors and an unchecked `Vec2d::angle` (occt-intana needs OCCT's accept-anything behaviour there); `elslib::*_d2/_d3` lack `#[inline]` (occt-geom elementary-surface D2 is 0.74–0.92x without LTO);
   Trsf multiply tuning; NaN-vs-Err cases not in goldens (`Pln(A,B,C,D)` with A=B=C=0, three 2D degenerate inputs);
@@ -525,9 +539,9 @@ refused. The fillet and chamfer builders work on such a copy when their input is
   the whole chain, checked against every piece of it and against each face to within the edge's tolerance; every
   merged face must have the area of the faces it replaces and enclose nothing between itself and them
   (`union_edge::same_cover`, measured at 1e-8), and so must the shape as a whole. A merge that fails is taken back,
-  with the vertices it removed, and the rest is merged again; at worst the shape comes back as it was. OCCT returns
-  what it has: a cone slid into itself and fused (339.47) came back as 264.54 here. Curves of the merged
-  face are brought onto one turn of a periodic surface, holes included, on a surface of the face's own, and the wire
+  with the vertices it removed, and the rest is merged again; at worst the shape comes back as it was. OCCT has
+  no such check, and without it this port's faults passed unseen: a cone slid into itself and fused (339.47) came
+  back as 264.54. Curves of the merged face are brought onto one turn of a periodic surface, holes included, on a surface of the face's own, and the wire
   fixer's `FixShifted` is off when the faces' edges are merged: it moves each wire into the surface's own range by
   itself, and so a hole away from the edge round it. A ring merged from pieces of a cone, a torus or a sphere all the
   way round would need a new seam; it stays in pieces (`occt-shapeupgrade/tests/union_edges.rs`).
@@ -535,6 +549,21 @@ refused. The fillet and chamfer builders work on such a copy when their input is
   the part's own axes and the result moved back, with its history (`own_frame`). Some of the exact builders know
   only faces square to the axes; what is possible for a part at rest is now possible for it anywhere. OCCT has no
   such builders.
+- intana (IntAna_QuadQuadGeo, cylinder/sphere): the geometric case, where the sphere is centred on the cylinder's
+  axis, takes a centre within the tolerance of the axis (the IntPatch tangential tolerance, the faces' own) as on
+  it, and the circles are centred on the axis itself. Radii within that tolerance of each other give the one
+  circle the two surfaces touch along. OCCT asks for distance 0.0 exactly and for the sphere to be exactly at
+  least as wide. A ball-end mill slid along a raster pass meets the next move's ball, centred on the swept
+  cylinder's axis only to rounding, along such a circle. OCCT sent that pair to the marching code, which gave a
+  section curve of tolerance 4.59. PutPaveOnCurve grew a vertex on it to 4.24, the stick-vertex merge swallowed
+  38 vertices, and the multi-tool Cut of the plate by three moves came out invalid (occt-rs before; OCCT gives
+  the same curve and only escapes this by which end of the curve it picks). Now the pair gives the exact circle,
+  and the Cut at once matches the cuts one at a time (`occt-bop/tests/ball_joint_sweeps.rs`;
+  `occt-intana/tests/cylinder_sphere_tolerant.rs`, which keeps centres off the axis by more than the tolerance on
+  the general path). With a tolerance of 0 the old exact test applies. The OCCT goldens that fall inside this
+  domain are checked with tolerance 0 (`occt-intana/tests/quad_quad_geo.rs`) or counted apart
+  (`occt-intss/tests/intss_impimp.rs`, 14 of 1440); `occt-inttools/tests/ff_sampled_analytic.rs` now expects the
+  exact arc where OCCT approximated a loop (2.9e-4) and two arcs (8.06e-5) along the same contact.
 - bopds (PaveFiller MakeBlocks): a section pave block whose ends lie on an existing ON/IN edge (its vertices, or on
   it within tolerance) is taken for that edge when `IsExistingPaveBlock`'s middle-point test rejects it but the edge,
   end to end, lies on both faces' surfaces and the strip between the section line and the edge (points a quarter,
