@@ -194,6 +194,39 @@ impl Pair<'_> {
         (norm(r) <= tol * 10.0).then_some(q)
     }
 
+    /// Newton steps on the crossing equations with the extra row `w · (q − q0) = 0` (normalised)
+    /// from `q0`, for as long as they shrink the residual: the most accurate solution the
+    /// evaluation allows. Returns it and its residual.
+    fn polish(&self, q0: [f64; 4], w: [f64; 4]) -> ([f64; 4], f64) {
+        let s = self.scales();
+        let mut best = (q0, norm(self.residual(&q0)));
+        let mut q = q0;
+        for _ in 0..12 {
+            let r = self.residual(&q);
+            let c4 = (0..4).map(|k| w[k] * (q[k] - q0[k]) / s[k]).sum::<f64>();
+            let j = self.jac(&q);
+            let mut m = [[0.0; 5]; 4];
+            for (i, mi) in m.iter_mut().enumerate().take(3) {
+                for k in 0..4 {
+                    mi[k] = j[k][i] * s[k];
+                }
+                mi[4] = -r[i];
+            }
+            m[3][..4].copy_from_slice(&w);
+            m[3][4] = -c4;
+            let Some(dx) = solve4(m) else { break };
+            for k in 0..4 {
+                q[k] += dx[k] * s[k];
+            }
+            let rn = norm(self.residual(&q));
+            if rn.is_nan() || rn >= best.1 {
+                break;
+            }
+            best = (q, rn);
+        }
+        best
+    }
+
     /// The curve's tangent in normalised parameter space (unit), and the 3D tangent.
     pub fn tangent(&self, q: &[f64; 4]) -> Option<([f64; 4], V3, f64)> {
         let s = self.scales();
@@ -471,6 +504,56 @@ pub(crate) fn fold_gap(shell: &RawShell, pa: usize, a: &[f64], pb: usize, b: &[f
     best
 }
 
+/// The images of patch `p`'s point `x` (raw parameters) across the glues of the sides within
+/// `within` (normalised) of it: the point continued over the glue onto the patch beyond, as far
+/// outside that patch's side as it is inside `p`'s (raw parameters of the patch beyond).
+fn images(shell: &RawShell, p: usize, x: &[f64], within: f64) -> Vec<(usize, [f64; 2])> {
+    let d = shell.patches[p].domain();
+    let n = [(x[0] - d[0]) / (d[1] - d[0]), (x[1] - d[2]) / (d[3] - d[2])];
+    // a side in normalised terms: (fixed coordinate index, its value, running coordinate index)
+    let side = |s: Side| match s {
+        Side::U0 => (0usize, 0.0, 1usize),
+        Side::U1 => (0, 1.0, 1),
+        Side::V0 => (1, 0.0, 0),
+        Side::V1 => (1, 1.0, 0),
+    };
+    let mut out = Vec::new();
+    for g in &shell.glue {
+        for (p1, s1, p2, s2) in [(g.pa, g.a, g.pb, g.b), (g.pb, g.b, g.pa, g.a)] {
+            if p1 != p {
+                continue;
+            }
+            let (fa, va, ra) = side(s1);
+            let depth = (n[fa] - va).abs();
+            if depth > within {
+                continue;
+            }
+            let (fb, vb, rb) = side(s2);
+            let mut m = [0.0; 2];
+            m[rb] = if g.flip { 1.0 - n[ra] } else { n[ra] };
+            m[fb] = if vb == 0.0 { -depth } else { 1.0 + depth };
+            let d2 = shell.patches[p2].domain();
+            out.push((p2, [d2[0] + m[0] * (d2[1] - d2[0]), d2[2] + m[1] * (d2[3] - d2[2])]));
+        }
+    }
+    out
+}
+
+/// How far apart the two parameter points of a crossing are as points of the raw boundary, as
+/// [`fold_gap`] measures it but also through one more glue next to either point: a fold's end
+/// can lie by a corner where three sides meet (by a periodic patch's seam, say), with the two
+/// points on either side of it.
+pub(crate) fn fold_near(shell: &RawShell, pa: usize, a: &[f64], pb: usize, b: &[f64]) -> f64 {
+    let mut best = fold_gap(shell, pa, a, pb, b).0;
+    for (p2, y) in images(shell, pa, a, 0.05) {
+        best = best.min(fold_gap(shell, p2, &y, pb, b).0);
+    }
+    for (p2, y) in images(shell, pb, b, 0.05) {
+        best = best.min(fold_gap(shell, pa, a, p2, &y).0);
+    }
+    best
+}
+
 /// Every crossing curve of the raw boundary.
 pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
     let size = shell.size;
@@ -582,15 +665,15 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
         // near a fold's end (where the crossing's two pre-images meet and the sheets turn
         // tangent) the curve is traced from its transversal part; next to a glue, where the
         // patches join tangentially, Newton also lands on the glue's own trivial solutions
-        if sin < FOLD_SIN && fold_gap(shell, pa, &q[..2], pb, &q[2..]).0 < 0.05 {
+        if sin < FOLD_SIN && fold_near(shell, pa, &q[..2], pb, &q[2..]) < 0.05 {
             continue;
         }
         // anywhere else a small angle is traced like any other, from a start solved down to
         // the evaluation noise; the march certifies every node's place in space
         let q = if sin < FOLD_SIN {
-            let q = pair.newton(q, Some((tq, q)), 1e-14 * size).unwrap_or(q);
+            let (q, res) = pair.polish(q, tq);
             let eta = 8.0 * f64::EPSILON * size;
-            if pair.space_sensitivity(&q, tq) * (norm(pair.residual(&q)) + eta) > NODE_ACCURACY * size {
+            if pair.space_sensitivity(&q, tq) * (res + eta) > NODE_ACCURACY * size {
                 let x = pair.fa(&q);
                 return Err(format!(
                     "patches {pa} and {pb} meet at too small an angle (sin {sin:.1e}) to place their crossing to {NODE_ACCURACY:.0e} of the size near ({:.4}, {:.4}, {:.4})",
@@ -677,9 +760,9 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
                     if same_point(shell, &shell.glue, na, [q2[0], q2[1]], nb, [q2[2], q2[3]], 1e-7) {
                         continue;
                     }
-                    let Some((_, _, sin)) = pair.tangent(&q2) else { continue };
-                    // a fold's end on the glue: nothing goes on
-                    if sin < FOLD_SIN && fold_gap(shell, na, &q2[..2], nb, &q2[2..]).0 < 0.05 {
+                    // a small angle here is certified by the march, and a fold's end next to
+                    // the glue is ended there by it
+                    if pair.tangent(&q2).is_none() {
                         continue;
                     }
                     let c = march(&pair, q2, mean)?;
@@ -838,14 +921,15 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
                         let d4 = (0..4).map(|k| ((nq[k] - cur[k]) / s[k]).powi(2)).sum::<f64>().sqrt();
                         let jump = norm(sub(pair.fa(&nq), pair.fa(&cur)));
                         if turn < 0.15 && d4 < 2.0 * dl && d4 > 0.2 * dl {
-                            if sin < FOLD_SIN && fold_gap(pair.shell, pair.pa, &nq[..2], pair.pb, &nq[2..]).0 >= 0.05 {
+                            if sin < FOLD_SIN && fold_near(pair.shell, pair.pa, &nq[..2], pair.pb, &nq[2..]) >= 0.05 {
                                 // two sheets at a small angle: an error in either moves their
                                 // crossing by about its size over the angle's sine, so the node is
                                 // solved down to the evaluation noise and its place certified in
                                 // space, or the crossing is refused
-                                nq = pair.newton(nq, Some((tq, pred)), 1e-14 * size).unwrap_or(nq);
+                                let (pq, res) = pair.polish(nq, tq);
+                                nq = pq;
                                 let eta = 8.0 * f64::EPSILON * size;
-                                let unc = pair.space_sensitivity(&nq, tq) * (norm(pair.residual(&nq)) + eta);
+                                let unc = pair.space_sensitivity(&nq, tq) * (res + eta);
                                 if unc > NODE_ACCURACY * size {
                                     let x = pair.fa(&nq);
                                     return Err(format!(
@@ -911,7 +995,7 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
                         ended = true;
                         break;
                     }
-                    h = h.min(0.25 * gap * size);
+                    h = h.min(0.25 * gap.min(fold_near(pair.shell, pair.pa, &nq[..2], pair.pb, &nq[2..])) * size);
                 }
             }
             // left a domain: solve the end on the side crossed
