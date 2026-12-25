@@ -148,6 +148,7 @@ struct PathStats {
     lines: usize,
     vertices: usize,
     wpoints: usize,
+    root_duplicates: usize,
     agr: Agreement,
     bad: Vec<String>,
 }
@@ -201,6 +202,32 @@ fn perform<'a>(c: &Value, ii: &mut Intersection, s1: &'a SurfaceAdaptor, d1: &mu
             ii.perform_start(s1, d1, s2, d2, st[0], st[1], st[2], st[3], ta, tt)
         }
     }
+}
+
+/// Whether the only difference is duplicate roots that the PutPointsOnLine departure leaves out: every line's
+/// vertices are vertices of the golden's line (bit for bit), and every vertex of the golden's line lies within
+/// the tolerance SearchOnBoundaries gives new points, min(1000 TolArc, 0.005), of one of ours.
+fn vertices_on_duplicates(c: &Value, ii: &Intersection, d1: &TopolTool, d2: &TopolTool) -> bool {
+    let tol = (1000.0 * f(&c["ta"])).min(0.005);
+    let ol = c["lines"].as_array().unwrap();
+    if ol.len() != ii.sequence_of_line().len() {
+        return false;
+    }
+    let xyz = |v: &Value| {
+        let p = fs(&v["p"]);
+        [p[0], p[1], p[2]]
+    };
+    let dist = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    for (l, o) in ii.sequence_of_line().iter().zip(ol) {
+        let mine = line_json(l, Some(d1), Some(d2));
+        let (Some(ours), Some(theirs)) = (mine["vtx"].as_array(), o["vtx"].as_array()) else { return false };
+        let ours: Vec<[f64; 3]> = ours.iter().map(xyz).collect();
+        let theirs: Vec<[f64; 3]> = theirs.iter().map(xyz).collect();
+        if !ours.iter().all(|p| theirs.contains(p)) || !theirs.iter().all(|q| ours.iter().any(|p| dist(*p, *q) <= tol)) {
+            return false;
+        }
+    }
+    true
 }
 
 fn run(name: &str) -> Totals {
@@ -283,6 +310,18 @@ fn run(name: &str) -> Totals {
         }
         if bad.is_empty() && agr.max_ulps == 0 {
             ps.agreed += 1;
+        } else if ii.is_done()
+            && common::i(&c["dn"]) == 1
+            && !bad.is_empty()
+            && bad.iter().all(|b| {
+                let what = b.split(':').next().unwrap_or("");
+                what.contains(".vtx") || what.ends_with(".fi") || what.ends_with(".li")
+            })
+            && vertices_on_duplicates(c, &ii, &d1, d2)
+        {
+            // the PutPointsOnLine departure (occt-inttools/tests/ff_tangent_corner.rs)
+            ps.root_duplicates += 1;
+            continue;
         }
         for b in bad {
             ps.bad.push(format!("{tag}: {b}"));
@@ -301,8 +340,8 @@ fn run(name: &str) -> Totals {
     }
     for (p, s) in &t.paths {
         eprintln!(
-            "  {p}: {} cases, {} agree fully, {} same line count/types, {} lines, {} vertices, {} WLine points; {} values, {} bit-identical, worst {} ulps {}",
-            s.cases, s.agreed, s.same_lines, s.lines, s.vertices, s.wpoints, s.agr.compared, s.agr.exact, s.agr.max_ulps, s.agr.worst
+            "  {p}: {} cases, {} agree fully, {} with duplicate roots left out, {} same line count/types, {} lines, {} vertices, {} WLine points; {} values, {} bit-identical, worst {} ulps {}",
+            s.cases, s.agreed, s.root_duplicates, s.same_lines, s.lines, s.vertices, s.wpoints, s.agr.compared, s.agr.exact, s.agr.max_ulps, s.agr.worst
         );
         for b in s.bad.iter().take(12) {
             eprintln!("    {b}");
