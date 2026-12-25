@@ -14,6 +14,12 @@
 //! Boolean operation takes part: two rounds that cross over a corner touch their common face, and so
 //! each other, along the way, and a cut through surfaces that touch is what Booleans do worst.
 //!
+//! Edges that follow each other in line are gone along by one ball. Where it passes from one face to
+//! the next, over a smooth edge between them, its two contacts seldom cross over at the same place:
+//! the round then changes over in between, on the new face at one side and still on the old one at
+//! the other (`ChFi3d_Builder::PerformSetOfSurf` splits its `SurfData` there likewise). Convex edges
+//! are rounded as the concave ones they are of the part's outside.
+//!
 //! What is built is checked before it is handed on, and an unsure result is an error: each curve
 //! against the surfaces it lies on, the loops of every changed face against crossing one another and
 //! swallowing a hole, and the rounds' surfaces against lying anywhere but in the open.
@@ -42,8 +48,8 @@ mod canal;
 mod cuts;
 mod fit;
 
-use self::body::{Body, Spot};
-use self::canal::{Path, RoundSurface, Support};
+use self::body::{Body, BodyEdge, Spot};
+use self::canal::{Path, RoundSurface, Station, Support};
 use self::cuts::{rest_on, two_cut, wall_cut, Arm};
 use self::fit::*;
 use crate::error::{Error, Result};
@@ -58,8 +64,11 @@ const CARRY_ON: [f64; 3] = [1.5, 4.0, 12.0];
 pub(crate) struct Network {
     /// Which of the edges asked about.
     pub edges: Vec<usize>,
-    /// The faces at its corners are all planes.
-    pub planar: bool,
+    /// The other steps can build it too, should the network turn it down: the faces at its corners
+    /// are all planes, or it has no corners.
+    pub optional: bool,
+    /// Its edges are convex.
+    pub convex: bool,
 }
 
 /// What the network made of a solid.
@@ -73,16 +82,38 @@ pub(crate) struct Rounded {
     pub modified: Vec<(Shape, Shape)>,
 }
 
+#[derive(Clone)]
 struct Round {
-    /// Index in the body.
-    e: usize,
+    /// Index in the body; `None` for the stretch between two edges in line on which the ball has
+    /// passed to the next face at one side only.
+    e: Option<usize>,
+    /// The edge next to it on each face: its own, or for a stretch between two edges that one of
+    /// them that is on the face.
+    beside: [usize; 2],
+    /// For a stretch between two edges, the side at which the ball is on the next one's face.
+    ahead: Option<usize>,
+    /// The vertices at its ends.
+    at: [usize; 2],
     faces: [usize; 2],
     r: f64,
 }
 
-/// The connected groups of `wanted` (concave edges, each with the constant radius of its round) that
-/// have a sharp corner in them and only ends the network builds. `others` are edges that something
-/// else is done to: a group touching one of them is left alone.
+/// Where the ball goes over from one round (its index, which end, the arc length there) into the
+/// next, and the edges it crosses there, each with the side of the first round it is on.
+#[derive(Clone)]
+struct Passage {
+    /// The vertex it is at.
+    v: usize,
+    from: (usize, usize, f64),
+    to: (usize, usize, f64),
+    over: Vec<(usize, usize)>,
+}
+
+/// The connected groups of `wanted` (concave edges, or `convex` ones, each with the constant radius
+/// of its round) that have a sharp corner in them and only ends the network builds, and those
+/// without corners, of two edges or more, that do not all go round one flat face. `others` are
+/// edges that something else is done to: a group touching one of them is left alone. Corners of
+/// convex edges are not built here.
 ///
 /// A group left alone goes on to tool solids that are fused on. Those meet along planes between
 /// planar faces; at a corner of curved faces they do not, so such a group is an error.
@@ -90,6 +121,7 @@ pub(crate) fn networks(
     solid: &Shape,
     wanted: &[(Shape, f64)],
     others: &[Shape],
+    convex: bool,
 ) -> Result<Vec<Network>> {
     if solid.shape_type() != ShapeEnum::Solid {
         return Ok(Vec::new());
@@ -136,7 +168,10 @@ pub(crate) fn networks(
         let rounds: Vec<usize> = group.iter().map(|&j| idx[j].expect("filtered")).collect();
         let plain = group.iter().all(|&j| (wanted[j].1 - r).abs() <= 1e-12 * r)
             && rounds.iter().all(|&e| {
-                body.edges[e].faces.len() == 2 && body.turn(e).is_some_and(|t| t < -1e-3)
+                body.edges[e].faces.len() == 2
+                    && body
+                        .turn(e)
+                        .is_some_and(|t| if convex { t > 1e-3 } else { t < -1e-3 })
             })
             && !verts.iter().any(|v| taken.contains(v));
         let spots: Option<Vec<Spot>> = if plain {
@@ -144,15 +179,31 @@ pub(crate) fn networks(
         } else {
             None
         };
+        // Rounds along the edge of one flat face are for the steps that build them whole.
+        let flat = |f: usize| {
+            matches!(body.supports[f].surf.as_ref(), Surface::Plane(_))
+                && rounds.iter().all(|&e| body.edges[e].has_face(f))
+        };
         match spots {
-            Some(spots) if spots.iter().any(Spot::is_corner) => {
+            Some(spots) if !spots.iter().any(Spot::is_corner) => {
+                if rounds.len() > 1 && !body.edges[rounds[0]].faces.iter().any(|f| flat(f.0)) {
+                    out.push(Network {
+                        edges: group,
+                        optional: true,
+                        convex,
+                    });
+                }
+            }
+            _ if convex => {}
+            Some(_) => {
                 let planar = rounds
                     .iter()
                     .flat_map(|&e| &body.edges[e].faces)
                     .all(|&(f, _)| matches!(body.supports[f].surf.as_ref(), Surface::Plane(_)));
                 out.push(Network {
                     edges: group,
-                    planar,
+                    optional: planar,
+                    convex,
                 });
             }
             None if verts.iter().any(|&v| body.curved_corner(v, &rounds)) => {
@@ -166,8 +217,33 @@ pub(crate) fn networks(
     Ok(out)
 }
 
-/// Round the edges of one network (see [`networks`]).
-pub(crate) fn round_network(solid: &Shape, wanted: &[(Shape, f64)]) -> Result<Rounded> {
+/// Round the edges of one network (see [`networks`]). Convex edges are concave ones of the part's
+/// outside, which is the same solid turned inside out.
+pub(crate) fn round_network(
+    solid: &Shape,
+    wanted: &[(Shape, f64)],
+    convex: bool,
+) -> Result<Rounded> {
+    if !convex {
+        return round_concave(solid, wanted);
+    }
+    let out = round_concave(&solid.reversed(), wanted)?;
+    let back = |v: Vec<(Shape, Shape)>| -> Vec<(Shape, Shape)> {
+        v.into_iter().map(|(a, b)| (a, b.reversed())).collect()
+    };
+    Ok(Rounded {
+        solid: out.solid.reversed(),
+        blends: out.blends.iter().map(Shape::reversed).collect(),
+        patches: back(out.patches),
+        modified: out
+            .modified
+            .into_iter()
+            .map(|(a, b)| (a.reversed(), b.reversed()))
+            .collect(),
+    })
+}
+
+fn round_concave(solid: &Shape, wanted: &[(Shape, f64)]) -> Result<Rounded> {
     let gone = || Error::NoSuchObject("edge not found in input solid");
     let body = Body::read(solid).ok_or_else(gone)?;
     let mut rounds = Vec::with_capacity(wanted.len());
@@ -180,15 +256,21 @@ pub(crate) fn round_network(solid: &Shape, wanted: &[(Shape, f64)]) -> Result<Ro
             return Err(gone());
         };
         rounds.push(Round {
-            e,
+            e: Some(e),
+            beside: [e; 2],
+            ahead: None,
+            at: body.edges[e]
+                .vertex
+                .each_ref()
+                .map(|v| v.as_shape().tshape_addr()),
             faces: [f0, f1],
             r: *r,
         });
     }
-    let idx: Vec<usize> = rounds.iter().map(|q| q.e).collect();
+    let idx: Vec<usize> = rounds.iter().map(|q| q.beside[0]).collect();
     let mut spots: Vec<(Vertex, Spot)> = Vec::new();
     for q in &rounds {
-        for v in &body.edges[q.e].vertex {
+        for v in &body.edges[q.beside[0]].vertex {
             if !spots
                 .iter()
                 .any(|(w, _)| w.as_shape().is_same(v.as_shape()))
@@ -204,7 +286,7 @@ pub(crate) fn round_network(solid: &Shape, wanted: &[(Shape, f64)]) -> Result<Ro
     }
     let mut paths = Vec::with_capacity(rounds.len());
     for q in &rounds {
-        let be = &body.edges[q.e];
+        let be = &body.edges[q.beside[0]];
         let sup = q.faces.map(|f| body.supports[f].clone());
         paths.push(Path::along_edge(
             sup,
@@ -281,8 +363,10 @@ struct Build<'b> {
     bb: BRepBuilder,
     solid: &'b Shape,
     body: &'b Body,
-    rounds: &'b [Round],
+    rounds: Vec<Round>,
     spots: &'b [(Vertex, Spot)],
+    /// How the ball goes over from round to round, by the spots.
+    passages: Vec<Vec<Passage>>,
     paths: Vec<Path>,
     surfs: Vec<RoundSurface>,
     ends: Vec<[RoundEnd; 2]>,
@@ -336,6 +420,159 @@ fn foot(c: &Curve, mut t: f64, q: V3) -> Result<Option<(f64, f64)>> {
     Ok(Some((t, dist(from_pnt(&c.d0(t)?), q))))
 }
 
+fn uneven() -> Error {
+    Error::NotImplemented("two rounds in line do not go over into each other at a corner")
+}
+
+/// The arc length, near `a`, at which a round's contact with its support `side` crosses the edge
+/// `over` of that face, near the edge's end `end`.
+fn crossing(path: &mut Path, side: usize, over: &BodyEdge, end: usize, mut a: f64) -> Result<f64> {
+    let mut t = over.range[end];
+    let h = 1e-4 * path.r;
+    for _ in 0..60 {
+        path.extend(a - 2.0 * h, a + 2.0 * h);
+        let (lo, hi) = path.range();
+        a = a.clamp(lo, hi);
+        let p = path.at(a)?.p[side];
+        // The contact's speed; its error only slows the steps down.
+        let (b, c) = ((a - h).max(lo), (a + h).min(hi));
+        let dp = mul(sub(path.at(c)?.p[side], path.at(b)?.p[side]), 1.0 / (c - b));
+        let d = over.curve.d1(t)?;
+        let (e, ct) = (sub(from_pnt(&d.p), p), from_vec(&d.d1));
+        let (pp, pc, cc) = (dot(dp, dp), dot(dp, ct), dot(ct, ct));
+        let det = pp * cc - pc * pc;
+        if det <= 1e-6 * pp * cc {
+            return Err(uneven());
+        }
+        let da = (dot(e, dp) * cc - dot(e, ct) * pc) / det;
+        let dt = (dot(e, dp) * pc - dot(e, ct) * pp) / det;
+        a += da.clamp(-path.r, path.r);
+        t += dt;
+        if da.abs() + dt.abs() * cc.sqrt() < 1e-11 * (1.0 + norm(p)) {
+            let off = dist(path.at(a)?.p[side], from_pnt(&over.curve.d0(t)?));
+            let near = (2.0 * brep_tool::tolerance_edge(&over.edge)).max(MAX_EDGE_TOL);
+            return if off <= near { Ok(a) } else { Err(uneven()) };
+        }
+    }
+    Err(uneven())
+}
+
+/// How the ball goes over from one round into the next where their edges follow each other in line
+/// at `v`. `others` are the edges that end there, each on the faces at one side. Between the places
+/// where the two contacts cross them the ball rests on the next face at one side only: that stretch
+/// is a round of its own, added to `rounds` and `paths`.
+fn go_over(
+    body: &Body,
+    rounds: &mut Vec<Round>,
+    paths: &mut Vec<Path>,
+    v: &Vertex,
+    [(ka, ea), (kb, eb)]: [(usize, usize); 2],
+    others: &[usize],
+) -> Result<Vec<Passage>> {
+    let v = v.as_shape().tshape_addr();
+    let (fa, fb) = (rounds[ka].faces, rounds[kb].faces);
+    // The side of the next round that goes on where side `s` of this one ends, and the edge between.
+    let mut on: [Option<(usize, Option<usize>)>; 2] = [None; 2];
+    for &o in others {
+        let has = |f: usize| body.edges[o].has_face(f);
+        let s = (0..2)
+            .find(|&s| has(fa[s]) && !has(fa[1 - s]))
+            .ok_or_else(uneven)?;
+        let t = (0..2)
+            .find(|&t| {
+                has(fb[t])
+                    && !has(fb[1 - t])
+                    && (fa[s] == fb[t]) == (body.edges[o].faces.len() == 1)
+            })
+            .ok_or_else(uneven)?;
+        if on[s].replace((t, Some(o))).is_some() {
+            return Err(uneven());
+        }
+    }
+    for s in 0..2 {
+        if on[s].is_none() {
+            on[s] = Some((
+                fb.iter().position(|&f| f == fa[s]).ok_or_else(uneven)?,
+                None,
+            ));
+        }
+    }
+    let [Some((t0, o0)), Some((t1, o1))] = on else {
+        return Err(uneven());
+    };
+    if t0 == t1 {
+        return Err(uneven());
+    }
+    let (ts, os) = ([t0, t1], [o0, o1]);
+    let at = paths[ka].at_vertex[ea];
+    let way = if ea == 1 { 1.0 } else { -1.0 };
+    let mut hits: Vec<(f64, usize, usize)> = Vec::new();
+    for (s, o) in os.iter().enumerate() {
+        if let Some(o) = *o {
+            let end = body.edges[o].end_at(v).ok_or_else(uneven)?;
+            hits.push((crossing(&mut paths[ka], s, &body.edges[o], end, at)?, s, o));
+        }
+    }
+    hits.sort_by(|p, q| (way * p.0).total_cmp(&(way * q.0)));
+    let over = |h: &[(f64, usize, usize)]| h.iter().map(|&(_, s, o)| (o, s)).collect::<Vec<_>>();
+    // Where the next round's ball is the one that rests at `s`.
+    let arrive = |paths: &mut Vec<Path>, s: &Station| -> Result<f64> {
+        let a = paths[kb].passing(s.c).ok_or_else(uneven)?;
+        paths[kb].reach(a)?;
+        paths[kb].at_vertex[eb] = a;
+        Ok(a)
+    };
+    let a = hits.first().map_or(at, |h| h.0);
+    let ball = paths[ka].at(a)?;
+    paths[ka].reach(a)?;
+    paths[ka].at_vertex[ea] = a;
+    if hits.len() < 2 || way * (hits[1].0 - hits[0].0) < 10.0 * TOL {
+        let b = arrive(paths, &ball)?;
+        return Ok(vec![Passage {
+            v,
+            from: (ka, ea, a),
+            to: (kb, eb, b),
+            over: over(&hits),
+        }]);
+    }
+    let (_, ahead, _) = hits[0];
+    let behind = 1 - ahead;
+    let mut q = rounds[ka].clone();
+    let mut sup = paths[ka].sup.clone();
+    q.e = None;
+    q.ahead = Some(ahead);
+    q.at = [v; 2];
+    q.faces[ahead] = fb[ts[ahead]];
+    q.beside[ahead] = rounds[kb].beside[0];
+    sup[ahead] = paths[kb].sup[ts[ahead]].clone();
+    let mut path = Path::from_ball(sup, paths[ka].r, &ball, ahead, way)?;
+    let o = &body.edges[hits[1].2];
+    let end = o.end_at(v).ok_or_else(uneven)?;
+    let len = crossing(&mut path, behind, o, end, way * (hits[1].0 - hits[0].0))?;
+    if len < 10.0 * TOL {
+        return Err(uneven());
+    }
+    path.cut_to(len)?;
+    let b = arrive(paths, &path.at(len)?)?;
+    let k = rounds.len();
+    rounds.push(q);
+    paths.push(path);
+    Ok(vec![
+        Passage {
+            v,
+            from: (ka, ea, a),
+            to: (k, 0, 0.0),
+            over: over(&hits[..1]),
+        },
+        Passage {
+            v,
+            from: (k, 1, len),
+            to: (kb, eb, b),
+            over: over(&hits[1..]),
+        },
+    ])
+}
+
 impl<'b> Build<'b> {
     fn new(
         solid: &'b Shape,
@@ -367,6 +604,15 @@ impl<'b> Build<'b> {
                 if on[0] { a0 - x } else { a0 },
                 if on[1] { a1 + x } else { a1 },
             );
+        }
+        let mut rounds = rounds.to_vec();
+        let mut passages = vec![Vec::new(); spots.len()];
+        for ((v, s), p) in spots.iter().zip(&mut passages) {
+            if let Spot::Joint { rounds: at, others } = s {
+                *p = go_over(body, &mut rounds, &mut paths, v, *at, others)?;
+            }
+        }
+        for p in &paths {
             surfs.push(RoundSurface::of(p)?);
         }
         Ok(Build {
@@ -375,6 +621,7 @@ impl<'b> Build<'b> {
             body,
             rounds,
             spots,
+            passages,
             ends: vec![Default::default(); paths.len()],
             paths,
             surfs,
@@ -484,7 +731,7 @@ impl<'b> Build<'b> {
 
     fn run(mut self) -> Result<Rounded> {
         let spots = self.spots;
-        for (v, s) in spots {
+        for (i, (v, s)) in spots.iter().enumerate() {
             match s {
                 Spot::End { round, sides, wall } => self.end_on_wall(v, *round, *sides, *wall)?,
                 Spot::Two {
@@ -504,7 +751,11 @@ impl<'b> Build<'b> {
                         self.meet_seam(v, s, rounds)?;
                     }
                 }
-                Spot::Joint { rounds, others } => self.joint(v, *rounds, others)?,
+                Spot::Joint { .. } => {
+                    for p in std::mem::take(&mut self.passages[i]) {
+                        self.pass(&p)?;
+                    }
+                }
             }
         }
         self.assemble()
@@ -627,7 +878,7 @@ impl<'b> Build<'b> {
             self.inserts.push(Insert {
                 face: far[l],
                 vertex: addr,
-                beside: self.rounds[kl].e,
+                beside: self.rounds[kl].beside[0],
                 pieces: vec![(e, true)],
             });
         }
@@ -858,9 +1109,9 @@ impl<'b> Build<'b> {
                 Ok((p.x(), p.y()))
             };
             let both = [uv(Orientation::Forward)?, uv(Orientation::Reversed)?];
-            let own = &body.edges[self.rounds[k].e];
+            let own = &body.edges[self.rounds[k].beside[0]];
             let here = self.old_uv(
-                self.rounds[k].e,
+                self.rounds[k].beside[0],
                 face,
                 own.range[own.end_at(addr).ok_or_else(missed)?],
             )?;
@@ -878,29 +1129,24 @@ impl<'b> Build<'b> {
                 v: w,
                 shift: (that.0 - this.0, that.1 - this.1),
                 corner: addr,
-                beside: self.rounds[beside].e,
+                beside: self.rounds[beside].beside[0],
             });
             return Ok(());
         }
         Err(missed())
     }
 
-    fn joint(&mut self, v: &Vertex, at: [(usize, usize); 2], others: &[usize]) -> Result<()> {
-        let uneven = || {
-            Error::NotImplemented("two rounds in line do not go over into each other at a corner")
-        };
+    /// One round ends where the ball goes over into the next.
+    fn pass(&mut self, p: &Passage) -> Result<()> {
         let body = self.body;
-        let [(ka, ea), (kb, eb)] = at;
-        let (sa, sb) = (
-            self.paths[ka].at(self.paths[ka].at_vertex[ea])?,
-            self.paths[kb].at(self.paths[kb].at_vertex[eb])?,
-        );
+        let ((ka, ea, aa), (kb, eb, ab)) = (p.from, p.to);
+        let (sa, sb) = (self.paths[ka].at(aa)?, self.paths[kb].at(ab)?);
         let cross_over = dist(sa.p[0], sb.p[0]) > dist(sa.p[0], sb.p[1]);
         let pb = if cross_over { [sb.p[1], sb.p[0]] } else { sb.p };
         if dist(sa.c, sb.c)
             .max(dist(sa.p[0], pb[0]))
             .max(dist(sa.p[1], pb[1]))
-            > TOL
+            > MAX_EDGE_TOL
         {
             return Err(uneven());
         }
@@ -954,16 +1200,8 @@ impl<'b> Build<'b> {
             b.cut = backward(&b.cut);
         }
         self.ends[kb][eb] = b;
-        let addr = v.as_shape().tshape_addr();
-        for &o in others {
-            let be = &body.edges[o];
-            let end = be.end_at(addr).ok_or_else(uneven)?;
-            let side = (0..2)
-                .find(|&s| {
-                    be.has_face(self.rounds[ka].faces[s])
-                        && !be.has_face(self.rounds[ka].faces[1 - s])
-                })
-                .ok_or_else(uneven)?;
+        for &(o, side) in &p.over {
+            let end = body.edges[o].end_at(p.v).ok_or_else(uneven)?;
             self.trim(o, end, &vs[side])?;
         }
         Ok(())
@@ -1053,9 +1291,13 @@ impl<'b> Build<'b> {
         } else {
             line2((0.0, v), (1.0, 0.0))?
         };
-        let be = &self.body.edges[q.e];
-        let mid = 0.5 * (be.range[0] + be.range[1]);
-        let near = self.old_uv(q.e, q.faces[side], mid)?;
+        // Next to the edge's middle, or to the vertex a stretch between two edges is at.
+        let be = &self.body.edges[q.beside[side]];
+        let t = match (q.e, be.end_at(q.at[0])) {
+            (None, Some(end)) => be.range[end],
+            _ => 0.5 * (be.range[0] + be.range[1]),
+        };
+        let near = self.old_uv(q.beside[side], q.faces[side], t)?;
         let s = path.at(0.5 * (path.at_vertex[0] + path.at_vertex[1]))?;
         let (du, dv) = branch(&sup.surf, (s.x[2 * side], s.x[2 * side + 1]), near);
         let (du, dv) = (du + shift.0, dv + shift.1);
@@ -1277,6 +1519,19 @@ impl<'b> Build<'b> {
                 }
             }
         }
+        // On a stretch between two edges the contacts go in next to the edge each is beside: at one
+        // side the edge the ball comes from, at the other the one it goes to.
+        for (q, c) in self.rounds.iter().zip(&contacts) {
+            let Some(ahead) = q.ahead else { continue };
+            for (side, c) in c.iter().enumerate() {
+                inserts.push(Insert {
+                    face: q.faces[side],
+                    vertex: q.at[0],
+                    beside: q.beside[side],
+                    pieces: vec![(c.main.clone(), side != ahead)],
+                });
+            }
+        }
         let mut trimmed: HashMap<usize, Edge> = HashMap::new();
         for &e in self.trims.keys() {
             trimmed.insert(e, self.trimmed(e)?);
@@ -1299,7 +1554,7 @@ impl<'b> Build<'b> {
         }
 
         let mut touched: Vec<usize> = Vec::new();
-        let rounded = self.rounds.iter().map(|q| q.e);
+        let rounded = self.rounds.iter().filter_map(|q| q.e);
         for e in rounded.chain(self.trims.keys().copied()) {
             touched.extend(body.edges[e].faces.iter().map(|f| f.0));
         }
@@ -1328,7 +1583,7 @@ impl<'b> Build<'b> {
                         bb.add(w.as_shape(), e.as_shape())?;
                         continue;
                     };
-                    let round = self.rounds.iter().position(|q| q.e == ei);
+                    let round = self.rounds.iter().position(|q| q.e == Some(ei));
                     let new = match (round, trimmed.get(&ei)) {
                         (Some(k), _) => {
                             let side = usize::from(self.rounds[k].faces[1] == fi);
@@ -1433,12 +1688,7 @@ impl<'b> Build<'b> {
                     None => i,
                     Some(p) => {
                         let v = &self.patches[p].0;
-                        let at = |q: &Round| {
-                            body.edges[q.e]
-                                .vertex
-                                .iter()
-                                .any(|w| w.as_shape().is_same(v))
-                        };
+                        let at = |q: &Round| q.at.contains(&v.tshape_addr());
                         self.rounds.iter().position(at).expect("a patch has rounds")
                     }
                 };
@@ -1463,11 +1713,21 @@ impl<'b> Build<'b> {
         }
         Ok(Rounded {
             solid: new_solid.as_shape().oriented(self.solid.orientation()),
-            blends: blends.into_iter().map(Face::into_shape).collect(),
             patches: self
                 .patches
                 .iter()
                 .map(|(v, f)| (v.clone(), f.as_shape().clone()))
+                .chain(self.rounds.iter().zip(&blends).filter_map(|(q, f)| {
+                    let v = self.spots.iter().map(|s| s.0.as_shape());
+                    let v = v.into_iter().find(|v| v.tshape_addr() == q.at[0])?;
+                    q.e.is_none().then(|| (v.clone(), f.as_shape().clone()))
+                }))
+                .collect(),
+            blends: blends
+                .into_iter()
+                .zip(&self.rounds)
+                .filter(|(_, q)| q.e.is_some())
+                .map(|(f, _)| f.into_shape())
                 .collect(),
             modified: modified
                 .into_iter()
@@ -1492,12 +1752,7 @@ impl<'b> Build<'b> {
         };
         let boxes = body.faces.iter().map(boxed).collect::<Result<Vec<_>>>()?;
         // Every new face with what it may touch: its rounds' supports and the faces at their ends.
-        let at = |k: usize| {
-            body.edges[self.rounds[k].e]
-                .vertex
-                .each_ref()
-                .map(|v| v.as_shape().tshape_addr())
-        };
+        let at = |k: usize| self.rounds[k].at;
         let mut new: Vec<(&Face, BndBox, Vec<usize>, Vec<usize>)> = Vec::new();
         for (k, f) in blends.iter().enumerate() {
             let mut own = self.rounds[k].faces.to_vec();

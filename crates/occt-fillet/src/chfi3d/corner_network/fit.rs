@@ -266,9 +266,13 @@ fn spline(ts: Vec<f64>, ys: &[Vec<f64>], ms: &[Vec<f64>]) -> Fitted {
     Fitted { knots: ts, poles }
 }
 
-/// Fit `f` on `[t0, t1]`, halving the spans until the spline is within `tol` of `f` at every span's
+/// Fit `f` on `[t0, t1]`, halving spans until the spline is within `tol` of `f` at every span's
 /// middle, as `dev(f, spline)` measures it. Returns the spline and its largest such deviation.
 /// Stops at `max_spans` spans; past `worst` there is no fit.
+///
+/// Only the spans that are off are halved, so that a place where `f` is less smooth (a knot of a
+/// face it runs on) takes a few short spans and not short spans throughout. No span is more than
+/// four times as long as its neighbour: a cubic spline is not stable over knots spaced worse.
 pub(super) fn fit(
     (t0, t1): (f64, f64),
     (min_spans, max_spans): (usize, usize),
@@ -276,27 +280,54 @@ pub(super) fn fit(
     mut f: impl FnMut(f64) -> Result<Vec<f64>>,
     dev: impl Fn(&[f64], &[f64]) -> f64,
 ) -> Result<(Fitted, f64)> {
-    let mut n = min_spans.max(4);
-    let at = |i: usize, n: usize| t0 + (t1 - t0) * i as f64 / n as f64;
-    let mut ts: Vec<f64> = (0..=n).map(|i| at(i, n)).collect();
+    let n = min_spans.max(4);
+    let mut ts: Vec<f64> = (0..=n)
+        .map(|i| t0 + (t1 - t0) * i as f64 / n as f64)
+        .collect();
     let mut ys = ts.iter().map(|&t| f(t)).collect::<Result<Vec<_>>>()?;
+    let mut mids: Vec<Option<Vec<f64>>> = vec![None; n];
     loop {
+        let n = mids.len();
         let ms = spline_slopes(&ts, &ys);
-        let mut mids = Vec::with_capacity(n);
         let mut max_dev = 0.0_f64;
+        let mut off = vec![false; n];
         for i in 0..n {
             let h = ts[i + 1] - ts[i];
-            let exact = f(0.5 * (ts[i] + ts[i + 1]))?;
+            if mids[i].is_none() {
+                mids[i] = Some(f(0.5 * (ts[i] + ts[i + 1]))?);
+            }
+            let exact = mids[i].as_ref().expect("set above");
             let mid: Vec<f64> = (0..exact.len())
                 .map(|c| 0.5 * (ys[i][c] + ys[i + 1][c]) + h * (ms[i][c] - ms[i + 1][c]) / 8.0)
                 .collect();
-            max_dev = max_dev.max(dev(&exact, &mid));
-            mids.push(exact);
+            let d = dev(exact, &mid);
+            off[i] = !(d <= tol);
+            max_dev = if d.is_finite() {
+                max_dev.max(d)
+            } else {
+                f64::NAN
+            };
+            if max_dev.is_nan() {
+                return Err(Error::NotDone("a corner's curve could not be evaluated"));
+            }
         }
-        if !max_dev.is_finite() {
-            return Err(Error::NotDone("a corner's curve could not be evaluated"));
+        // Halving a span may leave the next one more than four times as long.
+        let len = |i: usize, off: &[bool]| (ts[i + 1] - ts[i]) * if off[i] { 0.5 } else { 1.0 };
+        let mut again = off.contains(&true);
+        while std::mem::take(&mut again) {
+            for i in 0..n {
+                let short = [i.checked_sub(1), Some(i + 1).filter(|&j| j < n)]
+                    .into_iter()
+                    .flatten()
+                    .any(|j| len(i, &off) > 4.000_001 * len(j, &off));
+                if short && !off[i] {
+                    off[i] = true;
+                    again = true;
+                }
+            }
         }
-        if max_dev <= tol || 2 * n > max_spans {
+        let more = off.iter().filter(|&&o| o).count();
+        if more == 0 || n + more > max_spans {
             if max_dev > worst {
                 return Err(Error::Message(format!(
                     "NotDone: a corner's curve is not smooth enough to be fitted (off by {max_dev:.1e} with {n} spans)"
@@ -304,19 +335,23 @@ pub(super) fn fit(
             }
             return Ok((spline(ts, &ys, &ms), max_dev));
         }
-        let mut nts = Vec::with_capacity(2 * n + 1);
-        let mut nys = Vec::with_capacity(2 * n + 1);
+        let mut nts = Vec::with_capacity(n + more + 1);
+        let mut nys = Vec::with_capacity(n + more + 1);
+        let mut nmids = Vec::with_capacity(n + more);
         for (i, mid) in mids.into_iter().enumerate() {
             nts.push(ts[i]);
             nys.push(std::mem::take(&mut ys[i]));
-            nts.push(0.5 * (ts[i] + ts[i + 1]));
-            nys.push(mid);
+            if off[i] {
+                nts.push(0.5 * (ts[i] + ts[i + 1]));
+                nys.push(mid.expect("set above"));
+                nmids.extend([None, None]);
+            } else {
+                nmids.push(mid);
+            }
         }
         nts.push(ts[n]);
         nys.push(std::mem::take(&mut ys[n]));
-        ts = nts;
-        ys = nys;
-        n *= 2;
+        (ts, ys, mids) = (nts, nys, nmids);
     }
 }
 

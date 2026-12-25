@@ -52,7 +52,8 @@ impl Support {
             if per || (a < -1e6 && b > 1e6) {
                 (f64::NEG_INFINITY, f64::INFINITY)
             } else {
-                let e = 1e-9 * (b - a);
+                // Enough past its end to settle on it.
+                let e = 1e-6 * (b - a);
                 (a - e, b + e)
             }
         };
@@ -237,8 +238,10 @@ impl Path {
     pub(super) fn at(&self, a: f64) -> Result<Station> {
         let lost = || Error::NotDone("a corner's round could not be followed along its faces");
         let k = self.st.partition_point(|s| s.a < a);
+        // From the station on the side of the path's start, as the next one was found: the lengths
+        // found from two stations differ a little where a face is less smooth between them.
         let near = match (k.checked_sub(1), self.st.get(k)) {
-            (Some(i), Some(s)) if a - self.st[i].a <= s.a - a => &self.st[i],
+            (Some(i), Some(s)) if a > 0.0 && s.a > a => &self.st[i],
             (_, Some(s)) => s,
             (Some(i), None) => &self.st[i],
             (None, None) => return Err(lost()),
@@ -350,9 +353,17 @@ impl Path {
             let v = from_pnt(&curve.d0(u_end)?);
             let mut cur = first;
             let mut u = um;
+            let mut step = h;
             let mut done = false;
             for _ in 0..max_steps {
-                let next = path.walk(&cur, sgn * h).ok_or_else(lost)?;
+                // A face whose surface ends with it lets the ball go only so far.
+                let Some(next) = path.walk(&cur, sgn * step) else {
+                    step *= 0.5;
+                    if step < 1e-7 * h {
+                        break;
+                    }
+                    continue;
+                };
                 for _ in 0..12 {
                     let d = curve.d1(u)?;
                     let g = dot(sub(from_pnt(&d.p), next.c), next.t);
@@ -373,7 +384,13 @@ impl Path {
                 }
             }
             if !done {
-                return Err(lost());
+                // Short of the edge's end by less than the ball: where it goes over to the next face
+                // has to be found on the way there.
+                if step >= 1e-7 * h || dist(v, cur.c) > 2.0 * r {
+                    return Err(lost());
+                }
+                path.at_vertex[side] = cur.a;
+                continue;
             }
             let mut s = cur;
             let mut a = cur.a;
@@ -396,6 +413,45 @@ impl Path {
         back.extend(on);
         path.st = back;
         Ok(path)
+    }
+
+    /// The path from the ball `from` of another path on, arc length 0 there, onwards the way of
+    /// that path (`way` 1) or back (-1). At `side` the ball has come to another support.
+    pub(super) fn from_ball(
+        sup: [Support; 2],
+        r: f64,
+        from: &Station,
+        side: usize,
+        way: f64,
+    ) -> Result<Path> {
+        let lost = || Error::NotDone("a round could not be followed on to the next face");
+        let mut path = Path {
+            sup,
+            r,
+            pace: r,
+            dir: 1.0,
+            st: Vec::new(),
+            at_vertex: [0.0; 2],
+        };
+        let mut x = from.x;
+        (x[2 * side], x[2 * side + 1]) = path.sup[side].project(from.p[side]).ok_or_else(lost)?;
+        let t = mul(from.t, way);
+        let first = path.station(x, from.c, t, 0.0).ok_or_else(lost)?;
+        if dot(first.t, t) < 0.0 {
+            path.dir = -1.0;
+        }
+        path.st
+            .push(path.station(first.x, from.c, t, 0.0).ok_or_else(lost)?);
+        Ok(path)
+    }
+
+    /// Leave of the path what is between its start and `a`.
+    pub(super) fn cut_to(&mut self, a: f64) -> Result<()> {
+        let last = self.at(a)?;
+        self.st.retain(|s| s.a >= 0.0 && s.a < a - 1e-9);
+        self.st.push(last);
+        self.at_vertex = [0.0, a];
+        Ok(())
     }
 
     /// Contact parameters near the point `e` of the edge (tangent `t`), from the ball in the
@@ -443,6 +499,18 @@ impl Path {
         front.reverse();
         front.append(&mut self.st);
         self.st = front;
+    }
+
+    /// Carry the path on to `a`, up to the very end of a face's surface.
+    pub(super) fn reach(&mut self, a: f64) -> Result<()> {
+        self.extend(a, a);
+        let (lo, hi) = self.range();
+        if a > hi {
+            self.st.push(self.at(a)?);
+        } else if a < lo {
+            self.st.insert(0, self.at(a)?);
+        }
+        Ok(())
     }
 
     pub(super) fn stations(&self) -> &[Station] {

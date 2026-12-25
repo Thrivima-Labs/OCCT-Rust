@@ -675,6 +675,17 @@ One rule, for every builder that grows or shrinks a solid around a hole or a rou
   of the change off), all seventeen roots at once dV 12674.316647403, dA -3935.309538159 (2.5e-9, 9.7e-11), a small
   bar with a roof 8 degrees from flat, a 60-70-50 degree wedge, a pocket with leaning walls.
   tests/nist_ctc_05.rs, tests/corner_network.rs; quadrature in tests/data/{nist_ctc_05_corners,roof_rounds}_exact.py.
+- fillet (bench/a1): constant-radius rounds along edges in line, concave or convex, whose faces change from edge to
+  edge (a rim whose top and whose walls are each several smooth faces) are built by the same network: one ball goes
+  along them all. Its contacts pass the smooth edges beside the chain at two places; between them the ball rests on
+  the next face at one side only, and that stretch is a round of its own (OCCT splits its `SurfData` there). Convex
+  chains are rounded as the concave ones of the solid turned inside out. A chain round one flat face stays with the
+  exact tangent-chain tools, and one the network refuses goes on to the older tools as before; corners of convex edges
+  are not built here. Curves are fitted by halving only the spans that are off (at most 4 : 1 between neighbours), so a
+  wall that is a C2 spline (its curvature's slope jumps at the knots) is met to 1e-9 with a few short spans. Before
+  this such a chain was refused ("rolling-ball curved edge no longer present on solid") or came out invalid. A chain
+  along a spline wall is within 1e-6 of quadrature where OCCT 8.0.2, at any `SetParams`, stays 1.1e-3 off
+  (4.100579 against 4.099506). tests/tangent_chains.rs, tests/data/tangent_chains{.cpp,_exact.py}.
 - brepfill (bench/a3): `developable::developable_surface(c1, c2, from, to, tol)` builds the developable surface
   ruled between two curves (each ruling where one plane touches both), which OCCT does not have (its
   `ThruSections` joins equal parameters). The relation is traced by pseudo-arclength continuation and the
