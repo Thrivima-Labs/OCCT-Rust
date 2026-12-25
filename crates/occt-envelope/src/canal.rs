@@ -20,7 +20,7 @@
 
 use crate::motion::{add, cross, dot, norm, scale, sub, unit, CompoundMotion, V3};
 use crate::patch::{Glue, Patch, RawShell, Side};
-use crate::poly::PullBack;
+use crate::poly::pull_velocity;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
@@ -163,27 +163,31 @@ impl Patch for Cap {
     }
 }
 
-/// Minimum over t ∈ [t0, t1] of the tool's signed distance at `M(t)⁻¹ x`.
 /// `min_t dist(M(t)⁻¹x, spine) − r` over `[t0, t1]` as far as its sign: a walk in `t` that
 /// steps, at `t`, as far as the value provably stays positive, and returns the first negative
 /// value met (else the least met). Sampling missed narrow dips: next to a crossing's degenerate
 /// end a point is passed by the tube at two nearby times, and a sheet's own point came out
 /// outside the swept set by 7e-10.
 ///
-/// The point seen from the tool, `p(t)`, moves at `|ṗ| ≤ V` with `|p̈| ≤ A` ([`PullBack`]).
-/// The distance to a circle is 1-Lipschitz, so `f` stays positive for `f / V`. Its Hessian has
-/// eigenvalues `0`, `1/ρ` (in the meridian plane, `ρ` the distance) and `(s − R)/(ρ s)` (round
-/// the axis, `s` the distance from it): while `f ≥ 0`, `ρ ≥ r`, and over a step that moves `p`
-/// under `s/2`, `|f''| ≤ V² max(1/r, 2/s) + A`, so `f` stays above its tangent parabola.
-fn swept_sd(c: &Ctx, pull: &PullBack, x: V3) -> f64 {
+/// The point seen from the tool, `p(t) = M(t)⁻¹x`, has `|p̈| ≤ A` over the whole range
+/// ([`CompoundMotion::pull_back_bounds`], certified: no sampling), so over a window `[t, t + W]`
+/// it moves no faster than `V_W = |ṗ(t)| + A W`. The distance to a circle is 1-Lipschitz, so `f`
+/// stays positive for `f / V_W`. Its Hessian has eigenvalues `0`, `1/ρ` (in the meridian plane,
+/// `ρ` the distance) and `(s − R)/(ρ s)` (round the axis, `s` the distance from it): while
+/// `f ≥ 0`, `ρ ≥ r`, and over a step that moves `p` under `s/2`, `|f''| ≤ V_W² max(1/r, 2/s) + A`,
+/// so `f` stays above its tangent parabola. The local speed, not the range's largest, is what
+/// makes the steps long near the tangential minima classification asks about (the tube grazing
+/// a point); the window grows by doubling while the step it proves fills it.
+fn swept_sd(c: &Ctx, x: V3) -> f64 {
     let (t0, t1) = (c.t0, c.t1);
     let sp = &c.tool.spine;
     let a = unit(sp.axis);
-    let (v, acc) = (pull.speed(x), pull.accel(x));
+    let (_, acc) = c.motion.pull_back_bounds(x, 0.0, t0.abs().max(t1.abs()));
     let span = t1 - t0;
     let floor = 1e-14 * span.abs();
     let mut best = f64::INFINITY;
     let mut t = t0;
+    let mut win = span / 64.0;
     loop {
         let p = c.motion.inverse(t, x);
         let q = sub(p, sp.centre);
@@ -199,15 +203,34 @@ fn swept_sd(c: &Ctx, pull: &PullBack, x: V3) -> f64 {
         if t >= t1 {
             return best;
         }
-        let mut w = if v > 0.0 { f / v } else { span };
-        if s > 0.0 && rho > 0.0 && v > 0.0 {
+        let vel = pull_velocity(&c.motion, t, p);
+        let v0 = norm(vel);
+        // the Lipschitz step over its own window: (v0 + A w) w = f
+        let wl = 2.0 * f / (v0 + (v0 * v0 + 4.0 * acc * f).sqrt()).max(1e-300);
+        let mut w = wl;
+        if s > 0.0 && rho > 0.0 {
             let near = add(sp.centre, scale(radial, sp.radius / s));
             let grad = scale(sub(p, near), 1.0 / rho);
-            let d = dot(grad, PullBack::velocity(&c.motion, t, p)).min(0.0);
-            let c2 = v * v * (1.0 / c.tool.r).max(2.0 / s) + acc;
-            let wp = 2.0 * f / (-d + (d * d + 2.0 * c2 * f).sqrt());
-            w = w.max(wp.min(0.5 * s / v));
+            let d = dot(grad, vel).min(0.0);
+            // windows doubling from the last step's: the parabola's step within each is proved
+            let mut big = win.max(wl);
+            for _ in 0..4 {
+                let vw = v0 + acc * big;
+                let c2 = vw * vw * (1.0 / c.tool.r).max(2.0 / s) + acc;
+                let wp = 2.0 * f / (-d + (d * d + 2.0 * c2 * f).sqrt()).max(1e-300);
+                let cap = if vw > 0.0 { 0.5 * s / vw } else { f64::INFINITY };
+                let ok = wp.min(cap).min(big);
+                w = w.max(ok);
+                if ok < big {
+                    break;
+                }
+                big *= 2.0;
+            }
         }
+        if w.is_infinite() {
+            w = span;
+        }
+        win = w;
         t = (t + (0.999 * w).max(floor)).min(t1);
     }
 }
@@ -671,9 +694,8 @@ pub fn raw_shell(
         }
     }
     let size = norm(sub(hi, lo));
-    let pull = PullBack::new(motion, t0, t1);
     let (patches, glue, grids) = layout(&c, &blows, base(size))?;
-    Ok((RawShell { patches, glue, inside: Box::new(move |x| swept_sd(&c, &pull, x)), size, free: Vec::new(), collapsed: Vec::new(), work_sd: None }, grids))
+    Ok((RawShell { patches, glue, inside: Box::new(move |x| swept_sd(&c, x)), size, free: Vec::new(), collapsed: Vec::new(), work_sd: None }, grids))
 }
 
 #[cfg(test)]

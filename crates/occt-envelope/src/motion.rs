@@ -110,6 +110,56 @@ impl CompoundMotion {
         speed
     }
 
+    /// A bound, over every `t` with `|t| ≤ tmax`, on the world speed of every body point within
+    /// `slack` of `p` (`|d/dt M(t)p|`). Going forward through the steps, a turn moves the intermediate point at
+    /// its rate times its distance from the turn's line, at most `|p − origin|` plus how far the
+    /// earlier steps can have carried it (`reach`), and carries it at most twice that distance;
+    /// a slide moves it at `|per_unit|`, by at most `|per_unit|·tmax`. Later steps are rigid at
+    /// each `t`, so they turn the velocity so far without changing its length.
+    pub fn body_speed_bound(&self, p: V3, slack: f64, tmax: f64) -> f64 {
+        let (mut reach, mut speed) = (slack, 0.0);
+        for s in &self.steps {
+            match *s {
+                Step::Turn { origin, rate, .. } => {
+                    let d = norm(sub(p, origin)) + reach;
+                    speed += rate.abs() * d;
+                    reach += 2.0 * d;
+                }
+                Step::Slide { per_unit } => {
+                    speed += norm(per_unit);
+                    reach += norm(per_unit) * tmax;
+                }
+            }
+        }
+        speed
+    }
+
+    /// Bounds `(V, A)`, over every `t` with `|t| ≤ tmax`, on `|ṗ|` and `|p̈|` for every
+    /// `p(t) = M(t)⁻¹x` with `x` within `slack` of `x0`: the world point seen from the moving body.
+    /// `M(t)⁻¹` is itself a compound motion (the steps in reverse order, each undone), and a point
+    /// carried by one moves, going forward through the steps, as follows: a turn at rate `ω` about
+    /// a line at distance at most `d` adds `|ω| d` to the speed and `ω² d + 2|ω| V_so_far` to the
+    /// acceleration (centripetal and Coriolis; earlier acceleration is turned, not changed), and
+    /// carries the point at most `2d`; a slide adds its speed and carries it `|per_unit|·tmax`.
+    pub fn pull_back_bounds(&self, x0: V3, slack: f64, tmax: f64) -> (f64, f64) {
+        let (mut reach, mut v, mut a) = (slack, 0.0f64, 0.0f64);
+        for s in self.steps.iter().rev() {
+            match *s {
+                Step::Turn { origin, rate, .. } => {
+                    let d = norm(sub(x0, origin)) + reach;
+                    a += rate * rate * d + 2.0 * rate.abs() * v;
+                    v += rate.abs() * d;
+                    reach += 2.0 * d;
+                }
+                Step::Slide { per_unit } => {
+                    v += norm(per_unit);
+                    reach += norm(per_unit) * tmax;
+                }
+            }
+        }
+        (v, a)
+    }
+
     /// Where the body point `p` is at `t`.
     pub fn apply(&self, t: f64, p: V3) -> V3 {
         let mut x = p;

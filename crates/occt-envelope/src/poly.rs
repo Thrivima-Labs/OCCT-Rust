@@ -196,49 +196,10 @@ fn body_twist(motion: &CompoundMotion, t: f64) -> Tw {
     Tw { wb: back(w), vb: back(add(cross(w, c), v0)), dwb: back(dw), dvb: back(add(cross(dw, c), dv0)), w, v0 }
 }
 
-/// How fast a point seen from the moving tool moves, and how fast that changes, over
-/// `[t0, t1]`: `ṗ = −(ω_b × p + v_b)` for `p = M(t)⁻¹x`, so `|ṗ| ≤ speed(|x|)` and `|p̈| ≤
-/// accel(|x|)`, from the body twist's sizes on 4000 samples with a margin of 1.25 for between
-/// them (the twist of turns and slides is a trigonometric polynomial of low order in `t`).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PullBack {
-    wb: f64,
-    vb: f64,
-    dwb: f64,
-    dvb: f64,
-    c: f64,
-}
-
-impl PullBack {
-    pub(crate) fn new(motion: &CompoundMotion, t0: f64, t1: f64) -> PullBack {
-        let mut b = PullBack { wb: 0.0, vb: 0.0, dwb: 0.0, dvb: 0.0, c: 0.0 };
-        for k in 0..=4000 {
-            let t = t0 + (t1 - t0) * k as f64 / 4000.0;
-            let tw = body_twist(motion, t);
-            b.wb = b.wb.max(norm(tw.wb));
-            b.vb = b.vb.max(norm(tw.vb));
-            b.dwb = b.dwb.max(norm(tw.dwb));
-            b.dvb = b.dvb.max(norm(tw.dvb));
-            b.c = b.c.max(norm(motion.apply(t, [0.0; 3])));
-        }
-        PullBack { wb: 1.25 * b.wb, vb: 1.25 * b.vb, dwb: 1.25 * b.dwb, dvb: 1.25 * b.dvb, c: 1.25 * b.c }
-    }
-    /// `|p| ≤ |x| + |c(t)|`, `c(t)` the tool frame's origin in the world.
-    fn pm(&self, x: V3) -> f64 {
-        norm(x) + self.c
-    }
-    pub(crate) fn speed(&self, x: V3) -> f64 {
-        self.wb * self.pm(x) + self.vb
-    }
-    /// `|p̈| ≤ |ω̇_b| |p| + |ω_b| |ṗ| + |v̇_b|`.
-    pub(crate) fn accel(&self, x: V3) -> f64 {
-        self.dwb * self.pm(x) + self.wb * self.speed(x) + self.dvb
-    }
-    /// `ṗ` at `t`.
-    pub(crate) fn velocity(motion: &CompoundMotion, t: f64, p: V3) -> V3 {
-        let tw = body_twist(motion, t);
-        scale(add(cross(tw.wb, p), tw.vb), -1.0)
-    }
+/// `ṗ` at `t` for `p = M(t)⁻¹x` seen from the moving tool: `−(ω_b × p + v_b)`.
+pub(crate) fn pull_velocity(motion: &CompoundMotion, t: f64, p: V3) -> V3 {
+    let tw = body_twist(motion, t);
+    scale(add(cross(tw.wb, p), tw.vb), -1.0)
 }
 
 impl Kin {
@@ -612,20 +573,27 @@ fn raw_shell_with(
     if vmax <= 1e-12 * tsize {
         return Err("the motion does not move the tool".into());
     }
-    let pull = PullBack::new(motion, t0, t1);
+    let (motion2, tmax2) = (motion.clone(), t0.abs().max(t1.abs()));
     // which parts of the tool never reach the blank (none without one)
     let nfaces = tool.faces.len();
     let (mut clear_face, mut clear_edge, mut clear_vertex) = (vec![false; nfaces], vec![false; edges.len()], vec![false; vx.len()]);
     let mut clear_cap = [vec![false; nfaces], vec![false; nfaces]];
     if let Some(bl) = blank {
         let sigma = tsize / 64.0;
-        // every point within σ of a sample; a sample at body radius |p| moves at most
-        // ω_b |p| + v_b (the world speed of a body point), so steps of 2σ / speed keep every
-        // path within σ of its samples' places between steps
+        // every point of the part within `sig` of a sample, and every time within half a step of
+        // one: steps of 2σ / V, V a certified bound on the world speed of any point of the part
+        // (`body_speed_bound`, taken at each sample with `sig` added to its distances), keep every
+        // point's path within σ + sig of a sample's place at a step, all of which are farther
+        // than 2σ + sig from the blank. The step is bounded in space, not in t.
+        let tmax = t0.abs().max(t1.abs());
         let swept_clear = |pts: &[V3], sig: f64| {
-            let rmax = pts.iter().map(|&p| norm(p)).fold(0.0, f64::max) + sig;
-            let speed = pull.wb * rmax + pull.vb;
-            let n = ((span_of(t0, t1) * speed / (2.0 * sigma.max(1e-300))).ceil() as usize).clamp(1, 1_000_000);
+            let speed = pts.iter().map(|&p| motion.body_speed_bound(p, sig, tmax)).fold(0.0, f64::max);
+            let n = (span_of(t0, t1) * speed / (2.0 * sigma.max(1e-300))).ceil().max(1.0);
+            // too many steps to check: not certified clear, so swept
+            if n.is_nan() || n > 1e6 {
+                return false;
+            }
+            let n = n as usize;
             (0..=n).all(|k| {
                 let t = t0 + (t1 - t0) * k as f64 / n as f64;
                 pts.iter().all(|&p| bl.sd(motion.apply(t, p)) > 2.0 * sigma + sig)
@@ -1001,7 +969,8 @@ fn raw_shell_with(
             }
             None => None,
         };
-        let c2 = pull.accel(x);
+        // a bound on |n_j · p̈| for every face: certified over the range
+        let c2 = motion2.pull_back_bounds(x, 0.0, tmax2).1;
         let swept = min_sign_over_t(
             &|t, out: &mut Vec<(f64, f64)>| {
                 let p = k2.motion.inverse(t, x);
