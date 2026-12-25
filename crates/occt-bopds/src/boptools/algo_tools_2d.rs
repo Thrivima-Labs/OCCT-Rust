@@ -495,6 +495,32 @@ impl AlgoTools2D {
                         }
                     }
                 }
+                // The same on a surface of revolution, where the projection is lost near a parallel along
+                // which the surface is singular (the basis curve's tangent along the turning direction):
+                // project through the meridian instead and keep whichever pcurve lies closer.
+                if stype == SurfaceType::SurfaceOfRevolution
+                    && tol_comp > 1.0e-3
+                    && tol_comp > 10.0 * orig_tol.max(1.0e-5)
+                {
+                    if let Some(c2d_m) = project_curve_on_revolution(surf, &bas, c3d, t1, t2) {
+                        if let Ok(c2d_m) = Self::adjust_pcurve_on_surf(&bas, t1, t2, &c2d_m) {
+                            if let Ok(Some((tol_m, _))) = IntTools::compute_tolerance(
+                                c3d,
+                                &c2d_m,
+                                surf,
+                                t1,
+                                t2,
+                                precision::p_confusion(),
+                            ) {
+                                if tol_m < tol_comp {
+                                    c2d = c2d_m;
+                                    tol_comp = tol_m;
+                                    *tol_reached_2d = tol_m;
+                                }
+                            }
+                        }
+                    }
+                }
                 if tol_comp > *tol_reached_2d {
                     *tol_reached_2d = tol_comp;
                 }
@@ -858,6 +884,162 @@ fn project_curve_on_extrusion(
         pts.push(Pnt2d::new(u_best, v_best));
     }
 
+    let mut interp = Geom2dApiInterpolate::with_parameters(&pts, &params, false, 1.0e-12).ok()?;
+    interp.perform().ok()?;
+    if !interp.is_done() {
+        return None;
+    }
+    let bs = interp.curve().ok()?;
+    Some(Arc::new(Curve2d::BSpline(bs)))
+}
+
+/// Projection through the meridian for a `SurfaceOfRevolution` (`S(u, v)` = the basis point `C(v)` turned by `u`
+/// about the axis). A point `P` goes to the basis parameter `v` whose meridian image (distance from the axis,
+/// height) is nearest `P`'s, within the face's v range, and to the angle `u` from the radial direction of `C(v)`
+/// to `P`'s; the angles are unwrapped along the curve. Two 1D problems, so a parallel along which the surface is
+/// singular (`dS/du` parallel to `dS/dv`, where the generic projection is lost) is reached like any other.
+/// `None` if the curve comes near the axis (the angle is undefined there).
+fn project_curve_on_revolution(
+    surf: &occt_geom::HSurface,
+    bas: &BRepAdaptorSurface,
+    c3d: &HCurve,
+    t1: f64,
+    t2: f64,
+) -> Option<HCurve2d> {
+    let rev = match surf.as_ref() {
+        occt_geom::Surface::Revolution(r) => r,
+        occt_geom::Surface::RectangularTrimmed(rt) => match rt.basis_surface().as_ref() {
+            occt_geom::Surface::Revolution(r) => r,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let basis = rev.basis_curve();
+    let o = Vec3::from_xyz(rev.location().xyz());
+    let z = Vec3::from_dir(rev.direction());
+    let (v_min, v_max) = (bas.first_v_parameter(), bas.last_v_parameter());
+    if !v_min.is_finite() || !v_max.is_finite() || v_max <= v_min {
+        return None;
+    }
+    // A point's radial vector from the axis and its height along it.
+    let split = |p: &occt_gp::Pnt| -> (Vec3, f64) {
+        let d = Vec3::from_xyz(p.xyz()).subtracted(&o);
+        let h = d.dot(&z);
+        (d.subtracted(&z.multiplied(h)), h)
+    };
+    let meridian = |v: f64| -> Option<(Vec3, f64, f64)> {
+        let (r, h) = split(&basis.d0(v).ok()?);
+        let rho = r.magnitude();
+        Some((r, rho, h))
+    };
+    let sq = |v: f64, rho: f64, h: f64| -> Option<f64> {
+        let (_, rm, hm) = meridian(v)?;
+        Some((rm - rho) * (rm - rho) + (hm - h) * (hm - h))
+    };
+    const GRID_V: usize = 64;
+    let mut grid = Vec::with_capacity(GRID_V + 1);
+    let mut scale: f64 = 0.0;
+    for i in 0..=GRID_V {
+        let v = v_min + (v_max - v_min) * i as f64 / GRID_V as f64;
+        let (_, rho, h) = meridian(v)?;
+        scale = scale.max(rho.abs()).max(h.abs());
+        grid.push((v, rho, h));
+    }
+    let golden = |rho: f64, h: f64, mut a: f64, mut b: f64| -> Option<(f64, f64)> {
+        const PHI: f64 = 0.618_033_988_749_894_9;
+        let mut c = b - PHI * (b - a);
+        let mut d = a + PHI * (b - a);
+        let mut fc = sq(c, rho, h)?;
+        let mut fd = sq(d, rho, h)?;
+        for _ in 0..60 {
+            if fc < fd {
+                b = d;
+                d = c;
+                fd = fc;
+                c = b - PHI * (b - a);
+                fc = sq(c, rho, h)?;
+            } else {
+                a = c;
+                c = d;
+                fc = fd;
+                d = a + PHI * (b - a);
+                fd = sq(d, rho, h)?;
+            }
+        }
+        // The ends of the range are candidates too: the nearest point may be where the face stops.
+        let mut best = (0.5 * (a + b), sq(0.5 * (a + b), rho, h)?);
+        for e in [a, b] {
+            let de = sq(e, rho, h)?;
+            if de < best.1 {
+                best = (e, de);
+            }
+        }
+        Some(best)
+    };
+
+    const N_SAMPLES: usize = 65;
+    let mut params = Vec::with_capacity(N_SAMPLES);
+    let mut pts = Vec::with_capacity(N_SAMPLES);
+    let mut prev: Option<(f64, f64)> = None;
+    for k in 0..N_SAMPLES {
+        // Chebyshev-clustered nodes resolve sqrt-like behaviour at the ends.
+        let s = 0.5 - 0.5 * (std::f64::consts::PI * k as f64 / (N_SAMPLES - 1) as f64).cos();
+        let t = if k == 0 {
+            t1
+        } else if k == N_SAMPLES - 1 {
+            t2
+        } else {
+            t1 + (t2 - t1) * s
+        };
+        let p = c3d.d0(t).ok()?;
+        let (rp, hp) = split(&p);
+        let rho_p = rp.magnitude();
+        if rho_p <= 1.0e-6 * scale.max(1.0) {
+            return None;
+        }
+        let d = grid
+            .iter()
+            .map(|&(_, rm, hm)| (rm - rho_p) * (rm - rho_p) + (hm - hp) * (hm - hp))
+            .collect::<Vec<_>>();
+        let mut best: Option<(f64, f64)> = None;
+        for i in 0..=GRID_V {
+            let local = (i == 0 || d[i] <= d[i - 1]) && (i == GRID_V || d[i] <= d[i + 1]);
+            if !local {
+                continue;
+            }
+            let a = grid[i.saturating_sub(1)].0;
+            let b = grid[(i + 1).min(GRID_V)].0;
+            let (vc, dc) = golden(rho_p, hp, a, b)?;
+            let better = match best {
+                None => true,
+                Some((vb, db)) => {
+                    if (dc - db).abs() <= 1.0e-20 * scale * scale {
+                        // Equal distances: stay on the branch the curve is on.
+                        prev.is_some_and(|(_, pv)| (vc - pv).abs() < (vb - pv).abs())
+                    } else {
+                        dc < db
+                    }
+                }
+            };
+            if better {
+                best = Some((vc, dc));
+            }
+        }
+        let (v, _) = best?;
+        let (rm, rho_m, _) = meridian(v)?;
+        if rho_m <= 1.0e-6 * scale.max(1.0) {
+            return None;
+        }
+        let xr = rm.divided(rho_m);
+        let xp = rp.divided(rho_p);
+        let mut u = xr.crossed(&xp).dot(&z).atan2(xr.dot(&xp));
+        if let Some((pu, _)) = prev {
+            u += std::f64::consts::TAU * ((pu - u) / std::f64::consts::TAU).round();
+        }
+        prev = Some((u, v));
+        params.push(t);
+        pts.push(Pnt2d::new(u, v));
+    }
     let mut interp = Geom2dApiInterpolate::with_parameters(&pts, &params, false, 1.0e-12).ok()?;
     interp.perform().ok()?;
     if !interp.is_done() {

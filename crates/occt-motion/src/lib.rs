@@ -21,7 +21,12 @@
 //!   allows). The body is drawn in the frame at the curve's start.
 //!
 //! - [`RigidMotion::breaks`] names the instants where a motion is not smooth (a path's joints:
-//!   knots where its B-spline is less than C²), [`RigidMotion::piece`] gives the motion between
+//!   knots where its B-spline is less than C²; a Bézier counts as a B-spline of one span), and
+//!   [`RigidMotion::stops`] those where it is smooth but stops turning for an instant (with the
+//!   following frame, the zeros of `c′ × c″` at an inflection, found on each knot span by sign
+//!   changes and touching minima of its components and kept where all of it vanishes: a sweep
+//!   cuts there only for a tool with a face the bare slide keeps within itself),
+//!   [`RigidMotion::piece`] gives the motion between
 //!   two of them with its ends evaluated from inside, and [`RigidMotion::steady_on`] says when a
 //!   range's poses are those of a steady motion run once ([`SteadyPiece`]): a path's straight
 //!   stretch is a slide, its arc with the frame following about the arc's axis a turn, recognised
@@ -326,6 +331,15 @@ pub struct SteadyPiece {
     pub base: Pose,
 }
 
+/// A line every pose of a motion turns about and slides along (see
+/// [`RigidMotion::fixed_axis`]).
+#[derive(Clone, Copy, Debug)]
+pub struct FixedAxis {
+    pub axis: Ax1,
+    /// Whether the motion slides along the axis while it runs; when not, it only turns about it.
+    pub slides: bool,
+}
+
 /// A rigid motion driven by one parameter: the body point `x` is at `pose(t)·x` in the world.
 pub trait RigidMotion {
     /// The placement at `t`.
@@ -366,6 +380,16 @@ pub trait RigidMotion {
         Vec::new()
     }
 
+    /// The instants inside `(t0, t1)`, in order, where the motion is smooth but stops turning for
+    /// an instant (`ω = 0`: an inflection of a path under a following frame). A face of a tool
+    /// that the bare slide there keeps within itself (a flat side along the path) changes from
+    /// trailing to leading there, so a sweep of such a tool runs each side on its own
+    /// ([`RigidMotion::piece`]); other tools need no cut. The default: none.
+    fn stops(&self, t0: f64, t1: f64) -> Vec<f64> {
+        let _ = (t0, t1);
+        Vec::new()
+    }
+
     /// The motion over `[a, b]` alone, a smooth piece between breaks: the same poses, its twist
     /// and its rates at `a` and `b` taken from inside the piece. `None` (the default) when the
     /// motion has no breaks to cut at.
@@ -389,6 +413,15 @@ pub trait RigidMotion {
                 base: Pose::identity(),
             }
         })
+    }
+
+    /// The line, fixed in the world and in the body, that every pose turns about and slides
+    /// along, when there is one: known from the motion's form, not from samples. Every surface
+    /// of revolution about it is carried within itself by a motion that only turns, and every
+    /// cylinder about it by any. `None` (the default) when the motion has no such line or does
+    /// not know it.
+    fn fixed_axis(&self) -> Option<FixedAxis> {
+        None
     }
 
     /// Velocity at `t` of the carried world point `y`.
@@ -436,6 +469,20 @@ impl RigidMotion for Steady {
             offset: 0.0,
         })
     }
+    fn fixed_axis(&self) -> Option<FixedAxis> {
+        match *self {
+            Steady::Slide { .. } => None,
+            Steady::Turn { axis } => Some(FixedAxis {
+                axis,
+                slides: false,
+            }),
+            Steady::Screw { axis, lead } => Some(FixedAxis {
+                axis,
+                slides: lead != 0.0,
+            }),
+        }
+    }
+
     fn speed_bound(&self, y: V3, _t0: f64, _t1: f64) -> Option<f64> {
         // the twist is constant and its field is constant along the orbit through y in size
         Some(norm(self.twist_const().velocity(y)))
@@ -667,6 +714,13 @@ impl RigidMotion for VariableScrew {
         })
     }
 
+    fn fixed_axis(&self) -> Option<FixedAxis> {
+        Some(FixedAxis {
+            axis: self.axis,
+            slides: self.rise.iter().skip(1).any(|c| *c != 0.0),
+        })
+    }
+
     fn steady_on(&self, t0: f64, t1: f64) -> Option<SteadyPiece> {
         if self.degree() > 1 {
             return None;
@@ -881,8 +935,27 @@ impl RigidMotion for PathMotion {
             .collect()
     }
 
+    fn stops(&self, t0: f64, t1: f64) -> Vec<f64> {
+        // only a following frame turns
+        let PathOrientation::Follow { .. } = self.orientation else {
+            return Vec::new();
+        };
+        let Some(b) = self.bspline() else {
+            return Vec::new();
+        };
+        let joints = self.breaks(t0, t1);
+        let mut out = self.frame_stops(&b, t0, t1);
+        // a stop at a joint is that joint
+        out.retain(|x| {
+            !joints
+                .iter()
+                .any(|k| (x - k).abs() <= 1e-12 * (1.0 + x.abs()))
+        });
+        out
+    }
+
     fn piece(&self, a: f64, b: f64) -> Option<Box<dyn RigidMotion + '_>> {
-        let mut seg = self.bspline()?.clone();
+        let mut seg = self.bspline()?.into_owned();
         seg.segment(a, b, 0.0).ok()?;
         Some(Box::new(PathPiece {
             inner: PathMotion {
@@ -911,7 +984,7 @@ impl RigidMotion for PathMotion {
 impl PathMotion {
     /// The curve as a B-spline in its own parameter, if it is one (or a trim of one that keeps its
     /// parameter).
-    fn bspline(&self) -> Option<&occt_geom::BSplineCurve> {
+    fn bspline(&self) -> Option<std::borrow::Cow<'_, occt_geom::BSplineCurve>> {
         let mut c: &Curve = &self.curve;
         loop {
             match c {
@@ -930,10 +1003,144 @@ impl PathMotion {
                     }
                     c = b;
                 }
-                Curve::BSpline(b) => return Some(b),
+                Curve::BSpline(b) => return Some(std::borrow::Cow::Borrowed(b)),
+                // a Bézier is the B-spline of one span over [0, 1], the same curve
+                Curve::Bezier(bz) => {
+                    let p = bz.degree();
+                    let poles = bz.poles().to_vec();
+                    let knots = vec![0.0, 1.0];
+                    let mults = vec![p + 1, p + 1];
+                    let b = match bz.weights_opt() {
+                        Some(w) => occt_geom::BSplineCurve::new_rational(
+                            poles,
+                            w.to_vec(),
+                            knots,
+                            mults,
+                            p,
+                            false,
+                            true,
+                        ),
+                        None => occt_geom::BSplineCurve::new(poles, knots, mults, p, false),
+                    };
+                    return b.ok().map(std::borrow::Cow::Owned);
+                }
                 _ => return None,
             }
         }
+    }
+
+    /// The instants in `(t0, t1)` where a following frame stops turning for an instant: the
+    /// zeros of `c′ × c″` (an inflection of a plane curve), isolated on each knot span. Each
+    /// component is a polynomial there (degree `2p − 3` for a polynomial curve), sampled at
+    /// `8(2p + 1)` points: its sign changes are bisected and its small local minima (a zero it
+    /// touches) refined by golden section, and an instant is kept where the whole vector is zero
+    /// to `1e-9` of its size on the span. A span that does not turn (straight, to rounding) has
+    /// none.
+    fn frame_stops(&self, b: &occt_geom::BSplineCurve, t0: f64, t1: f64) -> Vec<f64> {
+        let h = |t: f64| -> V3 {
+            match self.curve.d2(t) {
+                Ok(d) => cross(of_vec(&d.d1), of_vec(&d.d2)),
+                Err(_) => [f64::NAN; 3],
+            }
+        };
+        let p = b.degree() as usize;
+        let n = 8 * (2 * p + 1) * if b.is_rational() { 3 } else { 1 };
+        let mut cuts: Vec<f64> = b
+            .knots()
+            .iter()
+            .copied()
+            .filter(|k| *k > t0 && *k < t1)
+            .collect();
+        cuts.insert(0, t0);
+        cuts.push(t1);
+        let mut out: Vec<f64> = Vec::new();
+        let mut largest = 0.0f64;
+        for w in cuts.windows(2) {
+            let (u, v) = (w[0], w[1]);
+            if v - u <= 1e-12 * (1.0 + u.abs()) {
+                continue;
+            }
+            // the ends just inside: at a knot where the curve is less than C² the derivatives
+            // there are the next span's
+            let inset = 1e-9 * (v - u);
+            let ts: Vec<f64> = (0..=n)
+                .map(|i| (u + (v - u) * i as f64 / n as f64).clamp(u + inset, v - inset))
+                .collect();
+            let hs: Vec<V3> = ts.iter().map(|&t| h(t)).collect();
+            let size = hs.iter().map(|x| norm(*x)).fold(0.0, f64::max);
+            // how far the frame turns over the span, roughly: κ |c′| (v − u), κ = |h| / |c′|³; a
+            // straight span (rounding apart) never turns, so it has no instant where it stops
+            let turn = ts
+                .iter()
+                .zip(&hs)
+                .map(|(&t, x)| match self.curve.d1(t) {
+                    Ok(d) => norm(*x) / dot(of_vec(&d.d1), of_vec(&d.d1)) * (v - u),
+                    Err(_) => f64::NAN,
+                })
+                .fold(0.0, f64::max);
+            if size.is_nan() || turn.is_nan() || turn <= 1e-10 {
+                continue;
+            }
+            let tol = 1e-9 * size;
+            largest = largest.max(size);
+            let mut cands: Vec<f64> = Vec::new();
+            for i in 0..3 {
+                let g = |t: f64| h(t)[i];
+                if hs.iter().all(|x| x[i].abs() <= 1e-12 * size) {
+                    continue;
+                }
+                for j in 0..n {
+                    let (ga, gb) = (hs[j][i], hs[j + 1][i]);
+                    if ga == 0.0 {
+                        cands.push(ts[j]);
+                    } else if ga * gb < 0.0 {
+                        let (mut a, mut c, mut fa) = (ts[j], ts[j + 1], ga);
+                        for _ in 0..200 {
+                            let m = 0.5 * (a + c);
+                            if m <= a || m >= c {
+                                break;
+                            }
+                            let fm = g(m);
+                            if fa * fm <= 0.0 {
+                                c = m;
+                            } else {
+                                a = m;
+                                fa = fm;
+                            }
+                        }
+                        cands.push(0.5 * (a + c));
+                    } else if j > 0 && hs[j][i].abs() < hs[j - 1][i].abs() && ga.abs() <= gb.abs() {
+                        // a local minimum of |g|: a zero it touches without crossing
+                        let (mut a, mut c) = (ts[j - 1], ts[j + 1]);
+                        let r = 0.5 * (5f64.sqrt() - 1.0);
+                        for _ in 0..120 {
+                            let (x1, x2) = (c - r * (c - a), a + r * (c - a));
+                            if g(x1).abs() < g(x2).abs() {
+                                c = x2;
+                            } else {
+                                a = x1;
+                            }
+                        }
+                        cands.push(0.5 * (a + c));
+                    }
+                }
+            }
+            for t in cands {
+                let inside = t > u + 1e-9 * (v - u) && t < v - 1e-9 * (v - u);
+                let near_t = |x: f64| (x - t).abs() <= 1e-9 * (v - u);
+                if inside && norm(h(t)) <= tol && !out.iter().any(|x| near_t(*x)) {
+                    out.push(t);
+                }
+            }
+        }
+        // a stop at a knot itself, where the spans meet (sampled only just inside them)
+        for &k in &cuts[1..cuts.len() - 1] {
+            if largest > 0.0 && norm(h(k)) <= 1e-9 * largest && !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        out.sort_by(f64::total_cmp);
+        out
     }
 
     /// The range `[t0, t1]` as a steady motion when the curve is straight there (any frame: a
@@ -946,7 +1153,7 @@ impl PathMotion {
     /// `2p + 1` points; the curve runs once along the line (round the arc) when its poles do,
     /// as a B-spline crosses a plane no more often than its control polygon does.
     fn steady_stretch(&self, t0: f64, t1: f64, pre: Pose) -> Option<SteadyPiece> {
-        let mut seg = self.bspline()?.clone();
+        let mut seg = self.bspline()?.into_owned();
         if t0 > seg.first_parameter() || t1 < seg.last_parameter() {
             seg.segment(t0, t1, 0.0).ok()?;
         }
@@ -1431,5 +1638,53 @@ mod tests {
             let q = p.motion.pose_at(t).then_after(&p.base).apply(x);
             assert!(close(q, m.pose(t).apply(x), 1e-12));
         }
+    }
+
+    #[test]
+    fn screws_and_turns_know_their_fixed_axis() {
+        let axis = Ax1::new(Pnt::new(1.0, 2.0, 0.0), Dir::DZ);
+        let grow = VariableScrew::new(axis, vec![0.0, 1.0, 0.05]);
+        let fa = grow.fixed_axis().unwrap();
+        assert!(fa.slides);
+        // every pose keeps the axis: its points stay on it
+        for t in [-1.0, 0.3, 7.0] {
+            let p = grow.pose(t).apply([1.0, 2.0, 3.0]);
+            assert!((p[0] - 1.0).abs() < 1e-12 && (p[1] - 2.0).abs() < 1e-12);
+        }
+        let still = VariableScrew::new(axis, vec![2.0]);
+        assert!(!still.fixed_axis().unwrap().slides);
+        assert!(!Steady::Turn { axis }.fixed_axis().unwrap().slides);
+        assert!(Steady::Slide {
+            direction: Vec3::new(1.0, 0.0, 0.0)
+        }
+        .fixed_axis()
+        .is_none());
+    }
+
+    #[test]
+    fn a_following_frame_stops_where_its_path_inflects() {
+        // the S of brep-bench's key-carried-along-a-spline: symmetric, inflecting at its middle
+        let poles = [(0.0, 0.0), (10.0, 0.0), (20.0, 20.0), (30.0, 20.0)]
+            .iter()
+            .map(|&(x, y)| Pnt::new(x, y, 0.0))
+            .collect();
+        let c: HCurve = Arc::new(Curve::Bezier(BezierCurve::new(poles).unwrap()));
+        let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+        let m = PathMotion::new(c.clone(), PathOrientation::Follow { up });
+        assert!(m.breaks(0.0, 1.0).is_empty());
+        let b = m.stops(0.0, 1.0);
+        assert_eq!(b.len(), 1);
+        assert!((b[0] - 0.5).abs() < 1e-12, "{b:?}");
+        // the frame stops turning there, and its pieces keep the poses
+        assert!(norm(m.twist(b[0]).w) < 1e-9);
+        let p = m.piece(0.0, 0.5).expect("a piece");
+        let x = [0.3, -0.7, 1.1];
+        for t in [0.0, 0.2, 0.5] {
+            assert!(close(p.pose(t).apply(x), m.pose(t).apply(x), 1e-9));
+        }
+        // a fixed frame never turns: no stop
+        assert!(PathMotion::new(c, PathOrientation::Fixed)
+            .stops(0.0, 1.0)
+            .is_empty());
     }
 }

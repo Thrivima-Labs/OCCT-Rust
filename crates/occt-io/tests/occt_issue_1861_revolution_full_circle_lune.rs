@@ -77,7 +77,8 @@ fn check_rev_circle_patch(u1: f64, u2: f64, v1: f64, v2: f64, reversed: bool, la
     let ob = mesh_bbox(orig.as_shape());
 
     let step = write_step(orig.as_shape(), label).expect("write_step");
-    assert!(step.contains("SURFACE_OF_REVOLUTION"));
+    // a circle turned about an axis in its plane is written as the torus it is
+    assert!(step.contains("TOROIDAL_SURFACE(") && !step.contains("SURFACE_OF_REVOLUTION"));
     let imp = read_step(step.as_bytes()).expect("read_step");
     assert!(imp.warnings.is_empty(), "{label} warnings: {:?}", imp.warnings);
 
@@ -182,7 +183,8 @@ fn check_rev_circle_elbow_solid(angle: f64, label: &str) {
     let ob = mesh_bbox(&solid);
 
     let step = write_step(&solid, label).expect("write_step solid");
-    assert!(step.contains("SURFACE_OF_REVOLUTION"));
+    // a circle turned about an axis in its plane is written as the torus it is
+    assert!(step.contains("TOROIDAL_SURFACE(") && !step.contains("SURFACE_OF_REVOLUTION"));
     let imp = read_step(step.as_bytes()).expect("read_step solid");
     assert!(imp.warnings.is_empty(), "{label} warnings: {:?}", imp.warnings);
     assert_eq!(imp.solids.len(), 1);

@@ -42,6 +42,22 @@ pub(crate) struct Profile {
     pub loops: Vec<Vec<Fit2>>,
 }
 
+impl Profile {
+    /// Bounds of the profile along coordinate `axis`: those of its pieces' poles, which hold every
+    /// piece in their convex hull (the weights are positive).
+    pub(crate) fn pole_extent(&self, axis: usize) -> (f64, f64) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for f in self.loops.iter().flatten() {
+            for p in &f.poles {
+                lo = lo.min(p[axis]);
+                hi = hi.max(p[axis]);
+            }
+        }
+        (lo, hi)
+    }
+}
+
 fn curve2(f: &Fit2) -> Option<BSplineCurve> {
     let pts: Vec<occt_gp::Pnt> = f
         .poles
@@ -778,4 +794,275 @@ pub(crate) fn curve_len(c: &HCurve) -> f64 {
         prev = p;
     }
     l
+}
+
+/// A screw's sweep through a workpiece when its turns overlap (the shadow taller than the lead),
+/// as one solid, exact inside the workpiece: the *comb*.
+///
+/// Inside the workpiece every turn is there (the motion carries the tool wholly through it), so a
+/// point at helical height `ζ` (its height less `kθ`) is swept exactly when `ζ` lies in the union
+/// of the shadow's copies `P + m·lead`, a set periodic in `ζ`. One period of it, `P_mod` (the
+/// union cut to the band `[c, c + lead]`, a planar Boolean of two or three copies), swept along
+/// the screw from `a` to `b` is that set: each point is reached once (a period is one turn), the
+/// band's two sides meet turn after turn and so bound the solid only over its first turn (the
+/// lower side) and its last (the upper side). Faces: the helicoids of the other boundary edges of
+/// `P_mod` from `a` to `b`, those of the band's sides over one turn each, and `P_mod` placed at `a`
+/// and at `b`. Certified: its volume is `(b − a) ∫_{P_mod} r dA` (helical coordinates have
+/// Jacobian `r` and the sweep is one to one), and the sewn shell must close.
+pub(crate) fn comb_solid(
+    fr: &Frame,
+    prof: &Profile,
+    lead: f64,
+    c: f64,
+    a: f64,
+    b: f64,
+    scale: f64,
+) -> Result<Shape> {
+    use occt_topo::top_exp::Explorer;
+    use occt_topo::ShapeEnum;
+    let Frame::Axial {
+        o, e1, a: ax, k, ..
+    } = *fr
+    else {
+        return Err(SweepError::Construction("a comb is a screw's".into()));
+    };
+    use std::f64::consts::PI;
+    if k == 0.0 || b - a <= 2.0 * PI {
+        return Err(SweepError::Construction(
+            "a comb needs a screw run more than a turn".into(),
+        ));
+    }
+    let tol = 1e-7 * scale;
+    let (p0, _) = profile_face(fr, prof, a)?;
+    let (zl, zh) = prof.pole_extent(1);
+    let (rl, rh) = prof.pole_extent(0);
+    // the copies that meet the band: P + m·lead, m from ⌊(c − zh)/lead⌋ to ⌈(c + lead − zl)/lead⌉
+    let m0 = ((c - zh) / lead).floor() as i64;
+    let m1 = ((c + lead - zl) / lead).ceil() as i64;
+    let mut union: Option<Shape> = None;
+    for m in m0..=m1 {
+        let mut tr = occt_gp::Trsf::new();
+        tr.set_translation(&vec(mul(ax, m as f64 * lead)));
+        let copy = p0.as_shape().moved(&occt_topo::Location::new(&tr));
+        union = Some(match union {
+            None => copy,
+            Some(u) => {
+                let mut op = occt_bop::Fuse::new(u, copy);
+                op.build();
+                if !op.is_done() {
+                    return Err(SweepError::Construction(
+                        "the union of the shadow's copies failed".into(),
+                    ));
+                }
+                op.shape().clone()
+            }
+        });
+    }
+    let union = union.ok_or_else(|| SweepError::Construction("no copy meets the band".into()))?;
+    // the band, a rectangle in the profile's plane a little wider than the shadow
+    let pad = 0.05 * (rh - rl) + tol;
+    let corner = |r: f64, z: f64| pnt(fr.lift([r, z], a));
+    let mut poly = occt_brepbuilder::MakePolygon::new();
+    for (r, z) in [
+        (rl - pad, c),
+        (rh + pad, c),
+        (rh + pad, c + lead),
+        (rl - pad, c + lead),
+    ] {
+        poly.add_point(&corner(r.max(0.0), z))
+            .map_err(cons("band"))?;
+    }
+    poly.close().map_err(cons("band"))?;
+    let (oa, xa, ya) = (
+        fr.lift([0.0, 0.0], a),
+        fr.lift([1.0, 0.0], a),
+        fr.lift([0.0, 1.0], a),
+    );
+    let n = cross(sub(xa, oa), sub(ya, oa));
+    let pl: HSurface = Rc::new(Surface::Plane(Plane::new(
+        Ax3::new(
+            pnt(oa),
+            Dir::new(n[0], n[1], n[2]).map_err(cons("band"))?,
+            Dir::new(xa[0] - oa[0], xa[1] - oa[1], xa[2] - oa[2]).map_err(cons("band"))?,
+        )
+        .map_err(cons("band"))?,
+    )));
+    let band = MakeFace::surface_wire(&pl, poly.wire().map_err(cons("band"))?, true)
+        .map_err(cons("band"))?
+        .face_result()
+        .map_err(cons("band"))?
+        .as_shape()
+        .clone();
+    let mut op = occt_bop::Common::new(union, band);
+    op.build();
+    if !op.is_done() {
+        return Err(SweepError::Construction(
+            "a period of the shadow's copies could not be cut out".into(),
+        ));
+    }
+    let period = op.shape().clone();
+    crate::timing::mark("comb: period");
+    // P_mod's faces, and its boundary edges (on one of its faces only)
+    let mut faces: Vec<Face> = Vec::new();
+    let mut ex = Explorer::find(&period, ShapeEnum::Face);
+    while ex.more() {
+        faces.push(Face::from_shape_unchecked(ex.current().clone()));
+        ex.next();
+    }
+    if faces.is_empty() {
+        return Err(SweepError::Construction(
+            "a period of the shadow is empty".into(),
+        ));
+    }
+    let mut map = occt_topo::IndexedMapOfShape::new();
+    let mut count: Vec<u32> = Vec::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    for f in &faces {
+        let mut ee = Explorer::find(f.as_shape(), ShapeEnum::Edge);
+        while ee.more() {
+            let e = ee.current().clone();
+            let i = map.add(&e);
+            if i > count.len() {
+                count.push(0);
+                edges.push(Edge::from_shape_unchecked(e));
+            }
+            count[i - 1] += 1;
+            ee.next();
+        }
+    }
+    // orbit coordinates of the plane at `a`
+    let to_q = |p: &occt_gp::Pnt| -> V2 {
+        let x = sub(from_pnt(p), o);
+        let r_dir = fr.lift([1.0, 0.0], a);
+        let er = unit(sub(r_dir, fr.lift([0.0, 0.0], a)));
+        [dot(x, er), dot(x, ax) - k * a]
+    };
+    let _ = e1;
+    let pieces = (((b - a) / FACE_TURN).ceil() as usize).max(1);
+    let cuts_of = |s0: f64, s1: f64| -> Vec<f64> {
+        let n = (((s1 - s0) / FACE_TURN).ceil() as usize).max(1);
+        (0..=n)
+            .map(|i| {
+                if i == n {
+                    s1
+                } else {
+                    s0 + (s1 - s0) * i as f64 / n as f64
+                }
+            })
+            .collect()
+    };
+    let _ = pieces;
+    let mut sewing = occt_sewing::Sewing::new(tol, true, true, true, false);
+    let mut add_sweep = |f: &Fit2, s0: f64, s1: f64| -> Result<()> {
+        for w in cuts_of(s0, s1).windows(2) {
+            let trig = trig_bspline(w[0], w[1]);
+            if trig.err > 1e-13 {
+                return Err(SweepError::Accuracy(format!(
+                    "the screw's rotation was fitted only to {:.1e}",
+                    trig.err
+                )));
+            }
+            let s = helicoid(fr, f, &trig)?;
+            let (u0, u1) = (f.knots[0], *f.knots.last().expect("knots"));
+            let mf = MakeFace::surface_bounds(&s, u0, u1, w[0], w[1], 1e-9)
+                .map_err(cons("helicoid face"))?;
+            sewing
+                .add(mf.face_result().map_err(cons("helicoid face"))?.as_shape())
+                .map_err(cons("sewing"))?;
+        }
+        Ok(())
+    };
+    for (e, n) in edges.iter().zip(&count) {
+        if *n != 1 || occt_topo::brep::tool::degenerated(e) {
+            continue;
+        }
+        let (Some(cv), u0, u1) =
+            occt_topo::brep::tool::curve_transformed(e).map_err(cons("edge curve"))?
+        else {
+            continue;
+        };
+        let tc =
+            occt_geom::TrimmedCurve::new(cv, u0, u1, true, false).map_err(cons("edge curve"))?;
+        let bs = occt_convert::geom_convert::curve_to_bspline_curve(
+            &Curve::Trimmed(tc),
+            occt_convert::ParameterisationType::TgtThetaOver2,
+        )
+        .map_err(cons("edge curve"))?;
+        if bs.is_rational() {
+            return Err(SweepError::Construction(
+                "a period of the shadow has a rational edge, which a helicoid does not take".into(),
+            ));
+        }
+        let f = Fit2 {
+            poles: bs.poles().iter().map(to_q).collect(),
+            knots: bs.knots().to_vec(),
+            mults: bs.multiplicities().to_vec(),
+            degree: bs.degree(),
+            weights: None,
+        };
+        let on = |z: f64| f.poles.iter().all(|q| (q[1] - z).abs() <= tol);
+        if on(c) {
+            add_sweep(&f, a, a + 2.0 * PI)?;
+        } else if on(c + lead) {
+            add_sweep(&f, b - 2.0 * PI, b)?;
+        } else {
+            add_sweep(&f, a, b)?;
+        }
+    }
+    let cap = occt_topo::topods::Builder.make_compound().into_shape();
+    for f in &faces {
+        occt_topo::topods::Builder
+            .add(&cap, f.as_shape())
+            .map_err(cons("cap"))?;
+    }
+    let to_b = occt_topo::Location::new(&crate::envelope::motion_trsf(fr, b - a));
+    for f in &faces {
+        sewing.add(f.as_shape()).map_err(cons("sewing"))?;
+        sewing
+            .add(&f.as_shape().moved(&to_b))
+            .map_err(cons("sewing"))?;
+    }
+    crate::timing::mark("comb: faces");
+    sewing.perform().map_err(cons("sewing"))?;
+    crate::timing::mark("comb: sewn");
+    let sewn = sewing.sewed_shape().clone();
+    let mut shells = Vec::new();
+    let mut sx = Explorer::find(&sewn, ShapeEnum::Shell);
+    while sx.more() {
+        shells.push(Shell::from_shape_unchecked(sx.current().clone()));
+        sx.next();
+    }
+    if shells.len() != 1 || !occt_topo::brep::tool::is_closed(shells[0].as_shape()) {
+        return Err(SweepError::Construction(
+            "the comb of the screw's overlapping turns did not sew into one closed shell".into(),
+        ));
+    }
+    let ms = occt_brepbuilder::MakeSolid::from_shells(&shells).map_err(cons("solid"))?;
+    // the helicoids are faces of the screw's paths: the volume integrates along their boundaries
+    let raw = ms.solid().clone().into_shape();
+    let v = crate::volume::volume(&raw, fr, 1e-9)?;
+    let (solid, v) = if v < 0.0 {
+        (raw.reversed(), -v)
+    } else {
+        (raw, v)
+    };
+    crate::timing::mark("comb: solid");
+    // the certificate: (b − a) ∫ r dA over a period
+    let gp = occt_gprop::surface_properties(&cap, false).map_err(cons("period area"))?;
+    let rc = to_q(&gp.centre_of_mass())[0];
+    let expect = (b - a) * gp.mass() * rc;
+    if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+        eprintln!(
+            "comb: {} period faces, {} edges, volume {v} expected {expect} ({:.2e})",
+            faces.len(),
+            edges.len(),
+            (v - expect).abs() / expect.abs()
+        );
+    }
+    if v.is_nan() || (v - expect).abs() > 1e-6 * expect.abs() {
+        return Err(SweepError::Envelope(format!(
+            "the comb of the screw's overlapping turns has volume {v:.9}, its period sweeps {expect:.9}"
+        )));
+    }
+    Ok(solid)
 }

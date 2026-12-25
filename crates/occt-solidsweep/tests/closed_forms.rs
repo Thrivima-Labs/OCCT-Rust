@@ -772,3 +772,241 @@ fn pin_taller_than_the_lead_screwed_a_whole_turn_is_the_union_of_its_turns() {
         .is_valid_shape()
         .unwrap());
 }
+
+/// brep-bench's fine-thread-with-sharp-crests: a bar 0.9 thick screwed at lead 1 through a rod of
+/// radius 5, its shadow taller than the lead so that successive turns of the groove overlap (the
+/// comb of one period of the shadow's copies). At distance ρ the groove takes `w(ρ) = 0.9 +
+/// acos(4.5/ρ)/π` of each lead, all of it beyond `ρf = 4.5/cos(π/10)`; what is left is
+/// `πρf²·20 − 20·2π ∫_{4.5}^{ρf} ρ w(ρ) dρ`.
+#[test]
+fn fine_thread_whose_turns_overlap_leaves_sharp_crests() {
+    let rod = MakeOneAxis::cylinder_axes(
+        Ax2::new(
+            Pnt::new(0.0, 0.0, 0.0),
+            Dir::new(0.0, 0.0, 1.0).unwrap(),
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+        5.0,
+        20.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let bar = MakeBox::from_corners(&Pnt::new(4.5, -8.0, -0.45), &Pnt::new(12.0, 8.0, 0.45))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let m = Motion::screw(
+        Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap()),
+        1.0,
+    );
+    let t = std::time::Instant::now();
+    let cut =
+        sweep_cut(&rod, &bar, &m, -PI, 7380f64.to_radians()).unwrap_or_else(|e| panic!("{e}"));
+    let secs = t.elapsed();
+    // ρ = 4.5/cos φ takes the square root out of the integrand: ρ w dρ = 4.5² w sin φ / cos³ φ dφ,
+    // w = 0.9 + φ/π
+    let (n, top) = (400, PI / 10.0);
+    let h = top / n as f64;
+    let f = |p: f64| 4.5 * 4.5 * (0.9 + p / PI) * p.sin() / p.cos().powi(3);
+    let mut s = f(0.0) + f(top);
+    for k in 1..n {
+        s += f(k as f64 * h) * if k % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    s *= h / 3.0;
+    let rf = 4.5 / (PI / 10.0).cos();
+    let ve = PI * rf * rf * 20.0 - 20.0 * 2.0 * PI * s;
+    let v = vol(&cut);
+    eprintln!(
+        "fine thread: {secs:?}, volume {v} vs {ve} ({:.2e})",
+        rel(v, ve)
+    );
+    assert!(closed(&cut));
+    assert!(rel(v, ve) < 1e-7);
+}
+
+/// ∫ f over [a, b] by 64 panels of 8-point Gauss–Legendre (f smooth on [a, b]).
+fn gauss(f: &dyn Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    const X: [f64; 4] = [
+        0.183_434_642_495_649_8,
+        0.525_532_409_916_329,
+        0.796_666_477_413_626_7,
+        0.960_289_856_497_536_3,
+    ];
+    const W: [f64; 4] = [
+        0.362_683_783_378_362,
+        0.313_706_645_877_887_3,
+        0.222_381_034_453_374_5,
+        0.101_228_536_290_376_3,
+    ];
+    let n = 64;
+    let h = (b - a) / n as f64;
+    let mut acc = 0.0;
+    for i in 0..n {
+        let c = a + h * (i as f64 + 0.5);
+        for k in 0..4 {
+            acc += W[k] * (f(c - 0.5 * h * X[k]) + f(c + 0.5 * h * X[k]));
+        }
+    }
+    0.5 * h * acc
+}
+
+/// brep-bench's ring-slid-flat-short-of-its-hole: a torus about z (radii 6 and 2) slid along x by
+/// 6, less than its hole's width. The path at height z, offset y meets it in the intervals of the
+/// annulus `ρ_in ≤ ρ ≤ ρ_out` (`ρ = 6 ∓ √(4 − z²)`): two, `±[√(ρ_in² − y²), √(ρ_out² − y²)]`,
+/// across the hole, whose sweeps merge where the gap `2√(ρ_in² − y²)` is at most 6; past it one.
+/// The gap equal to 6 is where the ring's start and end places meet (the lens's tips): no edge's
+/// or characteristic curve's shadow, it is found as a meet curve. The volume is the integral of
+/// the swept length over (y, z), each piece smooth between the kinks at `y² = ρ_in² − 9` and
+/// `y = ρ_in`.
+#[test]
+fn ring_slid_flat_short_of_its_hole_keeps_a_lens() {
+    let (big, small, l) = (6.0f64, 2.0f64, 6.0f64);
+    let ring = MakeOneAxis::torus_axes(
+        Ax2::from_pnt_dir(Pnt::new(0.0, 0.0, 0.0), Dir::DZ),
+        big,
+        small,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let t = std::time::Instant::now();
+    let s = sweep_solid(&ring, &Motion::slide(Vec3::new(l, 0.0, 0.0)), 0.0, 1.0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let took = t.elapsed();
+    // the swept length over y ≥ 0 at height z, integrated piecewise (×2 for y < 0)
+    let at_z = |z: f64| -> f64 {
+        let w = (small * small - z * z).max(0.0).sqrt();
+        let (ri, ro) = (big - w, big + w);
+        let so = |y: f64| (ro * ro - y * y).max(0.0).sqrt();
+        let si = |y: f64| (ri * ri - y * y).max(0.0).sqrt();
+        let merge = (ri * ri - 0.25 * l * l).max(0.0).sqrt();
+        // gap above l: two groups; at most l: one; past the hole: one
+        let two = gauss(&|y| 2.0 * (so(y) - si(y)) + 2.0 * l, 0.0, merge);
+        let one = gauss(&|y| 2.0 * so(y) + l, merge, ri);
+        // past the hole: y = ro sin φ takes the square root's end away
+        let (pa, pb) = ((ri / ro).asin(), PI / 2.0);
+        let out = gauss(&|p| (2.0 * ro * p.cos() + l) * ro * p.cos(), pa, pb);
+        2.0 * (two + one + out)
+    };
+    // z = 2 sin θ takes the square roots at the ends away
+    let ve = gauss(
+        &|th: f64| at_z(small * th.sin()) * small * th.cos(),
+        -PI / 2.0,
+        PI / 2.0,
+    );
+    let v = vol(&s);
+    eprintln!(
+        "ring slid short of its hole: {v} vs {ve} ({:.1e}), {took:.2?}",
+        rel(v, ve)
+    );
+    assert!(closed(&s));
+    assert!(rel(v, ve) < 1e-7, "{v} vs {ve}");
+}
+
+/// brep-bench's box slid any way at sizes from its seeds where the slide's turn is 180° or 270°
+/// up to rounding in the degrees (1e-10 to 1.4e-7 rad off): a face lies almost along the slide,
+/// leading or trailing by `n̂·V̂` from 5e-10 to 1e-7. It was neither inert (that needs `n̂·V̂`
+/// below 1e-10 everywhere) nor classed (that needed it above 1e-6), and refused. The bounds are
+/// now one: such a face leads or trails, and its sliver is built exactly. The box slid by `d` is
+/// the Minkowski sum: its volume plus each face pair's area times `|d|` along its normal.
+#[test]
+fn box_slid_almost_along_a_face() {
+    let cases: [[f64; 6]; 5] = [
+        [
+            24.533422425757788,
+            42.68728459581992,
+            25.279190456430133,
+            7.4921060473871055,
+            135.83619907736238,
+            269.99999189920567,
+        ],
+        [
+            38.436429694149226,
+            8.65490276207915,
+            3.1410397755994897,
+            47.99103166248674,
+            110.31860944130355,
+            179.99999982839287,
+        ],
+        [
+            4.399935969399144,
+            2.756243593288221,
+            11.715112944001476,
+            53.42756089135152,
+            42.14536739878124,
+            269.9999999679691,
+        ],
+        [
+            24.784262801802353,
+            4.254618660410028,
+            37.12579272453007,
+            13.101232106343408,
+            89.18466672515432,
+            269.9999999484557,
+        ],
+        [
+            47.85171659933233,
+            5.587232190474896,
+            11.993179986692839,
+            44.884971955872025,
+            22.016892860917807,
+            270.00000005838723,
+        ],
+    ];
+    for [l, w, h, d, lean, turn] in cases {
+        let (lean, turn) = (lean.to_radians(), turn.to_radians());
+        let v = Vec3::new(
+            d * lean.sin() * turn.cos(),
+            d * lean.sin() * turn.sin(),
+            d * lean.cos(),
+        );
+        let b = MakeBox::from_corners(&Pnt::new(0.0, 0.0, 0.0), &Pnt::new(l, w, h))
+            .solid()
+            .unwrap()
+            .into_shape();
+        let s = sweep_solid(&b, &Motion::slide(v), 0.0, 1.0).unwrap_or_else(|e| panic!("{e}"));
+        let ve = l * w * h + w * h * v.x().abs() + l * h * v.y().abs() + l * w * v.z().abs();
+        assert!(closed(&s));
+        assert!(rel(vol(&s), ve) < 1e-9, "{} vs {ve}", vol(&s));
+    }
+}
+
+/// brep-bench's drum pushed aslant through a plate at a seed's sizes with the lean 5.3e-6° short
+/// of square (reported failing the B-rep check on the trunk; built here). Against the bench's
+/// own expected volume.
+#[test]
+fn drum_pushed_almost_square_through_a_plate() {
+    let (length, width, thickness) = (79.36374079628162f64, 7.771810243815393, 2.439306018086285);
+    let (tilt, radius, lean, span) = (
+        5.650144028388333f64.to_radians(),
+        1.2398485054501571f64,
+        89.99999467900362f64.to_radians(),
+        70.03848957275315,
+    );
+    let along = (lean.cos(), lean.sin() * tilt.sin(), lean.sin() * tilt.cos());
+    let back = (thickness / 2.0 + 2.5 * radius) / along.2;
+    let start = Pnt::new(
+        length / 2.0 - span / 2.0 - back * along.0,
+        -back * along.1,
+        -2.5 * radius,
+    );
+    let drum = MakeOneAxis::cylinder_axes(Ax2::from_pnt_dir(start, Dir::DX), radius, span)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let travel = (thickness + 6.0 * radius) / along.2;
+    let push = Vec3::new(travel * along.0, travel * along.1, travel * along.2);
+    let plate = MakeBox::from_corners(
+        &Pnt::new(0.0, -width / 2.0, 0.0),
+        &Pnt::new(length, width / 2.0, thickness),
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let cut =
+        sweep_cut(&plate, &drum, &Motion::slide(push), 0.0, 1.0).unwrap_or_else(|e| panic!("{e}"));
+    assert!(closed(&cut));
+    assert!(rel(vol(&cut), 1078.8509103513293) < 1e-7, "{}", vol(&cut));
+}
