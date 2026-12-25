@@ -119,3 +119,75 @@ fn crown_round_runs_into_the_bar_wall_and_the_flat() {
         "area changed by {da}, exactly {CROWN_ROUND_DA}"
     );
 }
+
+/// The change a set of rounds makes, against the exact one of `data/nist_ctc_05_corners_exact.py`
+/// to 1e-7 of itself: 2e-11 of the part's volume.
+fn rounds_add(part: &Shape, edges: &[Edge], (dv, da): (f64, f64)) -> Shape {
+    let mut f = MakeFillet::new(part.clone());
+    for e in edges {
+        f.add_radius(0.25 * IN, e);
+    }
+    f.build();
+    assert!(f.is_done(), "{:?}", f.last_error());
+    let s = f.shape().unwrap().clone();
+    let ana = occt_check::Analyzer::new(&s, true).unwrap();
+    assert!(ana.is_valid(&s).unwrap(), "the rounded part is a valid solid");
+    let ((v0, a0), (v, a)) = (volume_area(part), volume_area(&s));
+    eprintln!("dV {} (exact {dv}), dA {} (exact {da})", v - v0, a - a0);
+    assert!((v - v0 - dv).abs() <= 1e-7 * dv.abs(), "volume grew by {}, exactly {dv}", v - v0);
+    assert!((a - a0 - da).abs() <= 1e-7 * da.abs(), "area changed by {}, exactly {da}", a - a0);
+    s
+}
+
+/// All six edges around the bar's top at once: at each end of a flat arc its round and the crown's
+/// cross at a few degrees over the crease between flat and crown (ChFi3d_Builder's
+/// PerformTwoCornerbyInter). The crossing starts at a point of the hub that both rounds touch, so
+/// no Boolean can trim one with the other there; `chfi3d::corner_network` solves for it.
+#[test]
+fn rounds_around_the_bar_top_cross_over_its_creases() {
+    let part = pre_fillet_body();
+    let edges = hub_top_edges(&part, |_, _, _| true);
+    assert_eq!(edges.len(), 6);
+    let s = rounds_add(&part, &edges, (2281.662_309_685, -688.680_018_401));
+    // One face for each round; the faces around them are retrimmed, not split.
+    assert_eq!(face_count(&s), 18 + 6);
+}
+
+/// Every root of the hub and the bar in one go, the part's ends cut off flat first as on the
+/// drawing: creases between two rounds, corners where the crown's rounds cross the upright ones over
+/// the bar's top edges, balls where three rounds meet on the flange, ends on the flats, and the
+/// hub's seam.
+#[test]
+fn all_seventeen_roots_at_once() {
+    use occt_gp::Pnt;
+    let mut part = pre_fillet_body();
+    let end = 10.375 * IN;
+    for (a, b) in [(end, 300.0), (-300.0, -end)] {
+        let (p, q) = (Pnt::new(a, -300.0, -10.0), Pnt::new(b, 300.0, 90.0));
+        let off = occt_prim::api::MakeBox::from_corners(&p, &q).solid().unwrap().into_shape();
+        part = occt_bop::Cut::new(part, off).shape().clone();
+    }
+    let hub = 6.0 * IN;
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut ex = Explorer::find(&part, ShapeEnum::Edge);
+    while ex.more() {
+        let e = to_edge(ex.current()).unwrap();
+        ex.next();
+        if edges.iter().any(|o| o.as_shape().is_same(e.as_shape())) {
+            continue;
+        }
+        let (Some(cv), a, b) = brep_tool::curve_transformed(&e).unwrap() else {
+            continue;
+        };
+        let m = cv.value(0.5 * (a + b)).unwrap();
+        let on_hub = (m.x().hypot(m.y()) - hub).abs() < 1e-6 && m.z() > IN - 1e-6 && m.z() < 2.16 * IN;
+        let bar_foot = (m.z() - IN).abs() < 1e-6 && (m.y().abs() - 2.75 * IN).abs() < 1e-6;
+        if on_hub || bar_foot {
+            edges.push(e);
+        }
+    }
+    assert_eq!(edges.len(), 17);
+    let s = rounds_add(&part, &edges, (12_674.316_647_403, -3_935.309_538_159));
+    // The rounds and a ball at each of the four corners on the flange.
+    assert_eq!(face_count(&s), face_count(&part) + 17 + 4);
+}
