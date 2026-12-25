@@ -149,6 +149,16 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   middle. `tests/axial_slides.rs` `bull_nose_slid_level_where_a_curve_ends_a_rounding_off_its_face` (closed
   form, 1e-9). The looping spline now reaches its real limit: the sheet of the inner contact folds where the
   curve turns tighter than the mill (radius 1.79 < 2).
+- **Closed meet loops refused for that reason (round 5):** a tool with a cavity slid by less than the cavity's
+  width (a hollow ball) leaves a void bounded where its start and end places meet along a closed curve that
+  touches no contour or edge. The tracer starts from arcs and finds such a loop only when it comes close to one;
+  otherwise the build failed for another reason (the shell did not close). Now a failed layered build looks for a
+  meet curve inside a cell before it reports: paths of a grid are followed until a gap between crossings, less the
+  motion's length, changes sign or the crossings change; a sign change first, crossed by no traced meet curve, is
+  such a loop, and the refusal names it. Only on the failure path (no cost to a sweep that builds). A loop smaller
+  than the grid (1/24 of the window) can still be refused for the other reason; nothing is returned either way.
+  `tests/closed_forms.rs` `hollow_ball_slid_less_than_its_cavity_is_refused_for_its_closed_meet` (lengths 0.3 to
+  3.9 in two directions refused for that reason; 4.5 the slid ball's closed form).
 - **Cylinders slid along their axes (round 5):** the steady slide refused any face sliding within itself that was not
   flat (a ball-end mill's shank plunged or raised). A face on a cylinder whose axis runs along the slide now sweeps
   its region of the cylinder, built in the face's own parameters (the slide shifts `v` only) as a flat face's region

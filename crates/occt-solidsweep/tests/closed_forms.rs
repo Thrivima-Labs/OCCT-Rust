@@ -1013,3 +1013,44 @@ fn drum_pushed_almost_square_through_a_plate() {
     assert!(closed(&cut));
     assert!(rel(vol(&cut), 1078.8509103513293) < 1e-9, "{}", vol(&cut));
 }
+
+/// A hollow ball (radius 3, its cavity radius 2) slid by less than the cavity's width leaves a
+/// void where the cavity's start and end places overlap; the start and end places meet along a
+/// circle round it, which touches no contour or edge. The layered route does not build that: it
+/// is refused, always for that reason (at any length short of 4, in any direction), and never
+/// returned. Slid by more, the cavity is swept full and the solid is the slid ball's.
+#[test]
+fn hollow_ball_slid_less_than_its_cavity_is_refused_for_its_closed_meet() {
+    let outer = MakeOneAxis::sphere_center(Pnt::new(0.0, 0.0, 0.0), 3.0)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let inner = MakeOneAxis::sphere_center(Pnt::new(0.0, 0.0, 0.0), 2.0)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let mut op = occt_bop::Cut::new(outer, inner);
+    op.build();
+    let hollow = op.shape().clone();
+    assert!(rel(vol(&hollow), 4.0 / 3.0 * PI * 19.0) < 1e-10);
+    for d in [(1.0, 0.0, 0.0), (0.3, -0.5, 0.8)] {
+        let n2: f64 = d.0 * d.0 + d.1 * d.1 + d.2 * d.2;
+        let n = n2.sqrt();
+        let along = |l: f64| Vec3::new(l * d.0 / n, l * d.1 / n, l * d.2 / n);
+        for l in [0.3, 1.0, 2.0, 3.9] {
+            match sweep_solid(&hollow, &Motion::slide(along(l)), 0.0, 1.0) {
+                Ok(s) => panic!("{d:?} by {l}: returned, volume {}", vol(&s)),
+                Err(e) => assert!(
+                    e.to_string()
+                        .contains("start and end places meet along a closed curve"),
+                    "{d:?} by {l}: {e}"
+                ),
+            }
+        }
+        let s = sweep_solid(&hollow, &Motion::slide(along(4.5)), 0.0, 1.0)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let ve = 4.0 / 3.0 * PI * 27.0 + PI * 9.0 * 4.5;
+        // (the layered route's walls are fitted within 1e-7 of the tool's size)
+        assert!(rel(vol(&s), ve) < 2e-8, "{d:?}: {} vs {ve}", vol(&s));
+    }
+}
