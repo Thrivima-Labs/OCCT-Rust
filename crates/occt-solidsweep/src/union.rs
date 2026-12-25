@@ -20,7 +20,7 @@ use occt_topo::top_exp::{first_vertex, last_vertex, Explorer};
 use occt_topo::{Builder, Edge, Face, IndexedMapOfShape, Orientation, Shape, ShapeEnum, State, Vertex};
 use std::sync::Arc;
 
-type Y4 = [f64; 4];
+pub(crate) type Y4 = [f64; 4];
 
 fn add4(a: Y4, b: Y4) -> Y4 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
@@ -34,7 +34,7 @@ fn dot4(a: Y4, b: Y4) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
 }
 
-fn eval_ss(ga: &FaceGeom, gb: &FaceGeom, y: Y4) -> (V3, [Y4; 3], V3, V3, V3) {
+pub(crate) fn eval_ss(ga: &FaceGeom, gb: &FaceGeom, y: Y4) -> (V3, [Y4; 3], V3, V3, V3) {
     let (pa, au, av) = ga.d1(y[0], y[1]);
     let (pb, bu, bv) = gb.d1(y[2], y[3]);
     let r = sub(pa, pb);
@@ -45,7 +45,7 @@ fn eval_ss(ga: &FaceGeom, gb: &FaceGeom, y: Y4) -> (V3, [Y4; 3], V3, V3, V3) {
     (r, j, pa, au, av)
 }
 
-fn null4(j: &[Y4; 3]) -> Y4 {
+pub(crate) fn null4(j: &[Y4; 3]) -> Y4 {
     let minor = |skip: usize| -> f64 {
         let cols: Vec<usize> = (0..4).filter(|&c| c != skip).collect();
         let row = |r: usize| [j[r][cols[0]], j[r][cols[1]], j[r][cols[2]]];
@@ -54,7 +54,7 @@ fn null4(j: &[Y4; 3]) -> Y4 {
     [minor(0), -minor(1), minor(2), -minor(3)]
 }
 
-fn correct_ss(
+pub(crate) fn correct_ss(
     ga: &FaceGeom,
     gb: &FaceGeom,
     y0: Y4,
@@ -96,7 +96,7 @@ fn in_face(fg: &FaceGeom, u: f64, v: f64) -> bool {
 }
 
 /// Closest point on `fg` to `p`, started from a coarse UV grid, refined by damped 2D Newton.
-fn project_on_face(fg: &FaceGeom, p: V3) -> Option<([f64; 2], f64)> {
+pub(crate) fn project_on_face(fg: &FaceGeom, p: V3) -> Option<([f64; 2], f64)> {
     let [u0, u1, v0, v1] = fg.ub;
     let n = 16;
     let mut best = (f64::INFINITY, [0.5 * (u0 + u1), 0.5 * (v0 + v1)]);
@@ -149,16 +149,16 @@ fn project_on_face(fg: &FaceGeom, p: V3) -> Option<([f64; 2], f64)> {
 }
 
 /// A traced surface–surface intersection curve between `fa` (in body 0) and `fb` (in body 1).
-struct SSCurve {
-    fa: usize,
-    fb: usize,
-    nodes: Vec<Y4>,
-    arc_len: Vec<f64>,
-    closed: bool,
+pub(crate) struct SSCurve {
+    pub(crate) fa: usize,
+    pub(crate) fb: usize,
+    pub(crate) nodes: Vec<Y4>,
+    pub(crate) arc_len: Vec<f64>,
+    pub(crate) closed: bool,
 }
 
 impl SSCurve {
-    fn total_len(&self) -> f64 {
+    pub(crate) fn total_len(&self) -> f64 {
         *self.arc_len.last().unwrap_or(&0.0)
     }
 }
@@ -173,6 +173,22 @@ fn trace_ss(
     seed: Y4,
     scale: f64,
 ) -> Result<Option<SSCurve>> {
+    trace_ss_guarded(ga, gb, fa, fb, seed, scale, &|_| true, &|_| true)
+}
+
+/// Trace the intersection curve of `ga` and `gb` through `seed` both ways while both face points
+/// stay inside their faces and satisfy `ok_a` / `ok_b`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trace_ss_guarded(
+    ga: &FaceGeom,
+    gb: &FaceGeom,
+    fa: usize,
+    fb: usize,
+    seed: Y4,
+    scale: f64,
+    ok_a: &dyn Fn([f64; 2]) -> bool,
+    ok_b: &dyn Fn([f64; 2]) -> bool,
+) -> Result<Option<SSCurve>> {
     let tol = 1e-12 * scale;
     let (_, j0, _, _, _) = eval_ss(ga, gb, seed);
     let n0 = null4(&j0);
@@ -180,7 +196,11 @@ fn trace_ss(
     let Some(start) = correct_ss(ga, gb, seed, &hold(n0, seed), tol) else {
         return Ok(None);
     };
-    if !in_face(ga, start[0], start[1]) || !in_face(gb, start[2], start[3]) {
+    if !in_face(ga, start[0], start[1])
+        || !in_face(gb, start[2], start[3])
+        || !ok_a([start[0], start[1]])
+        || !ok_b([start[2], start[3]])
+    {
         return Ok(None);
     }
     let tangent = |y: Y4, along: Y4| -> Option<Y4> {
@@ -200,7 +220,12 @@ fn trace_ss(
     let Some(t_start) = tangent(start, n0) else {
         return Ok(None);
     };
-    let alive = |y: Y4| in_face(ga, y[0], y[1]) && in_face(gb, y[2], y[3]);
+    let alive = |y: Y4| {
+        in_face(ga, y[0], y[1])
+            && in_face(gb, y[2], y[3])
+            && ok_a([y[0], y[1]])
+            && ok_b([y[2], y[3]])
+    };
     let hmax = 0.02 * scale;
     let hmin = 1e-9 * scale;
     let p_start = ga.point(start[0], start[1]);
@@ -318,17 +343,17 @@ fn trace_ss(
     }))
 }
 
-struct FittedSS {
-    c3: BSplineCurve,
-    c2_a: BSplineCurve2d,
-    c2_b: BSplineCurve2d,
-    len: f64,
-    err: f64,
+pub(crate) struct FittedSS {
+    pub(crate) c3: BSplineCurve,
+    pub(crate) c2_a: BSplineCurve2d,
+    pub(crate) c2_b: BSplineCurve2d,
+    pub(crate) len: f64,
+    pub(crate) err: f64,
 }
 
 /// Fit `c` directly from its traced exact nodes, inserting exact midpoints only on spans whose
 /// midpoint error exceeds `tol`.
-fn fit_ss(
+pub(crate) fn fit_ss(
     ga: &FaceGeom,
     gb: &FaceGeom,
     c: &SSCurve,
@@ -581,7 +606,7 @@ fn bboxes_overlap(a: [f64; 6], b: [f64; 6], pad: f64) -> bool {
 }
 
 /// Closest parameter `t` on edge `ei` of `tl` to point `p`, and the distance.
-fn project_on_edge(tl: &Tool, ei: usize, p: V3) -> (f64, f64) {
+pub(crate) fn project_on_edge(tl: &Tool, ei: usize, p: V3) -> (f64, f64) {
     let eg = &tl.edges[ei];
     let n = 64;
     let mut best_t = eg.t0;

@@ -747,10 +747,11 @@ fn general_sweep(
     let s = match crate::general::general_solid(tl, motion, t0, t1, tool_volume) {
         Ok(s) => s,
         Err(SweepError::Envelope(why)) => {
+            let mut built = None;
             if let Some(ap) = motion.axis_plane(t0, t1) {
                 match cell_sweep(tool, tl, motion, t0, t1, tool_volume, ap) {
-                    Ok(Some(s)) => s,
-                    Ok(None) => return Err(SweepError::Envelope(why)),
+                    Ok(Some(s)) => built = Some(s),
+                    Ok(None) => {}
                     Err(e) => {
                         return Err(match e {
                             SweepError::Envelope(c) => SweepError::Envelope(format!(
@@ -760,8 +761,22 @@ fn general_sweep(
                         })
                     }
                 }
+            }
+            if let Some(s) = built {
+                s
             } else {
-                return Err(SweepError::Envelope(why));
+                match crate::fold::sweep_split_and_unite(tool, tl, motion, t0, t1, tool_volume) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => return Err(SweepError::Envelope(why)),
+                    Err(e) => {
+                        return Err(match e {
+                            SweepError::Envelope(c) => SweepError::Envelope(format!(
+                                "{why}; trimming folds / splitting self-crossings: {c}"
+                            )),
+                            other => other,
+                        })
+                    }
+                }
             }
         }
         Err(e) => return Err(e),

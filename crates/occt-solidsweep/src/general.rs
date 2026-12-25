@@ -84,7 +84,7 @@ const START_INTERVALS: usize = 8;
 /// How far (as the sine of the angle between the sheet's normal and the envelope's) a sheet's
 /// normal must point each way before the sheet counts as turned over: well above the fit's own
 /// slant, well below any real fold.
-const FOLD: f64 = 1e-3;
+pub(crate) const FOLD: f64 = 1e-3;
 const MAX_INTERVALS: usize = 1024;
 /// Samples along a section to start from (half steps), and the most.
 const START_SAMPLES: usize = 16;
@@ -1947,6 +1947,119 @@ pub(crate) fn general_cells(
     t1: f64,
     tool_volumes: &[f64],
 ) -> Result<Vec<Shape>> {
+    let (runs, mut done, _) = fit_cells(cells, m, t0, t1, true)?;
+    if runs.len() == 1 {
+        let solid = one_cell_solid(&runs[0], done.swap_remove(0), t0, t1, tool_volumes[0])?;
+        return Ok(vec![solid]);
+    }
+    cells_solids(&runs, done, t0, t1, tool_volumes)
+}
+
+/// Fitted sheets and metadata for a single cell, without rejecting folding sheets (for `fold.rs`).
+pub(crate) struct RawCell<'a> {
+    r: CellRun<'a>,
+    cs: CellSheets,
+    pub(crate) facing: Vec<(f64, f64)>,
+}
+
+impl<'a> RawCell<'a> {
+    pub(crate) fn surfaces(&self) -> &[BSplineSurface] {
+        &self.cs.surfaces
+    }
+
+    pub(crate) fn sheet_face_idx(&self, k: usize) -> Option<usize> {
+        match self.cs.tracks[k].key {
+            Key::Char { face, .. } => Some(face),
+            Key::Edge { .. } => None,
+        }
+    }
+
+    pub(crate) fn worst(&self) -> f64 {
+        self.cs.worst
+    }
+
+    pub(crate) fn tol(&self) -> f64 {
+        self.r.tol
+    }
+
+    pub(crate) fn start_pose(&self) -> Pose {
+        self.r.secs[self.cs.idx[0]].pose
+    }
+
+    pub(crate) fn end_pose(&self) -> Pose {
+        self.r.secs[*self.cs.idx.last().unwrap()].pose
+    }
+
+    pub(crate) fn has_kept(&self) -> bool {
+        (0..self.r.tl.faces.len()).any(|fi| self.r.ctx.kept(fi))
+    }
+
+    pub(crate) fn kept_faces(&self, curved: &[Shape], tol: f64) -> Result<(Vec<Shape>, f64)> {
+        let s0 = &self.r.secs[self.cs.idx[0]];
+        swept_kept_faces(self.r.tl, &self.r.ctx, &s0.pose, curved, tol)
+    }
+
+    pub(crate) fn check_contains_tool(&self, solid: &Shape) -> Result<()> {
+        contains_the_tool_throughout(self.r.tl, solid, &self.r.secs, &self.cs.idx)
+    }
+
+    /// The normal start (`at_start = true`) or end (`at_start = false`) cap faces, tagged with
+    /// their tool face index, moved to the end's world pose.
+    pub(crate) fn caps_at(&self, at_start: bool) -> Result<(Vec<(Shape, usize)>, f64)> {
+        let tl = self.r.tl;
+        let sec = if at_start {
+            &self.r.secs[self.cs.idx[0]]
+        } else {
+            &self.r.secs[*self.cs.idx.last().unwrap()]
+        };
+        let sp = crate::envelope::split_tool_over(tl, &sec.fr, true, &sec.over)?;
+        let mut raw = if at_start { sp.trailing } else { sp.leading };
+        for (fi, fg) in tl.faces.iter().enumerate() {
+            let take = if at_start {
+                sec.class[fi].is_some_and(|c| c < 0.0)
+            } else {
+                sec.class[fi].is_some_and(|c| c > 0.0)
+            };
+            if take {
+                raw.push((fg.face.clone(), fi));
+            }
+        }
+        let loc = Location::new(&sec.pose.trsf());
+        let out = raw
+            .into_iter()
+            .map(|(f, fi)| (f.as_shape().moved(&loc), fi))
+            .collect();
+        Ok((out, sp.max_tol))
+    }
+
+    pub(crate) fn finish_unfolded(self, t0: f64, t1: f64, tool_volume: f64) -> Result<Shape> {
+        one_cell_solid(&self.r, self.cs, t0, t1, tool_volume)
+    }
+}
+
+pub(crate) fn fit_raw_cell<'a>(
+    tl: &'a Tool,
+    m: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<RawCell<'a>> {
+    let (mut runs, mut done, mut facings) = fit_cells(&[tl], m, t0, t1, false)?;
+    Ok(RawCell {
+        r: runs.swap_remove(0),
+        cs: done.swap_remove(0),
+        facing: facings.swap_remove(0),
+    })
+}
+
+type FittedCells<'a> = (Vec<CellRun<'a>>, Vec<CellSheets>, Vec<Vec<(f64, f64)>>);
+
+fn fit_cells<'a>(
+    cells: &[&'a Tool],
+    m: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+    reject_fold: bool,
+) -> Result<FittedCells<'a>> {
     let mut runs: Vec<CellRun> = cells
         .iter()
         .map(|tl| cell_run(tl, m, t0, t1))
@@ -2242,13 +2355,16 @@ pub(crate) fn general_cells(
         }
         // a sheet that turns over: its points are passed through again by the tool, and the
         // envelope must be trimmed where it crosses itself, which this route does not do
-        for (tracks, facing) in all_tracks.iter().zip(&cell_facing) {
-            if let Some(k) = (0..tracks.len()).find(|&k| facing[k].0 < -FOLD && facing[k].1 > FOLD)
-            {
-                return Err(SweepError::Envelope(format!(
-                    "a sheet of the envelope ({:?}) folds back through itself: the motion bends tighter than the tool there; the general route does not trim self-crossing sheets yet",
-                    tracks[k].key
-                )));
+        if reject_fold {
+            for (tracks, facing) in all_tracks.iter().zip(&cell_facing) {
+                if let Some(k) =
+                    (0..tracks.len()).find(|&k| facing[k].0 < -FOLD && facing[k].1 > FOLD)
+                {
+                    return Err(SweepError::Envelope(format!(
+                        "a sheet of the envelope ({:?}) folds back through itself: the motion bends tighter than the tool there; the general route does not trim self-crossing sheets yet",
+                        tracks[k].key
+                    )));
+                }
             }
         }
         crate::timing::mark("general: sheets");
@@ -2282,11 +2398,7 @@ pub(crate) fn general_cells(
                 swept: swept.abs(),
             });
         }
-        if runs.len() == 1 {
-            let solid = one_cell_solid(&runs[0], done.swap_remove(0), t0, t1, tool_volumes[0])?;
-            return Ok(vec![solid]);
-        }
-        return cells_solids(&runs, done, t0, t1, tool_volumes);
+        return Ok((runs, done, cell_facing));
     }
 }
 

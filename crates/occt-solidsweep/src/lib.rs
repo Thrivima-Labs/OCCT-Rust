@@ -328,6 +328,7 @@ mod exact;
 mod contact;
 mod envelope;
 pub mod error;
+mod fold;
 mod general;
 mod inert;
 mod layered;
