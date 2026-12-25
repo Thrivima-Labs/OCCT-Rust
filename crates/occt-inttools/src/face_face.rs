@@ -320,8 +320,9 @@ impl FaceFace {
 
         let sa1 = SurfaceAdaptor::Geom(hs1.clone());
         let sa2 = SurfaceAdaptor::Geom(hs2.clone());
-        let mut dom1 = BaseTopolTool::new(&sa1)?;
-        let mut dom2 = BaseTopolTool::new(&sa2)?;
+        // IntTools_TopolTool, whose sampling overrides decide IntPatch's start points.
+        let mut dom1 = BaseTopolTool::new_int_tools(&sa1)?;
+        let mut dom2 = BaseTopolTool::new_int_tools(&sa2)?;
 
         tolerances(&hs1, &hs2, &mut tol_tang)?;
 

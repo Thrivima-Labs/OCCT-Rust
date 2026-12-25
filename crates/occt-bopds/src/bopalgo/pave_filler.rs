@@ -182,6 +182,11 @@ impl PaveFiller {
         self.options.has_warnings()
     }
 
+    /// The errors and warnings collected (`BOPAlgo_Options::GetReport`).
+    pub fn report(&self) -> &crate::bopalgo::options::Report {
+        self.options.report()
+    }
+
     pub fn clear(&mut self) {
         self.options.clear();
         self.iterator = None;
@@ -374,6 +379,9 @@ impl PaveFiller {
 
         self.process_de();
         mark("process_de", &mut t);
+
+        self.check_section_ends();
+        mark("check_section_ends", &mut t);
         if prof {
             eprintln!("  [PF] TOTAL                    {:7.3} ms", t_all.elapsed().as_secs_f64() * 1e3);
         }

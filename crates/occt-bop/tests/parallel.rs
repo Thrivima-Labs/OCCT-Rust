@@ -73,6 +73,39 @@ fn threads_do_not_change_the_result() {
     }
 }
 
+/// A CNC batch, as the raster and dome cases cut it: the same plate and tools read afresh, cut twice
+/// on one thread and twice on eight; all four results equal to the last bit.
+#[test]
+fn a_cnc_batch_cut_twice_on_one_and_on_many_threads() {
+    occt_parallel::set_threads(8);
+    let read = |text: &str| -> (Shape, Vec<Shape>) {
+        let all = occt_topo::brep_tools::read(text).unwrap().shape;
+        let mut it = occt_topo::topods::Iterator::new(&all, true, true);
+        let plate = it.value().clone();
+        it.next();
+        let mut tools = Vec::new();
+        while it.more() {
+            tools.push(it.value().clone());
+            it.next();
+        }
+        (plate, tools)
+    };
+    for text in [
+        include_str!("data/raster_six_sweeps.brep"),
+        include_str!("data/raster_two_sweeps_tangent_strip.brep"),
+        include_str!("data/dome_seam_pair.brep"),
+    ] {
+        let runs: Vec<Vec<u64>> = [false, false, true, true]
+            .into_iter()
+            .map(|parallel| {
+                let (plate, tools) = read(text);
+                run(Operation::Cut, &plate, &tools, parallel)
+            })
+            .collect();
+        assert!(runs.windows(2).all(|w| w[0] == w[1]));
+    }
+}
+
 #[test]
 fn new_algorithms_follow_the_global_mode() {
     assert!(Options::get_parallel_mode());
