@@ -21,7 +21,10 @@
 //! ```
 //!
 //! [`brep_write::write`] writes a shape as OCCT's `BRepTools::Write` does, so a port result can be saved and
-//! compared with the CLI (`shapediff a.brep b.brep [--json]`). See docs/occt-shapediff.md.
+//! compared with the CLI (`shapediff a.brep b.brep [--json]`). OCCT rounds the topology's numbers (vertex points,
+//! edge ranges, tolerances, locations) to 15 figures; [`brep_write::write_exact`] writes the same format with
+//! every number to 17, so the shape reads back bit for bit: use it for a dump that must fail as the original
+//! does. See docs/occt-shapediff.md.
 
 pub mod brep_write;
 pub mod compare;

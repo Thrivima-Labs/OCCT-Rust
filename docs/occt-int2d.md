@@ -51,7 +51,9 @@ Points of fidelity that the goldens depend on:
 
 - `Geom2dAPI_InterCurveCurve(C1, Tol)`: the API wrapper of the self-intersection. Its engine,
   `GInter::perform_self` (`Geom2dInt_GInter::Perform(C, D, TolConf, Tol)` with IntCurve_IntPolyPolyGen's
-  one-curve Perform and Intf's auto-interference), is ported.
+  one-curve Perform and Intf's auto-interference), is ported, and so is the domain-less overload
+  `GInter::perform_self_whole` (`Perform(C, TolConf, Tol)`: the domain from the adaptor's first and last
+  parameters with the larger tolerance at both ends, not ComputeDomain's periodic one).
 - `IntCurve_IntConicConic` constructors with implicit Perform are plain `new` + `perform_*`. There are no
   separate SetMinNbSamples/GetMinNbSamples on GInter: IntPolyPoly uses OCCT's default of 20.
 
@@ -70,10 +72,10 @@ The structure (counts, kinds, done/exception) must match exactly.
 | int2d_conic2 | int2d_conic2.cpp | IntConicConic with parabolas/hyperbolas (all 9 pairs) | 4000 (425 OCCT exceptions) | 2392 | 157 | 10824 | 0 ulps |
 | int2d_ginter | int2d_ginter.cpp | Geom2dAPI_InterCurveCurve: conic/conic, conic/freeform, coincident, tangent, parabola/hyperbola | 5100 | 5105 | 360 | 23300 | 0 ulps |
 | int2d_polypoly | int2d_polypoly.cpp | Geom2dAPI_InterCurveCurve freeform/freeform: random, overlapping/reversed/shifted copies, mirrored tangencies, shared ends, offset curves | 3460 | 34329 | 2865 | 160236 | 0 ulps |
-| int2d_self | int2d_self.cpp | Geom2dInt_GInter::Perform(C, D, TolConf, Tol), one curve's self-intersections: random B-splines and Beziers, looped and retraced curves, folded offsets, trimmed circles, whole and part domains, tolerances 1e-10 to 1e-5 | 1320 | 651 | 359 | 5476 | 0 ulps |
+| int2d_self | int2d_self.cpp | Geom2dInt_GInter::Perform(C, D, TolConf, Tol), one curve's self-intersections: random B-splines and Beziers, looped and retraced curves, folded offsets, trimmed circles, whole and part domains, tolerances 1e-10 to 1e-5; plus 370 cases of the domain-less Geom2dInt_GInter(C, TolConf, Tol) on bounded adaptors | 1690 | 858 | 455 | 7072 | 0 ulps |
 | int2d_polyself | int2d_polyself.cpp | the same self-intersection with the domain from ComputeDomain, as BRepCheck_Wire calls it: random open, periodic and rational Beziers and B-splines, cubic Bezier loops, figure-eights and circles interpolated as periodic B-splines, curves doubling back | 2000 | 3528 | 939 | 21624 | 0 ulps |
 
-In total: 27780 cases, 260248 values, all bit-identical (0 ulps), with 0 structure mismatches. The tests
+In total: 28150 cases, 261844 values, all bit-identical (0 ulps), with 0 structure mismatches. The tests
 (`tests/conic.rs`, `tests/ginter.rs`, `tests/self_inter.rs`, `tests/polyself.rs`) use `occt_testkit::Agreement` with a 0-ulp budget. `INT2D_GOLDEN=<name>
 INT2D_CASE=<n> cargo test -p occt-int2d --test ginter ginter_one -- --nocapture` prints one case.
 

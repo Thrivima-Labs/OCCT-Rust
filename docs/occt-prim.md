@@ -20,6 +20,7 @@ parametrisations. Every result is compared with OCCT 8.0.2 through a full struct
 | BRepSweep_Builder, BRepSweep_Iterator, BRepSweep_Tool | `sweep.rs` | thin wrappers, inlined |
 | BRepSweep_NumLinearRegularSweep, BRepSweep_Trsf | `sweep.rs` (`Sweep<K: SweepKind>`, `SweepCore`) | the class hierarchy becomes a generic over the virtual methods |
 | BRepSweep_Translation, BRepSweep_Prism, BRepPrimAPI_MakePrism | `prism.rs` (`Translation`, `Prism`, `MakePrism`) | Copy and Canonize, finite / infinite / semi-infinite; Generated, IsDeleted, First/LastShape |
+| BRepSweep_Rotation, BRepSweep_Revol, BRepPrimAPI_MakeRevol | `revol.rs` (`Rotation`, `Revol`, `MakeRevol`) | partial, negative and full turns (angles past a turn reduced), Copy; CheckValidity, UpdateInnerTolerances, the copies of shared degenerated edges; Generated, IsDeleted, First/LastShape |
 | BRepLProp::Continuity + BRepLProp_CLProps + BRepAdaptor_Curve (edges with a 3D curve) | `sweep.rs` (`continuity`, private) | what BRepSweep_Trsf::SetContinuity needs |
 | GeomAdaptor_SurfaceOfLinearExtrusion::GetType / Plane / Cylinder | `prism.rs` (private) | the Canonize path of BRepSweep_Translation |
 | BRepTools::IsReallyClosed | `sweep.rs` | |
@@ -27,7 +28,10 @@ parametrisations. Every result is compared with OCCT 8.0.2 through a full struct
 
 Used from other crates: occt-topo (shapes, BRep_Builder, BRep_Tool, its CurveOnPlane, the `.brep` reader in the
 tests), occt-geom (curves, surfaces, GeomAdaptor_Curve / _Surface), occt-extrema (GeomProjLib::Curve2d for
-MakeRevolution), occt-gprop (BRepTools::UVBounds for BRepSweep_Translation::DirectSolid).
+MakeRevolution), occt-gprop (BRepTools::UVBounds for BRepSweep_Translation::DirectSolid), and for the rotational
+sweep occt-brepadaptor (GeomAdaptor_SurfaceOfRevolution, BRepAdaptor_Curve / _Surface), occt-sewing
+(BRepTools_Quilt), occt-extrema2 (Extrema_ExtCC for CheckValidity), occt-brepbuilder (UpdateInnerTolerances) and
+occt-brepbuilder2 (BRepTools_ReShape).
 
 ## How it is tested
 
@@ -67,6 +71,16 @@ negative angle), tori (minor = major, minor > major, partial meridians); angles 
 centred on the axis), full circles, B-splines, Beziers and ellipse arcs with all 8 constructors; prisms of
 vertices, edges, wires, faces, shells, compounds and solids (error), located and reversed inputs, vectors below and
 just above Precision::Confusion, Copy and Canonize on and off, infinite and semi-infinite directions.
+
+The rotational sweep has its own golden, `prim_revol.json` (`oracle/prim_revol.cpp`, `tests/revol_golden.rs`):
+33 BRepPrimAPI_MakeRevol cases (profiles off the axis and touching it, cones with a tip on the axis and two
+sharing a pole, tori in both orientations, a sphere, a Bezier side, a face with a hole that a full turn splits into
+two shells, skew and tilted axes, a located profile, an open wire, an edge, a vertex, Copy on and off, partial,
+negative and full turns, and a profile crossing the axis). Each result's `.brep` is compared with OCCT's by
+shapediff (all Identical), with IsDone, the counts, validity, FirstShape / LastShape and Generated / IsDeleted of
+every profile edge and vertex. Volume and area match occt-gprop on OCCT's own shape read back to 1e-12; against
+OCCT's numbers one case (the full turn of a Bezier side) is 4e-11 off, an occt-gprop difference on a surface of
+revolution over a full period that OCCT's shape shows too.
 
 Run: `make -C oracle bin/prim_wedge bin/prim_oneaxis bin/prim_prism` then the binaries (or `make -C oracle
 goldens`), and `cargo test --release -p occt-prim`. `prim_fp.hxx` is not a Makefile dependency: after editing it,
@@ -129,12 +143,9 @@ The surface is exact (implicit residual 1e-15), so the error is in OCCT's integr
 
 ## Not ported (gaps)
 
-- **BRepPrimAPI_MakeRevol / BRepSweep_Revol / BRepSweep_Rotation** (rotational sweep of a shape). Needs:
-  GeomAdaptor_SurfaceOfRevolution's canonical recognition (plane, cylinder, cone, sphere, torus), BRepTools_Quilt
-  (SplitShell), the pcurve constructions on tori and spheres (ElSLib parameters, AdjustPeriodic), ComputeTolerance,
-  MakeRevol's CheckValidity (IsIntersect: curve/axis extrema), BRepLib::UpdateInnerTolerances, and the copying of
-  degenerated edges through BRepTools_ReShape with history. The generic sweep (`Sweep<K>`, Trsf's Process and
-  SetContinuity, IsUsed/GenIsUsed) is ready for a `Rotation` kind.
+- **BRepPrimAPI_MakeRevol**: a profile crossing the axis gives `Err(Construction)` where OCCT leaves a null
+  shape with IsDone false; Generated reads the sweep Shape() already built (OCCT may build a sub-shape's sweep on
+  demand) and keeps BRepTools_History's Modified as a plain list (BRepTools_History is not ported).
 - **BRepPrimAPI_MakeHalfSpace** (needs BRepExtrema / point classification to pick the side).
 - **BRepPrim_FaceBuilder** (not used by any primitive).
 - **Directing wires** (`Sweep_NumShape` of type WIRE in NumLinearRegularSweep): used by no OCCT sweep; `Err`.

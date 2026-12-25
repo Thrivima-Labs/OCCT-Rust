@@ -28,6 +28,7 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKBO/{BOPAlgo, BRepAlgoAPI}` full Boolean
 | --- | --- |
 | `BRepTools_History.{hxx,cxx}` | `src/history.rs` |
 | `BOPAlgo_Operation.hxx` | `src/bopalgo/operation.rs` |
+| `BRepFeat_Builder.{hxx,cxx}` (TKFeat, lives here because it is a BOPAlgo_BOP subclass) | `src/bopalgo/feat_builder.rs` (`FeatBuilder`), with two hooks in `builder.rs` (`feat_mode`, `feat_removed`: its Prepare and FillIn3DParts overrides) |
 | `BOPAlgo_BuilderShape.{hxx,cxx}` | `src/bopalgo/builder_shape.rs` |
 | `BOPAlgo_BuilderArea.hxx` | `src/bopalgo/builder_area.rs` |
 | `BOPAlgo_WireEdgeSet.{hxx,lxx}` | `src/bopalgo/wire_edge_set.rs` |

@@ -1,0 +1,11 @@
+[package]
+name = "occt-motion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Rigid motions driven by one parameter: the RigidMotion trait shared by the solid-sweep crates, steady motions (slide, turn, screw), composed steps and motion along a path"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-geom = { path = "../occt-geom" }

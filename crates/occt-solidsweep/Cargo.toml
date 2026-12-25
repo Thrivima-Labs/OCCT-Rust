@@ -1,0 +1,31 @@
+[package]
+name = "occt-solidsweep"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The solid a moving tool fills: sweep of a solid along a rigid motion (slides, turns, screws), with exact extruded/revolved/helicoidal envelope walls"
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+occt-bnd = { path = "../occt-bnd" }
+occt-gprop = { path = "../occt-gprop" }
+occt-classify = { path = "../occt-classify" }
+occt-approx = { path = "../occt-approx" }
+occt-brepbuilder = { path = "../occt-brepbuilder" }
+occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
+occt-prim = { path = "../occt-prim" }
+occt-sewing = { path = "../occt-sewing" }
+occt-bop = { path = "../occt-bop" }
+occt-bopds = { path = "../occt-bopds" }
+occt-convert = { path = "../occt-convert" }
+occt-brepadaptor = { path = "../occt-brepadaptor" }
+occt-extrema2 = { path = "../occt-extrema2" }
+occt-motion = { path = "../occt-motion" }
+occt-check = { path = "../occt-check" }
+
+[dev-dependencies]
+occt-io = { path = "../occt-io" }
+occt-offset = { path = "../occt-offset" }

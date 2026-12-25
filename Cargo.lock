@@ -283,6 +283,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "occt-envelope"
+version = "0.1.0"
+dependencies = [
+ "occt-bop",
+ "occt-brepbuilder",
+ "occt-brepbuilder2",
+ "occt-geom",
+ "occt-gp",
+ "occt-gprop",
+ "occt-motion",
+ "occt-parallel",
+ "occt-prim",
+ "occt-topo",
+]
+
+[[package]]
 name = "occt-extrema"
 version = "0.1.0"
 dependencies = [
@@ -309,6 +325,32 @@ dependencies = [
  "occt-intana",
  "occt-math",
  "occt-parallel",
+ "occt-testkit",
+ "occt-topo",
+ "serde_json",
+]
+
+[[package]]
+name = "occt-feat"
+version = "0.1.0"
+dependencies = [
+ "occt-bnd",
+ "occt-bop",
+ "occt-brepadaptor",
+ "occt-brepbuilder",
+ "occt-brepbuilder2",
+ "occt-brepfill",
+ "occt-bspl",
+ "occt-check",
+ "occt-classify",
+ "occt-convert",
+ "occt-extrema",
+ "occt-extrema2",
+ "occt-geom",
+ "occt-gp",
+ "occt-gprop",
+ "occt-prim",
+ "occt-shapediff",
  "occt-testkit",
  "occt-topo",
  "serde_json",
@@ -582,6 +624,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "occt-motion"
+version = "0.1.0"
+dependencies = [
+ "occt-geom",
+ "occt-gp",
+]
+
+[[package]]
 name = "occt-offset"
 version = "0.1.0"
 dependencies = [
@@ -629,13 +679,18 @@ version = "0.1.0"
 name = "occt-prim"
 version = "0.1.0"
 dependencies = [
+ "occt-brepadaptor",
+ "occt-brepbuilder",
  "occt-brepbuilder2",
  "occt-check",
  "occt-extrema",
+ "occt-extrema2",
  "occt-geom",
  "occt-gp",
  "occt-gprop",
  "occt-projapprox",
+ "occt-sewing",
+ "occt-shapediff",
  "occt-testkit",
  "occt-topo",
  "serde_json",
@@ -799,6 +854,32 @@ dependencies = [
  "occt-testkit",
  "occt-topo",
  "serde_json",
+]
+
+[[package]]
+name = "occt-solidsweep"
+version = "0.1.0"
+dependencies = [
+ "occt-approx",
+ "occt-bnd",
+ "occt-bop",
+ "occt-bopds",
+ "occt-brepadaptor",
+ "occt-brepbuilder",
+ "occt-brepbuilder2",
+ "occt-check",
+ "occt-classify",
+ "occt-convert",
+ "occt-extrema2",
+ "occt-geom",
+ "occt-gp",
+ "occt-gprop",
+ "occt-io",
+ "occt-motion",
+ "occt-offset",
+ "occt-prim",
+ "occt-sewing",
+ "occt-topo",
 ]
 
 [[package]]

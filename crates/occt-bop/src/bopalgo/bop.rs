@@ -340,7 +340,7 @@ impl Bop {
         true
     }
 
-    fn build_result_bop(&mut self, t: ShapeEnum) {
+    pub(crate) fn build_result_bop(&mut self, t: ShapeEnum) {
         let args: Vec<Shape> = match self.tp.builder.pave_filler {
             Some(ref pf) => pf.ds().arguments().to_vec(),
             None => return,
@@ -605,7 +605,7 @@ impl Bop {
         self.rc = c;
     }
 
-    fn build_shape(&mut self) {
+    pub(crate) fn build_shape(&mut self) {
         if self.dims[0] == 3 && self.dims[1] == 3 && self.check_args_for_open_solid() {
             let objs = self.tp.builder.arguments.clone();
             let tls = self.tp.tools.clone();

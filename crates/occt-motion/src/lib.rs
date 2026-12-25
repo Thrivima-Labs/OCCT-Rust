@@ -1,0 +1,855 @@
+//! Rigid motions driven by one parameter, shared by the solid-sweep crates.
+//!
+//! A motion places a body at every value of its parameter `t`: the body point `x` (in the body's
+//! own coordinates, where the tool is drawn) is at `pose(t)·x = R(t)·x + c(t)` in the world.
+//!
+//! - [`RigidMotion`] is the trait the sweeps take. It gives the pose and the spatial *twist*
+//!   `(ω, v₀)`: the world point `y` carried by the body moves at `ω × y + v₀`. From those it derives
+//!   point velocities and accelerations, the inverse placement, and (where the motion can) a bound
+//!   on point speeds over a range of `t`, which is what a certified search in `t` needs.
+//! - [`Steady`] is a motion of constant twist: a slide, a turn or a screw. Such a motion has orbit
+//!   coordinates and exact envelope surfaces, so the sweeps send it to their steady routes.
+//!   [`RigidMotion::steady`] says when a motion is one, as a [`SteadyForm`] (the steady motion,
+//!   the rate and the time offset at which it runs).
+//! - [`Composed`] runs several steady steps at once, each at its own rate (a ball turned about an
+//!   axis while its axis slides, a planet carrier).
+//! - [`PathMotion`] carries the body along a curve, either without turning it
+//!   ([`PathOrientation::Fixed`]) or turning with the curve ([`PathOrientation::Follow`]: the
+//!   body's x axis is the curve's tangent and its z axis is as near a given "up" as the tangent
+//!   allows). The body is drawn in the frame at the curve's start.
+//!
+//! Composition order: [`Composed`] applies its steps in order, the first step innermost, so
+//! `pose(t) = M_n(r_n t) ∘ … ∘ M_1(r_1 t)`.
+//!
+//! What is steady (and only that): one steady step; slides only; turns about one and the same axis
+//! with slides along that axis (a screw). Turns about *parallel but distinct* axes are not steady,
+//! whatever their rates: two such turns whose rates sum to zero compose to a translation whose
+//! vector goes round a circle, `(I − R(θ))(a − b)`, a curvilinear translation of changing twist.
+
+use occt_geom::{Curve, GeomCurve, HCurve};
+use occt_gp::{Ax1, Dir, Pnt, Trsf, Vec3};
+use std::f64::consts::PI;
+
+/// A vector of three reals (world or body coordinates).
+pub type V3 = [f64; 3];
+
+#[inline]
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+#[inline]
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+#[inline]
+fn mul(a: V3, s: f64) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+#[inline]
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+#[inline]
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+#[inline]
+fn norm(a: V3) -> f64 {
+    dot(a, a).sqrt()
+}
+fn of_pnt(p: &Pnt) -> V3 {
+    [p.x(), p.y(), p.z()]
+}
+fn of_vec(v: &Vec3) -> V3 {
+    [v.x(), v.y(), v.z()]
+}
+fn of_dir(d: &Dir) -> V3 {
+    [d.x(), d.y(), d.z()]
+}
+
+/// A rigid placement `x ↦ R·x + c` (`r` row-major, orthonormal, determinant +1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    pub r: [[f64; 3]; 3],
+    pub c: V3,
+}
+
+impl Pose {
+    /// The identity.
+    pub const IDENTITY: Pose = Pose {
+        r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        c: [0.0; 3],
+    };
+
+    /// `R·x + c`.
+    #[inline]
+    pub fn apply(&self, x: V3) -> V3 {
+        add(self.rotate(x), self.c)
+    }
+
+    /// `R·x`.
+    #[inline]
+    pub fn rotate(&self, x: V3) -> V3 {
+        [dot(self.r[0], x), dot(self.r[1], x), dot(self.r[2], x)]
+    }
+
+    /// `Rᵀ·y`.
+    #[inline]
+    pub fn rotate_back(&self, y: V3) -> V3 {
+        let r = &self.r;
+        [
+            r[0][0] * y[0] + r[1][0] * y[1] + r[2][0] * y[2],
+            r[0][1] * y[0] + r[1][1] * y[1] + r[2][1] * y[2],
+            r[0][2] * y[0] + r[1][2] * y[1] + r[2][2] * y[2],
+        ]
+    }
+
+    /// `Rᵀ·(y − c)`: the body point at the world point `y`.
+    #[inline]
+    pub fn apply_inverse(&self, y: V3) -> V3 {
+        self.rotate_back(sub(y, self.c))
+    }
+
+    /// `self ∘ other` (other first).
+    pub fn then_after(&self, other: &Pose) -> Pose {
+        let mut r = [[0.0; 3]; 3];
+        for (i, row) in r.iter_mut().enumerate() {
+            for (j, x) in row.iter_mut().enumerate() {
+                *x = (0..3).map(|k| self.r[i][k] * other.r[k][j]).sum();
+            }
+        }
+        Pose {
+            r,
+            c: self.apply(other.c),
+        }
+    }
+
+    /// The inverse placement.
+    pub fn inverse(&self) -> Pose {
+        let mut r = [[0.0; 3]; 3];
+        for (i, row) in r.iter_mut().enumerate() {
+            for (j, x) in row.iter_mut().enumerate() {
+                *x = self.r[j][i];
+            }
+        }
+        let c = mul(self.rotate_back(self.c), -1.0);
+        Pose { r, c }
+    }
+
+    /// Rotation by `angle` (right-handed) about the line through `o` along the unit `a`.
+    pub fn rotation(o: V3, a: V3, angle: f64) -> Pose {
+        let (s, c) = angle.sin_cos();
+        let t = 1.0 - c;
+        let [x, y, z] = a;
+        let r = [
+            [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+            [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+            [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+        ];
+        let p = Pose { r, c: [0.0; 3] };
+        Pose {
+            r,
+            c: sub(o, p.rotate(o)),
+        }
+    }
+
+    /// Translation by `d`.
+    pub fn translation(d: V3) -> Pose {
+        Pose {
+            c: d,
+            ..Pose::IDENTITY
+        }
+    }
+
+    /// The same placement as a `gp_Trsf`.
+    pub fn trsf(&self) -> Trsf {
+        let mut tr = Trsf::new();
+        let r = &self.r;
+        // the rows are orthonormal, so the determinant is 1 and this cannot fail
+        let _ = tr.set_values(
+            r[0][0], r[0][1], r[0][2], self.c[0], r[1][0], r[1][1], r[1][2], self.c[1], r[2][0],
+            r[2][1], r[2][2], self.c[2],
+        );
+        tr
+    }
+}
+
+/// The spatial twist of a motion at one instant: the world point `y` carried by the body moves at
+/// `w × y + v`.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Twist {
+    pub w: V3,
+    pub v: V3,
+}
+
+impl Twist {
+    /// Velocity of the carried world point `y`.
+    #[inline]
+    pub fn velocity(&self, y: V3) -> V3 {
+        add(cross(self.w, y), self.v)
+    }
+
+    /// The twist seen in the body's frame at placement `p`: the body point `x` moves (in body
+    /// coordinates, rotated back) at `w_b × x + v_b`.
+    pub fn in_body(&self, p: &Pose) -> Twist {
+        Twist {
+            w: p.rotate_back(self.w),
+            v: p.rotate_back(add(cross(self.w, p.c), self.v)),
+        }
+    }
+
+    fn scaled(&self, s: f64) -> Twist {
+        Twist {
+            w: mul(self.w, s),
+            v: mul(self.v, s),
+        }
+    }
+}
+
+/// A motion of constant twist (the same as `occt_solidsweep::Motion`): at `t` the body is
+/// slid by `t·direction`, turned `t` radians about `axis`, or screwed (turned `t` radians and moved
+/// `lead·t/2π` along the axis).
+#[derive(Clone, Copy, Debug)]
+pub enum Steady {
+    Slide { direction: Vec3 },
+    Turn { axis: Ax1 },
+    Screw { axis: Ax1, lead: f64 },
+}
+
+impl Steady {
+    /// The placement at `t`.
+    pub fn pose_at(&self, t: f64) -> Pose {
+        match self {
+            Steady::Slide { direction } => Pose::translation(mul(of_vec(direction), t)),
+            Steady::Turn { axis } => {
+                Pose::rotation(of_pnt(axis.location()), of_dir(axis.direction()), t)
+            }
+            Steady::Screw { axis, lead } => {
+                let a = of_dir(axis.direction());
+                let rot = Pose::rotation(of_pnt(axis.location()), a, t);
+                Pose::translation(mul(a, lead * t / (2.0 * PI))).then_after(&rot)
+            }
+        }
+    }
+
+    /// The (constant) twist.
+    pub fn twist_const(&self) -> Twist {
+        match self {
+            Steady::Slide { direction } => Twist {
+                w: [0.0; 3],
+                v: of_vec(direction),
+            },
+            Steady::Turn { axis } => axial_twist(axis, 0.0),
+            Steady::Screw { axis, lead } => axial_twist(axis, lead / (2.0 * PI)),
+        }
+    }
+
+    /// The axis and the rise per radian of a turn or a screw.
+    fn axis_rise(&self) -> Option<(V3, V3, f64)> {
+        match self {
+            Steady::Slide { .. } => None,
+            Steady::Turn { axis } => Some((of_pnt(axis.location()), of_dir(axis.direction()), 0.0)),
+            Steady::Screw { axis, lead } => Some((
+                of_pnt(axis.location()),
+                of_dir(axis.direction()),
+                lead / (2.0 * PI),
+            )),
+        }
+    }
+}
+
+fn axial_twist(axis: &Ax1, k: f64) -> Twist {
+    let o = of_pnt(axis.location());
+    let a = of_dir(axis.direction());
+    // ω × (y − o) + k ω
+    Twist {
+        w: a,
+        v: add(mul(cross(a, o), -1.0), mul(a, k)),
+    }
+}
+
+/// How a motion is a steady one: `pose(t) = motion.pose_at(rate · (t − offset))`.
+#[derive(Clone, Copy, Debug)]
+pub struct SteadyForm {
+    pub motion: Steady,
+    pub rate: f64,
+    pub offset: f64,
+}
+
+impl SteadyForm {
+    /// The steady motion's parameter range for the range `[t0, t1]` of this one (in increasing
+    /// order: a sweep does not depend on the direction it is run in).
+    pub fn range(&self, t0: f64, t1: f64) -> (f64, f64) {
+        let (a, b) = (
+            self.rate * (t0 - self.offset),
+            self.rate * (t1 - self.offset),
+        );
+        (a.min(b), a.max(b))
+    }
+}
+
+/// A rigid motion driven by one parameter: the body point `x` is at `pose(t)·x` in the world.
+pub trait RigidMotion {
+    /// The placement at `t`.
+    fn pose(&self, t: f64) -> Pose;
+
+    /// The spatial twist at `t` (world coordinates).
+    fn twist(&self, t: f64) -> Twist;
+
+    /// d/dt of the twist. The default takes it from [`RigidMotion::twist`] by central differences
+    /// with Richardson's correction (error `O(h⁴)`); motions with a closed form override it.
+    fn twist_d1(&self, t: f64) -> Twist {
+        let h = 1e-3 * (1.0 + t.abs());
+        let d = |h: f64| {
+            let (a, b) = (self.twist(t + h), self.twist(t - h));
+            Twist {
+                w: mul(sub(a.w, b.w), 0.5 / h),
+                v: mul(sub(a.v, b.v), 0.5 / h),
+            }
+        };
+        let (d1, d2) = (d(h), d(0.5 * h));
+        Twist {
+            w: sub(mul(d2.w, 4.0 / 3.0), mul(d1.w, 1.0 / 3.0)),
+            v: sub(mul(d2.v, 4.0 / 3.0), mul(d1.v, 1.0 / 3.0)),
+        }
+    }
+
+    /// The steady motion this is, if it is one (see [`SteadyForm`]). Only motions whose twist is
+    /// constant are: a slide, a turn about one axis, a screw.
+    fn steady(&self) -> Option<SteadyForm> {
+        None
+    }
+
+    /// Velocity at `t` of the carried world point `y`.
+    fn point_d1(&self, y: V3, t: f64) -> V3 {
+        self.twist(t).velocity(y)
+    }
+
+    /// Acceleration at `t` of the carried world point `y`: `ω̇ × y + v̇₀ + ω × (ω × y + v₀)`.
+    fn point_d2(&self, y: V3, t: f64) -> V3 {
+        let tw = self.twist(t);
+        let dt = self.twist_d1(t);
+        add(dt.velocity(y), cross(tw.w, tw.velocity(y)))
+    }
+
+    /// The body point at the world point `y` at `t`.
+    fn inverse_point(&self, y: V3, t: f64) -> V3 {
+        self.pose(t).apply_inverse(y)
+    }
+
+    /// A bound on `|ω(t) × y + v₀(t)|` over `t ∈ [t0, t1]`: the speed of whatever body point is at
+    /// the world point `y`, which is also the speed of `inverse_point(y, t)` in body coordinates.
+    /// With it a search in `t` of a point classifier is certified: a point at distance `d` from
+    /// the body at `t` stays out of it for `|Δt| < d / bound`. `None` when the motion has no such
+    /// bound (the default).
+    fn speed_bound(&self, y: V3, t0: f64, t1: f64) -> Option<f64> {
+        let _ = (y, t0, t1);
+        None
+    }
+}
+
+impl RigidMotion for Steady {
+    fn pose(&self, t: f64) -> Pose {
+        self.pose_at(t)
+    }
+    fn twist(&self, _t: f64) -> Twist {
+        self.twist_const()
+    }
+    fn twist_d1(&self, _t: f64) -> Twist {
+        Twist::default()
+    }
+    fn steady(&self) -> Option<SteadyForm> {
+        Some(SteadyForm {
+            motion: *self,
+            rate: 1.0,
+            offset: 0.0,
+        })
+    }
+    fn speed_bound(&self, y: V3, _t0: f64, _t1: f64) -> Option<f64> {
+        // the twist is constant and its field is constant along the orbit through y in size
+        Some(norm(self.twist_const().velocity(y)))
+    }
+}
+
+/// Steady steps run at once, each at its own rate: `pose(t) = M_n(r_n t) ∘ … ∘ M_1(r_1 t)`
+/// (the first step innermost: the body is first moved by step 1, then that by step 2, …).
+#[derive(Clone, Debug, Default)]
+pub struct Composed {
+    pub steps: Vec<(Steady, f64)>,
+}
+
+impl Composed {
+    /// No steps (the identity).
+    pub fn new() -> Composed {
+        Composed { steps: Vec::new() }
+    }
+
+    /// Adds a step, applied after the ones before it.
+    pub fn then(mut self, step: Steady, rate: f64) -> Composed {
+        self.steps.push((step, rate));
+        self
+    }
+}
+
+impl RigidMotion for Composed {
+    fn pose(&self, t: f64) -> Pose {
+        let mut p = Pose::IDENTITY;
+        for (s, r) in &self.steps {
+            p = s.pose_at(r * t).then_after(&p);
+        }
+        p
+    }
+
+    fn twist(&self, t: f64) -> Twist {
+        // M = B ∘ A: ω = ω_B + R_B ω_A, v = v_B + R_B v_A − (R_B ω_A) × c_B
+        let mut tw = Twist::default();
+        for (s, r) in &self.steps {
+            let b = s.pose_at(r * t);
+            let tb = s.twist_const().scaled(*r);
+            let wa = b.rotate(tw.w);
+            tw = Twist {
+                w: add(tb.w, wa),
+                v: sub(add(tb.v, b.rotate(tw.v)), cross(wa, b.c)),
+            };
+        }
+        tw
+    }
+
+    fn steady(&self) -> Option<SteadyForm> {
+        let tol = 1e-12;
+        let mut slide = [0.0; 3];
+        let mut turn: Option<(V3, V3, f64)> = None; // (o, a, total rate)
+        let mut rise = 0.0; // along the axis, per unit t
+        for (s, r) in &self.steps {
+            match s.axis_rise() {
+                None => slide = add(slide, mul(s.twist_const().v, *r)),
+                Some((o, a, k)) => {
+                    rise += k * r;
+                    match &mut turn {
+                        None => turn = Some((o, a, *r)),
+                        Some((o0, a0, rate)) => {
+                            // the same line, either way along it
+                            let same_dir = dot(*a0, a);
+                            let off = cross(sub(o, *o0), *a0);
+                            if (same_dir.abs() - 1.0).abs() > tol
+                                || norm(off) > tol * (1.0 + norm(o))
+                            {
+                                return None;
+                            }
+                            *rate += r * same_dir.signum();
+                            if same_dir < 0.0 {
+                                rise -= 2.0 * k * r;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match turn {
+            None => Some(SteadyForm {
+                motion: Steady::Slide {
+                    direction: Vec3::new(slide[0], slide[1], slide[2]),
+                },
+                rate: 1.0,
+                offset: 0.0,
+            }),
+            Some((o, a, rate)) => {
+                // slides must run along the axis
+                let along = dot(slide, a);
+                if norm(sub(slide, mul(a, along))) > tol * (1.0 + norm(slide)) {
+                    return None;
+                }
+                let total = rise + along;
+                if rate.abs() <= tol {
+                    // the turns cancel: a slide along the axis (or nothing)
+                    return Some(SteadyForm {
+                        motion: Steady::Slide {
+                            direction: Vec3::new(a[0] * total, a[1] * total, a[2] * total),
+                        },
+                        rate: 1.0,
+                        offset: 0.0,
+                    });
+                }
+                let axis = Ax1::new(Pnt::new(o[0], o[1], o[2]), Dir::new(a[0], a[1], a[2]).ok()?);
+                let lead = 2.0 * PI * total / rate;
+                Some(SteadyForm {
+                    motion: if lead.abs() <= tol {
+                        Steady::Turn { axis }
+                    } else {
+                        Steady::Screw { axis, lead }
+                    },
+                    rate,
+                    offset: 0.0,
+                })
+            }
+        }
+    }
+
+    fn speed_bound(&self, y: V3, t0: f64, t1: f64) -> Option<f64> {
+        // v_M(y) = Σ_k R_{>k} · v_k(z_k), z_k = (M_n ∘ … ∘ M_{k+1})⁻¹ y the point step k moves;
+        // |v_k(z)| ≤ |r_k| (dist(z, axis_k) + |rise_k|) (or |r_k||d_k| for a slide), and
+        // |z_k − q| = |y − M_{>k}(q)| ≤ |y − q| + (how far M_{>k} moves q), bounded step by step.
+        let tmax = t0.abs().max(t1.abs());
+        let n = self.steps.len();
+        let mut total = 0.0;
+        for k in 0..n {
+            let (s, r) = &self.steps[k];
+            match s.axis_rise() {
+                None => total += r.abs() * norm(s.twist_const().v),
+                Some((o, a, rise)) => {
+                    // q: the foot of y on the axis; how far the later steps can move q
+                    let q = add(o, mul(a, dot(sub(y, o), a)));
+                    let mut disp = 0.0;
+                    for (sj, rj) in &self.steps[k + 1..] {
+                        let ang = (rj * tmax).abs();
+                        disp += match sj.axis_rise() {
+                            None => ang * norm(sj.twist_const().v),
+                            Some((oj, aj, kj)) => {
+                                // a turn by `ang` moves a point at distance d from its axis by
+                                // a chord: at most min(ang, 2)·d
+                                let d = norm(cross(sub(q, oj), aj)) + disp;
+                                ang.min(2.0) * d + ang * kj.abs()
+                            }
+                        };
+                    }
+                    // dist(z_k, axis) ≤ |z_k − q| = |y − M_{>k}(q)| ≤ |y − q| + disp
+                    let dist = norm(sub(y, q)) + disp;
+                    total += r.abs() * (dist + rise.abs());
+                }
+            }
+        }
+        Some(total)
+    }
+}
+
+/// How a body carried along a path is turned.
+#[derive(Clone, Copy, Debug)]
+pub enum PathOrientation {
+    /// Not at all: the body is only translated, its point at the curve's start kept on the curve.
+    Fixed,
+    /// With the curve: the body's frame has its x axis along the curve's tangent and its z axis
+    /// as near `up` as the tangent allows (`up` made square to the tangent), y = z × x. For a
+    /// plane curve with `up` its plane's normal this is the frame that turns with the curve in its
+    /// plane; it is undefined where the tangent runs along `up`.
+    Follow { up: Dir },
+}
+
+/// A body carried along a curve, `t` being the curve's own parameter: the body is drawn in the
+/// frame at `start` (its point there on the curve), and at `t` it is in the frame at `t`.
+#[derive(Clone, Debug)]
+pub struct PathMotion {
+    pub curve: HCurve,
+    pub start: f64,
+    pub orientation: PathOrientation,
+}
+
+/// Frame of the path at `t`: origin, the rotation's columns, and their derivatives.
+struct PathFrame {
+    c: V3,
+    dc: V3,
+    e: [V3; 3],
+    de: [V3; 3],
+}
+
+impl PathMotion {
+    /// The motion along `curve` from its first parameter.
+    pub fn new(curve: HCurve, orientation: PathOrientation) -> PathMotion {
+        let start = curve.first_parameter();
+        PathMotion {
+            curve,
+            start,
+            orientation,
+        }
+    }
+
+    fn frame(&self, t: f64) -> PathFrame {
+        let (c, dc, ddc) = match self.curve.d2(t) {
+            Ok(d) => (of_pnt(&d.p), of_vec(&d.d1), of_vec(&d.d2)),
+            Err(_) => ([f64::NAN; 3], [f64::NAN; 3], [f64::NAN; 3]),
+        };
+        match self.orientation {
+            PathOrientation::Fixed => PathFrame {
+                c,
+                dc,
+                e: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                de: [[0.0; 3]; 3],
+            },
+            PathOrientation::Follow { up } => {
+                let up = of_dir(&up);
+                let sp = norm(dc);
+                let x = mul(dc, 1.0 / sp);
+                let dx = mul(sub(ddc, mul(x, dot(ddc, x))), 1.0 / sp);
+                let w = sub(up, mul(x, dot(up, x)));
+                let dw = mul(add(mul(x, dot(up, dx)), mul(dx, dot(up, x))), -1.0);
+                let wn = norm(w);
+                let z = mul(w, 1.0 / wn);
+                let dz = mul(sub(dw, mul(z, dot(dw, z))), 1.0 / wn);
+                let y = cross(z, x);
+                let dy = add(cross(dz, x), cross(z, dx));
+                PathFrame {
+                    c,
+                    dc,
+                    e: [x, y, z],
+                    de: [dx, dy, dz],
+                }
+            }
+        }
+    }
+
+    fn frame_pose(f: &PathFrame) -> Pose {
+        let [x, y, z] = f.e;
+        Pose {
+            r: [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]],
+            c: f.c,
+        }
+    }
+
+    /// The curve's own form when it is a line or a circle (its parameterization unchanged).
+    fn basis(&self) -> Option<Curve> {
+        let mut c: &Curve = &self.curve;
+        loop {
+            match c {
+                Curve::Trimmed(tc) => {
+                    let b: &Curve = tc.basis_curve();
+                    // a trimmed curve keeps its basis' parameter unless reversed
+                    let t = 0.5 * (self.curve.first_parameter() + self.curve.last_parameter());
+                    let same = match (self.curve.d0(t), b.d0(t)) {
+                        (Ok(p), Ok(q)) => {
+                            p.distance(&q)
+                                <= 1e-12 * (1.0 + of_pnt(&p).iter().map(|v| v.abs()).sum::<f64>())
+                        }
+                        _ => false,
+                    };
+                    if !same {
+                        return None;
+                    }
+                    c = b;
+                }
+                Curve::Line(_) | Curve::Circle(_) => return Some(c.clone()),
+                _ => return None,
+            }
+        }
+    }
+}
+
+impl RigidMotion for PathMotion {
+    fn pose(&self, t: f64) -> Pose {
+        let f0 = Self::frame_pose(&self.frame(self.start));
+        let f = Self::frame_pose(&self.frame(t));
+        f.then_after(&f0.inverse())
+    }
+
+    fn twist(&self, t: f64) -> Twist {
+        let f = self.frame(t);
+        // ω = ½ Σ eᵢ × ėᵢ for an orthonormal frame (the start frame is constant); v₀ = ċ − ω × c
+        let w = mul(
+            add(
+                add(cross(f.e[0], f.de[0]), cross(f.e[1], f.de[1])),
+                cross(f.e[2], f.de[2]),
+            ),
+            0.5,
+        );
+        Twist {
+            w,
+            v: sub(f.dc, cross(w, f.c)),
+        }
+    }
+
+    fn steady(&self) -> Option<SteadyForm> {
+        match (self.basis()?, self.orientation) {
+            (Curve::Line(l), _) => {
+                let d = of_dir(l.position().direction());
+                Some(SteadyForm {
+                    motion: Steady::Slide {
+                        direction: Vec3::new(d[0], d[1], d[2]),
+                    },
+                    rate: 1.0,
+                    offset: self.start,
+                })
+            }
+            (Curve::Circle(c), PathOrientation::Follow { up }) => {
+                let circ = c.circ();
+                let a = of_dir(circ.axis().direction());
+                let u = of_dir(&up);
+                // the frame turns rigidly with the circle only when up is its axis
+                if (dot(a, u).abs() - 1.0).abs() > 1e-12 {
+                    return None;
+                }
+                Some(SteadyForm {
+                    motion: Steady::Turn { axis: *circ.axis() },
+                    rate: 1.0,
+                    offset: self.start,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use occt_geom::BezierCurve;
+    use std::sync::Arc;
+
+    fn close(a: V3, b: V3, tol: f64) -> bool {
+        norm(sub(a, b)) <= tol
+    }
+
+    /// Velocity by differencing the pose, against the twist.
+    fn check_twist(m: &dyn RigidMotion, ts: &[f64]) {
+        let x = [0.7, -1.3, 2.1];
+        for &t in ts {
+            let h = 1e-5;
+            let y = m.pose(t).apply(x);
+            let v = mul(sub(m.pose(t + h).apply(x), m.pose(t - h).apply(x)), 0.5 / h);
+            assert!(
+                close(v, m.point_d1(y, t), 1e-7 * (1.0 + norm(v))),
+                "t {t}: {v:?} vs {:?}",
+                m.point_d1(y, t)
+            );
+            let a = mul(
+                add(
+                    sub(m.pose(t + 1e-3).apply(x), mul(y, 2.0)),
+                    m.pose(t - 1e-3).apply(x),
+                ),
+                1e6,
+            );
+            assert!(
+                close(a, m.point_d2(y, t), 1e-4 * (1.0 + norm(a))),
+                "t {t}: {a:?} vs {:?}",
+                m.point_d2(y, t)
+            );
+            assert!(close(m.inverse_point(y, t), x, 1e-12));
+        }
+    }
+
+    #[test]
+    fn composed_turn_and_slide_twist_matches_its_poses() {
+        let z = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+        let m = Composed::new().then(Steady::Turn { axis: z }, PI).then(
+            Steady::Slide {
+                direction: Vec3::new(25.0, 0.0, 0.0),
+            },
+            1.0,
+        );
+        check_twist(&m, &[0.0, 0.3, 0.77, 1.0]);
+        assert!(
+            m.steady().is_none(),
+            "a turn with a slide across its axis rolls"
+        );
+        // the ball's centre runs the trochoid (5 cos πt + 25t, 5 sin πt, 0)
+        let t = 0.5;
+        let c = m.pose(t).apply([5.0, 0.0, 0.0]);
+        assert!(close(
+            c,
+            [5.0 * (PI * t).cos() + 25.0 * t, 5.0 * (PI * t).sin(), 0.0],
+            1e-12
+        ));
+        let b = m.speed_bound([3.0, 1.0, 0.0], 0.0, 1.0).unwrap();
+        for k in 0..=20 {
+            let t = k as f64 / 20.0;
+            assert!(norm(m.point_d1([3.0, 1.0, 0.0], t)) <= b + 1e-9);
+        }
+    }
+
+    #[test]
+    fn composed_steady_forms() {
+        let o = Pnt::new(1.0, 2.0, 0.0);
+        let z = Ax1::new(o, Dir::new(0.0, 0.0, 1.0).unwrap());
+        let up = Steady::Slide {
+            direction: Vec3::new(0.0, 0.0, 3.0),
+        };
+        let screw = Composed::new()
+            .then(Steady::Turn { axis: z }, 2.0)
+            .then(up, 1.0);
+        let f = screw
+            .steady()
+            .expect("a turn and a slide along its axis is a screw");
+        for &t in &[0.0, 0.4, 1.3] {
+            let a = screw.pose(t).apply([3.0, -1.0, 0.5]);
+            let b = f
+                .motion
+                .pose_at(f.rate * (t - f.offset))
+                .apply([3.0, -1.0, 0.5]);
+            assert!(close(a, b, 1e-12), "{a:?} {b:?}");
+        }
+        // turns about parallel, distinct axes whose rates cancel: a circular translation
+        let z2 = Ax1::new(Pnt::new(4.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+        let circ = Composed::new()
+            .then(Steady::Turn { axis: z }, 1.0)
+            .then(Steady::Turn { axis: z2 }, -1.0);
+        assert!(circ.steady().is_none());
+        check_twist(&circ, &[0.2, 1.1]);
+        // the same axis, rates cancelling: nothing moves
+        let still = Composed::new()
+            .then(Steady::Turn { axis: z }, 1.0)
+            .then(Steady::Turn { axis: z }, -1.0);
+        let f = still.steady().unwrap();
+        assert!(matches!(f.motion, Steady::Slide { direction } if direction.magnitude() < 1e-12));
+    }
+
+    #[test]
+    fn path_follow_frame_twist_and_steady_forms() {
+        let poles: Vec<Pnt> = [(0.0, 0.0), (10.0, 0.0), (20.0, 20.0), (30.0, 20.0)]
+            .iter()
+            .map(|&(x, y)| Pnt::new(x, y, 0.0))
+            .collect();
+        let curve: HCurve = Arc::new(Curve::Bezier(BezierCurve::new(poles).unwrap()));
+        let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+        let m = PathMotion::new(curve.clone(), PathOrientation::Follow { up });
+        assert!(close(
+            m.pose(0.0).apply([1.0, 2.0, 3.0]),
+            [1.0, 2.0, 3.0],
+            1e-14
+        ));
+        check_twist(&m, &[0.1, 0.5, 0.9]);
+        // the body's x axis is the tangent
+        let d = curve.d1(0.6).unwrap();
+        let x = m.pose(0.6).rotate([1.0, 0.0, 0.0]);
+        let tg = of_vec(&d.d1);
+        assert!(close(x, mul(tg, 1.0 / norm(tg)), 1e-12));
+        assert!(m.steady().is_none());
+        let fixed = PathMotion::new(curve, PathOrientation::Fixed);
+        check_twist(&fixed, &[0.3]);
+        // a circle followed with up along its axis is a turn about it
+        let ax2 = occt_gp::Ax2::new(
+            Pnt::new(1.0, 1.0, 0.0),
+            Dir::new(0.0, 0.0, 1.0).unwrap(),
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+        )
+        .unwrap();
+        let cc: HCurve = Arc::new(Curve::Circle(occt_geom::Circle::new(ax2, 4.0).unwrap()));
+        let m = PathMotion::new(cc, PathOrientation::Follow { up });
+        let f = m
+            .steady()
+            .expect("a circle followed about its axis is a turn");
+        for &t in &[0.3, 2.0] {
+            let a = m.pose(t).apply([0.5, 0.2, 0.1]);
+            let b = f
+                .motion
+                .pose_at(f.rate * (t - f.offset))
+                .apply([0.5, 0.2, 0.1]);
+            assert!(close(a, b, 1e-12), "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn pose_trsf_agrees() {
+        let p = Pose::rotation([1.0, 2.0, 3.0], [0.0, 0.6, 0.8], 0.7)
+            .then_after(&Pose::translation([1.0, -1.0, 0.5]));
+        let tr = p.trsf();
+        let (mut x, mut y, mut z) = (0.3, 0.4, -0.9);
+        tr.transforms_coords(&mut x, &mut y, &mut z);
+        assert!(close([x, y, z], p.apply([0.3, 0.4, -0.9]), 1e-14));
+        assert!(close(
+            p.inverse().apply(p.apply([5.0, 6.0, 7.0])),
+            [5.0, 6.0, 7.0],
+            1e-13
+        ));
+    }
+}

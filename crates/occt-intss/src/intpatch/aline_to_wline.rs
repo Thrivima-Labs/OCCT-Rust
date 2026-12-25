@@ -276,6 +276,55 @@ impl<'a> ALineToWLine<'a> {
         let periods = set_period(self.s1, self.s2)?;
         let mut prev_l_point = PntOn2S::new();
 
+        // Departure from OCCT: OCCT treats a vertex closer than `prm_tol` (1e-4 of the parameter range)
+        // as the place the walk stands on, so no points are put between them. An ALine is parametrised by
+        // an angle of one quadric, and where the curve runs along that quadric's generatrix the 3D speed
+        // blows up: two vertices 2e-4 apart in the parameter can be 0.03 mm apart in space (a cylinder
+        // meeting a sphere near its pole). With only the two vertices, the approximation is a chord whose
+        // pcurve leaves the face, so the section edge is lost. The same 1e-4 of the line is therefore also
+        // measured along the curve: two places are one only when they are that close in 3D too. On a line
+        // of uniform speed the 3D test never decides, so OCCT's lines are unchanged there.
+        let here_tol_3d = {
+            let n = self.nb_points_in_wline.max(2);
+            let mut len = 0.0;
+            let mut prev: Option<Pnt> = None;
+            for k in 0..n {
+                let t = fpar + (lpar - fpar) * k as f64 / (n - 1) as f64;
+                if let Ok(p) = aline.value(t) {
+                    if let Some(q) = prev {
+                        len += q.distance(&p);
+                    }
+                    prev = Some(p);
+                }
+            }
+            (1.0e-4 * len).max(tol)
+        };
+        // Whether `lp` is the place the walk stands on at `parameter` (see above).
+        let is_here = |lp: f64, parameter: f64| -> bool {
+            if (lp - parameter).abs() >= prm_tol {
+                return false;
+            }
+            // Only a vertex ahead is walked to; one behind stays OCCT's.
+            if lp <= parameter {
+                return true;
+            }
+            match (aline.value(lp), aline.value(parameter)) {
+                (Ok(a), Ok(b)) => a.distance(&b) <= here_tol_3d,
+                _ => true,
+            }
+        };
+        // The step that puts points between `parameter` and a vertex at `lp` closer than one step.
+        let reduced_step = |lp: f64, parameter: f64| -> f64 {
+            let d = lp - parameter;
+            // OCCT's floor of 1e-5 would step over a vertex that is close in the parameter only.
+            let floor = if d > 0.0 && d <= prm_tol {
+                precision::p_confusion()
+            } else {
+                1.0e-5
+            };
+            (d / 5.0).max(floor)
+        };
+
         // First unchecked vertex parameter away from `parameter` (or the last one examined).
         let next_lpar = |checked: &[bool], parameter: f64, init: f64| -> f64 {
             let mut lp = init;
@@ -284,7 +333,7 @@ impl<'a> ALineToWLine<'a> {
                     continue;
                 }
                 lp = vertex_params[i];
-                if (lp - parameter).abs() < prm_tol {
+                if is_here(lp, parameter) {
                     continue;
                 }
                 break;
@@ -299,8 +348,8 @@ impl<'a> ALineToWLine<'a> {
             }
             let mut is_step_reduced = false;
             let lp = next_lpar(&checked, parameter, lpar);
-            if (step - (lp - parameter) > prm_tol) && ((lp - parameter).abs() > prm_tol) {
-                step = ((lp - parameter) / 5.0).max(1.0e-5);
+            if (step - (lp - parameter) > prm_tol) && !is_here(lp, parameter) {
+                step = reduced_step(lp, parameter);
                 is_step_reduced = true;
             }
             let mut new_vert_id = 0usize;
@@ -535,8 +584,8 @@ impl<'a> ALineToWLine<'a> {
                             break 'steps;
                         }
                         let lp = next_lpar(&checked, parameter, vertex_params[nv]);
-                        if (step - (lp - parameter) > prm_tol) && ((lp - parameter).abs() > prm_tol) {
-                            step = ((lp - parameter) / 5.0).max(1.0e-5);
+                        if (step - (lp - parameter) > prm_tol) && !is_here(lp, parameter) {
+                            step = reduced_step(lp, parameter);
                             is_step_reduced = true;
                         }
                         step_min = 0.1 * step;
