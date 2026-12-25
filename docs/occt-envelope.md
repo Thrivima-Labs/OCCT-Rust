@@ -79,6 +79,10 @@ impl occt_motion::RigidMotion for CompoundMotion { /* pose, twist, twist_d1, ste
 CompoundMotion::twist_d1(&self, t) -> ((V3, V3), (V3, V3))      // (ω, v₀), (ω̇, v̇₀)
 CompoundMotion::composed(&self) -> Option<occt_motion::Composed>
 CompoundMotion::speed_bound(&self, x: V3, tmax: f64) -> f64
+// proved from the steps alone, for |t| ≤ tmax and every point within `slack`:
+CompoundMotion::body_speed_bound(&self, p: V3, slack: f64, tmax: f64) -> f64          // |d/dt M(t)p|
+CompoundMotion::pull_back_bounds(&self, x: V3, slack: f64, tmax: f64) -> (f64, f64, f64) // |ṗ|, |p̈|, |p⃛| of M(t)⁻¹x
+EnvelopeError::with_note(self, note: &str) -> EnvelopeError
 ```
 
 ## Method
@@ -93,8 +97,14 @@ CompoundMotion::speed_bound(&self, x: V3, tmax: f64) -> f64
   run over each other along a stretch (the far corners of a tool symmetric about a line through
   the centre share a circle) are cut where each one's ends lie on the other (analytic curves that
   agree along an interval agree as far as both run), and the later one's repeated stretch is
-  dropped; it used to be refused. The steady route of `occt-solidsweep` is not on this branch, so
-  `sweep_solid` keeps steady planar motions on this exact planar route.
+  dropped; it used to be refused.
+- **Steady motions** (`api.rs`): a tool this crate reads (prism, ring torus, convex polyhedron) is
+  swept by its own route first, exact or fitted to 1e-10 of the size; under a steady motion (a
+  slide, a turn or a screw, however composed: `occt_motion`'s classifier) any other closed B-rep
+  tool, and whatever these routes refuse, goes to `occt_solidsweep::sweep_solid` over the steady
+  form's range. That route fits to 1e-9 (profiles) and 1e-7 (envelope edges) of the size and
+  certifies the volume to 1e-6: through it a box turned about an outside axis came 1.2e-9 and a
+  torus slid along its axis 7.7e-8 from their closed forms, against 1e-13 here, hence the order.
 - **Canal** (`canal.rs`): a ring torus is a ball swept round a circle, so its sweep is `Σ ⊕ B_r` with
   `Σ` the surface the spine circle sweeps, `σ(θ, t) = M(t) c(θ)`. The envelope is closed-form: the
   offsets `σ ± r n` and the half-tori at the end poses, glued into a closed *raw boundary* with an exact
@@ -178,7 +188,7 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 
 ## Tests
 
-`cargo test --release -p occt-envelope`: 44 pass (a centred box turned about an outside axis, one
+`cargo test --release -p occt-envelope`: 46 pass (a cylinder under a steady turn through occt-solidsweep; the pulled-back derivatives against differences and their proved bounds; a centred box turned about an outside axis, one
 turn and coaxial turns, and the same overlap through the general planar route, against the closed
 form; the torus tumble at tube ×1.105, and at ×1.11, ×1.13, ×1.15 on
 the fine scan; the bevel and hypoid gears cut from their blanks; the tumbling cube, directly and through
@@ -252,7 +262,31 @@ times, a margin of 1.25 on the sampled twist), and put a sheet point 7e-10 outsi
 certified: a walk over t stepping by f/V (Lipschitz, V bounding the pulled-back point's speed) or,
 where longer, by a tangent parabola whose bend is bounded by c₂ = V²·max(1/r, 2/s) + A (the
 circle-distance Hessian's eigenvalues are 0, 1/ρ and (s − R)/(ρ s); A bounds the pulled-back
-point's acceleration), capped at s/(2V). Tumbles cost 2.7–3.2 s instead of 1.7 s.
+point's acceleration), capped at s/(2V). That cost 2.7–3.2 s per tumble against 1.7 s.
+
+*Cheaper, and proved throughout.* The twist maxima behind V and A were sampled (4000 times, a
+margin of 1.25): not a proof. `CompoundMotion::pull_back_bounds(x, slack, tmax)` now bounds |ṗ|,
+|p̈| and |p⃛| of p = M(t)⁻¹x from the steps alone (M⁻¹ as a compound motion; each turn adds
+|ω|d to the speed, ω²d + 2|ω|V to the acceleration, |ω|³d + 3ω²V + 3|ω|A to the jerk). The torus
+walk uses the local speed over a window W, |ṗ(t)| + A·W, in both steps, the window doubling while
+the proved step fills it. The polyhedron walk has each face's exact bend n_j·p̈(t) and, over a
+window, f_j(t + τ) ≥ f + f′τ + (n_j·p̈ − J·W)τ²/2; near the tangential minima classification asks
+about, that is the minimum's own bend. Trimming also asks each sample's verdict at each normal
+step once (it asked up to four times). Optimised builds, same results to the last digit:
+
+| case | before (round 6) | now |
+|---|---|---|
+| tumbling-torus-half-turn | 0.93 s | 0.60 s |
+| tumbling-torus-thin | 2.62 s | 1.88 s |
+| tumbling-torus | 2.17 s | 1.66 s |
+| tumbling-cube | 1.70 s | 1.24 s |
+| hypoid (cut) | 2.16 s | 1.20 s |
+| straight bevel (cut) | 0.58 s | 0.43 s |
+
+(the hypoid's walk steps 1.35M → 0.19M, its membership calls 35.6k → 11.9k; the SSI no longer
+pairs the blank's triangles with each other, the blank being one embedded surface
+(`RawShell::embedded`), nor seeds from triangles farther outside the blank than eight mean
+edges.)
 
 The scan over ×1.08 … ×1.15 in steps of 0.0025 (29 tubes, `volume_properties_eps` 1e-9) all build:
 
@@ -320,17 +354,20 @@ The sweep found three refusals with general causes, now fixed:
   corners, takes seeds near them only where the second sheet resolvably changes sides, and
   classification falls back to longer normal steps where the shortest cannot be told from the
   other sheet. Membership: `min_t max_j (n_j · M(t)⁻¹x − d_j)`, walked in steps over which some
-  face's tangent parabola (bend bounded by the sampled twist and its rate) proves it stays
-  positive. Sampling missed narrow dips (an edge's two passes close together by its pinch point)
+  face's lower parabola (its exact bend at t less the certified jerk over a window, or the
+  certified bound on |p̈|) proves it stays positive. Sampling missed narrow dips (an edge's two passes close together by its pinch point)
   and misclassified pieces; Lipschitz steps were 20–40 times slower, since the minima are
   tangential.
 - Gear cutting (`cut_revolved_blank`). The raw boundary is the blank's shell (hob's quartered
   revolution patches) and the sheets of the tool's faces, edges and corners that ever reach the
   blank; membership is "in the blank, outside the swept set" and `RawShell::work_sd` lets trim
   settle pieces outside the blank without stepping near the sheets that cross them. A part is
-  certified clear (σ = size/64: points sampled to σ, paths stepped by at most 2σ, every sample
-  farther than 2σ + its own spacing from the blank; end poses farther than the spacing), so it is
-  not swept and its events cannot arise. Sides left without a partner lie on clear parts and are
+  certified clear (σ = size/64: points sampled to σ, paths stepped by at most 2σ in space, every
+  sample farther than 2σ + its own spacing from the blank; end poses farther than the spacing),
+  so it is not swept and its events cannot arise. The step is bounded in space: Δt = 2σ / V with
+  V = `CompoundMotion::body_speed_bound` (a proved bound on the world speed of every point within
+  the sample spacing of a sample, from the steps alone); a part that would need more than 1e6
+  steps is swept rather than taken as clear. Sides left without a partner lie on clear parts and are
   free, each checked outside the blank by bisected chords. Faces through the centre of a
   spherical motion sweep their contact line onto a whole edge at once: the face's sheet hands
   over to the edge's there.
