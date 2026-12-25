@@ -1202,7 +1202,10 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
             }
             // left a domain: solve the end on the side crossed
             if !pair.inside(&nq, 0.0) {
-                let end = exit_point(pair, &cur, &nq, tol).or_else(|| corner_end(pair, &cur, &nq)).ok_or_else(|| {
+                let end = exit_point(pair, &cur, &nq, tol)
+                    .or_else(|| collapsed_end(pair, &cur, &nq, tol))
+                    .or_else(|| corner_end(pair, &cur, &nq))
+                    .ok_or_else(|| {
                     let x = pair.fa(&cur);
                     if std::env::var("ENVELOPE_DEBUG").is_ok() {
                         eprintln!("no end: from {cur:?} to {nq:?} domains {:?} {:?}", pair.da(), pair.db());
@@ -1747,6 +1750,66 @@ fn least_squares(rows: &[Vec<f64>], rhs: &[f64]) -> Option<Vec<f64>> {
 /// Where a crossing runs into a point at which corners of both patches meet (sheets that start
 /// together at an event: there they are tangent, and no side of either solves the end): that
 /// common corner, if the step that left the domain heads to within its own length of it.
+/// Where a crossing runs into a collapsed side (one point in space: a sheet born at a point)
+/// the side's equations are singular, and no exit is solved on it: the end is that point, at
+/// the parameter along the side the chord reaches, with the other patch's point put on it by
+/// Gauss–Newton. (Snapping to a corner of both instead would run the curve along the side, a
+/// stretch of parameters that does not move in space.)
+fn collapsed_end(pair: &Pair, inq: &[f64; 4], outq: &[f64; 4], tol: f64) -> Option<[f64; 4]> {
+    let (a, b) = (pair.da(), pair.db());
+    let sides = [(0, a[0], Side::U0, 0), (0, a[1], Side::U1, 0), (1, a[2], Side::V0, 0), (1, a[3], Side::V1, 0), (2, b[0], Side::U0, 1), (2, b[1], Side::U1, 1), (3, b[2], Side::V0, 1), (3, b[3], Side::V1, 1)];
+    let mut best: Option<(f64, usize, f64, usize)> = None;
+    for &(k, edge, sd, which) in &sides {
+        let p = if which == 0 { pair.pa } else { pair.pb };
+        if !pair.shell.collapsed.contains(&(p, sd)) {
+            continue;
+        }
+        let d = outq[k] - inq[k];
+        let lo_side = matches!(sd, Side::U0 | Side::V0);
+        let out = if lo_side { outq[k] < edge } else { outq[k] > edge };
+        if d == 0.0 || !out {
+            continue;
+        }
+        let f = ((edge - inq[k]) / d).clamp(0.0, 1.0);
+        if best.is_none_or(|bb| f < bb.0) {
+            best = Some((f, k, edge, which));
+        }
+    }
+    let (f, k, edge, which) = best?;
+    let mut q = [0.0; 4];
+    for i in 0..4 {
+        q[i] = inq[i] + f * (outq[i] - inq[i]);
+    }
+    q[k] = edge;
+    // the point, and the other patch's parameters on it
+    let (pc, po, off) = if which == 0 { (pair.pa, pair.pb, 2) } else { (pair.pb, pair.pa, 0) };
+    let own = if which == 0 { 0 } else { 2 };
+    let x = pair.shell.patches[pc].eval(q[own], q[own + 1]);
+    let other = &*pair.shell.patches[po];
+    let mut uv = [q[off], q[off + 1]];
+    for _ in 0..30 {
+        let r = sub(x, other.eval(uv[0], uv[1]));
+        if norm(r) <= tol {
+            break;
+        }
+        let (pu, pv) = crate::patch::derivs(other, uv[0], uv[1]);
+        let (aa, bb, cc) = (dot(pu, pu), dot(pu, pv), dot(pv, pv));
+        let det = aa * cc - bb * bb;
+        if det.is_nan() || det <= 0.0 {
+            return None;
+        }
+        let (ru, rv) = (dot(pu, r), dot(pv, r));
+        uv[0] += (cc * ru - bb * rv) / det;
+        uv[1] += (aa * rv - bb * ru) / det;
+    }
+    if norm(sub(x, other.eval(uv[0], uv[1]))) > tol || !pair.inside(&{ let mut t = q; t[off] = uv[0]; t[off + 1] = uv[1]; t }, 1e-9) {
+        return None;
+    }
+    q[off] = uv[0];
+    q[off + 1] = uv[1];
+    Some(q)
+}
+
 fn corner_end(pair: &Pair, inq: &[f64; 4], outq: &[f64; 4]) -> Option<[f64; 4]> {
     let (a, b) = (pair.da(), pair.db());
     let size = pair.shell.size;

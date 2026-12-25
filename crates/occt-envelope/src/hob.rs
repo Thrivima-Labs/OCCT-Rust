@@ -158,7 +158,7 @@ fn polygon_sd(poly: &[[f64; 2]], q: [f64; 2]) -> f64 {
     }
 }
 
-fn blank_sd(poly: &[[f64; 2]], x: V3) -> f64 {
+pub(crate) fn blank_sd(poly: &[[f64; 2]], x: V3) -> f64 {
     polygon_sd(poly, [x[0].hypot(x[1]), x[2]])
 }
 
@@ -310,11 +310,11 @@ impl Patch for Ruled {
 
 /// Builder state: patches, glues, free sides and mesh grids.
 #[derive(Default)]
-struct Shell {
-    patches: Vec<Box<dyn Patch>>,
-    glue: Vec<Glue>,
-    free: Vec<(usize, Side)>,
-    grids: Vec<(usize, usize)>,
+pub(crate) struct Shell {
+    pub(crate) patches: Vec<Box<dyn Patch>>,
+    pub(crate) glue: Vec<Glue>,
+    pub(crate) free: Vec<(usize, Side)>,
+    pub(crate) grids: Vec<(usize, usize)>,
 }
 
 impl Shell {
@@ -335,7 +335,7 @@ fn quarter_start(k: usize) -> f64 {
 
 /// The blank's closed shell: every meridian edge revolved in four quarters (a disk as a square
 /// and four ruled patches), consecutive edges glued along their common circle.
-fn blank_shell(sh: &mut Shell, poly: &[[f64; 2]], n_quarter: usize, n_along: &dyn Fn(f64) -> usize) -> Result<(), String> {
+pub(crate) fn blank_shell(sh: &mut Shell, poly: &[[f64; 2]], n_quarter: usize, n_along: &dyn Fn(f64) -> usize) -> Result<(), String> {
     let n = poly.len();
     let on_axis = |p: [f64; 2]| p[0].abs() <= 1e-12;
     // per edge, the four (patch, side) at its start circle and at its end circle
@@ -728,7 +728,7 @@ pub fn raw_shell(hob: &Hob) -> Result<(RawShell<'static>, Vec<(usize, usize)>), 
     let (t0, t1) = (hob.t0, hob.t1);
     let inside = move |x: V3| blank_sd(&hc.blank, x).max(-cut_f(&hc, t0, t1, x));
     let grids = sh.grids;
-    Ok((RawShell { patches: sh.patches, glue: sh.glue, inside: Box::new(inside), size, free: sh.free, collapsed: Vec::new() }, grids))
+    Ok((RawShell { patches: sh.patches, glue: sh.glue, inside: Box::new(inside), size, free: sh.free, collapsed: Vec::new(), work_sd: None }, grids))
 }
 
 #[cfg(test)]

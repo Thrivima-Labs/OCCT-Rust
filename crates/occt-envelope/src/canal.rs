@@ -673,7 +673,7 @@ pub fn raw_shell(
     let size = norm(sub(hi, lo));
     let pull = PullBack::new(motion, t0, t1);
     let (patches, glue, grids) = layout(&c, &blows, base(size))?;
-    Ok((RawShell { patches, glue, inside: Box::new(move |x| swept_sd(&c, &pull, x)), size, free: Vec::new(), collapsed: Vec::new() }, grids))
+    Ok((RawShell { patches, glue, inside: Box::new(move |x| swept_sd(&c, &pull, x)), size, free: Vec::new(), collapsed: Vec::new(), work_sd: None }, grids))
 }
 
 #[cfg(test)]

@@ -289,6 +289,37 @@ pub fn sweep_polyhedron_report(
     assemble::solid_from_raw(&raw, &grids)
 }
 
+/// A blank of revolution about z less everything a convex polyhedron passes through under
+/// `motion` over `[t0, t1]`: a gear blank cut by its mate's tooth as a generating cutter cuts.
+/// Only the tool's parts that ever reach the blank are swept (their sheets, and the blank's
+/// shell, make the raw boundary; see [`poly::raw_shell_cut`]), so a face that never reaches it
+/// may do anything there, sliding in its own plane included.
+pub fn cut_revolved_blank(
+    blank: &poly::RevolvedBlank,
+    tool: &poly::Polyhedron,
+    motion: &CompoundMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<Shape, EnvelopeError> {
+    cut_revolved_blank_report(blank, tool, motion, t0, t1).map(|x| x.0)
+}
+
+/// [`cut_revolved_blank`] with what the construction measured.
+pub fn cut_revolved_blank_report(
+    blank: &poly::RevolvedBlank,
+    tool: &poly::Polyhedron,
+    motion: &CompoundMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<(Shape, assemble::Report), EnvelopeError> {
+    let motion = &motion.simplified();
+    if motion.steps.is_empty() {
+        return Err(EnvelopeError::Unsupported("the motion's steps cancel: the tool does not move".into()));
+    }
+    let (raw, grids) = poly::raw_shell_cut(blank, tool, motion, t0, t1).map_err(EnvelopeError::Unsupported)?;
+    assemble::solid_from_raw(&raw, &grids)
+}
+
 /// A blank of revolution about z less everything a cylindrical worm's thread passes through as
 /// the worm turns `t` about its axis (along x) and the blank `t / teeth` about z, over whole
 /// turns of the blank: a worm wheel or face gear cut by its worm as a hob cuts (see [`hob`]).
