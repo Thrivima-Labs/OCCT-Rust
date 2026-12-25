@@ -59,3 +59,20 @@ fn cut_by_a_bull_nose_slide_raises_the_split_edges_as_occt_does() {
     );
     assert_eq!(t.iter().filter(|&&x| near(x, 5e-6)).count(), 2, "{t:?}");
 }
+
+#[test]
+fn cut_by_a_t_slot_cutter_turning_a_corner_is_valid() {
+    // OCCT 8.0.2's (and 7.9.3's) cut is a valid solid of volume 151161.4160; with the split edges left short of
+    // their pcurves the checker found the faces unorientable.
+    let read = |s: &str| occt_topo::brep_tools::read(s).unwrap().shape;
+    let work = read(include_str!("data/t_slot_corner_work.brep"));
+    let swept = read(include_str!("data/t_slot_corner_swept.brep"));
+    let cut = Cut::new(work, swept);
+    assert!(cut.is_done());
+    assert!(is_valid(cut.shape()), "the cut fails the checker");
+    let v = occt_gprop::volume_properties_eps(cut.shape(), 1e-9, false, false)
+        .unwrap()
+        .0
+        .mass();
+    assert!((v - 151_161.415_986).abs() < 1e-3, "volume {v}");
+}
