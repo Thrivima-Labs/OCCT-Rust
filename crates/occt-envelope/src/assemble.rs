@@ -9,7 +9,7 @@
 //! mapped through the fitted surfaces.
 
 use crate::brep::{bspline_curve, pnt};
-use crate::fit::{fit_curve_capped, fit_curve_metric, fit_surface, fit_surface_graded, graded_knots, CurveFit, SurfaceFit};
+use crate::fit::{fit_curve_capped, fit_curve_metric, fit_surface_graded, fit_surface_local, graded_knots, CurveFit, SurfaceFit};
 use crate::motion::{norm, sub, V3};
 use crate::patch::RawShell;
 use crate::ssi::{trace_all, Traced};
@@ -435,14 +435,33 @@ fn loops_box(ctx: &Ctx, f: &DFace, map: &dyn Fn(P2) -> P2) -> [f64; 4] {
     d
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: fit k times tighter on this thread, for convergence studies (how the solid
+    /// moves as the tolerances shrink). A build never depends on anything but its arguments.
+    pub(crate) static FIT_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+}
+
+fn fit_scale() -> f64 {
+    #[cfg(test)]
+    {
+        FIT_SCALE.with(|k| k.get()).max(1.0)
+    }
+    #[cfg(not(test))]
+    {
+        1.0
+    }
+}
+
 fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], boxes: &FaceBoxes, report: &mut Report) -> Result<Shape, EnvelopeError> {
     let shell = ctx.shell;
     let size = shell.size;
-    let tol = crate::FIT_TOLERANCE * size;
+    let scale = fit_scale();
+    let tol = crate::FIT_TOLERANCE * size / scale;
     // trimming curves are placed to EDGE_TOLERANCE: where two sheets cross at a small angle
     // their crossing is only defined that well, and a trim displaced by δ along nearly
     // coincident sheets changes the solid by O(δ²)
-    let etol = crate::EDGE_TOLERANCE * size;
+    let etol = crate::EDGE_TOLERANCE * size / scale;
     let np = shell.patches.len();
     let _ = np;
     let mut fits: Vec<Option<SurfaceFit>> = vec![None; tr.faces.len()];
@@ -482,8 +501,14 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], boxes: &FaceBoxes, r
                 }
                 fit
             } else {
-                fit_surface(&ev, (d[0], d[1]), (d[2], d[3]), tol, (8, 8)).map_err(approx)?
+                // breakpoints where the face needs them: a uniform grid refined by doubling paid
+                // for one hard place (next to a conical point, say) across the whole face, and the
+                // forward crossed tumble's STEP file was 31 MB for 68 faces
+                fit_surface_local(&ev, (d[0], d[1]), (d[2], d[3]), tol).map_err(approx)?
             };
+            if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                eprintln!("face {fi} on patch {k}{}: {} x {} spans", if charts[fi].is_some() { " (tip chart)" } else { "" }, fit.uknots.len() - 1, fit.vknots.len() - 1);
+            }
             report.max_surface_error = report.max_surface_error.max(fit.error);
             fits[fi] = Some(fit);
         }

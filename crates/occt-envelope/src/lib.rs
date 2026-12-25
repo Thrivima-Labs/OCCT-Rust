@@ -489,6 +489,120 @@ mod tests {
         assert!(rep.max_surface_error <= 1e-9 && rep.max_curve_error <= 1e-8, "{rep:?}");
         let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-6, false, false).unwrap().0.mass();
         assert!((v - 16.610999701619).abs() < 1e-5 * v, "volume {v} ({rep:?})");
+        // its faces' poles: 313077 when every face but those at the tips was fitted on a uniform
+        // grid refined by doubling (a 31 MB STEP file the benchmark's measurer took 31 s over)
+        let mut poles = 0;
+        let mut ex = occt_topo::top_exp::Explorer::find(&s, occt_topo::ShapeEnum::Face);
+        while ex.more() {
+            let f = occt_topo::Face::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            if let (Some(sf), _) = occt_topo::brep::tool::surface(&f) {
+                if let occt_geom::Surface::BSpline(b) = &*sf {
+                    poles += b.nb_u_poles() * b.nb_v_poles();
+                }
+            }
+        }
+        assert!(poles < 110_000, "{poles} poles");
+    }
+
+    /// On the reverse crossed tumble a continuation came back across the glue it had left by and
+    /// traced a crossing next to a swallowtail's tip again (6e-7 from the first at the tip), and
+    /// the two tips so close refused every tip cell. The second trace is dropped, as the same
+    /// root of the crossing equations at the nodes where they are well conditioned, and no two of
+    /// the curves kept are one.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn the_reverse_crossed_tumble_traces_each_crossing_once() {
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let (l, a) = (45f64.to_radians(), 20f64.to_radians());
+        let (q, u) = ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()]);
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, 1.0).simplified();
+        let (t0, t1) = (-100f64.to_radians(), 100f64.to_radians());
+        // the mesh sweep_canal_report takes
+        let nt = ((96.0 * (t1 - t0)) as usize).clamp(64, 1024);
+        let base = |size: f64| (192, nt, ((8.0 + (size / tool.r).max(1.0).sqrt()) as usize).clamp(12, 64));
+        let (raw, grids) = canal::raw_shell(&tool, &m, t0, t1, &base).unwrap();
+        let mesh = patch::mesh(&raw, &grids).unwrap();
+        ssi::DROPPED.with(|n| n.set(0));
+        let curves = ssi::trace_all(&raw, &mesh).unwrap();
+        assert!(ssi::DROPPED.with(|n| n.get()) >= 1);
+        for i in 0..curves.len() {
+            for j in i + 1..curves.len() {
+                assert_eq!(ssi::same_curve(&raw, &curves[i], &curves[j]), Ok(false), "curves {i} and {j}");
+            }
+        }
+        // where two curves meet on a patch (a crossing going on across a glue of its other sheet)
+        // they meet exactly: the junction is solved once, on the glue, and both take it (the
+        // double trace's end and the curve it doubled were placed 5.8e-8 apart, normalised)
+        let images = |c: &ssi::Traced| {
+            let (q0, q1) = (c.q[0], *c.q.last().unwrap());
+            [(c.pa, [q0[0], q0[1]]), (c.pb, [q0[2], q0[3]]), (c.pa, [q1[0], q1[1]]), (c.pb, [q1[2], q1[3]])]
+        };
+        let mut meetings = 0;
+        for i in 0..curves.len() {
+            for j in i + 1..curves.len() {
+                for (p, x) in images(&curves[i]) {
+                    for (r, y) in images(&curves[j]) {
+                        let d = raw.patches[p].domain();
+                        let gap = ((x[0] - y[0]) / (d[1] - d[0])).hypot((x[1] - y[1]) / (d[3] - d[2]));
+                        if p == r && gap < 1e-6 {
+                            assert!(gap < 1e-13, "curves {i} and {j} meet on patch {p} {gap:.1e} apart");
+                            meetings += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(meetings > 0);
+    }
+
+    /// Builds the reverse crossed tumble and prints the result or the refusal (a probe).
+    #[test]
+    #[ignore = "probe"]
+    fn probe_reverse_crossed_tumble() {
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let (l, a) = (45f64.to_radians(), 20f64.to_radians());
+        let (q, u) = ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()]);
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, 1.0);
+        let t0 = std::time::Instant::now();
+        match sweep_canal_report(&tool, &m, -100f64.to_radians(), 100f64.to_radians()) {
+            Ok((s, rep)) => {
+                let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+                let ar = occt_gprop::brep_gprop::surface_properties_eps(&s, 1e-9, false).unwrap().0.mass();
+                eprintln!("reverse: volume {v:.12} area {ar:.12} ({rep:?}) {:.1} s", t0.elapsed().as_secs_f64());
+            }
+            Err(e) => eprintln!("reverse: refused ({e}) {:.1} s", t0.elapsed().as_secs_f64()),
+        }
+    }
+
+    /// The convergence study behind the crossed tumbles' accuracy (docs/occt-envelope.md): the
+    /// forward tumble fitted 1, 4 and 16 times tighter, with its volume and area or the refusal.
+    #[test]
+    #[ignore = "study: cargo test --release -- --ignored --nocapture tightening"]
+    fn forward_crossed_tumble_tightening() {
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let (l, a) = (45f64.to_radians(), 20f64.to_radians());
+        let (q, u) = ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()]);
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, -1.0);
+        for k in [1.0, 4.0, 16.0] {
+            assemble::FIT_SCALE.with(|c| c.set(k));
+            let t0 = std::time::Instant::now();
+            match sweep_canal_report(&tool, &m, -100f64.to_radians(), 100f64.to_radians()) {
+                Ok((s, rep)) => {
+                    let g = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0;
+                    let ar = occt_gprop::brep_gprop::surface_properties_eps(&s, 1e-9, false).unwrap().0.mass();
+                    eprintln!("×{k}: volume {:.12} area {ar:.12} surface {:.1e} curve {:.1e} ({:.1} s)", g.mass(), rep.max_surface_error, rep.max_curve_error, t0.elapsed().as_secs_f64());
+                }
+                Err(e) => eprintln!("×{k}: refused ({e}) ({:.1} s)", t0.elapsed().as_secs_f64()),
+            }
+        }
+        assemble::FIT_SCALE.with(|c| c.set(1.0));
     }
 
     /// The tumbling torus at tube ×1.105 (r = 0.5525, not a bench number) was refused: a
