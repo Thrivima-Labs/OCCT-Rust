@@ -413,3 +413,62 @@ fn bull_nose_along_a_line_an_arc_and_a_line() {
     );
     assert!(rel(v, ve) < 1e-9);
 }
+
+/// A ball screwed round an axis at a lead that grows as it climbs (6 at the start, 0.6 more each
+/// turn, one and a half turns at radius 10): a tube round the centre's path, πρ²L + 4πρ³/3, with
+/// L = ∫ √(R² + rise′(t)²) dt (the path's curvature stays far below 1/ρ and its turns are more
+/// than 2ρ apart, so the tube meets itself nowhere).
+#[test]
+fn ball_screwed_at_a_growing_lead_is_a_tube_round_its_path() {
+    let tp = 2.0 * PI;
+    let (c1, c2) = (6.0 / tp, 0.3 / (tp * tp));
+    let m = occt_solidsweep::VariableScrew::new(Ax1::from_d(occt_gp::D::Z), vec![0.0, c1, c2]);
+    let ball = MakeOneAxis::sphere_center(Pnt::new(10.0, 0.0, 0.0), 2.0)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let t1 = 3.0 * PI;
+    let n = 2000;
+    let h = t1 / n as f64;
+    // Simpson's rule on a smooth integrand
+    let f = |t: f64| (100.0 + (c1 + 2.0 * c2 * t).powi(2)).sqrt();
+    let mut l = f(0.0) + f(t1);
+    for k in 1..n {
+        l += f(k as f64 * h) * if k % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    l *= h / 3.0;
+    let s = sweep_solid_general(&ball, &m, 0.0, t1).unwrap_or_else(|e| panic!("{e}"));
+    let (v, ve) = (vol(&s), 4.0 * PI * l + 32.0 * PI / 3.0);
+    eprintln!(
+        "ball screwed at a growing lead: volume {v} vs {ve} ({:.2e})",
+        rel(v, ve)
+    );
+    assert!(rel(v, ve) < 1e-7);
+}
+
+/// brep-bench's square-thread-at-a-growing-lead with its whole bar (4..12 × −8..8 × −1..1): the
+/// circles of radius 12 to 14.4 about the axis meet the bar twice (either side of its far end),
+/// so some world points are passed through twice. The envelope's volume integral counts those
+/// twice and agrees with its own solid, but the solid misses the tool's points near the faces
+/// y = ±8: refused, never returned.
+#[test]
+fn bar_whose_orbits_meet_it_twice_is_refused_at_a_growing_lead() {
+    let tp = 2.0 * PI;
+    let m = occt_solidsweep::VariableScrew::new(
+        Ax1::from_d(occt_gp::D::Z),
+        vec![0.0, 6.0 / tp, 0.3 / (tp * tp)],
+    );
+    let bar = occt_prim::api::MakeBox::from_corners(
+        &Pnt::new(4.0, -8.0, -1.0),
+        &Pnt::new(12.0, 8.0, 1.0),
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let r = sweep_solid_general(&bar, &m, -PI / 2.0, 0.0);
+    assert!(
+        matches!(&r, Err(occt_solidsweep::SweepError::Envelope(_))),
+        "{:?}",
+        r.map(|s| vol(&s))
+    );
+}
