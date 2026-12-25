@@ -748,6 +748,7 @@ dependencies = [
  "occt-check",
  "occt-classify",
  "occt-envelope",
+ "occt-feat",
  "occt-fillet",
  "occt-geom",
  "occt-geomfill",

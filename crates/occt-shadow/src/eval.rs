@@ -2329,6 +2329,8 @@ fn is_supported_feature_kind(kind: &str) -> bool {
 pub fn occt_rs_only(kind: &str, params: &serde_json::Map<String, Value>) -> bool {
     match kind {
         "motion_sweep" | "transition_loft" | "minkowski_sum" => true,
+        "chamfer" => param_choice(params, "type", "equal") == "variable",
+        "loft" => !param_refs(params, "guides").is_empty(),
         "fillet" => {
             param_choice(params, "type", "constant") != "variable"
                 && matches!(
@@ -3075,6 +3077,151 @@ fn resolve_profiles(
 
 /// Name the faces of a freshly extruded `MakePrism` solid:
 /// `{fid}.start`, `{fid}.end`, and `{fid}.side.{sketch_entity_id}`.
+/// Extrude Up to face, `up_to_rule` 2: the prism of `face` along `dir` up to the Up to face
+/// (`occt_feat::MakePrism`, the feature alone, `perform_until`), with gc-features' face names:
+/// `start`, `end` (on the target) and `side.<edge>`. `None` when the target is a plane parallel to
+/// the sketch: the prism to its plane is the same.
+fn extrude_until_face(
+    fid: &str,
+    face: &Face,
+    edge_tags: &[(Edge, String)],
+    dir: [f64; 3],
+    params: &serde_json::Map<String, Value>,
+    state: &EvalState,
+) -> Result<Option<(Shape, Vec<String>)>, String> {
+    let up_ref = param_refs(params, "up_to")
+        .first()
+        .copied()
+        .ok_or("up_to_face missing up_to ref")?;
+    let entry = state
+        .find_face(up_ref)
+        .ok_or_else(|| format!("up_to face `{up_ref}` not found"))?;
+    let g = extract_face_geom(&entry.face);
+    if let SurfKind::Plane { normal, .. } = g.surf {
+        if len3(cross3(normal, dir)) < 1e-9 {
+            return Ok(None);
+        }
+    }
+    if param_expr(params, "draft", &HashMap::new()).is_ok_and(|d| d.abs() > 1e-9) {
+        return Err(
+            "a draft angle needs an Up to face that is a plane parallel to the sketch".to_string(),
+        );
+    }
+    let sbase = state
+        .bodies
+        .get(&entry.body_id)
+        .ok_or("the Up to face's part is gone")?
+        .clone();
+    let d = Dir::new(dir[0], dir[1], dir[2]).map_err(|e| format!("extrude direction: {e:?}"))?;
+    // The form ends on the target's surface, extended without bound: a profile point whose line
+    // along the extrude misses the face itself would end past it, somewhere on the extension.
+    if !rays_meet_face(face, &d, &entry.face)? {
+        return Err(
+            "the Up to face does not cross the whole profile: pick an Up to face that lies across the whole profile"
+                .to_string(),
+        );
+    }
+    let mut mp = occt_feat::MakePrism::new(&sbase, face.as_shape(), None, &d, 2, false);
+    mp.perform_until(entry.face.as_shape())
+        .map_err(|e| format!("{e}: pick an Up to face that lies across the whole profile"))?;
+    if !mp.is_done() {
+        return Err(format!(
+            "the extrude cannot end on the Up to face ({:?}): pick a face that lies across the whole profile",
+            mp.prism_status()
+        ));
+    }
+    let shape = ensure_positive_solid(mp.shape().clone());
+    let faces = shape_faces_ordered(&shape);
+    let mut names: Vec<Option<String>> = vec![None; faces.len()];
+    let mark = |src: &[Shape], label: &str, names: &mut [Option<String>]| {
+        for s in src {
+            let mut fm = IndexedMapOfShape::new();
+            top_exp::map_shapes(s, ShapeEnum::Face, &mut fm);
+            for k in 1..=fm.extent() {
+                for (i, bf) in faces.iter().enumerate() {
+                    if names[i].is_none() && bf.as_shape().is_same(fm.find_key(k)) {
+                        names[i] = Some(label.to_string());
+                    }
+                }
+            }
+        }
+    };
+    let first = mp.form.first_shape().to_vec();
+    let last = mp.form.last_shape().to_vec();
+    mark(&first, &format!("{fid}.start"), &mut names);
+    mark(&last, &format!("{fid}.end"), &mut names);
+    for (edge, eid) in edge_tags {
+        let generated = mp.form.generated(edge.as_shape()).to_vec();
+        mark(&generated, &format!("{fid}.side.{eid}"), &mut names);
+    }
+    // Faces the history did not name: on the target is the end, a plane through the profile the
+    // start, and a side is the one along the profile edge it runs beside.
+    let geoms: Vec<FaceGeom> = faces.iter().map(extract_face_geom).collect();
+    let start_pt = extract_face_geom(face).centroid;
+    let mut out: Vec<String> = names
+        .into_iter()
+        .enumerate()
+        .map(|(i, nm)| {
+            nm.unwrap_or_else(|| {
+                let gi = &geoms[i];
+                if face_match_score(&g, gi, false).is_some() {
+                    return format!("{fid}.end");
+                }
+                if let SurfKind::Plane { normal, .. } = gi.surf {
+                    if dot3(normal, dir) < -(1.0 - 1e-4)
+                        && dot3(sub3(gi.centroid, start_pt), dir).abs() < 1e-6
+                    {
+                        return format!("{fid}.start");
+                    }
+                }
+                edge_tags
+                    .iter()
+                    .min_by(|(a, _), (b, _)| {
+                        let da = len3(cross3(sub3(gi.centroid, edge_midpoint(a)), dir));
+                        let db = len3(cross3(sub3(gi.centroid, edge_midpoint(b)), dir));
+                        da.total_cmp(&db)
+                    })
+                    .map(|(_, eid)| format!("{fid}.side.{eid}"))
+                    .unwrap_or_else(|| format!("{fid}.f{i}"))
+            })
+        })
+        .collect();
+    let centroids: Vec<[f64; 3]> = geoms.iter().map(|g| g.centroid).collect();
+    dedupe_names(&centroids, &mut out);
+    Ok(Some((shape, out)))
+}
+
+/// Whether the line along `d` from every sampled point of the profile's boundary (each edge's
+/// ends and 15 points between) meets `target` inside its bounds, ahead of the profile.
+fn rays_meet_face(profile: &Face, d: &Dir, target: &Face) -> Result<bool, String> {
+    let mut inter = occt_classify::brep_class3d::CurvesFaceIntersector::with_tolerance(
+        target, 1e-7, true, false,
+    )
+    .map_err(|e| format!("Up to face: {e}"))?;
+    let mut ex = occt_topo::Explorer::find(profile.as_shape(), ShapeEnum::Edge);
+    while ex.more() {
+        let e = Edge::from_shape_unchecked(ex.current().clone());
+        ex.next();
+        let Ok((Some(c), f, l)) = bt::curve_transformed(&e) else {
+            continue;
+        };
+        for k in 0..=16 {
+            let p = c
+                .d0(f + (l - f) * k as f64 / 16.0)
+                .map_err(|e| format!("profile edge: {e}"))?;
+            inter
+                .perform(&occt_gp::Lin::from_pnt_dir(p, *d), -1e-7, f64::INFINITY)
+                .map_err(|e| format!("Up to face: {e}"))?;
+            let hit =
+                (1..=inter.nb_pnt()).any(|i| inter.state(i) != occt_topo::top_abs::State::Out);
+            if !hit {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn name_prism_faces(
     fid: &str,
     mp: &mut MakePrism,
@@ -3548,6 +3695,7 @@ fn eval_extrude(
     let flip_rule = param_i64(params, "flip_rule", 1);
     let legacy_flip = flip_rule < 2;
     let offset_rule2 = param_i64(params, "offset_rule", 1) >= 2;
+    let up_to_rule2 = param_i64(params, "up_to_rule", 1) >= 2;
     let draft_rule2 = param_i64(params, "draft_rule", 1) >= 2;
     let start_offset = param_expr(params, "start_offset", vars).unwrap_or(0.0);
 
@@ -3690,6 +3838,16 @@ fn eval_extrude(
                 }
             }
 
+            // `up_to_rule` 2: the end takes the Up to face's shape (BRepFeat_MakePrism's Until),
+            // unless the face is a plane parallel to the sketch, where the centre's plane is it.
+            if end == "up_to_face" && up_to_rule2 {
+                if let Some(built_until) =
+                    extrude_until_face(fid, &face, &edge_tags, dir, params, state)?
+                {
+                    built.push(built_until);
+                    continue;
+                }
+            }
             let vec = Vec3::new(dir[0] * len, dir[1] * len, dir[2] * len);
             let mut mp = MakePrism::new(face.as_shape(), &vec, true, true)
                 .map_err(|e| format!("MakePrism: {e}"))?;
@@ -4621,6 +4779,26 @@ fn eval_chamfer(
     } else {
         None
     };
+    // Variable: `distance` -> `distance_end` on the first face, `distance2` -> `distance2_end` on
+    // the other, from the edge's start to its end (`MakeChamfer::add_variable`, one edge a build).
+    let variable = if ctype == "variable" {
+        let mut v = [0.0; 3];
+        for (k, key) in ["distance_end", "distance2", "distance2_end"]
+            .iter()
+            .enumerate()
+        {
+            v[k] = match param_expr(params, key, vars) {
+                Ok(d) if d > 0.0 => d,
+                Ok(d) => {
+                    return FeatureOutcome::Err(format!("chamfer {key} must be > 0 (got {d})"))
+                }
+                Err(e) => return FeatureOutcome::Err(format!("chamfer {key}: {e}")),
+            };
+        }
+        Some(v)
+    } else {
+        None
+    };
 
     let edge_refs = param_refs(params, "edges");
     let by_body: BTreeMap<String, Vec<(Edge, Option<Face>)>> = if edge_refs.is_empty() {
@@ -4646,6 +4824,11 @@ fn eval_chamfer(
         }
     };
 
+    if variable.is_some() && by_body.values().map(Vec::len).sum::<usize>() != 1 {
+        return FeatureOutcome::Err(
+            "a variable chamfer takes one edge: add a chamfer for each edge".to_string(),
+        );
+    }
     for (bid, picked) in by_body {
         let existing = state.bodies[&bid].clone();
         let old_names = state.body_face_names.get(&bid).cloned().unwrap_or_default();
@@ -4665,6 +4848,15 @@ fn eval_chamfer(
         let srcs = state.body_face_sources(&bid, false);
         let mut mk = occt_fillet::MakeChamfer::new(existing.clone());
         for (e, hint_f) in &picked {
+            if let Some([d_end, d2, d2_end]) = variable {
+                let Some(f) = chamfer_first_side(&existing, e, hint_f.as_ref(), flip) else {
+                    return FeatureOutcome::Err(
+                        "chamfer: the edge has no face on its first side".to_string(),
+                    );
+                };
+                mk.add_variable((dist, d_end), (d2, d2_end), e, &f);
+                continue;
+            }
             if dist2.is_some() || angle_rad.is_some() {
                 if let Some(f) = chamfer_first_side(&existing, e, hint_f.as_ref(), flip) {
                     if let Some(d2) = dist2 {
@@ -6664,6 +6856,10 @@ fn eval_loft(
         return FeatureOutcome::Err("loft resolved fewer than 2 profiles".to_string());
     }
 
+    let guide_refs = param_refs(params, "guides");
+    if !guide_refs.is_empty() {
+        return loft_on_guides(fid, &profiles, &guide_refs, op, &scope_ids, state);
+    }
     let mut ts = ThruSections::new(solid, ruled, 1e-6);
     for prof in &profiles {
         let wire: Wire = match occt_brepbuilder::tools::outer_wire(&prof.face) {
@@ -6706,6 +6902,71 @@ fn eval_loft(
     }
 
     apply_body_op(fid, op, shape, names, &scope_ids, state)
+}
+
+/// Loft along guide curves (`occt_brepfill::api::LoftWithGuides`): the sections' outer wires in
+/// order, each guide one curve (or a chain of sketch curves) through a vertex of every section.
+/// Names: `start`, `end`, and `loft.<i>` for the side faces in order.
+fn loft_on_guides(
+    fid: &str,
+    profiles: &[ResolvedProfile],
+    guide_refs: &[&str],
+    op: &str,
+    scope_ids: &[String],
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let mut loft = occt_brepfill::api::LoftWithGuides::new(true);
+    for prof in profiles {
+        match occt_brepbuilder::tools::outer_wire(&prof.face) {
+            Ok(w) => loft.add_wire(&w),
+            Err(e) => return FeatureOutcome::Err(format!("loft section: {e}")),
+        }
+    }
+    for r in guide_refs {
+        let edges = match resolve_path_edges(&[*r], state) {
+            Ok(e) if !e.is_empty() => e,
+            Ok(_) => return FeatureOutcome::Err(format!("guide `{r}` has no curve")),
+            Err(e) => return FeatureOutcome::Err(format!("guide `{r}`: {e}")),
+        };
+        if edges.len() == 1 {
+            loft.add_guide(edges[0].as_shape());
+        } else {
+            match build_path_wire(&edges) {
+                Ok(w) => loft.add_guide(w.as_shape()),
+                Err(e) => return FeatureOutcome::Err(format!("guide `{r}`: {e}")),
+            }
+        }
+    }
+    if let Err(e) = loft.build() {
+        return FeatureOutcome::Err(format!("loft along guides: {e}"));
+    }
+    let (shape, first, last) = match (loft.shape(), loft.first_face(), loft.last_face()) {
+        (Ok(s), Ok(f), Ok(l)) => (s.clone(), f.cloned(), l.cloned()),
+        _ => return FeatureOutcome::Err("loft along guides: no result".to_string()),
+    };
+    let shape = ensure_positive_solid(shape);
+    let faces = shape_faces_ordered(&shape);
+    let mut side = 0;
+    let names: Vec<String> = faces
+        .iter()
+        .map(|f| {
+            if first
+                .as_ref()
+                .is_some_and(|x| x.as_shape().is_same(f.as_shape()))
+            {
+                format!("{fid}.start")
+            } else if last
+                .as_ref()
+                .is_some_and(|x| x.as_shape().is_same(f.as_shape()))
+            {
+                format!("{fid}.end")
+            } else {
+                side += 1;
+                format!("{fid}.loft.{}", side - 1)
+            }
+        })
+        .collect();
+    apply_body_op(fid, op, shape, names, scope_ids, state)
 }
 
 /// Bodies named in `merge_scope`.
@@ -8492,13 +8753,18 @@ fn eval_shell(
         }
     }
 
+    // The corner join (gc-features: sharp unless `join` is arc). The repairs keep it: a wall
+    // rounded where sharp was asked for is a different part.
+    let join = match param_choice(params, "join", "intersection") {
+        "arc" => JoinType::Arc,
+        _ => JoinType::Intersection,
+    };
     // Progressive shell attempts matching gc-occt/cpp/ops.cpp::op_shell:
-    // default join -> complete intersection mode -> tighter tol -> arc join fallback.
-    let attempts: [(f64, bool, JoinType, bool); 4] = [
-        (1e-3, false, JoinType::Intersection, false),
-        (1e-3, true, JoinType::Intersection, true),
-        (1e-4, false, JoinType::Intersection, false),
-        (1e-3, false, JoinType::Arc, false),
+    // default join -> complete intersection mode -> tighter tol.
+    let attempts: [(f64, bool, bool); 3] = [
+        (1e-3, false, false),
+        (1e-3, true, true),
+        (1e-4, false, false),
     ];
 
     for (bid, closing_faces) in by_body {
@@ -8508,7 +8774,22 @@ fn eval_shell(
             .map(|v| v.mass());
         let srcs = state.body_face_sources(&bid, false);
         let mut chosen: Option<Shape> = None;
-        for &(tol, complete, join, remove_int) in &attempts {
+        if closing_faces.is_empty() {
+            // No opening: the part less its inner offset (or its outer offset less the part), one
+            // solid with a closed cavity. OCCT's thick solid gives back the offset body alone.
+            let mut ts = MakeThickSolid::new();
+            ts.make_closed_hollow_by_join(&existing, offset, 1e-6, false, false, join);
+            if !ts.is_done() {
+                return FeatureOutcome::Err(
+                    "shell: the part's offset by the wall could not be built".to_string(),
+                );
+            }
+            chosen = Some(ensure_positive_solid(ts.shape().clone()));
+        }
+        for &(tol, complete, remove_int) in &attempts {
+            if chosen.is_some() {
+                break;
+            }
             let mut ts = MakeThickSolid::new();
             ts.make_thick_solid_by_join(
                 &existing,
@@ -9292,6 +9573,56 @@ fn eval_thicken(
         }
         sew.sewed_shape().clone()
     };
+
+    // `join` arc / intersection: the join offset in thickening mode (gc-occt `op_thicken_join`),
+    // where the sheet's faces meet at a crease the wall's corner is round or sharp.
+    let join = match param_choice(params, "join", "simple") {
+        "arc" => Some(JoinType::Arc),
+        "intersection" => Some(JoinType::Intersection),
+        _ => None,
+    };
+    if let Some(join) = join {
+        let mut mo = MakeOffset::new();
+        mo.initialize(
+            &shell_shape,
+            thickness,
+            1e-6,
+            OffsetMode::Skin,
+            false,
+            false,
+            join,
+            true,
+            false,
+        );
+        mo.make_offset_shape();
+        if !mo.is_done() {
+            return FeatureOutcome::Err(format!(
+                "thicken: the sheet's offset by {thickness} could not be built ({:?})",
+                mo.error()
+            ));
+        }
+        let mut solid = mo.shape().clone();
+        if solid.shape_type() == ShapeEnum::Shell {
+            match occt_brepbuilder::MakeSolid::from_shells(&[
+                occt_topo::topods::Shell::from_shape_unchecked(solid.clone()),
+            ]) {
+                Ok(ms) => solid = ms.shape().clone(),
+                Err(e) => {
+                    return FeatureOutcome::Err(format!("thicken: the offset does not close: {e}"))
+                }
+            }
+        }
+        let solid = ensure_positive_solid(solid);
+        if !shape_is_valid_brep(&solid) {
+            return FeatureOutcome::Err("thicken: the offset solid is not valid".to_string());
+        }
+        let names = (0..face_count(&solid))
+            .map(|i| format!("{fid}.thicken.{i}"))
+            .collect();
+        let op = param_choice(params, "operation", "new");
+        let scope_ids = merge_scope_ids(params, state);
+        return apply_body_op(fid, op, solid, names, &scope_ids, state);
+    }
 
     // Match gc-occt/cpp/ops.cpp::op_thicken: try MakeThickSolidBySimple on the face/shell first.
     let mut ts = MakeThickSolid::new();
@@ -10717,6 +11048,504 @@ mod tests {
                 .contains("rho"),
             "{:?}",
             w.features_status["fil"]
+        );
+    }
+
+    fn sk_poly(id: &str, order: &str, plane: &str, pts: &[(f64, f64)]) -> (String, Value) {
+        let n = pts.len();
+        (
+            id.to_string(),
+            json!({
+                "id": id, "name": id, "order": order, "kind": "sketch",
+                "params": {
+                    "plane": {"t": "refs", "v": [plane]},
+                    "geometry": {"t": "json", "v": {
+                        "points": pts.iter().enumerate().map(|(i, (x, y))| json!({"id": format!("p{i}"), "x": x, "y": y})).collect::<Vec<_>>(),
+                        "entities": (0..n).map(|i| json!({"id": format!("l{}", i + 1), "type": "line", "p1": format!("p{i}"), "p2": format!("p{}", (i + 1) % n)})).collect::<Vec<_>>()
+                    }}
+                }
+            }),
+        )
+    }
+
+    fn box_40_20_10() -> Vec<(String, Value)> {
+        vec![
+            ms_rect("sk_box", "A", "plane:top", 0.0, 0.0, 40.0, 20.0),
+            ms_extrude("box", "B", "region:sk_box:l1+l2+l3+l4", 10.0),
+        ]
+    }
+
+    fn part_volume(w: &WorkerStudioResult, id: &str) -> f64 {
+        mass_of(
+            w.bodies
+                .iter()
+                .find(|b| b.id == id)
+                .unwrap_or_else(|| panic!("no part {id}")),
+        )
+        .mass()
+    }
+
+    #[test]
+    fn variable_chamfer_removes_the_wedge_of_its_linear_setbacks() {
+        // The top front edge of a 40 × 20 × 10 block. Square to the edge the chamfer cuts the
+        // triangle of legs d1(t), d2(t), both linear from the edge's start to its end, so it
+        // removes L ∫ d1 d2 / 2 dt: d1 1 → 3, d2 2 → 1 gives 40/2 · (2 + 3/2 − 2/3).
+        let feats = |edges: Value| {
+            let mut f = box_40_20_10();
+            f.push(feat(
+                "ch",
+                "C",
+                "chamfer",
+                json!({
+                    "edges": {"t": "refs", "v": edges},
+                    "type": {"t": "choice", "v": "variable"},
+                    "distance": {"t": "expr", "v": "1 mm"},
+                    "distance_end": {"t": "expr", "v": "3 mm"},
+                    "distance2": {"t": "expr", "v": "2 mm"},
+                    "distance2_end": {"t": "expr", "v": "1 mm"}
+                }),
+            ));
+            f
+        };
+        let w = eval_studio_for_worker(&ms_kind(feats(json!(["edge:box.end|box.side.l1"]))));
+        assert_eq!(
+            w.features_status["ch"]["status"], "ok",
+            "{:?}",
+            w.features_status["ch"]
+        );
+        let v = part_volume(&w, "box");
+        let want = 8000.0 - 20.0 * (2.0 + 1.5 - 2.0 / 3.0);
+        assert!((v - want).abs() < 1e-9 * 8000.0, "{v} vs {want}");
+        // Two edges: one chamfer each.
+        let w = eval_studio_for_worker(&ms_kind(feats(json!([
+            "edge:box.end|box.side.l1",
+            "edge:box.end|box.side.l3"
+        ]))));
+        assert_eq!(w.features_status["ch"]["status"], "error");
+        assert!(
+            w.features_status["ch"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("one edge"),
+            "{:?}",
+            w.features_status["ch"]
+        );
+    }
+
+    #[test]
+    fn loft_on_guides_follows_straight_and_circular_guides() {
+        // A 20 × 20 square at z 0 and a 10 × 10 one at z 30 on four straight guides through their
+        // corners: the frustum of a pyramid, 30/3 · (400 + 100 + 200).
+        let r2 = std::f64::consts::SQRT_2;
+        let diag = |id: &str, order: &str, n: &str, x: &str| {
+            (
+                id.to_string(),
+                json!({
+                    "id": id, "name": id, "order": order, "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": [format!("frame:0,0,0;{n};{x}")]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "a", "x": 10.0 * r2, "y": 0.0}, {"id": "b", "x": 5.0 * r2, "y": 30.0},
+                                {"id": "c", "x": -10.0 * r2, "y": 0.0}, {"id": "d", "x": -5.0 * r2, "y": 30.0}
+                            ],
+                            "entities": [
+                                {"id": "l1", "type": "line", "p1": "a", "p2": "b"},
+                                {"id": "l2", "type": "line", "p1": "c", "p2": "d"}
+                            ]
+                        }}
+                    }
+                }),
+            )
+        };
+        let h = 0.5f64.sqrt();
+        let feats = vec![
+            ms_rect("sk_a", "A", "plane:top", -10.0, -10.0, 10.0, 10.0),
+            ms_rect(
+                "sk_b",
+                "B",
+                "frame:0,0,30;0,0,1;1,0,0",
+                -5.0,
+                -5.0,
+                5.0,
+                5.0,
+            ),
+            diag(
+                "sk_g1",
+                "C",
+                &format!("{h},{},0", -h),
+                &format!("{h},{h},0"),
+            ),
+            diag(
+                "sk_g2",
+                "D",
+                &format!("{h},{h},0"),
+                &format!("{},{h},0", -h),
+            ),
+            feat(
+                "lo",
+                "E",
+                "loft",
+                json!({
+                    "profiles": {"t": "refs", "v": ["region:sk_a:l1+l2+l3+l4", "region:sk_b:l1+l2+l3+l4"]},
+                    "guides": {"t": "refs", "v": ["sline:sk_g1:l1", "sline:sk_g1:l2", "sline:sk_g2:l1", "sline:sk_g2:l2"]},
+                    "operation": {"t": "choice", "v": "new"}
+                }),
+            ),
+        ];
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert_eq!(
+            w.features_status["lo"]["status"], "ok",
+            "{:?}",
+            w.features_status["lo"]
+        );
+        let v = part_volume(&w, "lo");
+        assert!((v - 7000.0).abs() < 1e-9 * 7000.0, "frustum: {v}");
+
+        // A 20 × 10 rectangle at z 0 and at z 30, its x sides carried on circular arcs bulging 3
+        // out at mid-height: every horizontal section a rectangle 2x(z) × 10, so the volume is
+        // 20 (10 · 30 + the arc's segment), the segment of chord 30 and sagitta 3 (radius 39).
+        let arcs = |id: &str, order: &str, y: f64| {
+            (
+                id.to_string(),
+                json!({
+                    "id": id, "name": id, "order": order, "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": [format!("frame:0,{y},0;0,-1,0;1,0,0")]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "c1", "x": -26.0, "y": 15.0}, {"id": "s1", "x": 10.0, "y": 0.0}, {"id": "e1", "x": 10.0, "y": 30.0},
+                                {"id": "c2", "x": 26.0, "y": 15.0}, {"id": "s2", "x": -10.0, "y": 30.0}, {"id": "e2", "x": -10.0, "y": 0.0}
+                            ],
+                            "entities": [
+                                {"id": "a1", "type": "arc", "center": "c1", "start": "s1", "end": "e1"},
+                                {"id": "a2", "type": "arc", "center": "c2", "start": "s2", "end": "e2"}
+                            ]
+                        }}
+                    }
+                }),
+            )
+        };
+        let feats = vec![
+            ms_rect("sk_a", "A", "plane:top", -10.0, -5.0, 10.0, 5.0),
+            ms_rect(
+                "sk_b",
+                "B",
+                "frame:0,0,30;0,0,1;1,0,0",
+                -10.0,
+                -5.0,
+                10.0,
+                5.0,
+            ),
+            arcs("sk_g1", "C", 5.0),
+            arcs("sk_g2", "D", -5.0),
+            feat(
+                "lo",
+                "E",
+                "loft",
+                json!({
+                    "profiles": {"t": "refs", "v": ["region:sk_a:l1+l2+l3+l4", "region:sk_b:l1+l2+l3+l4"]},
+                    "guides": {"t": "refs", "v": ["sline:sk_g1:a1", "sline:sk_g1:a2", "sline:sk_g2:a1", "sline:sk_g2:a2"]},
+                    "operation": {"t": "choice", "v": "new"}
+                }),
+            ),
+        ];
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert_eq!(
+            w.features_status["lo"]["status"], "ok",
+            "{:?}",
+            w.features_status["lo"]
+        );
+        let v = part_volume(&w, "lo");
+        let (r, chord) = (39.0f64, 30.0f64);
+        let th = 2.0 * (chord / 2.0 / r).asin();
+        let want = 20.0 * (10.0 * 30.0 + r * r * (th - th.sin()) / 2.0);
+        assert!((v - want).abs() < 1e-7 * want, "arcs: {v} vs {want}");
+
+        // A guide that misses the sections' corners is refused with the kernel's reason.
+        let mut feats = vec![
+            ms_rect("sk_a", "A", "plane:top", -10.0, -10.0, 10.0, 10.0),
+            ms_rect(
+                "sk_b",
+                "B",
+                "frame:0,0,30;0,0,1;1,0,0",
+                -5.0,
+                -5.0,
+                5.0,
+                5.0,
+            ),
+            sk_poly(
+                "sk_g",
+                "C",
+                "frame:0,0,0;0,-1,0;1,0,0",
+                &[(2.0, 0.0), (1.0, 30.0), (-1.0, 30.0)],
+            ),
+        ];
+        feats.push(feat(
+            "lo",
+            "E",
+            "loft",
+            json!({
+                "profiles": {"t": "refs", "v": ["region:sk_a:l1+l2+l3+l4", "region:sk_b:l1+l2+l3+l4"]},
+                "guides": {"t": "refs", "v": ["sline:sk_g:l1"]},
+                "operation": {"t": "choice", "v": "new"}
+            }),
+        ));
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert_eq!(
+            w.features_status["lo"]["status"], "error",
+            "{:?}",
+            w.features_status["lo"]
+        );
+        assert!(
+            w.features_status["lo"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("loft along guides"),
+            "{:?}",
+            w.features_status["lo"]
+        );
+    }
+
+    #[test]
+    fn shell_and_thicken_joins_and_the_closed_hollow() {
+        let (a, b, c, r) = (40.0, 20.0, 10.0, 2.0);
+        let run_shell = |outward: bool, join: &str, faces: Value| {
+            let mut f = box_40_20_10();
+            f.push(feat(
+                "sh",
+                "C",
+                "shell",
+                json!({
+                    "faces": {"t": "refs", "v": faces},
+                    "thickness": {"t": "expr", "v": "2 mm"},
+                    "outward": {"t": "bool", "v": outward},
+                    "join": {"t": "choice", "v": join}
+                }),
+            ));
+            let w = eval_studio_for_worker(&ms_kind(f));
+            assert_eq!(
+                w.features_status["sh"]["status"], "ok",
+                "{join}: {:?}",
+                w.features_status["sh"]
+            );
+            part_volume(&w, "box")
+        };
+        for (outward, join, faces, want) in [
+            (
+                true,
+                "intersection",
+                json!(["face:box.end"]),
+                (a + 2.0 * r) * (b + 2.0 * r) * (c + r) - a * b * c,
+            ),
+            (
+                true,
+                "arc",
+                json!(["face:box.end"]),
+                a * b * r
+                    + 2.0 * r * (a + b) * c
+                    + PI * r * r * c
+                    + PI * r * r * (a + b) / 2.0
+                    + 2.0 / 3.0 * PI * r.powi(3),
+            ),
+            (
+                false,
+                "intersection",
+                json!([]),
+                a * b * c - 36.0 * 16.0 * 6.0,
+            ),
+            (
+                true,
+                "arc",
+                json!([]),
+                2.0 * r * (a * b + b * c + c * a)
+                    + PI * r * r * (a + b + c)
+                    + 4.0 / 3.0 * PI * r.powi(3),
+            ),
+        ] {
+            let v = run_shell(outward, join, faces.clone());
+            assert!(
+                (v - want).abs() < 1e-7 * want,
+                "shell {outward} {join} {faces}: {v} vs {want}"
+            );
+        }
+
+        // Thicken the top and front faces (a sheet creased along the 40 edge) by 2: two slabs and
+        // the corner along the crease, a square or a quarter disc.
+        let slabs = (40.0 * 20.0 + 40.0 * 10.0) * r;
+        for (join, want) in [
+            ("intersection", slabs + r * r * a),
+            ("arc", slabs + PI * r * r / 4.0 * a),
+        ] {
+            let mut f = box_40_20_10();
+            f.push(feat(
+                "th",
+                "C",
+                "thicken",
+                json!({
+                    "faces": {"t": "refs", "v": ["face:box.end", "face:box.side.l1"]},
+                    "thickness": {"t": "expr", "v": "2 mm"},
+                    "join": {"t": "choice", "v": join},
+                    "operation": {"t": "choice", "v": "new"}
+                }),
+            ));
+            let w = eval_studio_for_worker(&ms_kind(f));
+            assert_eq!(
+                w.features_status["th"]["status"], "ok",
+                "{join}: {:?}",
+                w.features_status["th"]
+            );
+            let v = part_volume(&w, "th");
+            assert!(
+                (v - want).abs() < 1e-7 * want,
+                "thicken {join}: {v} vs {want}"
+            );
+        }
+
+        // Refusals (neither kind is occt-rs only, so the rebuild declines with the reason): a
+        // closed hollow whose wall leaves nothing inside, and a creased sheet thickened 12 into a block
+        // 10 high.
+        let mut f = box_40_20_10();
+        f.push(feat(
+            "sh",
+            "C",
+            "shell",
+            json!({
+                "faces": {"t": "refs", "v": []},
+                "thickness": {"t": "expr", "v": "6 mm"},
+                "join": {"t": "choice", "v": "intersection"}
+            }),
+        ));
+        let w = eval_studio_for_worker(&ms_kind(f));
+        assert!(!w.eligible);
+        assert!(
+            w.fallback_reason
+                .as_deref()
+                .unwrap()
+                .contains("offset by the wall"),
+            "{:?}",
+            w.fallback_reason
+        );
+        let mut f = box_40_20_10();
+        f.push(feat(
+            "th",
+            "C",
+            "thicken",
+            json!({
+                "faces": {"t": "refs", "v": ["face:box.end", "face:box.side.l1"]},
+                "thickness": {"t": "expr", "v": "-12 mm"},
+                "join": {"t": "choice", "v": "arc"},
+                "operation": {"t": "choice", "v": "new"}
+            }),
+        ));
+        let w = eval_studio_for_worker(&ms_kind(f));
+        assert!(!w.eligible);
+        assert!(
+            w.fallback_reason
+                .as_deref()
+                .unwrap()
+                .contains("offset by -12"),
+            "{:?}",
+            w.fallback_reason
+        );
+    }
+
+    #[test]
+    fn up_to_face_ends_on_a_cylinder_and_a_slope() {
+        let sym = |id: &str, order: &str, region: &str| {
+            feat(
+                id,
+                order,
+                "extrude",
+                json!({
+                    "profiles": {"t": "refs", "v": [region]},
+                    "operation": {"t": "choice", "v": "new"},
+                    "end": {"t": "choice", "v": "symmetric"},
+                    "depth": {"t": "expr", "v": "40 mm"}
+                }),
+            )
+        };
+        let post = |id: &str, order: &str, sk: &str, target: &str, rule: Option<i64>| {
+            let mut p = json!({
+                "profiles": {"t": "refs", "v": [format!("region:{sk}:c1")]},
+                "operation": {"t": "choice", "v": "new"},
+                "end": {"t": "choice", "v": "up_to_face"},
+                "up_to": {"t": "refs", "v": [target]}
+            });
+            if let Some(r) = rule {
+                p["up_to_rule"] = json!({"t": "json", "v": r});
+            }
+            feat(id, order, "extrude", p)
+        };
+        let base = || {
+            vec![
+                ms_circle("sk_cy", "A", "plane:front", 20.0, 30.0, 10.0),
+                sym("cy", "B", "region:sk_cy:c1"),
+                sk_poly(
+                    "sk_w",
+                    "C",
+                    "plane:front",
+                    &[(60.0, 20.0), (100.0, 40.0), (60.0, 40.0)],
+                ),
+                sym("we", "D", "region:sk_w:l1+l2+l3"),
+                ms_circle("sk_p", "E", "plane:top", 20.0, 0.0, 3.0),
+                ms_circle("sk_q", "F", "plane:top", 70.0, 0.0, 3.0),
+            ]
+        };
+        // ∫∫ sqrt(100 − u²) over the disc of radius 3: u = 3 sin θ, trapezoid on a periodic integrand.
+        let n = 400;
+        let hh = PI / n as f64;
+        let under: f64 = (0..n)
+            .map(|i| {
+                let th = -PI / 2.0 + (i as f64 + 0.5) * hh;
+                18.0 * th.cos().powi(2) * (100.0 - (3.0 * th.sin()).powi(2)).sqrt() * hh
+            })
+            .sum();
+        let area = PI * 9.0;
+        let mut f = base();
+        f.push(post("p1", "G", "sk_p", "face:cy.side.c1", Some(2)));
+        f.push(post("p2", "H", "sk_q", "face:we.side.l1", Some(2)));
+        let w = eval_studio_for_worker(&ms_kind(f));
+        for id in ["p1", "p2"] {
+            assert_eq!(
+                w.features_status[id]["status"], "ok",
+                "{id}: {:?}",
+                w.features_status[id]
+            );
+        }
+        let (v1, want1) = (part_volume(&w, "p1"), area * 30.0 - under);
+        assert!(
+            (v1 - want1).abs() < 1e-7 * want1,
+            "under the cylinder: {v1} vs {want1}"
+        );
+        let (v2, want2) = (part_volume(&w, "p2"), area * 25.0);
+        assert!(
+            (v2 - want2).abs() < 1e-7 * want2,
+            "under the slope: {v2} vs {want2}"
+        );
+
+        // Saved before the rule: the plane through the face's centre.
+        let mut f = base();
+        f.push(post("p1", "G", "sk_p", "face:cy.side.c1", None));
+        f.push(post("p2", "H", "sk_q", "face:we.side.l1", None));
+        let w = eval_studio_for_worker(&ms_kind(f));
+        assert!((part_volume(&w, "p1") - area * 30.0).abs() < 1e-7 * area * 30.0);
+        assert!((part_volume(&w, "p2") - area * 30.0).abs() < 1e-7 * area * 30.0);
+
+        // A face that does not lie across the whole profile is refused.
+        let mut f = base();
+        f.push(ms_circle("sk_r", "G", "plane:top", 20.0, 0.0, 12.0));
+        f.push(post("p3", "H", "sk_r", "face:cy.side.c1", Some(2)));
+        let w = eval_studio_for_worker(&ms_kind(f));
+        // (An extrude is not occt-rs only: the rebuild declines and OCCT gives its own refusal.)
+        assert!(!w.eligible);
+        assert!(
+            w.fallback_reason
+                .as_deref()
+                .unwrap()
+                .contains("whole profile"),
+            "{:?}",
+            w.fallback_reason
         );
     }
 

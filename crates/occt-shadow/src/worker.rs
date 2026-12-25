@@ -578,7 +578,8 @@ fn compute_bbox(shape: &Shape) -> Option<([f64; 3], [f64; 3])> {
 /// reads the same from either kernel. The fixed-order Gauss rule is exact on planes, cylinders,
 /// cones, spheres and tori and is kept for bodies made of those alone (it is the cheapest); a body
 /// with any other face (a revolved arc, a swept B-spline: the fixed rule is ~1e-5 off there) takes
-/// all ten values to 1e-9 in one Gauss–Kronrod pass (`volume_properties_full`), which costs about
+/// all ten values to 1e-9 in one Gauss–Kronrod pass (`volume_properties_full`), and so does a body
+/// with an edge that is not a line or a conic. That pass costs about
 /// what OCCT's rule takes for the volume alone, and is right where that rule misses a C0 knot.
 pub(crate) fn body_volume_props(shape: &Shape) -> Option<occt_gprop::GProps> {
     const MASS_EPS: f64 = 1e-9;
@@ -597,6 +598,28 @@ pub(crate) fn body_volume_props(shape: &Shape) -> Option<occt_gprop::GProps> {
             ),
             None => true,
         };
+        ex.next();
+    }
+    // An analytic face bounded by a free-form edge (where two cylinders meet, say) is not one the
+    // fixed rule integrates exactly: its few points per edge miss the B-spline pcurve's spans
+    // (5.8e-6 off on a post ended on a cylinder).
+    let mut ex = occt_topo::Explorer::find(shape, ShapeEnum::Edge);
+    while ex.more() && !freeform {
+        let edge = occt_topo::Edge::from_shape_unchecked(ex.current().clone());
+        freeform = bt::curve(&edge).0.is_some_and(|c| {
+            let mut c = c.as_ref();
+            while let occt_geom::Curve::Trimmed(t) = c {
+                c = t.basis_curve().as_ref();
+            }
+            !matches!(
+                c,
+                occt_geom::Curve::Line(_)
+                    | occt_geom::Curve::Circle(_)
+                    | occt_geom::Curve::Ellipse(_)
+                    | occt_geom::Curve::Hyperbola(_)
+                    | occt_geom::Curve::Parabola(_)
+            )
+        });
         ex.next();
     }
     if freeform {
