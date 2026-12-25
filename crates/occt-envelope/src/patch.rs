@@ -25,6 +25,13 @@ pub trait Patch: Sync + Send {
     fn derivs(&self, _u: f64, _v: f64) -> Option<(V3, V3)> {
         None
     }
+    /// A function that vanishes exactly on the patch's cuspidal edges (where its
+    /// parametrisation drops to rank one) and changes sign across them, smooth there, in closed
+    /// form: an offset sheet's `(Pu × Pv)·n / (|Pu||Pv|)` in any parametrisation of the sheet.
+    /// `None` where the patch has none to give.
+    fn cusp(&self, _u: f64, _v: f64) -> Option<f64> {
+        None
+    }
 }
 
 /// A side of a patch's rectangle.
