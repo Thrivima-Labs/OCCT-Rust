@@ -96,6 +96,80 @@ impl Motion {
     }
 }
 
+impl From<occt_motion::Steady> for Motion {
+    fn from(s: occt_motion::Steady) -> Motion {
+        match s {
+            occt_motion::Steady::Slide { direction } => Motion::Slide { direction },
+            occt_motion::Steady::Turn { axis } => Motion::Turn { axis },
+            occt_motion::Steady::Screw { axis, lead } => Motion::Screw { axis, lead },
+        }
+    }
+}
+
+impl From<&Motion> for occt_motion::Steady {
+    fn from(m: &Motion) -> occt_motion::Steady {
+        match *m {
+            Motion::Slide { direction } => occt_motion::Steady::Slide { direction },
+            Motion::Turn { axis } => occt_motion::Steady::Turn { axis },
+            Motion::Screw { axis, lead } => occt_motion::Steady::Screw { axis, lead },
+        }
+    }
+}
+
+/// A steady motion is a rigid motion like any other (and says that it is steady).
+impl occt_motion::RigidMotion for Motion {
+    fn pose(&self, t: f64) -> occt_motion::Pose {
+        occt_motion::Steady::from(self).pose_at(t)
+    }
+    fn twist(&self, _t: f64) -> occt_motion::Twist {
+        occt_motion::Steady::from(self).twist_const()
+    }
+    fn twist_d1(&self, _t: f64) -> occt_motion::Twist {
+        occt_motion::Twist::default()
+    }
+    fn steady(&self) -> Option<occt_motion::SteadyForm> {
+        occt_motion::RigidMotion::steady(&occt_motion::Steady::from(self))
+    }
+    fn speed_bound(&self, y: [f64; 3], t0: f64, t1: f64) -> Option<f64> {
+        occt_motion::RigidMotion::speed_bound(&occt_motion::Steady::from(self), y, t0, t1)
+    }
+}
+
+/// The steady orbit frame of the instantaneous twist `(w, v)` (body coordinates): the motion
+/// that keeps that twist for ever, whose characteristic curves are the general motion's at that
+/// instant (`n̂ · V = 0` does not depend on the twist's size).
+pub(crate) fn frame_of_twist(w: V3, v: V3, scale: f64) -> Result<Frame> {
+    let (nw, nv) = (norm(w), norm(v));
+    if !(nw.is_finite() && nv.is_finite()) || nw * scale + nv <= 1e-300 {
+        return Err(SweepError::BadMotion(
+            "the motion stands still at some instant".into(),
+        ));
+    }
+    // a turn so slow that no point of the tool turns measurably: a slide
+    if nw * scale <= 1e-13 * nv {
+        let d = mul(v, 1.0 / nv);
+        let e1 = perpendicular(d);
+        return Ok(Frame::Linear {
+            e1,
+            e2: cross(d, e1),
+            d,
+            inv_d2: 1.0,
+        });
+    }
+    let a = mul(w, 1.0 / nw);
+    // ω × x + v = ω × (x − o) + k ω, o = ω × v / |ω|², k = ω · v / |ω|²
+    let o = mul(cross(w, v), 1.0 / (nw * nw));
+    let k = dot(w, v) / (nw * nw);
+    let e1 = perpendicular(a);
+    Ok(Frame::Axial {
+        o,
+        e1,
+        e2: cross(a, e1),
+        a,
+        k,
+    })
+}
+
 /// Orbit coordinates of a motion (see the module docs).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Frame {
@@ -138,7 +212,7 @@ impl Frame {
         }
     }
 
-    fn axial(axis: &Ax1, k: f64) -> Frame {
+    pub(crate) fn axial(axis: &Ax1, k: f64) -> Frame {
         let a = from_dir(axis.direction());
         let e1 = perpendicular(a);
         let e2 = cross(a, e1);

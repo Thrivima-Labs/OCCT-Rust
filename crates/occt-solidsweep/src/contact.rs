@@ -604,7 +604,9 @@ pub(crate) fn trace_face(tool: &Tool, fr: &Frame, fi: usize, roots: &[Root]) -> 
     let mut out = Vec::new();
     for (pts, closed, wrap) in polys {
         let pts = refine(f, fr, pts, closed, wrap);
-        clip(tool, fr, f, fi, pts, closed, wrap, roots, &mut out);
+        clip(
+            tool, fr, f, fi, pts, closed, wrap, roots, &saddles, &mut out,
+        );
     }
     out
 }
@@ -716,12 +718,19 @@ fn join_across_seams(f: &FaceGeom, scale: f64, stops: &[V2], polys: &mut Vec<(Ve
                     }
                 }
             }
-            for j in 0..polys.len() {
+            // either end of `i` may be the one on the seam: run `i` both ways
+            for (j, rev_i) in (0..polys.len()).flat_map(|j| [(j, false), (j, true)]) {
                 if i == j || polys[j].1 {
                     continue;
                 }
+                if rev_i {
+                    polys[i].0.reverse();
+                }
                 let end_i = *polys[i].0.last().unwrap();
                 if is_stop(end_i) {
+                    if rev_i {
+                        polys[i].0.reverse();
+                    }
                     continue;
                 }
                 for rev in [false, true] {
@@ -746,6 +755,9 @@ fn join_across_seams(f: &FaceGeom, scale: f64, stops: &[V2], polys: &mut Vec<(Ve
                         changed = true;
                         break 'outer;
                     }
+                }
+                if rev_i {
+                    polys[i].0.reverse();
                 }
             }
         }
@@ -822,6 +834,7 @@ fn clip(
     closed: bool,
     wrap: V2,
     roots: &[Root],
+    saddles: &[V2],
     out: &mut Vec<ContactCurve>,
 ) {
     // Points on a contact edge of the face are that edge's, which is a candidate in its own
@@ -1003,6 +1016,14 @@ fn clip(
         }
         None
     };
+    // A polyline that ends at a saddle node of the curve network ends there, inside the face:
+    // it is no boundary crossing, however near a boundary root lies (on a thin face the root
+    // across the face can be nearer than a grid step).
+    let at_saddle = |p: V2| {
+        saddles
+            .iter()
+            .any(|&q| dist2(unwrap_near(f, q, p), p) < 1e-12)
+    };
     let mut i = 0;
     while i < n {
         if !inside[i] {
@@ -1018,6 +1039,8 @@ fn clip(
         let mut ends = [None, None];
         let r0 = if a > 0 {
             nearest_root(pts[a - 1], pts[a])
+        } else if at_saddle(pts[a]) {
+            None
         } else {
             nearest_root(pts[a], pts[(a + 1).min(n - 1)])
         };
@@ -1031,6 +1054,8 @@ fn clip(
         uv.extend_from_slice(&pts[a..=b]);
         let r1 = if b + 1 < n {
             nearest_root(pts[b], pts[b + 1])
+        } else if at_saddle(pts[b]) {
+            None
         } else {
             nearest_root(pts[b], pts[b.saturating_sub(1)])
         };

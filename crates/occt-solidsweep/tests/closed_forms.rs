@@ -436,7 +436,26 @@ fn ball_on_the_screw_axis_is_a_capsule() {
 /// stadium the spine circle sweeps, thickened by the tube's radius.
 #[test]
 fn torus_slid_in_its_plane_past_its_hole_is_a_thick_stadium() {
-    let (big, r, l) = (10.0, 3.0, 24.0);
+    thick_stadium(10.0, 3.0, 24.0, 1e-7);
+}
+
+/// A thin tube (minor radius 0.5 of 10): the contact curves meet at saddles a grid cell from the
+/// face's boundary, where a curve ending at a saddle was once clipped onto the boundary root
+/// across the thin face (regression: the fit of that curve never converged).
+#[test]
+fn thin_torus_slid_past_its_hole() {
+    thick_stadium(10.0, 0.5, 24.0, 2e-7);
+}
+
+/// A fat tube (minor radius 9.5 of 10, the hole 1 across): the layered walls' span changes fast
+/// where the two sheets meet, and the wall's pcurve is refined until it is on its trimming curve
+/// (regression: it was refused 8.2e-5 off).
+#[test]
+fn fat_torus_slid_past_its_hole() {
+    thick_stadium(10.0, 9.5, 24.0, 2e-7);
+}
+
+fn thick_stadium(big: f64, r: f64, l: f64, tol: f64) {
     let ring = MakeOneAxis::torus_axes(Ax2::from_pnt_dir(Pnt::new(0.0, 0.0, 0.0), Dir::DZ), big, r)
         .solid()
         .unwrap()
@@ -454,11 +473,11 @@ fn torus_slid_in_its_plane_past_its_hole_is_a_thick_stadium() {
         + 2.0 * PI * r * (PI * big + 2.0 * r)
         + 2.0 * PI * l * r;
     eprintln!(
-        "thick stadium: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        "thick stadium R {big} r {r}: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
         rel(v, ve),
         rel(a, ae)
     );
-    assert!(rel(v, ve) < 1e-7 && rel(a, ae) < 1e-7);
+    assert!(rel(v, ve) < tol && rel(a, ae) < tol);
     assert!(closed(&s));
 }
 
@@ -629,4 +648,78 @@ fn ball_on_a_leaning_stem_swung_partway() {
         rel(v, reference)
     );
     assert!(rel(v, reference) < 1e-7);
+}
+
+/// A pin lying along a radius, turned 280° about the axis through a block: the pin's round end
+/// projects onto the orbit plane as two halves lying on one another, whose crossings leave
+/// slivers between the shadow's vertices too short to be edges (they used to stop the profile
+/// face). The block keeps what lies beyond the pin's reach `R(z) = √(11² + ¼ − z²)`.
+#[test]
+fn pin_swung_through_a_block_reaches_its_round_end() {
+    // laid 140° back from the block, turned 280° from there
+    let a = 140f64.to_radians();
+    let (c, sn) = (a.cos(), -a.sin());
+    let pin = MakeOneAxis::cylinder_axes(
+        Ax2::from_pnt_dir(
+            Pnt::new(6.0 * c, 6.0 * sn, 0.0),
+            Dir::new(c, sn, 0.0).unwrap(),
+        ),
+        0.5,
+        5.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let block = MakeBox::from_corners(&Pnt::new(7.0, -1.0, -1.0), &Pnt::new(11.5, 1.0, 1.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let z = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let s = sweep_cut(&block, &pin, &Motion::Turn { axis: z }, 0.0, 2.0 * a).unwrap();
+    // removed: for each |z| ≤ ½, the block's cross-section inside the reach (which stays short of
+    // x = 11.5 for |y| ≤ 1)
+    let section = |z: f64| {
+        let r2: f64 = 121.25 - z * z;
+        let f = |y: f64| 0.5 * y * (r2 - y * y).sqrt() + 0.5 * r2 * (y / r2.sqrt()).asin();
+        f(1.0) - f(-1.0) - 14.0
+    };
+    let (xs, ws) = gauss_legendre_10();
+    let removed: f64 = xs
+        .iter()
+        .zip(&ws)
+        .map(|(x, w)| 0.5 * w * section(0.5 * x))
+        .sum();
+    let expect = 18.0 - removed;
+    let v = vol(&s);
+    eprintln!(
+        "pin swung through a block: {v} vs {expect} ({:.2e})",
+        rel(v, expect)
+    );
+    assert!(closed(&s) && rel(v, expect) < 1e-8);
+}
+
+fn gauss_legendre_10() -> ([f64; 10], [f64; 10]) {
+    let x = [
+        0.148_874_338_981_631_2,
+        0.433_395_394_129_247_2,
+        0.679_409_568_299_024_4,
+        0.865_063_366_688_984_5,
+        0.973_906_528_517_171_7,
+    ];
+    let w = [
+        0.295_524_224_714_752_9,
+        0.269_266_719_309_996_4,
+        0.219_086_362_515_982,
+        0.149_451_349_150_580_6,
+        0.066_671_344_308_688_1,
+    ];
+    let mut xs = [0.0; 10];
+    let mut ws = [0.0; 10];
+    for i in 0..5 {
+        xs[2 * i] = x[i];
+        xs[2 * i + 1] = -x[i];
+        ws[2 * i] = w[i];
+        ws[2 * i + 1] = w[i];
+    }
+    (xs, ws)
 }

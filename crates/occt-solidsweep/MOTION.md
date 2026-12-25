@@ -1,7 +1,8 @@
 # Proposal: a `RigidMotion` trait for general motions
 
-Status: proposal only. Nothing here is built yet. It is to be matched against `occt-envelope`
-(ork-a5) before any general route is written.
+Status: the trait is built, in the crate `occt-motion` (see its docs); the general route is being
+written in this crate. a5 reviewed this note; its correction (parallel turns are not a slide) and its
+two additions (point kinematics and a speed bound on the trait) are folded in below.
 
 ## Where the two crates stand
 
@@ -25,35 +26,44 @@ Status: proposal only. Nothing here is built yet. It is to be matched against `o
   an exact membership oracle (`min_t dist(M(t)⁻¹x, spine) ≤ r` for tori), and fits the result to
   1e-10. The motion layer only needs `apply_d1` / `apply_d2` and the inverse.
 
-## The trait
+## The trait (as built in `occt-motion`)
 
 ```rust
-/// A rigid motion driven by one parameter: x ↦ R(t)·x + c(t).
+pub struct Pose { pub r: [[f64; 3]; 3], pub c: [f64; 3] }   // x ↦ R·x + c, .trsf() for gp_Trsf
+pub struct Twist { pub w: [f64; 3], pub v: [f64; 3] }       // carried world point y moves at w × y + v
+pub enum Steady { Slide { direction: Vec3 }, Turn { axis: Ax1 }, Screw { axis: Ax1, lead: f64 } }
+pub struct SteadyForm { pub motion: Steady, pub rate: f64, pub offset: f64 }
+// pose(t) = motion.pose_at(rate · (t − offset))
+
 pub trait RigidMotion {
-    /// The pose at `t`.
-    fn pose(&self, t: f64) -> occt_gp::Trsf;
-    /// The spatial twist at `t`: angular velocity ω(t) and linear part v₀(t), so the velocity of
-    /// the point at `x` is ω × x + v₀.
-    fn twist(&self, t: f64) -> ([f64; 3], [f64; 3]);
-    /// d/dt of the twist (the envelope's curvature terms need it).
-    fn twist_d1(&self, t: f64) -> ([f64; 3], [f64; 3]);
-    /// The steady motion this is, if its twist is constant in the body frame: a slide, a turn or
-    /// a screw. Such motions take the steady routes.
-    fn steady(&self) -> Option<Motion> { None }
+    fn pose(&self, t: f64) -> Pose;
+    fn twist(&self, t: f64) -> Twist;
+    fn twist_d1(&self, t: f64) -> Twist { /* Richardson central differences */ }
+    fn steady(&self) -> Option<SteadyForm> { None }
+    fn point_d1(&self, y: [f64; 3], t: f64) -> [f64; 3] { /* ω × y + v₀ */ }
+    fn point_d2(&self, y: [f64; 3], t: f64) -> [f64; 3] { /* ω̇ × y + v̇₀ + ω × (ω × y + v₀) */ }
+    fn inverse_point(&self, y: [f64; 3], t: f64) -> [f64; 3] { /* pose(t)⁻¹ · y */ }
+    /// sup over t in [t0, t1] of |ω × y + v₀|: certifies a classifier search in t
+    fn speed_bound(&self, y: [f64; 3], t0: f64, t1: f64) -> Option<f64> { None }
 }
 ```
+
+Implemented by `Steady`, `Composed` (steady steps at their own rates, first step innermost) and
+`PathMotion` (a curve with `PathOrientation::Fixed` or `Follow { up }`).
 
 - `Motion` (this crate's enum) implements it, and `steady()` returns `Some(*self)`. The public API
   stays as it is: `sweep_solid` / `sweep_within` / `sweep_cut` with `&Motion`, which is what the
   `motion_sweep` MCP tool serialises.
 - `CompoundMotion` implements it too, with `pose` = `apply`, and the twist taken from `apply_d1`
-  at two points plus the identity. Its `steady()` recognises the reducible cases:
+  at two points plus the identity. Its `steady()` recognises the reducible cases, and only these:
   - one step;
   - slides only;
-  - a turn and a slide along the same axis (a screw);
-  - turns about parallel axes whose rates sum to zero (a slide).
+  - turns about one and the same axis, with slides along that axis (a screw, or a turn).
 
-  Each of these then takes the exact steady routes.
+  Each of these then takes the exact steady routes. Turns about *parallel but distinct* axes are
+  not steady, whatever their rates: two whose rates sum to zero compose to a translation whose
+  vector goes round a circle, `(I − R(θ))(a − b)`, a curvilinear translation of changing twist
+  (an earlier draft of this note wrongly called it a slide).
 - There is one new entry point, `sweep_solid_general(tool, &dyn RigidMotion, t0, t1)` (and the
   `_within` / `_cut` forms). It tries `steady()` first, then the general route.
 
@@ -78,11 +88,30 @@ My proposal is one shared core with a5:
 The steady routes stay as fast paths behind `steady()`: they are faster and exact, and they cover
 every case in the current bench.
 
-## Open questions for the coordinator
+## Decisions (coordinator, with a5)
 
-1. Should the trait live in a shared crate, or in `occt-solidsweep` with `occt-envelope` depending
-   on it?
-2. Should the membership oracle for B-rep tools be classifier plus 1-D search in `t` (general but
-   slower), or keep per-tool closed forms where they exist?
-3. Should `sweep_solid_general` be public now, refusing every non-steady motion until the general
-   route lands, so that the MCP tool can already accept compound motions?
+1. The trait lives in the small shared crate `occt-motion` (math and geometry only).
+2. Membership: closed-form per-tool tests where they exist; otherwise the B-rep classifier with a
+   search in `t`, trusted only when certified by `speed_bound`; the exact orbit test is the fast path
+   whenever the motion is steady.
+3. `sweep_solid_general(tool, &dyn RigidMotion, t0, t1)` is public now. It takes `steady()` first
+   and sends every other motion to the general route.
+
+## The general route as built (round 4, `src/general.rs`)
+
+The route is built in this crate. A shared core with a5 can be factored out at integration.
+- **Sheets.** At each instant the body twist is a screw. Its characteristic curves are traced by
+  `contact.rs`, then chained across seams and poles (a seam lying on the curve at that instant is
+  a part of its chain).
+- **Sources.** Open chains, closed chains cut in two halves, and the silhouette ranges of sharp
+  edges. They are matched across `t` by end keys; a change of arrangement is refused.
+- **Fit.** A tensor-product cubic in (arc length, `t`), with the error measured along the envelope
+  normal, bisected and doubled until it is within 1e-7 × size.
+- **Certificates.** The volume against the sheets' flux, which counts a region passed twice
+  twice, as the sewn shell's volume does, so it checks the fit and orientations only. Also: no
+  sheet turns over, and carried interior tool points must classify inside the result. That last
+  check refuses a sweep passing over its own earlier part.
+- **Still to do:** the certified point grid (classifier plus a `speed_bound`-stepped search in
+  `t`, with a certified bound for `PathMotion`); saddles under a time-varying twist; faces sliding
+  in themselves at an instant; trimming self-crossing sheets (folds, loops). Those last three are
+  where a5's SSI and trim pipeline fits.

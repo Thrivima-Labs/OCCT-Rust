@@ -622,6 +622,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "occt-motion"
+version = "0.1.0"
+dependencies = [
+ "occt-geom",
+ "occt-gp",
+]
+
+[[package]]
 name = "occt-offset"
 version = "0.1.0"
 dependencies = [
@@ -862,6 +870,7 @@ dependencies = [
  "occt-geom",
  "occt-gp",
  "occt-gprop",
+ "occt-motion",
  "occt-offset",
  "occt-prim",
  "occt-sewing",
