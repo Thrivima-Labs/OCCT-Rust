@@ -70,11 +70,48 @@ impl Table {
             }
         }
     }
-    fn rebuild(&mut self, keys: &[Shape]) {
-        self.slots.fill(0);
-        for (idx, k) in keys.iter().enumerate() {
-            let i = self.slot_for_insert(k.hash_code());
-            self.slots[i] = idx as u32 + 1;
+    /// The slot that holds dense index `idx`, whose key is `k`.
+    #[inline]
+    fn slot_of(&self, k: &Shape, idx: usize) -> usize {
+        let want = idx as u32 + 1;
+        let mut i = (k.hash_code() as usize) & self.mask;
+        while self.slots[i] != want {
+            debug_assert!(self.slots[i] != 0, "TopTools map: a key is missing from its table");
+            i = (i + 1) & self.mask;
+        }
+        i
+    }
+    /// Empties slot `hole` and closes the gap the way linear probing needs (Knuth's algorithm R): each later slot of
+    /// the same run whose home is not cyclically in (hole, slot] moves back into the hole. Every key stays reachable
+    /// from its home without tombstones, in time proportional to the run, not to the map.
+    fn erase_slot(&mut self, keys: &[Shape], mut hole: usize) {
+        self.slots[hole] = 0;
+        let mut j = hole;
+        loop {
+            j = (j + 1) & self.mask;
+            let s = self.slots[j];
+            if s == 0 {
+                return;
+            }
+            let home = (keys[(s - 1) as usize].hash_code() as usize) & self.mask;
+            // Does `home` lie cyclically in (hole, j]? Then this entry may not move before its home.
+            let stays = if hole <= j { hole < home && home <= j } else { hole < home || home <= j };
+            if !stays {
+                self.slots[hole] = s;
+                self.slots[j] = 0;
+                hole = j;
+            }
+        }
+    }
+    /// Takes dense index `i` (0-based) out of the table, with the last key (index n - 1) taking its place, as the
+    /// callers then do in the dense vector: OCCT's swap in RemoveFromIndex. `keys` is the dense vector before the swap.
+    fn remove_swapping_last(&mut self, keys: &[Shape], i: usize) {
+        let last = keys.len() - 1;
+        let hole = self.slot_of(&keys[i], i);
+        self.erase_slot(keys, hole);
+        if i != last {
+            let s = self.slot_of(&keys[last], last);
+            self.slots[s] = i as u32 + 1;
         }
     }
 }
@@ -138,17 +175,18 @@ impl IndexedMapOfShape {
     }
     /// NCollection_IndexedMap::RemoveLast
     pub fn remove_last(&mut self) {
-        if self.keys.pop().is_some() {
-            self.table.rebuild(&self.keys);
+        if !self.keys.is_empty() {
+            self.table.remove_swapping_last(&self.keys, self.keys.len() - 1);
+            self.keys.pop();
         }
     }
     /// NCollection_IndexedMap::RemoveFromIndex: the last key takes the removed key's index (OCCT's swap).
     pub fn remove_from_index(&mut self, i: usize) {
         let n = self.keys.len();
         assert!(i >= 1 && i <= n, "NCollection_IndexedMap::RemoveFromIndex");
+        self.table.remove_swapping_last(&self.keys, i - 1);
         self.keys.swap(i - 1, n - 1);
         self.keys.pop();
-        self.table.rebuild(&self.keys);
     }
     /// NCollection_IndexedMap::RemoveKey
     pub fn remove_key(&mut self, k: &Shape) -> bool {
@@ -263,11 +301,11 @@ impl<V> IndexedDataMapOfShape<V> {
     pub fn remove_from_index(&mut self, i: usize) {
         let n = self.keys.len();
         assert!(i >= 1 && i <= n, "NCollection_IndexedDataMap::RemoveFromIndex");
+        self.table.remove_swapping_last(&self.keys, i - 1);
         self.keys.swap(i - 1, n - 1);
         self.values.swap(i - 1, n - 1);
         self.keys.pop();
         self.values.pop();
-        self.table.rebuild(&self.keys);
     }
     pub fn keys(&self) -> &[Shape] {
         &self.keys

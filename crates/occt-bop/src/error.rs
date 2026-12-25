@@ -99,6 +99,7 @@ pub enum BopAlertKind {
     PostTreatFF,
     SelfInterferingShape,
     AcquiredSelfIntersection,
+    SectionEndsInsideFaces,
     // Builder / BOP / Splitter / CellsBuilder alerts
     NoFiller,
     BuilderFailed,
@@ -136,6 +137,7 @@ impl From<BopdsAlertKind> for BopAlertKind {
             BopdsAlertKind::PostTreatFF => BopAlertKind::PostTreatFF,
             BopdsAlertKind::SelfInterferingShape => BopAlertKind::SelfInterferingShape,
             BopdsAlertKind::AcquiredSelfIntersection => BopAlertKind::AcquiredSelfIntersection,
+            BopdsAlertKind::SectionEndsInsideFaces => BopAlertKind::SectionEndsInsideFaces,
         }
     }
 }
@@ -157,6 +159,7 @@ impl BopAlertKind {
             BopAlertKind::PostTreatFF => "BOPAlgo_AlertPostTreatFF",
             BopAlertKind::SelfInterferingShape => "BOPAlgo_AlertSelfInterferingShape",
             BopAlertKind::AcquiredSelfIntersection => "BOPAlgo_AlertAcquiredSelfIntersection",
+            BopAlertKind::SectionEndsInsideFaces => "OCCTRS_AlertSectionEndsInsideFaces",
             BopAlertKind::NoFiller => "BOPAlgo_AlertNoFiller",
             BopAlertKind::BuilderFailed => "BOPAlgo_AlertBuilderFailed",
             BopAlertKind::BopNotSet => "BOPAlgo_AlertBOPNotSet",

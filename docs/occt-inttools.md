@@ -2,7 +2,7 @@
 
 Port of Open CASCADE Technology (OCCT) 8.0.2 `ModelingAlgorithms/TKBO/IntTools` (card T7a — Milestone 5a: Booleans intersection foundation).
 
-**Headline:** **579 values compared with OCCT 8.0.2, 579 bit-identical (100.00%), worst 0 ulps**, with **3 error cases agreed** (`ee_err`, `ef_err`, `ff_uninit`) and **1 closed Bezier/Bezier loop** verified geometrically to `< 4.5e-9` (seam-offset due to `IntTools_TopolTool` virtual hook follow-up in `occt-intss`). `cargo clippy -p occt-inttools --all-targets -- -D warnings` and `cargo test --release -p occt-inttools -- --nocapture` both pass with 0 warnings.
+**Headline:** **579 values compared with OCCT 8.0.2, 579 bit-identical (100.00%), worst 0 ulps**, with **3 error cases agreed** (`ee_err`, `ef_err`, `ff_uninit`) and **1 closed Bezier/Bezier loop** verified geometrically to `< 4.5e-9` (its start and end now OCCT's, from `IntTools_TopolTool`'s sampling; the approximation in between is not yet). `cargo clippy -p occt-inttools --all-targets -- -D warnings` and `cargo test --release -p occt-inttools -- --nocapture` both pass with 0 warnings.
 
 ---
 
@@ -61,6 +61,10 @@ Port of Open CASCADE Technology (OCCT) 8.0.2 `ModelingAlgorithms/TKBO/IntTools` 
   them by its own. OCCT keeps them enlarged by the tolerance of the first edge that needed them, so what comes out for
   an edge can depend on the edges before it, and in parallel mode on which thread was quicker (`tests/order.rs`: one
   line of 24 differed in 6 of about 90 random sets, mostly by the last bit of a parameter, once by 0.006).
+- `FaceFace` sends two faces turning about one axis, one of them a surface of revolution, to `src/coaxial.rs`: the
+  section is the parallels through the crossings of their meridians (a plane curve / curve intersection), exact
+  circles with iso-line pcurves, where OCCT walks the pair. The walk loses a crossing where the meridians agree to
+  high order. Tangent zones of the meridians still go to the walk. See docs/STATUS.md, "Deliberate departures".
 
 ## AddressSanitizer Findings
 
@@ -94,12 +98,11 @@ All 5 benchmark checksums match to every printed digit.
 
 ## Not Ported & Follow-Ups
 
-1. **`IntTools_TopolTool` sampling hook in `occt-intss`:** `occt-intss`'s `Intersection::perform_with_points` takes the concrete `occt_intss::adaptor::topol_tool::TopolTool` struct without a trait/hook for `IntTools_TopolTool`'s overridden `ComputeSamplePoints` / `SamplePoint` / `SamplePnts`. On the closed `bez_bez` loop this produces a different (equally exact) starting seam point: `|bz1 - bz2| <= 4.5e-9` (Rust) vs `3.5e-8` (OCCT). Adding a sampling override hook in `occt-intss` will make `bez_bez` bit-identical too.
+1. **`IntTools_TopolTool` sampling (done):** `occt-intss`'s `TopolTool::new_int_tools` carries IntTools_TopolTool's `ComputeSamplePoints` / `NbSamplesU/V` / `SamplePoint` / `SamplePnts` overrides (`adaptor/int_tools_sampling.rs`), and `FaceFace` gives IntPatch those tools, as IntTools_FaceFace does. A torus is sampled 50 x 10 (deflection 1e-2) instead of 15 x 15, which changes IntPolyh's start points: on a bull-nose groove the walk had missed one of OCCT's four section lines (tests/ff_start_points.rs; occt-bop tangent_tori_full_groove_off_the_seams). The closed `bez_bez` loop now starts and ends at OCCT's point; its tolerance and middle point still differ (approximation).
 2. **Private helpers to upstream to lower crates:**
    - `src/helpers.rs`: `gce_make_circ_3p` (`gce_MakeCirc`), `find_valid_range` (`BRepLib::FindValidRange`).
    - `src/bnd_curve_helper.rs`: `BndLib_Add3dCurve::Add` over `CurveAdaptor`.
    - `src/face_face.rs`: `project_line_on_plane` (`ProjLib_Plane::Project(gp_Lin)`).
    - `src/fclass2d.rs`: `polygon_properties` (`Poly::PolygonProperties`).
-3. **`IntTools_FaceFace::MakeCurve` `IsCurveValid`** (single-curve 2D self-intersection) is skipped because `occt-int2d` does not yet port single-curve self-intersection.
-4. **`IntTools_Context`:** `Bnd_OBB` and `Geom2dHatch_Hatcher` caches are not yet ported (not needed for V/E, V/F, E/E, E/F, F/F intersections).
-5. **Sequential `FaceFace::Perform`:** `theToRunParallel` is not yet wired to parallel execution.
+3. **`IntTools_Context`:** `Bnd_OBB` and `Geom2dHatch_Hatcher` caches are not yet ported (not needed for V/E, V/F, E/E, E/F, F/F intersections).
+4. **Sequential `FaceFace::Perform`:** `theToRunParallel` is not yet wired to parallel execution.

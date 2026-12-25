@@ -495,6 +495,33 @@ fn sample_rolling_ball_sections(
     r2: f64,
     k_arc_pts: usize,
 ) -> Result<Vec<CrossSection>> {
+    sample_rolling_ball_sections_ext(chain, is_closed, is_convex, r1, r2, k_arc_pts, [None, None])
+        .map(|(sections, _)| sections)
+}
+
+/// A plane that bounds an open concave blend at one end of its chain: the plane of the face the
+/// chain runs into there, `n_out` pointing out of the part (`n_out · (x - pt) <= 0` is kept).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConcaveEndPlane {
+    pub pt: Pnt,
+    pub n_out: Vec3,
+}
+
+/// [`sample_rolling_ball_sections`], also carrying an open concave blend past the ends of its chain
+/// that have an end plane in `ends` (start, end): the balls keep rolling on the two faces, extended,
+/// until their whole section lies beyond that plane, so the blend can be cut back to the plane as
+/// OCCT's ElSpine runs past the spine and the blend is intersected with the face at the end
+/// (ChFi3d_Builder::PerformIntersectionAtEnd). Returns which ends were carried past.
+#[allow(clippy::too_many_arguments)]
+fn sample_rolling_ball_sections_ext(
+    chain: &[RollingBallSegment],
+    is_closed: bool,
+    is_convex: bool,
+    r1: f64,
+    r2: f64,
+    k_arc_pts: usize,
+    ends: [Option<ConcaveEndPlane>; 2],
+) -> Result<(Vec<CrossSection>, [bool; 2])> {
     if chain.is_empty() {
         return Err(Error::NotDone("empty rolling-ball chain"));
     }
@@ -818,82 +845,157 @@ fn sample_rolling_ball_sections(
     }
 
     // For open convex rolling-ball fillets, extend past both endpoints so tilted contact arcs
-    // completely clear the trimming end faces of the solid!
-    if !is_closed && is_convex && sections.len() >= 2 {
+    // completely clear the trimming end faces of the solid. Open concave ones are carried past the
+    // ends that have an end plane, until their sections lie beyond it.
+    let mut extended = [false; 2];
+    let concave_ext = !is_closed && !is_convex && ends.iter().any(Option::is_some);
+    if !is_closed && (is_convex || concave_ext) && sections.len() >= 2 {
+        // Concave extensions keep the stations' spacing, so the skin through them stays even.
+        let n_sec = sections.len();
+        let spacing = sections[0].e_pt.distance(&sections[n_sec - 1].e_pt) / (n_sec - 1) as f64;
+        // `at_start`: the chain's start, carried backwards. A convex blend is carried along the
+        // tangent line in its end section's plane; a concave one along the spine's own curve
+        // continued past its end, with stations square to it as along the edge, so the stations
+        // keep their spacing and the skin through them stays smooth.
         let extend_end = |seg: &RollingBallSegment,
                           anchor_sec: &CrossSection,
-                          outward_dir: Vec3,
-                          r_end: f64|
-         -> Vec<CrossSection> {
-            let (Some(s1_arc), _) = brep_tool::surface(&seg.f1) else { return Vec::new() };
-            let (Some(s2_arc), _) = brep_tool::surface(&seg.f2) else { return Vec::new() };
+                          at_start: bool,
+                          r_end: f64,
+                          clip: Option<ConcaveEndPlane>|
+         -> Option<Vec<CrossSection>> {
+            let outward_dir = if at_start { anchor_sec.nplan.reversed() } else { anchor_sec.nplan };
+            let (Some(s1_arc), _) = brep_tool::surface(&seg.f1) else { return None };
+            let (Some(s2_arc), _) = brep_tool::surface(&seg.f2) else { return None };
             let (u1_lo, u1_hi, v1_lo, v1_hi) = solver_surface_bounds(s1_arc.as_ref());
             let (u2_lo, u2_hi, v2_lo, v2_hi) = solver_surface_bounds(s2_arc.as_ref());
             let bounds_arr = ([u1_lo, v1_lo, u2_lo, v2_lo], [u1_hi, v1_hi, u2_hi, v2_hi]);
-            let Some((u1_0, v1_0)) = project_pnt_on_surface(s1_arc.as_ref(), None, None, None, &anchor_sec.p1) else {
-                return Vec::new();
-            };
-            let Some((u2_0, v2_0)) = project_pnt_on_surface(s2_arc.as_ref(), None, None, None, &anchor_sec.p2) else {
-                return Vec::new();
-            };
+            let (u1_0, v1_0) = project_pnt_on_surface(s1_arc.as_ref(), None, None, None, &anchor_sec.p1)?;
+            let (u2_0, v2_0) = project_pnt_on_surface(s2_arc.as_ref(), None, None, None, &anchor_sec.p2)?;
             let mut guess = [u1_0, v1_0, u2_0, v2_0];
-            let step_len = (0.3 * r_end).max(0.05);
+            let (Some(c_arc), _, c_u0, c_u1) = brep_tool::curve(&seg.edge) else { return None };
+            // The spine's end parameter and the sign of a step past it.
+            let (t_anchor, t_sign) = match (at_start, seg.reversed) {
+                (true, false) => (c_u0, -1.0),
+                (true, true) => (c_u1, 1.0),
+                (false, false) => (c_u1, 1.0),
+                (false, true) => (c_u0, -1.0),
+            };
+            let (step_len, max_steps) = match clip {
+                None => ((0.3 * r_end).max(0.05), 6),
+                Some(_) => {
+                    let h = spacing.min(0.3 * r_end).max(1e-3 * r_end);
+                    (h, ((12.0 * r_end / h).ceil() as usize).clamp(6, 400))
+                }
+            };
+            let speed = c_arc.d1(t_anchor).ok()?.d1.magnitude();
+            if clip.is_some() && speed < 1e-12 {
+                return None;
+            }
+            let station = |k: usize| -> Option<(Pnt, Vec3)> {
+                if clip.is_none() {
+                    return Some((anchor_sec.e_pt.translated(&outward_dir.scaled(step_len * k as f64)), anchor_sec.nplan));
+                }
+                let t = t_anchor + t_sign * step_len * k as f64 / speed;
+                let d = c_arc.d1(t).ok()?;
+                let mut tan = d.d1.normalized().ok()?;
+                if seg.reversed {
+                    tan = tan.reversed();
+                }
+                Some((d.p, tan))
+            };
             let target_clear = 0.5 * r_end;
             let mut extra = Vec::new();
-            for k in 1..=6 {
-                let e_ext = anchor_sec.e_pt.translated(&outward_dir.scaled(step_len * k as f64));
-                let Some((x_sol, p1, p2, center, n1_3d, n2_3d)) = solve_true_rolling_ball_station(
-                    s1_arc.as_ref(),
-                    s2_arc.as_ref(),
-                    seg.s1_out,
-                    seg.s2_out,
-                    &e_ext,
-                    &anchor_sec.nplan,
-                    c_sign,
-                    r_end,
-                    guess,
-                    bounds_arr,
-                ) else {
-                    break;
-                };
-                guess = x_sol;
-                let Ok(sec) = build_true_ball_section(
-                    e_ext,
-                    anchor_sec.nplan,
-                    p1,
-                    p2,
-                    center,
-                    n1_3d,
-                    n2_3d,
-                    c_sign,
-                    r_end,
-                    k_arc_pts,
-                ) else {
-                    break;
-                };
-                let d1 = Vec3::from_points(&anchor_sec.e_pt, &p1).dot(&outward_dir);
-                let d2 = Vec3::from_points(&anchor_sec.e_pt, &p2).dot(&outward_dir);
-                extra.push(sec);
-                if d1 > target_clear && d2 > target_clear {
+            let mut done_at: Option<usize> = None;
+            for k in 1..=max_steps + 1 {
+                if done_at.is_some_and(|d| k > d + 1) || (done_at.is_none() && k > max_steps) {
                     break;
                 }
+                let solved = station(k).and_then(|(e_ext, n_station)| {
+                    let (x_sol, p1, p2, center, n1_3d, n2_3d) = solve_true_rolling_ball_station(
+                        s1_arc.as_ref(),
+                        s2_arc.as_ref(),
+                        seg.s1_out,
+                        seg.s2_out,
+                        &e_ext,
+                        &n_station,
+                        c_sign,
+                        r_end,
+                        guess,
+                        bounds_arr,
+                    )?;
+                    let sec = build_true_ball_section(
+                        e_ext, n_station, p1, p2, center, n1_3d, n2_3d, c_sign, r_end, k_arc_pts,
+                    )
+                    .ok()?;
+                    Some((x_sol, sec))
+                });
+                let Some((x_sol, sec)) = solved else {
+                    // A convex blend keeps the stations it reached.
+                    break;
+                };
+                let (p1, p2) = (sec.p1, sec.p2);
+                guess = x_sol;
+                let done = match clip {
+                    None => {
+                        let d1 = Vec3::from_points(&anchor_sec.e_pt, &p1).dot(&outward_dir);
+                        let d2 = Vec3::from_points(&anchor_sec.e_pt, &p2).dot(&outward_dir);
+                        d1 > target_clear && d2 > target_clear
+                    }
+                    Some(pl) => {
+                        let beyond = |p: &Pnt| Vec3::from_points(&pl.pt, p).dot(&pl.n_out);
+                        let clear = 1e-2 * r_end;
+                        sec.arc_pts.iter().all(|p| beyond(p) > clear)
+                            && beyond(&sec.p1) > clear
+                            && beyond(&sec.p2) > clear
+                    }
+                };
+                extra.push(sec);
+                if done && done_at.is_none() {
+                    if clip.is_none() {
+                        return Some(extra);
+                    }
+                    // One more station past the plane, so the skin is not cut in its last span.
+                    done_at = Some(k);
+                }
             }
-            extra
+            match (clip, done_at) {
+                (None, _) => Some(extra),
+                (Some(_), Some(_)) => Some(extra),
+                // A concave blend must clear its plane, or it is left as it was.
+                (Some(_), None) => None,
+            }
         };
 
         let first_sec = sections[0].clone();
         let last_sec = sections[sections.len() - 1].clone();
-        let mut start_ext = extend_end(&chain[0], &first_sec, first_sec.nplan.reversed(), r1);
-        let end_ext = extend_end(&chain[chain.len() - 1], &last_sec, last_sec.nplan, r2);
-        if !start_ext.is_empty() {
-            start_ext.reverse();
-            start_ext.extend(sections);
-            sections = start_ext;
+        let (clip0, clip1) = if is_convex { (None, None) } else { (ends[0], ends[1]) };
+        let want0 = is_convex || clip0.is_some();
+        let want1 = is_convex || clip1.is_some();
+        let start_ext = if want0 {
+            extend_end(&chain[0], &first_sec, true, r1, clip0)
+        } else {
+            None
+        };
+        let end_ext = if want1 {
+            extend_end(&chain[chain.len() - 1], &last_sec, false, r2, clip1)
+        } else {
+            None
+        };
+        if let Some(mut start_ext) = start_ext {
+            extended[0] = !is_convex;
+            if !start_ext.is_empty() {
+                start_ext.reverse();
+                start_ext.extend(sections);
+                sections = start_ext;
+            }
         }
-        sections.extend(end_ext);
+        if let Some(end_ext) = end_ext {
+            extended[1] = !is_convex;
+            sections.extend(end_ext);
+        }
     }
 
-    Ok(sections)
+    Ok((sections, extended))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1169,10 +1271,13 @@ fn make_planar_cap_face(
         if use_reversed_loop { -area } else { area }
     };
 
+    // A plane's (u, v) are along its X and Y: reversing only Z would flip the normal but leave the
+    // loop clockwise in (u, v), which BRepCheck reports as BadOrientationOfSubshape. Reverse Y too.
     let final_pos = if sample_loop_area(&pos) >= 0.0 {
         pos
     } else {
         let mut rev = pos;
+        rev.y_reverse();
         rev.z_reverse();
         rev
     };
@@ -1249,7 +1354,14 @@ fn choose_safe_margin(
     clf: &mut SolidClassifier,
     sections: &[CrossSection],
     is_convex: bool,
+    end_planes: &[ConcaveEndPlane],
 ) -> f64 {
+    // Backing points beyond an end plane are cut away with the tool's ends: they need not be in.
+    let beyond = |p: &Pnt| {
+        end_planes
+            .iter()
+            .any(|pl| Vec3::from_points(&pl.pt, p).dot(&pl.n_out) > 0.0)
+    };
     let min_r = sections
         .iter()
         .map(|s| s.radius)
@@ -1268,10 +1380,8 @@ fn choose_safe_margin(
                 continue;
             }
             let (b1, bc, b2) = compute_backing_points(sec, false, d);
-            if classify_pnt(clf, &b1) != State::In
-                || classify_pnt(clf, &b2) != State::In
-                || classify_pnt(clf, &bc) != State::In
-            {
+            let out = |clf: &mut SolidClassifier, p: &Pnt| !beyond(p) && classify_pnt(clf, p) != State::In;
+            if out(clf, &b1) || out(clf, &b2) || out(clf, &bc) {
                 all_in = false;
                 break;
             }
@@ -1315,10 +1425,36 @@ pub(crate) fn skin_sections_to_tool_solid(
     is_closed: bool,
     is_convex: bool,
 ) -> Result<(Shape, Vec<Shape>)> {
+    skin_sections_to_tool_solid_to_planes(clf, sections, is_closed, is_convex, &[])
+}
+
+/// [`skin_sections_to_tool_solid`] for a tool that will be cut back to `end_planes`.
+fn skin_sections_to_tool_solid_to_planes(
+    clf: &mut SolidClassifier,
+    sections: &[CrossSection],
+    is_closed: bool,
+    is_convex: bool,
+    end_planes: &[ConcaveEndPlane],
+) -> Result<(Shape, Vec<Shape>)> {
     if sections.len() < 3 {
         return Err(Error::Construction("too few rolling-ball sections"));
     }
-    let margin = choose_safe_margin(clf, sections, is_convex);
+    let margin = choose_safe_margin(clf, sections, is_convex, end_planes);
+    skin_sections_with_backing(sections, is_closed, &|sec: &CrossSection| {
+        compute_backing_points(sec, is_convex, margin)
+    })
+}
+
+/// Skin sections into a closed solid: the round through each section's arc, closed by the faces
+/// through each section's three `backing` points. Returns `(solid, blend_faces)`.
+fn skin_sections_with_backing(
+    sections: &[CrossSection],
+    is_closed: bool,
+    backing: &dyn Fn(&CrossSection) -> (Pnt, Pnt, Pnt),
+) -> Result<(Shape, Vec<Shape>)> {
+    if sections.len() < 3 {
+        return Err(Error::Construction("too few rolling-ball sections"));
+    }
 
     // Build point grids:
     // - `arc_grid[i][j]` for `j in 0..k_arc` (`j=0` is P2, `j=k_arc-1` is P1)
@@ -1327,7 +1463,7 @@ pub(crate) fn skin_sections_to_tool_solid(
     let mut back_grid: Vec<Vec<[f64; 3]>> = Vec::with_capacity(sections.len());
     for sec in sections {
         let row_arc: Vec<[f64; 3]> = sec.arc_pts.iter().map(|p| [p.x(), p.y(), p.z()]).collect();
-        let (b1, bc, b2) = compute_backing_points(sec, is_convex, margin);
+        let (b1, bc, b2) = backing(sec);
         arc_grid.push(row_arc);
         back_grid.push(vec![
             [b1.x(), b1.y(), b1.z()],
@@ -1632,12 +1768,93 @@ pub(crate) fn build_rolling_ball_tool(
     skin_sections_to_tool_solid(clf, &sections, is_closed, is_convex)
 }
 
+/// [`build_rolling_ball_tool`] for an open concave chain carried past the ends that have an end
+/// plane (see [`sample_rolling_ball_sections_ext`]). Returns the tool, its blend faces and which
+/// ends were carried past: the caller cuts the tool back to those ends' planes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_rolling_ball_tool_to_end_planes(
+    clf: &mut SolidClassifier,
+    chain: &[RollingBallSegment],
+    r1: f64,
+    r2: f64,
+    ends: [Option<ConcaveEndPlane>; 2],
+) -> Result<(Shape, Vec<Shape>, [bool; 2])> {
+    let k_arc = 9usize;
+    let (sections, extended) = sample_rolling_ball_sections_ext(chain, false, false, r1, r2, k_arc, ends)?;
+    let planes: Vec<ConcaveEndPlane> = (0..2).filter(|&k| extended[k]).filter_map(|k| ends[k]).collect();
+    let (tool, blends) = skin_sections_to_tool_solid_to_planes(clf, &sections, false, false, &planes)?;
+    Ok((tool, blends, extended))
+}
+
 /// Build an exact variable-radius tool solid for a straight `Planar`–`Planar` edge (`r1 != r2`)
 /// at ANY dihedral angle `0 < θ < π`, convex OR concave!
 ///
 /// Uses an EXACT rational quadratic × linear `BSplineSurface` (`3 × 2` poles, weights `[1, sin(θ/2), 1]`)
 /// for the fillet blend face, 4 exact planar/ruled backing faces, and 2 exact planar end caps.
 #[allow(clippy::too_many_arguments)]
+/// Middle weight of the rational quadratic `(T2, E, T1)` that is the section, square to a straight
+/// edge between two planes, of the envelope of the rolling balls of a radius linear along the edge.
+///
+/// The balls are OCCT's (`BlendFunc_EvolRad`): radius `r(s) = r0 + slope·s`, centre `r(s)` from both
+/// planes in the plane square to the edge at `s`, touching them at `T1`, `T2`. OCCT's surface is the
+/// circle through those points in that plane (weight `sin(θ/2)`), which is not tangent to the balls
+/// once the radius varies. Their envelope is the right circular cone with its apex on the edge where
+/// `r = 0`, its axis the line of centres and `sin α = |dr/dσ|` along it; it touches the planes along the
+/// same lines `T1(s)`, `T2(s)`, so its section square to the edge is still a conic tangent to both
+/// planes at `T1`, `T2`, and the sections are homothetic from the apex: one weight serves them all.
+pub(crate) fn envelope_section_weight(n1: &Vec3, n2: &Vec3, is_convex: bool, slope: f64) -> Result<f64> {
+    let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
+    let half = 0.5 * (PI - ndot.acos());
+    let (sin_h, tan_h) = (half.sin(), half.tan());
+    if slope.abs() < 1e-12 {
+        return Ok(sin_h);
+    }
+    let (w1, w2) = if is_convex {
+        (
+            n2.reversed().added(&n1.scaled(ndot)).normalized()?,
+            n1.reversed().added(&n2.scaled(ndot)).normalized()?,
+        )
+    } else {
+        (
+            n2.subtracted(&n1.scaled(ndot)).normalized()?,
+            n1.subtracted(&n2.scaled(ndot)).normalized()?,
+        )
+    };
+    let b_out = n1.added(n2).normalized()?;
+    // Centres run from the edge along m: inside the solid for a convex edge, outside for a concave one.
+    let m = b_out.scaled(if is_convex { -1.0 } else { 1.0 } / sin_h);
+    let u_e = n1.crossed(n2).normalized()?;
+    // Section at s = 0 with r = 1; the edge point is the origin.
+    let apex = u_e.scaled(-1.0 / slope);
+    let axis = u_e.added(&m.scaled(slope));
+    let sin_a = slope.abs() / axis.magnitude();
+    if sin_a >= 1.0 - 1e-9 {
+        return Err(Error::Domain("variable radius grows faster than its balls move: no envelope"));
+    }
+    let d_hat = axis.normalized()?;
+    let cos2 = 1.0 - sin_a * sin_a;
+    let t1 = w1.scaled(1.0 / tan_h);
+    let t2 = w2.scaled(1.0 / tan_h);
+    let mid = t1.added(&t2).scaled(0.5);
+    // Shoulder point mid + λ(E − mid) on the cone, E = origin.
+    let q0 = mid.subtracted(&apex);
+    let d = mid.reversed();
+    let (qd, dd) = (q0.dot(&d_hat), d.dot(&d_hat));
+    let a = dd * dd - cos2 * d.dot(&d);
+    let b = 2.0 * (qd * dd - cos2 * q0.dot(&d));
+    let c = qd * qd - cos2 * q0.dot(&q0);
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 || a.abs() < 1e-300 {
+        return Err(Error::Construction("rolling-ball envelope section"));
+    }
+    let sq = disc.sqrt();
+    let lam = [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)]
+        .into_iter()
+        .find(|l| *l > 1e-12 && *l < 1.0 - 1e-12)
+        .ok_or(Error::Construction("rolling-ball envelope section"))?;
+    Ok(lam / (1.0 - lam))
+}
+
 pub(crate) fn build_var_rad_planar_tool(
     p0: &Pnt,
     u_e: &Dir,
@@ -1650,6 +1867,7 @@ pub(crate) fn build_var_rad_planar_tool(
     ext0: f64,
     ext1: f64,
     margin: f64,
+    envelope: bool,
 ) -> Result<(Shape, Option<Shape>)> {
     let ue_v = Vec3::from_dir(u_e);
     let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
@@ -1714,9 +1932,14 @@ pub(crate) fn build_var_rad_planar_tool(
         t2a, ea, t1a, // u = 0
         t2b, eb, t1b, // u = l_tot
     ];
+    let w_mid = if envelope {
+        envelope_section_weight(n1, n2, is_convex, (r2 - r1) / len)?
+    } else {
+        sin_h
+    };
     let blend_weights = vec![
-        1.0, sin_h, 1.0,
-        1.0, sin_h, 1.0,
+        1.0, w_mid, 1.0,
+        1.0, w_mid, 1.0,
     ];
     let blend_surf = BSplineSurface::new_rational(
         &blend_poles,
@@ -2227,6 +2450,50 @@ fn collect_solid_faces_with_ori(solid: &Shape) -> Vec<Face> {
 /// unrelated faces and inner hole wires untouched, with exact analytical volume and full
 /// `BRepCheck` validity!
 #[allow(clippy::too_many_arguments)]
+/// The cross-section of a blend built by the direct variable builders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum BlendSection {
+    /// A circular arc tangent to both faces: a fillet, its radius by the builder's law.
+    Arc,
+    /// A straight line between the two contacts: a chamfer. `on_1` and `on_2` are its distances
+    /// from the edge on the first and the second face, at the edge's start and at its end (its
+    /// natural first and last vertex), varying linearly between.
+    Line { on_1: (f64, f64), on_2: (f64, f64) },
+}
+
+/// A wire's edges in the order they chain, each one's oriented end the next one's start.
+///
+/// The rebuilds below put a blend's bridge edge between two edges that meet at a corner and
+/// find them by their neighbours in the list, but a wire need not list its edges in chain order
+/// (a prism's side faces list both laterals, then both caps' edges). A wire already in order,
+/// or one that does not chain by its vertices (a seam, say), comes back as it was.
+fn in_wire_order(edges: Vec<Edge>) -> Vec<Edge> {
+    let n = edges.len();
+    let ends: Vec<(Vertex, Vertex)> = edges.iter().map(|e| top_exp::vertices(e, true)).collect();
+    if (0..n).all(|i| ends[i].1.as_shape().is_same(ends[(i + 1) % n].0.as_shape())) {
+        return edges;
+    }
+    let mut order = vec![0usize];
+    let mut used = vec![false; n];
+    used[0] = true;
+    while order.len() < n {
+        let last = &ends[*order.last().unwrap()].1;
+        let next = (0..n).filter(|&j| !used[j] && ends[j].0.as_shape().is_same(last.as_shape()));
+        let candidates: Vec<usize> = next.collect();
+        let [j] = candidates[..] else {
+            return edges;
+        };
+        used[j] = true;
+        order.push(j);
+    }
+    let (first, last) = (&ends[0].0, &ends[order[n - 1]].1);
+    if !last.as_shape().is_same(first.as_shape()) {
+        return edges;
+    }
+    order.into_iter().map(|i| edges[i].clone()).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_var_rad_planar_direct(
     current: &Shape,
     p0: &Pnt,
@@ -2238,6 +2505,8 @@ pub(crate) fn apply_var_rad_planar_direct(
     is_convex: bool,
     r1: f64,
     r2: f64,
+    section: BlendSection,
+    envelope: bool,
 ) -> Result<Option<(Shape, Vec<Shape>, Vec<(Shape, Shape)>)>> {
     let ue_v = Vec3::from_dir(u_e);
     let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
@@ -2418,12 +2687,21 @@ pub(crate) fn apply_var_rad_planar_direct(
     }
 
     // 3. Compute exact contact points & validate they lie strictly inside e1_0, e2_0, e1_1, e2_1.
-    let d_start = r1 / tan_h;
-    let d_end = r2 / tan_h;
-    let t1_0 = p0.translated(&w1.scaled(d_start));
-    let t2_0 = p0.translated(&w2.scaled(d_start));
-    let t1_1 = p1.translated(&w1.scaled(d_end));
-    let t2_1 = p1.translated(&w2.scaled(d_end));
+    //    A fillet's setback is the same on both faces, r / tan(θ/2); a chamfer's is as given.
+    let ((a_0, a_1), (b_0, b_1)) = match section {
+        BlendSection::Arc => ((r1 / tan_h, r2 / tan_h), (r1 / tan_h, r2 / tan_h)),
+        BlendSection::Line { on_1, on_2 } => (on_1, on_2),
+    };
+    if [a_0, a_1, b_0, b_1]
+        .iter()
+        .any(|d| !d.is_finite() || *d <= 0.0)
+    {
+        return Err(Error::Domain("blend setbacks must be positive"));
+    }
+    let t1_0 = p0.translated(&w1.scaled(a_0));
+    let t2_0 = p0.translated(&w2.scaled(b_0));
+    let t1_1 = p1.translated(&w1.scaled(a_1));
+    let t2_1 = p1.translated(&w2.scaled(b_1));
 
     let check_on_seg = |a: &Pnt, b: &Pnt, q: &Pnt| -> bool {
         let ab = Vec3::from_points(a, b);
@@ -2446,25 +2724,42 @@ pub(crate) fn apply_var_rad_planar_direct(
         ));
     }
 
-    // 4. Build exact rational quadratic × linear BSplineSurface blend face!
-    let blend_poles = vec![
-        t2_0, *p0, t1_0, // u = 0
-        t2_1, *p1, t1_1, // u = len
-    ];
-    let blend_weights = vec![1.0, sin_h, 1.0, 1.0, sin_h, 1.0];
-    let blend_surf = BSplineSurface::new_rational(
-        &blend_poles,
-        &blend_weights,
-        3,
-        &[0.0, len],
-        &[0.0, 1.0],
-        &[2, 2],
-        &[3, 3],
-        1,
-        2,
-        false,
-        false,
-    )?;
+    // 4. Build the exact blend face: a rational quadratic × linear BSplineSurface for a fillet,
+    //    the bilinear patch (a hyperbolic paraboloid, a plane when the setbacks keep step) ruled
+    //    by the straight sections for a chamfer.
+    //    With `envelope` the arc is the section of the balls' envelope (see envelope_section_weight).
+    let w_mid = if envelope {
+        envelope_section_weight(n1, n2, is_convex, (r2 - r1) / len)?
+    } else {
+        sin_h
+    };
+    let blend_surf = match section {
+        BlendSection::Arc => BSplineSurface::new_rational(
+            &[t2_0, *p0, t1_0, t2_1, *p1, t1_1],
+            &[1.0, w_mid, 1.0, 1.0, w_mid, 1.0],
+            3,
+            &[0.0, len],
+            &[0.0, 1.0],
+            &[2, 2],
+            &[3, 3],
+            1,
+            2,
+            false,
+            false,
+        )?,
+        BlendSection::Line { .. } => BSplineSurface::new(
+            &[t2_0, t1_0, t2_1, t1_1],
+            2,
+            &[0.0, len],
+            &[0.0, 1.0],
+            &[2, 2],
+            &[2, 2],
+            1,
+            1,
+            false,
+            false,
+        )?,
+    };
 
     let bb = BRepBuilder;
     let vt1_0 = bb.make_vertex(&t1_0, TOL);
@@ -2523,6 +2818,7 @@ pub(crate) fn apply_var_rad_planar_direct(
                 }
                 it_e.next();
             }
+            old_edges = in_wire_order(old_edges);
 
             let mut out_edges: Vec<Edge> = Vec::with_capacity(old_edges.len() + 1);
             for oe in &old_edges {
@@ -4270,6 +4566,7 @@ pub(crate) fn apply_concave_crease_into_rounds_direct(
                 }
                 it_e.next();
             }
+            old_edges = in_wire_order(old_edges);
 
             let mut chain_new_ori = Orientation::Forward;
             for oe in &old_edges {
@@ -4817,6 +5114,7 @@ pub(crate) fn apply_var_rad_plane_cyl_open_direct(
     r1: f64,
     r2: f64,
     law: &RadiusLaw,
+    section: BlendSection,
 ) -> Result<Option<(Shape, Vec<Shape>, Vec<(Shape, Shape)>)>> {
     // 1. Locate the matching partial circular edge on `current`.
     let mut ef = IndexedDataMapOfShapeListOfShape::new();
@@ -4917,17 +5215,30 @@ pub(crate) fn apply_var_rad_plane_cyl_open_direct(
         let frac = i as f64 / n_spans as f64;
         let ang = ang0 + frac * (ang1 - ang0);
         let u_law = if rev_law { 1.0 - frac } else { frac };
-        let r_cur = eval_radius_law(law, r1, r2, u_law);
-        if !r_cur.is_finite() || r_cur <= 1e-9 {
-            return Err(Error::Domain("variable fillet radius must be positive"));
+        // The setbacks on the plane (radially) and down the cylinder: a fillet's radius on both,
+        // a chamfer's own distances.
+        let (d_plane, d_cyl) = match section {
+            BlendSection::Arc => {
+                let r_cur = eval_radius_law(law, r1, r2, u_law);
+                (r_cur, r_cur)
+            }
+            BlendSection::Line { on_1, on_2 } => (
+                on_1.0 + u_law * (on_1.1 - on_1.0),
+                on_2.0 + u_law * (on_2.1 - on_2.0),
+            ),
+        };
+        if !d_plane.is_finite() || d_plane <= 0.0 || !d_cyl.is_finite() || d_cyl <= 0.0 {
+            return Err(Error::Domain("variable blend setbacks must be positive"));
         }
-        if radius_cyl + wp_r * r_cur <= 1e-4 {
-            return Err(Error::RadiusTooBig("variable fillet radius exceeds cylinder radius"));
+        if radius_cyl + wp_r * d_plane <= TOL {
+            return Err(Error::RadiusTooBig(
+                "variable blend setback exceeds cylinder radius",
+            ));
         }
         let r_hat = c_x.scaled(ang.cos()).added(&c_y.scaled(ang.sin()));
         let e_pt = c_loc.translated(&r_hat.scaled(radius_cyl));
-        let p1 = e_pt.translated(&r_hat.scaled(wp_r * r_cur));
-        let p2 = e_pt.translated(&z_v.scaled(wc_z * r_cur));
+        let p1 = e_pt.translated(&r_hat.scaled(wp_r * d_plane));
+        let p2 = e_pt.translated(&z_v.scaled(wc_z * d_cyl));
         p2_pts.push(p2);
         e_pts.push(e_pt);
         p1_pts.push(p1);
@@ -4951,34 +5262,58 @@ pub(crate) fn apply_var_rad_plane_cyl_open_direct(
     let col_e = interp_col(&e_pts);
     let col_p1 = interp_col(&p1_pts);
     let n_u_poles = col_p2.len();
-    let mut poles = Vec::with_capacity(n_u_poles * 3);
-    let mut weights = Vec::with_capacity(n_u_poles * 3);
-    let w_mid = std::f64::consts::FRAC_1_SQRT_2;
-    for i in 0..n_u_poles {
-        poles.push(col_p2[i]);
-        weights.push(1.0);
-        poles.push(col_e[i]);
-        weights.push(w_mid);
-        poles.push(col_p1[i]);
-        weights.push(1.0);
-    }
     let u_knots: Vec<f64> = (0..=n_spans).map(|i| i as f64).collect();
     let mut u_mults = vec![1i32; n_spans + 1];
     u_mults[0] = 4;
     u_mults[n_spans] = 4;
-    let blend_surf = BSplineSurface::new_rational(
-        &poles,
-        &weights,
-        3,
-        &u_knots,
-        &[0.0, 1.0],
-        &u_mults,
-        &[3, 3],
-        3,
-        2,
-        false,
-        false,
-    )?;
+    let blend_surf = match section {
+        BlendSection::Arc => {
+            let mut poles = Vec::with_capacity(n_u_poles * 3);
+            let mut weights = Vec::with_capacity(n_u_poles * 3);
+            let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+            for i in 0..n_u_poles {
+                poles.push(col_p2[i]);
+                weights.push(1.0);
+                poles.push(col_e[i]);
+                weights.push(w_mid);
+                poles.push(col_p1[i]);
+                weights.push(1.0);
+            }
+            BSplineSurface::new_rational(
+                &poles,
+                &weights,
+                3,
+                &u_knots,
+                &[0.0, 1.0],
+                &u_mults,
+                &[3, 3],
+                3,
+                2,
+                false,
+                false,
+            )?
+        }
+        // A chamfer is ruled between its two rails, each ruling straight in its half plane.
+        BlendSection::Line { .. } => {
+            let mut poles = Vec::with_capacity(n_u_poles * 2);
+            for i in 0..n_u_poles {
+                poles.push(col_p2[i]);
+                poles.push(col_p1[i]);
+            }
+            BSplineSurface::new(
+                &poles,
+                2,
+                &u_knots,
+                &[0.0, 1.0],
+                &u_mults,
+                &[2, 2],
+                3,
+                1,
+                false,
+                false,
+            )?
+        }
+    };
 
     let u_max = n_spans as f64;
     let p1_0 = p1_pts[0];
@@ -5193,6 +5528,7 @@ pub(crate) fn apply_var_rad_plane_cyl_open_direct(
                 }
                 it_e.next();
             }
+            old_edges = in_wire_order(old_edges);
 
             let mut out_edges: Vec<(Edge, Option<Edge>)> = Vec::with_capacity(old_edges.len() + 2);
             for oe in &old_edges {
@@ -5846,6 +6182,7 @@ pub(crate) fn apply_open_rolling_ball_direct(
                 }
                 it_e.next();
             }
+            old_edges = in_wire_order(old_edges);
 
             let mut out_edges: Vec<(Edge, Option<Edge>)> = Vec::with_capacity(old_edges.len() + 2);
             for oe in &old_edges {
@@ -6983,6 +7320,7 @@ fn apply_open_planar_wall_chain_direct(
                 }
                 it_e.next();
             }
+            old_edges = in_wire_order(old_edges);
 
             let mut out_edges: Vec<(Edge, Option<Edge>)> = Vec::with_capacity(old_edges.len() + 4);
             for oe in &old_edges {

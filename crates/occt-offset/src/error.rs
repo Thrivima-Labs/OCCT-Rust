@@ -86,6 +86,8 @@ pub enum Error {
     BRepBuilder2(occt_brepbuilder2::Error),
     Bop(occt_bop::Error),
     Prim(occt_prim::Error),
+    /// An error of another crate the offset algorithms call, with its message.
+    Other(String),
 }
 
 impl fmt::Display for Error {
@@ -104,6 +106,7 @@ impl fmt::Display for Error {
             Error::BRepBuilder2(e) => write!(f, "brepbuilder2: {e}"),
             Error::Bop(e) => write!(f, "bop: {e}"),
             Error::Prim(e) => write!(f, "prim: {e}"),
+            Error::Other(m) => write!(f, "{m}"),
         }
     }
 }
@@ -150,5 +153,27 @@ impl From<occt_prim::Error> for Error {
         Error::Prim(e)
     }
 }
+
+macro_rules! from_other {
+    ($($t:ty => $name:literal),* $(,)?) => {
+        $(impl From<$t> for Error {
+            fn from(e: $t) -> Self {
+                Error::Other(format!(concat!($name, ": {}"), e))
+            }
+        })*
+    };
+}
+from_other!(
+    occt_geomfill::Error => "geomfill",
+    occt_approx2::Error => "approx2",
+    occt_gprop::Error => "gprop",
+    occt_bnd::Error => "bnd",
+    occt_bopds::Error => "bopds",
+    occt_classify::Error => "classify",
+    occt_inttools::Error => "inttools",
+    occt_sewing::Error => "sewing",
+    occt_int2d::Error => "int2d",
+    occt_geomint::Error => "geomint",
+);
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -17,6 +17,7 @@ mod pave_filler_6_post;
 mod pave_filler_7;
 mod pave_filler_8;
 mod pave_filler_9;
+mod pave_filler_section_ends;
 pub mod tools;
 
 pub use algo::{Algo, PISteps};

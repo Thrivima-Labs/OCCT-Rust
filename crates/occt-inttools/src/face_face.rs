@@ -24,6 +24,7 @@ use occt_intss::intsurf::quadric::Quadric;
 use occt_topo::brep::tool as bt;
 use occt_topo::{Explorer, Face, Orientation, ShapeEnum, State};
 
+use crate::coaxial;
 use crate::context::Context;
 use crate::curve::Curve3d;
 use crate::error::{Error, Result};
@@ -258,10 +259,70 @@ impl FaceFace {
         self.my_hs1 = Some(hs1.clone());
         self.my_hs2 = Some(hs2.clone());
 
+        // Coaxial surfaces of revolution: the section is the parallels through the meridians' crossings.
+        if coaxial::applies(type1, type2) && !f1.as_shape().is_same(f2.as_shape()) {
+            let b1 = ctx.uv_bounds(&face1)?;
+            let b2 = ctx.uv_bounds(&face2)?;
+            if let Some((axis, pars, rev)) = coaxial::parallels(&hs1, b1, &hs2, b2, self.my_tol)? {
+                let x = coaxial::x_direction(&axis, &rev);
+                for p in &pars {
+                    let c3d = coaxial::circle(&axis, p, x)?;
+                    let mut a_curve = Curve3d::empty();
+                    a_curve.set_curve(Some(Arc::new(Curve::Trimmed(TrimmedCurve::new(
+                        c3d.clone(),
+                        0.0,
+                        std::f64::consts::TAU,
+                        true,
+                        true,
+                    )?))));
+                    for (k, approx) in [(0, self.my_approx1), (1, self.my_approx2)] {
+                        if !approx {
+                            continue;
+                        }
+                        let (hs, w) = if k == 0 { (&hs1, p.s1) } else { (&hs2, p.s2) };
+                        let c2d = match rev[k] {
+                            Some((xr, sg)) => Some(coaxial::iso_pcurve(&axis, x, xr, sg, w)?),
+                            None => {
+                                let mut tol_pc = self.my_tol_approx;
+                                let mut c2d = None;
+                                IntSS::build_pcurves(
+                                    0.0,
+                                    std::f64::consts::TAU,
+                                    &mut tol_pc,
+                                    hs.surface().unwrap(),
+                                    &c3d,
+                                    &mut c2d,
+                                )?;
+                                c2d
+                            }
+                        };
+                        if k == 0 {
+                            a_curve.set_first_curve2d(c2d);
+                        } else {
+                            a_curve.set_second_curve2d(c2d);
+                        }
+                    }
+                    self.my_seq_of_curve.push(a_curve);
+                }
+                self.compute_tol_reached3d(&hs1, &hs2, ctx)?;
+                if b_reverse {
+                    for ic in &mut self.my_seq_of_curve {
+                        let c1 = ic.first_curve2d().cloned();
+                        let c2 = ic.second_curve2d().cloned();
+                        ic.set_first_curve2d(c2);
+                        ic.set_second_curve2d(c1);
+                    }
+                }
+                self.my_is_done = true;
+                return Ok(());
+            }
+        }
+
         let sa1 = SurfaceAdaptor::Geom(hs1.clone());
         let sa2 = SurfaceAdaptor::Geom(hs2.clone());
-        let mut dom1 = BaseTopolTool::new(&sa1)?;
-        let mut dom2 = BaseTopolTool::new(&sa2)?;
+        // IntTools_TopolTool, whose sampling overrides decide IntPatch's start points.
+        let mut dom1 = BaseTopolTool::new_int_tools(&sa1)?;
+        let mut dom2 = BaseTopolTool::new_int_tools(&sa2)?;
 
         tolerances(&hs1, &hs2, &mut tol_tang)?;
 
@@ -315,6 +376,7 @@ impl FaceFace {
                 lines.push(self.my_intersector.line(i)?.clone());
             }
             snap_tangent_wline_endpoints(&mut lines, &hs1, &hs2, &face1, &face2, tol_arc, ctx)?;
+            clean_tangent_zones(&mut lines, &hs1, &hs2, &face1, &face2, tol_arc, ctx)?;
             for line in &lines {
                 self.make_curve(line, &hs1, &hs2, &mut dom1, &mut dom2, tol_arc, ctx)?;
             }
@@ -1000,13 +1062,23 @@ impl FaceFace {
                                     if self.my_approx1 {
                                         let mut bs1 = BSplineCurve2d::new(p2d, knots.to_vec(), mults.to_vec(), deg, false)?;
                                         check_and_fix_tangent_2d(&mut bs1, TOLCHECK, TOLANGCHECK, true, true);
-                                        a_curve.set_first_curve2d(Some(Arc::new(Curve2d::BSpline(bs1))));
+                                        let h: HCurve2d = Arc::new(Curve2d::BSpline(bs1));
+                                        if !reject_surface && !re_approx && !is_curve_valid(&h)? {
+                                            re_approx = true;
+                                            continue 'reapprox;
+                                        }
+                                        a_curve.set_first_curve2d(Some(h));
                                     }
                                     if self.my_approx2 {
                                         let p2d2 = mbspc_curve2d(mbspc, 2, nb_poles);
                                         let mut bs2 = BSplineCurve2d::new(p2d2, knots.to_vec(), mults.to_vec(), deg, false)?;
                                         check_and_fix_tangent_2d(&mut bs2, TOLCHECK, TOLANGCHECK, true, true);
-                                        a_curve.set_second_curve2d(Some(Arc::new(Curve2d::BSpline(bs2))));
+                                        let h: HCurve2d = Arc::new(Curve2d::BSpline(bs2));
+                                        if !reject_surface && !re_approx && !is_curve_valid(&h)? {
+                                            re_approx = true;
+                                            continue 'reapprox;
+                                        }
+                                        a_curve.set_second_curve2d(Some(h));
                                     }
                                     a_curve.set_tolerance(tol_c);
                                     self.my_seq_of_curve.push(a_curve);
@@ -1030,6 +1102,10 @@ impl FaceFace {
                                         let mut bs1 = BSplineCurve2d::new(p2d, knots.to_vec(), mults.to_vec(), deg, false)?;
                                         check_and_fix_tangent_2d(&mut bs1, TOLCHECK, TOLANGCHECK, true, true);
                                         let h: HCurve2d = Arc::new(Curve2d::BSpline(bs1));
+                                        if !reject_surface && !re_approx && !is_curve_valid(&h)? {
+                                            re_approx = true;
+                                            continue 'reapprox;
+                                        }
                                         b_pcurves_ok = check_pcurve(&h, &face2, ctx)?;
                                         a_curve.set_second_curve2d(Some(h));
                                     }
@@ -1038,6 +1114,10 @@ impl FaceFace {
                                         let mut bs2 = BSplineCurve2d::new(p2d1, knots.to_vec(), mults.to_vec(), deg, false)?;
                                         check_and_fix_tangent_2d(&mut bs2, TOLCHECK, TOLANGCHECK, true, true);
                                         let h: HCurve2d = Arc::new(Curve2d::BSpline(bs2));
+                                        if !reject_surface && !re_approx && !is_curve_valid(&h)? {
+                                            re_approx = true;
+                                            continue 'reapprox;
+                                        }
                                         b_pcurves_ok = b_pcurves_ok && check_pcurve(&h, &face1, ctx)?;
                                         a_curve.set_first_curve2d(Some(h));
                                     }
@@ -2055,6 +2135,26 @@ fn max_distance_eval(c: &HCurve, t: f64, face: &Face, ctx: &mut Context) -> Resu
     }
 }
 
+/// IsCurveValid(PCurve): false when an open, non-periodic pcurve crosses itself (Geom2dInt_GInter on the
+/// one curve, every tolerance 1e-10). MakeCurve then approximates the line again, without the surfaces.
+fn is_curve_valid(pc: &HCurve2d) -> Result<bool> {
+    let tolint = 1.0e-10;
+    if pc.is_closed() || pc.is_periodic() {
+        return Ok(true);
+    }
+    let (mut pf, mut pl) = (pc.first_parameter(), pc.last_parameter());
+    let (pntf, pntl) = (pc.d0(pf)?, pc.d0(pl)?);
+    let pca = occt_geom::Geom2dAdaptorCurve::new(pc)?;
+    if !pca.is_periodic()? {
+        pf = pf.max(pca.first_parameter());
+        pl = pl.min(pca.last_parameter());
+    }
+    let pcd = occt_int2d::Domain::new(&pntf, pf, tolint, &pntl, pl, tolint);
+    let mut pci = occt_int2d::GInter::new();
+    pci.perform_self(&pca, &pcd, tolint, tolint)?;
+    Ok(!(pci.is_done() && !pci.points().is_empty()))
+}
+
 fn check_pcurve(pc: &HCurve2d, face: &Face, ctx: &mut Context) -> Result<bool> {
     const N_POINTS: i32 = 23;
     let (mut umin, mut umax, mut vmin, mut vmax) = ctx.uv_bounds(face)?;
@@ -2270,6 +2370,101 @@ fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
     Some([dx * inv, dy * inv, dz * inv])
 }
 
+/// What a snap needs to put points on both surfaces: the surfaces, their periods, and how far
+/// apart the two may be at a point still taken as on both.
+struct SnapGeom<'a> {
+    hs1: &'a GeomAdaptorSurface,
+    hs2: &'a GeomAdaptorSurface,
+    periods: [f64; 4],
+    surf_tol: f64,
+}
+
+impl SnapGeom<'_> {
+    /// Brings each parameter of `uv` within half a period of `near`.
+    fn unwrap(&self, uv: &mut [f64; 4], near: [f64; 4]) {
+        for k in 0..4 {
+            let per = self.periods[k];
+            if per > 0.0 {
+                uv[k] += per * ((near[k] - uv[k]) / per).round();
+            }
+        }
+    }
+
+    /// The point of S1 ∩ S2 nearest `q`: `q`'s feet on both surfaces, found from the parameters
+    /// `near` (so they come out unwrapped next to them), kept only if they lie within `surf_tol`.
+    /// The feet are not held to the faces' domains: a gap hugging a face edge may stray past it
+    /// by a hair.
+    fn on_both(&self, q: &Pnt, near: [f64; 4]) -> Result<Option<PntOn2S>> {
+        let Some((u1, v1, q1)) = surface_foot(self.hs1, q, near[0], near[1])? else {
+            return Ok(None);
+        };
+        let Some((u2, v2, q2)) = surface_foot(self.hs2, q, near[2], near[3])? else {
+            return Ok(None);
+        };
+        if q1.distance(&q2) > self.surf_tol {
+            return Ok(None);
+        }
+        Ok(Some(PntOn2S {
+            pt: Pnt::new(
+                0.5 * (q1.x() + q2.x()),
+                0.5 * (q1.y() + q2.y()),
+                0.5 * (q1.z() + q2.z()),
+            ),
+            u1,
+            v1,
+            u2,
+            v2,
+        }))
+    }
+}
+
+/// The foot of `q` on `hs` near the parameters `(u, v)`, by Gauss-Newton on |S(u, v) - q|²: the
+/// local projection a walk needs, where the global one would jump to another sheet or clamp to
+/// the face. `None` if it does not settle.
+fn surface_foot(
+    hs: &GeomAdaptorSurface,
+    q: &Pnt,
+    u: f64,
+    v: f64,
+) -> Result<Option<(f64, f64, Pnt)>> {
+    let (mut u, mut v) = (u, v);
+    // A few units in the last place of the point's coordinates.
+    let tol = 1.0e-13 * (1.0 + q.x().abs().max(q.y().abs()).max(q.z().abs()));
+    for _ in 0..32 {
+        let d1 = hs.d1(u, v)?;
+        let r = occt_gp::Vec3::from_points(&d1.p, q);
+        let (a, b, c) = (
+            d1.d1u.dot(&d1.d1u),
+            d1.d1u.dot(&d1.d1v),
+            d1.d1v.dot(&d1.d1v),
+        );
+        let det = a * c - b * b;
+        if det <= 1.0e-24 * (a * c) || a * c == 0.0 {
+            return Ok(None);
+        }
+        let (gu, gv) = (d1.d1u.dot(&r), d1.d1v.dot(&r));
+        let du = (c * gu - b * gv) / det;
+        let dv = (a * gv - b * gu) / det;
+        u += du;
+        v += dv;
+        // The step's length in space.
+        if (a * du * du + 2.0 * b * du * dv + c * dv * dv).sqrt() <= tol {
+            return Ok(Some((u, v, hs.value(u, v)?)));
+        }
+    }
+    Ok(None)
+}
+
+fn uv4(p: &PntOn2S) -> [f64; 4] {
+    [p.u1, p.v1, p.u2, p.v2]
+}
+
+/// Moves one end of `wl` to `p_star` (on S1 ∩ S2 at parameters `uv_star`): drops the walked points
+/// that overshoot it, and fills the gap between the last point kept and `p_star` with points on
+/// both surfaces spaced like the walk's own last step. The gap can be several hundred steps long
+/// where the walk gave up in a tangency zone, and one long chord there would leave the
+/// approximation a hole to bulge into. Returns `false`, leaving the line alone, when a gap point
+/// is not on both surfaces within `surf_tol`: then the end is not on the way to `p_star`.
 #[allow(clippy::too_many_arguments)]
 fn snap_wline_end_to_point(
     wl: &mut occt_intss::intpatch::wline::WLine,
@@ -2277,102 +2472,105 @@ fn snap_wline_end_to_point(
     cand_pt: &Pnt,
     p_ref: &Pnt,
     p_star: Pnt,
-    u1s: f64,
-    v1s: f64,
-    u2s: f64,
-    v2s: f64,
+    uv_star: [f64; 4],
+    geom: &SnapGeom,
     tol_arc: f64,
-) {
+) -> Result<bool> {
+    const MAX_FILL: usize = 512;
     let n = wl.nb_pnts();
     let dir_to_star = occt_gp::Vec3::from_points(p_ref, &p_star);
     let mag = dir_to_star.magnitude();
     if mag <= 1.0e-12 {
-        return;
+        return Ok(false);
     }
     let dir_u = dir_to_star.multiplied(1.0 / mag);
     let dist_cand = cand_pt.distance(&p_star);
     let max_trim = cmax(2.0 * dist_cand, 1.0e-3);
     let dup_tol = cmin(cmax(10.0 * tol_arc, 1.0e-5), 0.5 * dist_cand.max(1.0e-7));
 
-    // Adjust p_star's periodic UV to match the WLine's adjacent point.
-    let adj = if is_start { wl.point(1) } else { wl.point(n) };
-    let mut u1_adj = u1s;
-    let mut v1_adj = v1s;
-    let mut u2_adj = u2s;
-    let mut v2_adj = v2s;
-    let shift_per = |val: &mut f64, target: f64, per: f64| {
-        if per > 0.0 {
-            while target - *val > 0.5 * per {
-                *val += per;
-            }
-            while *val - target > 0.5 * per {
-                *val -= per;
-            }
+    // The walked points within reach of p_star that lie on or past it are dropped.
+    let overshoots = |k: i32| {
+        let pt = wl.point(k).value();
+        let dist = pt.distance(&p_star);
+        if dist > max_trim {
+            return false;
         }
+        occt_gp::Vec3::from_points(&p_star, pt).dot(&dir_u) >= -dup_tol || dist <= dup_tol
     };
-    shift_per(&mut u1_adj, adj.u1, wl.u1_period());
-    shift_per(&mut v1_adj, adj.v1, wl.v1_period());
-    shift_per(&mut u2_adj, adj.u2, wl.u2_period());
-    shift_per(&mut v2_adj, adj.v2, wl.v2_period());
+    let keep = if is_start {
+        let mut k = 1;
+        while k < n - 1 && overshoots(k) {
+            k += 1;
+        }
+        k
+    } else {
+        let mut k = n;
+        while k > 2 && overshoots(k) {
+            k -= 1;
+        }
+        k
+    };
+    let inward = if is_start { keep + 1 } else { keep - 1 };
+    let kept = *wl.point(keep);
+
+    // p_star's periodic parameters next to the WLine's end.
+    let mut uv = uv_star;
+    geom.unwrap(&mut uv, uv4(&kept));
     let p2s_star = PntOn2S {
         pt: p_star,
-        u1: u1_adj,
-        v1: v1_adj,
-        u2: u2_adj,
-        v2: v2_adj,
+        u1: uv[0],
+        v1: uv[1],
+        u2: uv[2],
+        v2: uv[3],
     };
 
-    let mut new_line = occt_intss::intsurf::line_on_2s::LineOn2S::new();
-    let delta_idx: i32;
-    let new_len: i32;
-    let keep_edge: i32;
-
-    if is_start {
-        let mut first_keep = 1;
-        while first_keep < n - 1 {
-            let pt = wl.point(first_keep).value();
-            let dist = pt.distance(&p_star);
-            if dist > max_trim {
-                break;
-            }
-            let proj = occt_gp::Vec3::from_points(&p_star, pt).dot(&dir_u);
-            if proj >= -dup_tol || dist <= dup_tol {
-                first_keep += 1;
-            } else {
-                break;
-            }
-        }
-        new_line.add(&p2s_star);
-        for k in first_keep..=n {
-            new_line.add(wl.point(k));
-        }
-        // Old index `k` moves to `k - first_keep + 2`.
-        delta_idx = 2 - first_keep;
-        keep_edge = first_keep;
-        new_len = new_line.nb_points();
+    // The gap from the kept end to p_star, walked in steps like the WLine's last one.
+    let gap = kept.value().distance(&p_star);
+    let step = kept.value().distance(wl.point(inward).value());
+    let nb_seg = if step > 1.0e-12 {
+        (gap / step).ceil() as usize
     } else {
-        let mut last_keep = n;
-        while last_keep > 2 {
-            let pt = wl.point(last_keep).value();
-            let dist = pt.distance(&p_star);
-            if dist > max_trim {
-                break;
-            }
-            let proj = occt_gp::Vec3::from_points(&p_star, pt).dot(&dir_u);
-            if proj >= -dup_tol || dist <= dup_tol {
-                last_keep -= 1;
-            } else {
-                break;
-            }
+        1
+    };
+    let nb_seg = nb_seg.clamp(1, MAX_FILL);
+    let mut fill: Vec<PntOn2S> = Vec::with_capacity(nb_seg.saturating_sub(1));
+    let mut near = uv4(&kept);
+    for i in 1..nb_seg {
+        let t = i as f64 / nb_seg as f64;
+        let q = Pnt::new(
+            kept.value().x() + t * (p_star.x() - kept.value().x()),
+            kept.value().y() + t * (p_star.y() - kept.value().y()),
+            kept.value().z() + t * (p_star.z() - kept.value().z()),
+        );
+        let Some(p) = geom.on_both(&q, near)? else {
+            return Ok(false);
+        };
+        near = uv4(&p);
+        fill.push(p);
+    }
+
+    let mut new_line = occt_intss::intsurf::line_on_2s::LineOn2S::new();
+    let delta_idx = if is_start {
+        new_line.add(&p2s_star);
+        for p in fill.iter().rev() {
+            new_line.add(p);
         }
-        for k in 1..=last_keep {
+        for k in keep..=n {
             new_line.add(wl.point(k));
         }
+        // Old index `k` moves to `k - keep + nb_seg + 1`.
+        nb_seg as i32 + 1 - keep
+    } else {
+        for k in 1..=keep {
+            new_line.add(wl.point(k));
+        }
+        for p in &fill {
+            new_line.add(p);
+        }
         new_line.add(&p2s_star);
-        delta_idx = 0;
-        keep_edge = last_keep;
-        new_len = new_line.nb_points();
-    }
+        0
+    };
+    let new_len = new_line.nb_points();
 
     wl.set_curve(new_line);
     let nb_vtx = wl.nb_vertex();
@@ -2380,20 +2578,21 @@ fn snap_wline_end_to_point(
         let vtx = wl.vertex_mut(vi);
         let old_p = vtx.parameter_on_line();
         let at_snapped_end = if is_start {
-            old_p <= (keep_edge as f64) + 0.5
+            old_p <= (keep as f64) + 0.5
         } else {
-            old_p >= (keep_edge as f64) - 0.5
+            old_p >= (keep as f64) - 0.5
         };
         if at_snapped_end {
             let target_p = if is_start { 1.0 } else { new_len as f64 };
             vtx.set_parameter(target_p);
             vtx.set_value(&p_star);
-            vtx.set_parameters(u1_adj, v1_adj, u2_adj, v2_adj);
+            vtx.set_parameters(uv[0], uv[1], uv[2], uv[3]);
         } else {
             let new_p = (old_p + delta_idx as f64).clamp(1.0, new_len as f64);
             vtx.set_parameter(new_p);
         }
     }
+    Ok(true)
 }
 
 /// When two smooth surfaces meet at an isolated tangency crossing (either in the interior, e.g.
@@ -2423,6 +2622,8 @@ fn snap_tangent_wline_endpoints(
         is_start: bool,
         pt: Pnt,
         chord: f64,
+        /// In both faces, not on an edge: only these meet at an interior crossing.
+        interior: bool,
     }
 
     const SIN_TANG_LIMIT: f64 = 0.05;
@@ -2433,7 +2634,7 @@ fn snap_tangent_wline_endpoints(
             continue;
         };
         let n = wl.nb_pnts();
-        if n < 3 {
+        if n < 3 || !is_walked(wl) {
             continue;
         }
         let p_first = wl.point(1);
@@ -2444,11 +2645,12 @@ fn snap_tangent_wline_endpoints(
         }
         for &(is_start, p2s) in &[(true, p_first), (false, p_last)] {
             let (u1, v1, u2, v2) = p2s.parameters();
-            // Must be strictly in the interior of both faces (not terminating on a face edge).
-            if ctx.state_point_face(face1, &Pnt2d::new(u1, v1))? != State::In {
-                continue;
-            }
-            if ctx.state_point_face(face2, &Pnt2d::new(u2, v2))? != State::In {
+            // An end on a face's edge counts too, for the boundary vertex pass: where the two
+            // surfaces are tangent the walk can run into an edge short of the vertex the curve
+            // really ends at (two tori sharing a tube circle, each tangent to a plane there).
+            let st1 = ctx.state_point_face(face1, &Pnt2d::new(u1, v1))?;
+            let st2 = ctx.state_point_face(face2, &Pnt2d::new(u2, v2))?;
+            if !matches!(st1, State::In | State::On) || !matches!(st2, State::In | State::On) {
                 continue;
             }
             let (Some(n1), Some(n2)) = (
@@ -2465,6 +2667,7 @@ fn snap_tangent_wline_endpoints(
                 is_start,
                 pt: *p2s.value(),
                 chord,
+                interior: st1 == State::In && st2 == State::In,
             });
         }
     }
@@ -2472,6 +2675,26 @@ fn snap_tangent_wline_endpoints(
     if cands.is_empty() {
         return Ok(());
     }
+    let surf_periods = |hs: &GeomAdaptorSurface| -> [f64; 2] {
+        let u = if hs.is_u_periodic() {
+            hs.u_period().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let v = if hs.is_v_periodic() {
+            hs.v_period().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        [u, v]
+    };
+    let (per1, per2) = (surf_periods(hs1), surf_periods(hs2));
+    let geom = SnapGeom {
+        hs1,
+        hs2,
+        periods: [per1[0], per1[1], per2[0], per2[1]],
+        surf_tol: cmax(10.0 * tol_arc, 1.0e-5),
+    };
 
     // Connected components of nearby interior tangent endpoints.
     let max_gap = cmax(1.0e-2, 100.0 * tol_arc);
@@ -2480,7 +2703,7 @@ fn snap_tangent_wline_endpoints(
     let mut snapped = vec![false; m];
 
     for seed in 0..m {
-        if visited[seed] {
+        if visited[seed] || !cands[seed].interior {
             continue;
         }
         let mut cluster = vec![seed];
@@ -2490,7 +2713,7 @@ fn snap_tangent_wline_endpoints(
             let u = cluster[qi];
             qi += 1;
             for v in 0..m {
-                if visited[v] || cands[v].line_idx == cands[u].line_idx {
+                if visited[v] || !cands[v].interior || cands[v].line_idx == cands[u].line_idx {
                     continue;
                 }
                 let d = cands[u].pt.distance(&cands[v].pt);
@@ -2623,19 +2846,16 @@ fn snap_tangent_wline_endpoints(
             let PatchLine::W(wl) = &mut lines[cand.line_idx] else {
                 continue;
             };
-            snap_wline_end_to_point(
+            snapped[ci] = snap_wline_end_to_point(
                 wl,
                 cand.is_start,
                 &cand.pt,
                 &p_ref,
                 p_star,
-                u1s,
-                v1s,
-                u2s,
-                v2s,
+                [u1s, v1s, u2s, v2s],
+                &geom,
                 tol_arc,
-            );
-            snapped[ci] = true;
+            )?;
         }
     }
 
@@ -2660,26 +2880,13 @@ fn snap_tangent_wline_endpoints(
             if snapped[ci] {
                 continue;
             }
-            let lim = cmin(max_gap, 0.05 * cand.chord);
-            let p_ref = {
-                let PatchLine::W(wl) = &lines[cand.line_idx] else {
-                    continue;
-                };
-                let n = wl.nb_pnts();
-                let mut ref_idx = if cand.is_start { 2 } else { n - 1 };
-                let limit_idx = if cand.is_start {
-                    (n / 2).max(2)
-                } else {
-                    (n - n / 2).min(n - 1)
-                };
-                while ref_idx != limit_idx {
-                    if wl.point(ref_idx).value().distance(&cand.pt) >= 1.0e-3 {
-                        break;
-                    }
-                    ref_idx = if cand.is_start { ref_idx + 1 } else { ref_idx - 1 };
-                }
-                *wl.point(ref_idx).value()
+            // Not capped at max_gap like a cluster: the bridge to the vertex is checked point by
+            // point on both surfaces before the end moves.
+            let lim = 0.05 * cand.chord;
+            let PatchLine::W(wl) = &lines[cand.line_idx] else {
+                continue;
             };
+            let p_ref = wline_ref_point(wl, cand.is_start, &cand.pt);
             let approach = occt_gp::Vec3::from_points(&p_ref, &cand.pt);
             if approach.magnitude() <= 1.0e-12 {
                 continue;
@@ -2735,22 +2942,337 @@ fn snap_tangent_wline_endpoints(
 
             if let Some((_, p_star, u1s, v1s, u2s, v2s)) = best {
                 if let PatchLine::W(wl) = &mut lines[cand.line_idx] {
-                    snap_wline_end_to_point(
+                    snapped[ci] = snap_wline_end_to_point(
                         wl,
                         cand.is_start,
                         &cand.pt,
                         &p_ref,
                         p_star,
-                        u1s,
-                        v1s,
-                        u2s,
-                        v2s,
+                        [u1s, v1s, u2s, v2s],
+                        &geom,
                         tol_arc,
-                    );
+                    )?;
                 }
             }
         }
     }
 
     Ok(())
+}
+
+/// Where two surfaces are tangent along a stretch of a section (two tori sharing a tube circle,
+/// each tangent there to a plane, meeting at a seam), the section runs inside a crescent between
+/// the boundary arcs of the two faces that is narrower than the walk's accuracy. The walk then
+/// records a crossing of one arc a little way before the point where the section really leaves
+/// the face (the end of the line on a face vertex, or another face's boundary crossing), and
+/// `LineConstructor`, testing the midpoint of the short stretch in between with a parametric
+/// tolerance far below that accuracy, finds it just outside and drops it: the curve stops short
+/// and the Boolean makes a sliver there, or leaves the tool's region as a separate solid.
+///
+/// A point of the walk is only known, across the curve inside the common tangent plane, to about
+/// `tol / sin θ`, θ the angle between the two normals. A crossing X is dropped in favour of the
+/// next vertex B of the line when the stretch on X's other side is inside both faces, the
+/// surfaces are tangent at both, and every walk point from X to B is inside X's face or nearer
+/// its boundary than that band (capped at `max_band`): at the walk's accuracy the section leaves
+/// the face at B.
+struct TangentZone<'a> {
+    hs1: &'a GeomAdaptorSurface,
+    hs2: &'a GeomAdaptorSurface,
+    face1: &'a Face,
+    face2: &'a Face,
+    tol_arc: f64,
+    max_band: f64,
+}
+
+impl TangentZone<'_> {
+    const SIN_TANG_LIMIT: f64 = 0.05;
+    /// How much sharper than the walk's previous turn (per unit length) the turn at the point
+    /// before an end must be for `even_end_step` to drop that point as a kink.
+    const KINK_RATIO: f64 = 100.0;
+    /// Walk points tested between X and B, at most.
+    const NB_TESTS: usize = 16;
+
+    fn sin_at(&self, p: &PntOn2S) -> Option<f64> {
+        let (u1, v1, u2, v2) = p.parameters();
+        let n1 = surface_unit_normal(self.hs1, u1, v1)?;
+        let n2 = surface_unit_normal(self.hs2, u2, v2)?;
+        Some(n1.crossed(&n2).magnitude())
+    }
+
+    fn drop_crossings(
+        &self,
+        wl: &mut occt_intss::intpatch::wline::WLine,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        'restart: loop {
+            let nv = wl.nb_vertex();
+            if nv < 3 {
+                return Ok(());
+            }
+            let mut order: Vec<(f64, i32)> = (1..=nv)
+                .map(|i| (wl.vertex(i).parameter_on_line(), i))
+                .collect();
+            order.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for w in 0..order.len() - 1 {
+                // (X, B, the vertex on X's other side)
+                let pairs = [
+                    (w, w + 1, w.checked_sub(1)),
+                    (w + 1, w, (w + 2 < order.len()).then_some(w + 2)),
+                ];
+                for (xi, bi, oi) in pairs {
+                    let Some(oi) = oi else { continue };
+                    if self.is_spurious(wl, order[xi], order[bi], order[oi], ctx)? {
+                        wl.remove_vertex(order[xi].1)?;
+                        continue 'restart;
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    fn is_spurious(
+        &self,
+        wl: &occt_intss::intpatch::wline::WLine,
+        (x_prm, x_idx): (f64, i32),
+        (b_prm, b_idx): (f64, i32),
+        (o_prm, _): (f64, i32),
+        ctx: &mut Context,
+    ) -> Result<bool> {
+        let x = wl.vertex(x_idx);
+        if !(x.is_on_dom_s1() || x.is_on_dom_s2()) || x.is_vertex_on_s1() || x.is_vertex_on_s2() {
+            return Ok(false);
+        }
+        let b = wl.vertex(b_idx);
+        if x.value().distance(b.value()) > self.max_band || (x_prm - b_prm).abs() < 0.5 {
+            return Ok(false);
+        }
+        let to_pnt = |v: &occt_intss::intpatch::point::Point| {
+            let mut p = PntOn2S::new();
+            let (u1, v1, u2, v2) = v.parameters();
+            p.set_value(v.value(), u1, v1, u2, v2);
+            p
+        };
+        for v in [x, b] {
+            if self
+                .sin_at(&to_pnt(v))
+                .is_none_or(|s| s >= Self::SIN_TANG_LIMIT)
+            {
+                return Ok(false);
+            }
+        }
+        // LineConstructor's test point for the stretch on X's other side: inside both faces.
+        if (o_prm - x_prm).abs() < 2.0 {
+            return Ok(false);
+        }
+        let inner = *wl.point(((o_prm + x_prm) / 2.0) as i32);
+        let (iu1, iv1, iu2, iv2) = inner.parameters();
+        if ctx.state_point_face(self.face1, &Pnt2d::new(iu1, iv1))? == State::Out
+            || ctx.state_point_face(self.face2, &Pnt2d::new(iu2, iv2))? == State::Out
+        {
+            return Ok(false);
+        }
+        // The walk points strictly between X and B, and B.
+        let (lo, hi) = if x_prm < b_prm {
+            (x_prm.floor() as i32 + 1, b_prm.ceil() as i32 - 1)
+        } else {
+            (b_prm.floor() as i32 + 1, x_prm.ceil() as i32 - 1)
+        };
+        let mut tests: Vec<PntOn2S> = Vec::new();
+        if hi >= lo {
+            let nb = (hi - lo + 1) as usize;
+            let stride = nb.div_ceil(Self::NB_TESTS).max(1);
+            tests.extend((lo..=hi).step_by(stride).map(|k| *wl.point(k)));
+        }
+        tests.push(to_pnt(b));
+        let on_s = [x.is_on_dom_s1(), x.is_on_dom_s2()];
+        for p in &tests {
+            let Some(sin_p) = self.sin_at(p) else {
+                return Ok(false);
+            };
+            let band = if sin_p * self.max_band > self.tol_arc {
+                self.tol_arc / sin_p
+            } else {
+                self.max_band
+            };
+            let (u1, v1, u2, v2) = p.parameters();
+            for (k, (face, uv)) in [
+                (self.face1, Pnt2d::new(u1, v1)),
+                (self.face2, Pnt2d::new(u2, v2)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if !on_s[k] || ctx.state_point_face(face, &uv)? != State::Out {
+                    continue;
+                }
+                if distance_to_boundary(p.value(), face, ctx)? > band {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// At an end where the surfaces are tangent, a last step much shorter than the one before it
+    /// lets the approximation, which only passes through the points, overshoot the end along the
+    /// common tangent and turn back: the hook is within tolerance of both surfaces, so nothing
+    /// catches it, but its pcurves cross the face boundary that touches the section there. The
+    /// point before the end is dropped while the last step is under half the previous one, unless
+    /// a vertex of the line sits on it.
+    fn even_end_step(&self, wl: &mut occt_intss::intpatch::wline::WLine, is_start: bool) {
+        loop {
+            let n = wl.nb_pnts();
+            if n < 4 {
+                return;
+            }
+            let (e, a, b) = if is_start {
+                (1, 2, 3)
+            } else {
+                (n, n - 1, n - 2)
+            };
+            if self
+                .sin_at(wl.point(e))
+                .is_none_or(|s| s >= Self::SIN_TANG_LIMIT)
+            {
+                return;
+            }
+            let last = wl.point(e).value().distance(wl.point(a).value());
+            let prev = wl.point(a).value().distance(wl.point(b).value());
+            if last >= 0.5 * prev {
+                return;
+            }
+            if (1..=wl.nb_vertex())
+                .any(|i| (wl.vertex(i).parameter_on_line() - a as f64).abs() < 0.5)
+            {
+                return;
+            }
+            // Only a kink: the turn per unit length at the point before the end two orders above
+            // the one before it. A short last step on a smoothly turning section (a trajectory
+            // circle touching a cone to high order, its steps shrinking as the walk nears the
+            // contact) is geometry, and dropping its point moved swept/cone-spun's fuse 1e-4 off.
+            let c = if is_start { 4 } else { n - 3 };
+            let turn = |p: Pnt, q: Pnt, r: Pnt| {
+                let (u, w) = (q.xyz() - p.xyz(), r.xyz() - q.xyz());
+                u.crossed(w).modulus().atan2(u.dot(w))
+            };
+            let (pe, pa, pb, pc) = (
+                *wl.point(e).value(),
+                *wl.point(a).value(),
+                *wl.point(b).value(),
+                *wl.point(c).value(),
+            );
+            if turn(pb, pa, pe) * prev <= Self::KINK_RATIO * turn(pc, pb, pa) * last {
+                return;
+            }
+            wl.curve_mut().remove_point(a);
+            for i in 1..=wl.nb_vertex() {
+                let vtx = wl.vertex_mut(i);
+                let p = vtx.parameter_on_line();
+                if p > a as f64 {
+                    vtx.set_parameter(p - 1.0);
+                }
+            }
+        }
+    }
+}
+
+/// The tangent-zone clean-up of every walked line, before `LineConstructor` splits them.
+fn clean_tangent_zones(
+    lines: &mut [PatchLine],
+    hs1: &GeomAdaptorSurface,
+    hs2: &GeomAdaptorSurface,
+    face1: &Face,
+    face2: &Face,
+    tol_arc: f64,
+    ctx: &mut Context,
+) -> Result<()> {
+    let zone = TangentZone {
+        hs1,
+        hs2,
+        face1,
+        face2,
+        tol_arc,
+        max_band: cmax(1.0e-2, 100.0 * tol_arc),
+    };
+    for line in lines.iter_mut() {
+        let PatchLine::W(wl) = line else {
+            continue;
+        };
+        if !is_walked(wl) {
+            continue;
+        }
+        zone.drop_crossings(wl, ctx)?;
+        for is_start in [true, false] {
+            zone.even_end_step(wl, is_start);
+        }
+    }
+    Ok(())
+}
+
+/// Whether the points of `wl` come from a walk, so that each is known across the curve only to
+/// about the tolerance over the sine of the angle between the surfaces. The points of a line
+/// sampled from an analytic curve (`ImpImp`) are exact, and ALineToWLine shortens its steps on
+/// purpose where the curve turns: the tangency passes must leave such a line as it is.
+fn is_walked(wl: &occt_intss::intpatch::wline::WLine) -> bool {
+    wl.get_creating_way() != occt_intss::intpatch::wline::WLType::ImpImp
+}
+
+/// The 3D distance from `p` to the nearest edge of `face`.
+fn distance_to_boundary(p: &Pnt, face: &Face, ctx: &mut Context) -> Result<f64> {
+    let mut best = f64::INFINITY;
+    let mut ex = occt_topo::Explorer::find(face.as_shape(), occt_topo::ShapeEnum::Edge);
+    while ex.more() {
+        let e = occt_topo::Edge::from_shape_unchecked(ex.current().clone());
+        ex.next();
+        if bt::degenerated(&e) {
+            continue;
+        }
+        let Some(t) = ctx.project_point_on_edge(p, &e)? else {
+            continue;
+        };
+        let (Some(c), _, _) = bt::curve_transformed(&e)? else {
+            continue;
+        };
+        best = cmin(best, c.d0(t)?.distance(p));
+    }
+    Ok(best)
+}
+
+/// A point of `wl` some way back from its end `end` (the first or the last point), for the
+/// direction the walk came in by: 1e-3 back, or half way along a shorter line.
+fn wline_ref_point(wl: &occt_intss::intpatch::wline::WLine, is_start: bool, end: &Pnt) -> Pnt {
+    let n = wl.nb_pnts();
+    let mut ref_idx = if is_start { 2 } else { n - 1 };
+    let limit_idx = if is_start {
+        (n / 2).max(2)
+    } else {
+        (n - n / 2).min(n - 1)
+    };
+    while ref_idx != limit_idx {
+        if wl.point(ref_idx).value().distance(end) >= 1.0e-3 {
+            break;
+        }
+        ref_idx = if is_start { ref_idx + 1 } else { ref_idx - 1 };
+    }
+    *wl.point(ref_idx).value()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cubic(p: [(f64, f64); 4]) -> HCurve2d {
+        let poles = p.iter().map(|&(x, y)| Pnt2d::new(x, y)).collect();
+        Arc::new(Curve2d::BSpline(BSplineCurve2d::new(poles, vec![0.0, 1.0], vec![4, 4], 3, false).unwrap()))
+    }
+
+    /// IsCurveValid rejects an open pcurve that loops over itself and keeps one that only bends or is closed:
+    /// MakeCurve then approximates the walking line again rather than keep the looped one.
+    #[test]
+    fn is_curve_valid_rejects_a_looped_pcurve() {
+        assert!(!is_curve_valid(&cubic([(0.0, 0.0), (8.0, 6.0), (-4.0, 6.0), (4.0, 0.0)])).unwrap());
+        assert!(is_curve_valid(&cubic([(0.0, 0.0), (1.0, 6.0), (3.0, 6.0), (4.0, 0.0)])).unwrap());
+        assert!(is_curve_valid(&cubic([(0.0, 0.0), (8.0, 6.0), (-4.0, 6.0), (0.0, 0.0)])).unwrap());
+    }
 }

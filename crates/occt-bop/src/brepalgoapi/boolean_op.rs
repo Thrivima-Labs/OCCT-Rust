@@ -193,6 +193,8 @@ impl BooleanOperation {
         pf.set_use_obb(self.algo.use_obb);
         pf.perform();
         if pf.has_errors() {
+            // The filler's own errors say why, as OCCT's Merge of its report does.
+            self.algo.report.merge_bopds_report(pf.report());
             self.algo.report.add_error(BopAlertKind::IntersectionFailed);
             return;
         }

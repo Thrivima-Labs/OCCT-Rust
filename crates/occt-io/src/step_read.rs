@@ -13,7 +13,7 @@ use occt_bspl::bsplclib;
 use occt_extrema::ext_pc::ExtPC;
 use occt_geom::geom2d::{BSplineCurve2d, Curve2d, GeomCurve2d, HCurve2d, Line2d};
 use occt_geom::{
-    BSplineCurve, BSplineSurface, Circle, ConicalSurface, Curve, CylindricalSurface, Ellipse,
+    BSplineCurve, BSplineSurface, Circle, ConicalSurface, Curve, CylindricalSurface, Ellipse, OffsetSurface,
     GeomAdaptorCurve, GeomCurve, GeomSurface, HCurve, HSurface, Hyperbola, Line, Parabola, Plane,
     SphericalSurface,
     Surface, SurfaceOfLinearExtrusion, SurfaceOfRevolution, ToroidalSurface, TrimmedCurve,
@@ -558,6 +558,28 @@ fn si_prefix_to_mm(prefix: Option<&str>) -> f64 {
         Some("KILO") => 1e6,
         _ => 1000.0,
     }
+}
+
+/// The largest length uncertainty the file assigns (UNCERTAINTY_MEASURE_WITH_UNIT, in mm), or 0.
+fn file_uncertainty_mm(entities: &HashMap<u64, StepEntity>) -> f64 {
+    let mut u = 0.0f64;
+    for ent in entities.values() {
+        let Some(args) = ent.component("UNCERTAINTY_MEASURE_WITH_UNIT") else {
+            continue;
+        };
+        let (Some(val), Some(unit)) = (
+            args.first().and_then(StepVal::as_real),
+            args.get(1).and_then(StepVal::as_ref),
+        ) else {
+            continue;
+        };
+        if let Some(mm) = eval_length_unit_mm(entities, unit, 0) {
+            if (val * mm).is_finite() {
+                u = u.max(val * mm);
+            }
+        }
+    }
+    u
 }
 
 fn eval_length_unit_mm(entities: &HashMap<u64, StepEntity>, id: u64, depth: usize) -> Option<f64> {
@@ -1206,6 +1228,19 @@ impl<'a> StepContext<'a> {
             return Ok(Arc::new(Surface::Revolution(SurfaceOfRevolution::new(
                 curve, &ax1,
             ))));
+        }
+
+        if let Some(args) = ent.simple_args("OFFSET_SURFACE") {
+            let bid = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} OFFSET_SURFACE missing basis_surface"))
+            })?;
+            let d = args.get(2).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!("#{id} OFFSET_SURFACE missing distance"))
+            })?;
+            let basis = self.build_surface(bid)?;
+            let o = OffsetSurface::new(basis, d * self.scale, false)
+                .map_err(|e| IoError::ParseError(format!("#{id} OFFSET_SURFACE: {e}")))?;
+            return Ok(Arc::new(Surface::Offset(o)));
         }
 
         if let Some(args) = ent.simple_args("RECTANGULAR_TRIMMED_SURFACE") {
@@ -3595,8 +3630,28 @@ pub fn read_step(bytes: &[u8]) -> Result<StepImport> {
         comp.into_shape()
     };
 
-    // Ensure every Explorer-visited face in solids has reasonable tolerances.
-    let _ = Explorer::find(&shape, ShapeEnum::Face);
+    // The file's global uncertainty is the precision its geometry was written to (STEP carries no
+    // tolerance per vertex or edge): vertices and edges start from it, as OCCT's reader does, so
+    // that two curves the writer knew to meet within it are read as meeting.
+    let uncertainty = file_uncertainty_mm(&entities);
+    if uncertainty > precision::confusion() && uncertainty < 1.0 {
+        let mut vx = Explorer::find(&shape, ShapeEnum::Vertex);
+        while vx.more() {
+            let v = Vertex::from_shape_unchecked(vx.current().clone());
+            vx.next();
+            if bt::tolerance_vertex(&v) < uncertainty {
+                let _ = Builder.update_vertex_tol(&v, uncertainty);
+            }
+        }
+        let mut ex = Explorer::find(&shape, ShapeEnum::Edge);
+        while ex.more() {
+            let e = Edge::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            if bt::tolerance_edge(&e) < uncertainty {
+                let _ = Builder.update_edge_tol(&e, uncertainty);
+            }
+        }
+    }
 
     Ok(StepImport {
         shape,

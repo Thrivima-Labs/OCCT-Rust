@@ -460,13 +460,24 @@ impl RemoveFeatures {
             }
         }
 
-        gf.perform();
-        if gf.has_errors() || gf.shape().is_null() {
-            return Err(BopAlertKind::IntersectionFailed);
-        }
+        // One support left (all kept faces lie on one torus, say): there is nothing to intersect
+        // it with, and the General Fuse refuses a single argument (TooFewArguments, as OCCT's
+        // does). Its enlarged face is the whole arrangement; the cell builder closes it or not.
+        let arrangement = if targets.len() == 1 {
+            gf.arguments()
+                .first()
+                .cloned()
+                .ok_or(BopAlertKind::BuilderFailed)?
+        } else {
+            gf.perform();
+            if gf.has_errors() || gf.shape().is_null() {
+                return Err(BopAlertKind::IntersectionFailed);
+            }
+            gf.shape().clone()
+        };
 
         let mut split_faces: Vec<Shape> = Vec::new();
-        let mut exp = Explorer::find(gf.shape(), ShapeEnum::Face);
+        let mut exp = Explorer::find(&arrangement, ShapeEnum::Face);
         while exp.more() {
             split_faces.push(exp.current().clone());
             exp.next();

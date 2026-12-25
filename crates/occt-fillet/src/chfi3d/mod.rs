@@ -14,15 +14,20 @@
 //! - `ChFi3d_SearchSing.{hxx,cxx}`
 
 pub(crate) mod axisym_chamfer;
+pub mod blend_section;
 pub mod builder;
 pub mod ch_builder;
 pub mod fil_builder;
 pub(crate) mod general_builder;
+pub(crate) mod mitre_chamfer;
 pub(crate) mod polyhedron_fillet;
 pub(crate) mod rolling_ball;
 pub mod solid_builder;
 
+pub use blend_section::{BlendSection, SectionBlend, VariableSection};
 pub use builder::{search_sing, ChFi3dBuilder, FilletShape};
 pub use ch_builder::ChFi3dChBuilder;
 pub use fil_builder::ChFi3dFilBuilder;
-pub use solid_builder::{classify_edge_concavity, ChamferEdgeSpec, FilletEdgeSpec, FilletHistory};
+pub use solid_builder::{
+    classify_edge_concavity, ChamferEdgeSpec, ChamferLaw, FilletEdgeSpec, FilletHistory,
+};

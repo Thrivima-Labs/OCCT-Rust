@@ -24,6 +24,8 @@ pub enum AlertKind {
     PostTreatFF,
     SelfInterferingShape,
     AcquiredSelfIntersection,
+    /// occt-rs: a section edge ends inside both of its faces (no OCCT counterpart).
+    SectionEndsInsideFaces,
 }
 
 impl AlertKind {
@@ -43,6 +45,7 @@ impl AlertKind {
             AlertKind::PostTreatFF => "BOPAlgo_AlertPostTreatFF",
             AlertKind::SelfInterferingShape => "BOPAlgo_AlertSelfInterferingShape",
             AlertKind::AcquiredSelfIntersection => "BOPAlgo_AlertAcquiredSelfIntersection",
+            AlertKind::SectionEndsInsideFaces => "OCCTRS_AlertSectionEndsInsideFaces",
         }
     }
 }

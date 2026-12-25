@@ -434,6 +434,8 @@ impl SectionLaw for ShapeLaw {
         }
     }
 
+    /// BRepFill_ShapeLaw::Edge needs an owned edge here (the edges are kept as shapes, a vertex section's one being
+    /// a vertex): use `edge_at`.
     fn edge(&self, index: usize) -> Option<&Edge> {
         let _ = index;
         None

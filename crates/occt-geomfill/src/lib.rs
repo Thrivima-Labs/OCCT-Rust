@@ -22,6 +22,7 @@ pub mod error;
 pub mod filling;
 pub(crate) mod geom_convert_approx;
 pub mod law;
+pub mod pipe;
 pub mod location;
 pub(crate) mod plib;
 pub mod profiler;

@@ -783,3 +783,60 @@ fn defeature_l_block_slots_frustum_and_partial_torus_round() {
     assert!(!bad.is_done());
     assert!(bad.has_errors());
 }
+
+#[test]
+fn defeature_radial_boss_across_both_torus_seams() {
+    // A boss on the outer equator of a ring torus, straddling its longitudinal seam (the +x
+    // half of the xz plane) and its tube seam (the outer equator). Once the boss's wall and end
+    // are deleted, every kept face lies on the one torus: the healed solid is the whole torus.
+    let (big, small) = (15.0, 4.0);
+    let ring = torus_z(Pnt::new(0.0, 0.0, 0.0), big, small);
+    let boss = MakeOneAxis::cylinder_axes(
+        Ax2::from_pnt_dir(Pnt::new(big, 0.0, 0.0), Dir::DX),
+        2.0,
+        9.0,
+    )
+    .solid()
+    .unwrap()
+    .into();
+    let mut fuse = Fuse::new(ring, boss);
+    fuse.build();
+    assert!(fuse.is_done());
+    let part = fuse.shape().clone();
+    let mut faces = Vec::new();
+    let mut ex = Explorer::find(&part, ShapeEnum::Face);
+    while ex.more() {
+        let f = to_face(ex.current()).unwrap();
+        if matches!(
+            bt::surface(&f).0.as_deref(),
+            Some(Surface::Cylinder(_)) | Some(Surface::Plane(_))
+        ) {
+            faces.push(f);
+        }
+        ex.next();
+    }
+    assert_eq!(faces.len(), 2);
+
+    let mut def = Defeaturing::new();
+    def.set_shape(part);
+    def.add_faces_to_remove(faces);
+    def.set_run_parallel(false);
+    def.build();
+    assert!(
+        def.is_done(),
+        "defeaturing failed: {:?}",
+        def.report().errors()
+    );
+    let v = volume_properties(def.shape(), false, false).unwrap().mass();
+    let a = surface_properties(def.shape(), false).unwrap().mass();
+    let (ev, ea) = (
+        2.0 * PI * PI * big * small * small,
+        4.0 * PI * PI * big * small,
+    );
+    assert!((v - ev).abs() < 1e-9 * ev, "volume {v} against {ev}");
+    assert!((a - ea).abs() < 1e-9 * ea, "area {a} against {ea}");
+    assert!(Analyzer::new(def.shape(), true)
+        .unwrap()
+        .is_valid_shape()
+        .unwrap());
+}

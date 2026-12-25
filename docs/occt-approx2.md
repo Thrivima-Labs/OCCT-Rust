@@ -171,3 +171,14 @@ occt-math. ToCoefficients spends its time in Vector/slice bounds checks.
   PassPoint / Tangency constraints), then AppDef_Variational.
 - GCPnts below occt-brepbuilder2 and this crate, then CurvlinFunc / CurvilinearParameter.
 - occt-math: a cheaper Crout / Matrix allocation path would close most of Uzawa's direct-branch gap.
+
+## Offset-surface isos (`offset_iso.rs`)
+
+`Geom_OffsetSurface::UIso` / `VIso` with no direct representation approximate the iso with
+`AdvApprox_ApproxAFunction` (3D tolerance `Precision::Approximation`, C1, 100 segments, degree 14) through
+OCCT's `Geom_OffsetSurface_UIsoEvaluator` / `VIsoEvaluator`. occt-geom sits below AdvApprox, so its `u_iso` /
+`v_iso` still refuse those (`NotImplemented`); `offset_iso::u_iso` / `v_iso` answer them here (also through a
+`RectangularTrimmedSurface` on such an offset), and `build_c3d_on_iso_line` uses them. Without them no edge of a
+face on an offset of a surface of revolution got its 3D curve (`BRepLib::BuildCurves3d`), so simple thickening of
+such a sheet failed. `tests/offset_iso.rs`: the isos follow the surface to 1e-6.
+

@@ -819,63 +819,65 @@ fn min_step_3d(
     p: &Pnt,
     ctx: &mut Context,
 ) -> (f64, bool) {
+    // the current pair of edge/face is checked as well
+    let mut all: Vec<&Face> = lcs.iter().map(|(_, f)| f).collect();
+    all.push(f1);
+
     let tol_e = brep_tool::tolerance_edge(e1);
     let mut dt_max = -1.0_f64;
     let mut dt_min = 5.0e-6_f64;
-    let mut small_faces = false;
-
-    let mut all: Vec<(&Edge, &Face)> = lcs.iter().map(|(e, f)| (e, f)).collect();
-    all.push((e1, f1));
-
-    for (_, f) in all {
-        let tol_f = brep_tool::tolerance_face(f);
-        let dt = 2.0 * (tol_e + tol_f);
+    for f in &all {
+        let dt = 2.0 * (tol_e + brep_tool::tolerance_face(f));
         if dt > dt_max {
             dt_max = dt;
         }
-        let (surf_opt, _) = brep_tool::surface(f);
-        if let Some(ref s) = surf_opt {
-            match s.as_ref() {
-                Surface::Plane(_) => continue,
-                Surface::Cylinder(c) => {
-                    let r = c.radius();
-                    if r > 0.0 && r < dt_max {
-                        small_faces = true;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
+        // try to compute the minimal 3D step
         let Ok(bas) = ctx.surface_adaptor(f) else {
             continue;
         };
         let r = match bas.get_type() {
             occt_geom::SurfaceType::Cylinder => bas.cylinder().map(|c| c.radius()).unwrap_or(0.0),
-            occt_geom::SurfaceType::Cone => bas
-                .cone()
-                .map(|c| {
-                    let ax = c.axis();
-                    Lin::new(*ax).distance(p)
-                })
-                .unwrap_or(0.0),
+            occt_geom::SurfaceType::Cone => bas.cone().map(|c| Lin::new(*c.axis()).distance(p)).unwrap_or(0.0),
             occt_geom::SurfaceType::Sphere => {
                 dt_min = dt_min.max(5.0e-4);
                 bas.sphere().map(|s| s.radius()).unwrap_or(0.0)
             }
             occt_geom::SurfaceType::Torus => bas.torus().map(|t| t.major_radius()).unwrap_or(0.0),
-            _ => 0.0,
+            _ => {
+                dt_min = dt_min.max(5.0e-4);
+                0.0
+            }
         };
-        if r > 0.0 && r < dt_max {
-            small_faces = true;
+        if r > 100.0 {
+            let d = 10.0 * precision::p_confusion();
+            dt_min = dt_min.max((d * d + 2.0 * d * r).sqrt());
         }
     }
-
-    let mut dt = dt_max.max(dt_min);
-    if small_faces {
-        dt = dt_min;
+    if dt_max < dt_min {
+        dt_max = dt_min;
     }
-    (dt, small_faces)
+
+    // check if the computed 3D step is too big for any of the faces in the list
+    let mut small_faces = false;
+    for f in &all {
+        let Ok((u_min, u_max, v_min, v_max)) = ctx.uv_bounds(f) else {
+            continue;
+        };
+        let Ok(bas) = ctx.surface_adaptor(f) else {
+            continue;
+        };
+        let du = u_max - u_min;
+        if du > 0.0 && 2.0 * bas.u_resolution(dt_max) > du {
+            small_faces = true;
+            break;
+        }
+        let dv = v_max - v_min;
+        if dv > 0.0 && 2.0 * bas.v_resolution(dt_max) > dv {
+            small_faces = true;
+            break;
+        }
+    }
+    (dt_max, small_faces)
 }
 
 #[inline]
@@ -1239,112 +1241,14 @@ pub fn is_split_to_reverse_with_warn(
 // Tolerance correction (BOPTools_AlgoTools_1.cxx)
 // ---------------------------------------------------------------------------
 
-/// `BOPTools_AlgoTools::CorrectTolerances`.
+/// `BOPTools_AlgoTools::CorrectTolerances` (see [`crate::correct_tolerances`]).
 pub fn correct_tolerances(
     shape: &Shape,
     map_to_avoid: &IndexedSet<ShapeKey>,
     max_tol: f64,
     _run_parallel: bool,
 ) {
-    let bb = BRepBuilder;
-    let mut seen_edges: HashSet<ShapeKey> = HashSet::new();
-    let mut exp_e = Explorer::find(shape, ShapeEnum::Edge);
-    while exp_e.more() {
-        let es = exp_e.current().clone();
-        exp_e.next();
-        let ek = ShapeKey(es.clone());
-        if !seen_edges.insert(ek.clone()) || map_to_avoid.contains(&ek) {
-            continue;
-        }
-        if let Some(e) = es.as_edge() {
-            let (c3d_opt, loc_e, _, _) = brep_tool::curve(&e);
-            if let Some(c3d) = c3d_opt {
-                let mut it_v = occt_topo::topods::Iterator::new(&es, false, true);
-                while it_v.more() {
-                    if let Some(v) = it_v.value().as_vertex() {
-                        if !map_to_avoid.contains(&ShapeKey(v.as_shape().clone())) {
-                            if let Ok(t) = brep_tool::parameter(&v, &e) {
-                                if let Ok(mut pc) = c3d.value(t) {
-                                    if !loc_e.is_identity() {
-                                        pc.transform(loc_e.transformation());
-                                    }
-                                    let pv = brep_tool::pnt(&v);
-                                    let d = pv.distance(&pc);
-                                    let tol_v = brep_tool::tolerance_vertex(&v);
-                                    if d > tol_v && d < max_tol {
-                                        let _ = bb.update_vertex_tol(&v, d);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    it_v.next();
-                }
-            }
-        }
-    }
-
-    let mut exp_f = Explorer::find(shape, ShapeEnum::Face);
-    while exp_f.more() {
-        let fs = exp_f.current().clone();
-        exp_f.next();
-        let Some(f) = fs.as_face() else {
-            continue;
-        };
-        let (Some(surf), loc_f) = brep_tool::surface(&f) else {
-            continue;
-        };
-        let is_plane = matches!(surf.as_ref(), Surface::Plane(_));
-        let mut exp_fe = Explorer::find(&fs, ShapeEnum::Edge);
-        while exp_fe.more() {
-            let es = exp_fe.current().clone();
-            exp_fe.next();
-            if map_to_avoid.contains(&ShapeKey(es.clone())) {
-                continue;
-            }
-            if let Some(e) = es.as_edge() {
-                if brep_tool::degenerated(&e) {
-                    continue;
-                }
-                let (c3d_opt, loc_e, t1, t2) = brep_tool::curve(&e);
-                let (c2d_opt, p1, p2, _) = brep_tool::curve_on_surface(&e, &f);
-                if let (Some(c3d), Some(c2d)) = (c3d_opt, c2d_opt) {
-                    let tol_e = brep_tool::tolerance_edge(&e);
-                    let mut max_d = tol_e;
-                    let n = if is_plane
-                        && matches!(c3d.as_ref(), occt_geom::Curve::Line(_))
-                        && matches!(c2d.as_ref(), Curve2d::Line(_))
-                    {
-                        1
-                    } else {
-                        11
-                    };
-                    for k in 0..=n {
-                        let frac = (k as f64) / (n as f64);
-                        let t3 = t1 + (t2 - t1) * frac;
-                        let t2d = p1 + (p2 - p1) * frac;
-                        if let (Ok(mut p3), Ok(uv)) = (c3d.value(t3), c2d.value(t2d)) {
-                            if let Ok(mut ps) = surf.value(uv.x(), uv.y()) {
-                                if !loc_e.is_identity() {
-                                    p3.transform(loc_e.transformation());
-                                }
-                                if !loc_f.is_identity() {
-                                    ps.transform(loc_f.transformation());
-                                }
-                                let d = p3.distance(&ps);
-                                if d > max_d {
-                                    max_d = d;
-                                }
-                            }
-                        }
-                    }
-                    if max_d > tol_e && max_d < max_tol {
-                        let _ = bb.update_edge_tol(&e, max_d);
-                    }
-                }
-            }
-        }
-    }
+    crate::correct_tolerances::correct_tolerances(shape, map_to_avoid, max_tol);
 }
 
 /// `BOPTools_AlgoTools::CorrectShapeTolerances`: enforce `tol(V) >= tol(E) >= tol(F)`.
@@ -1478,6 +1382,10 @@ pub fn is_internal_face(
     is_internal_face_with_bounds(face, solid, mef, None, tol, ctx)
 }
 
+/// Departure from OCCT, here and in `is_internal_face_with_bounds`: OCCT trusts the angle test at the
+/// first edge the face shares with two faces of the solid. A split face is all in or all out, so the
+/// other such edges must agree; where one does not (a short edge among near-tangent faces, where the
+/// directions into the faces are lost), the face is classified by a point instead.
 fn is_internal_face_with_edge_map(
     face: &Face,
     solid: &Solid,
@@ -1495,7 +1403,7 @@ fn is_internal_face_with_edge_map(
         if let Some(e) = es.as_edge() {
             if let Some(lf) = mef_edges.get(&ShapeKey(es.clone())) {
                 if es.orientation() != Orientation::Internal && !brep_tool::degenerated(&e) {
-                    if lf.len() == 1 {
+                    if lf.len() == 1 && !found_edge {
                         if let Some(f1) = lf[0].0.as_face() {
                             if lf[0].1.as_shape().orientation() == Orientation::Internal {
                                 i_ret = is_internal_face_pair_edges(
@@ -1513,7 +1421,7 @@ fn is_internal_face_with_edge_map(
                         }
                     } else if lf.len() == 2 {
                         if let (Some(f1), Some(f2)) = (lf[0].0.as_face(), lf[1].0.as_face()) {
-                            i_ret = is_internal_face_pair_edges(
+                            let r = is_internal_face_pair_edges(
                                 face,
                                 &e,
                                 &f1,
@@ -1522,9 +1430,17 @@ fn is_internal_face_with_edge_map(
                                 lf[1].1.clone(),
                                 ctx,
                             );
-                            if i_ret != 2 {
-                                found_edge = true;
-                                break;
+                            match (r, found_edge) {
+                                (2, _) => {}
+                                (_, false) => {
+                                    i_ret = r;
+                                    found_edge = true;
+                                }
+                                (_, true) if r != i_ret => {
+                                    found_edge = false;
+                                    break;
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1558,7 +1474,7 @@ fn is_internal_face_with_bounds(
         if let Some(e) = es.as_edge() {
             if let Some(lf) = mef.get(&ShapeKey(es.clone())) {
                 if es.orientation() != Orientation::Internal && !brep_tool::degenerated(&e) {
-                    if lf.len() == 1 {
+                    if lf.len() == 1 && !found_edge {
                         if let Some(f1) = lf[0].as_face() {
                             if let Some(e1) = BopdsAlgoTools::get_edge_on_face(&e, &f1) {
                                 if e1.as_shape().orientation() == Orientation::Internal {
@@ -1570,10 +1486,18 @@ fn is_internal_face_with_bounds(
                         }
                     } else if lf.len() == 2 {
                         if let (Some(f1), Some(f2)) = (lf[0].as_face(), lf[1].as_face()) {
-                            i_ret = is_internal_face_pair(face, &e, &f1, &f2, ctx);
-                            if i_ret != 2 {
-                                found_edge = true;
-                                break;
+                            let r = is_internal_face_pair(face, &e, &f1, &f2, ctx);
+                            match (r, found_edge) {
+                                (2, _) => {}
+                                (_, false) => {
+                                    i_ret = r;
+                                    found_edge = true;
+                                }
+                                (_, true) if r != i_ret => {
+                                    found_edge = false;
+                                    break;
+                                }
+                                _ => {}
                             }
                         }
                     }

@@ -1,0 +1,415 @@
+//! The general route: motions whose twist changes as they run, against closed forms.
+
+use occt_geom::{BezierCurve, Curve, GeomCurve, HCurve};
+use occt_gp::{Ax1, Dir, Pnt, Vec3};
+use occt_gprop::{surface_properties_eps, volume_properties_eps};
+use occt_prim::api::MakeOneAxis;
+use occt_solidsweep::{sweep_solid_general, Composed, PathMotion, PathOrientation, Steady};
+use occt_topo::Shape;
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+fn vol(s: &Shape) -> f64 {
+    volume_properties_eps(s, 1e-10, false, false)
+        .unwrap()
+        .0
+        .mass()
+}
+fn area(s: &Shape) -> f64 {
+    surface_properties_eps(s, 1e-10, false).unwrap().0.mass()
+}
+fn rel(a: f64, b: f64) -> f64 {
+    (a - b).abs() / b.abs()
+}
+
+/// Length of the trochoid c(t) = (5 cos πt + 25t, 5 sin πt, 0), t in [0, 1], by Gauss–Legendre.
+fn trochoid_length() -> f64 {
+    let f = |t: f64| (625.0 - 250.0 * PI * (PI * t).sin() + 25.0 * PI * PI).sqrt();
+    let (n, mut s) = (2000, 0.0);
+    let g = [-0.577_350_269_189_625_8, 0.577_350_269_189_625_8];
+    for i in 0..n {
+        let (a, b) = (i as f64 / n as f64, (i + 1) as f64 / n as f64);
+        for x in g {
+            s += 0.5 * (b - a) * f(0.5 * (a + b) + 0.5 * (b - a) * x);
+        }
+    }
+    s
+}
+
+/// A ball on an arm, turned half a turn about z as the axis slides along x: a rolling motion,
+/// not a screw. Its centre runs a curtate trochoid tighter nowhere than 1.75, so the sweep is the
+/// tube of radius 1 about that path with a half ball at each end.
+#[test]
+fn ball_turned_while_slid_is_a_tube_round_a_trochoid() {
+    let ball = MakeOneAxis::sphere_center(Pnt::new(5.0, 0.0, 0.0), 1.0)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let z = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let m = Composed::new().then(Steady::Turn { axis: z }, PI).then(
+        Steady::Slide {
+            direction: Vec3::new(25.0, 0.0, 0.0),
+        },
+        1.0,
+    );
+    let t = std::time::Instant::now();
+    let s = sweep_solid_general(&ball, &m, 0.0, 1.0).unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("ball turned while slid {:?}", t.elapsed());
+    let l = trochoid_length();
+    let (ve, ae) = (PI * l + 4.0 * PI / 3.0, 2.0 * PI * l + 4.0 * PI);
+    let (v, a) = (vol(&s), area(&s));
+    eprintln!(
+        "ball turned while slid: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(a, ae)
+    );
+    assert!(rel(v, ve) < 1e-7 && rel(a, ae) < 1e-7);
+}
+
+/// A ball whose centre rides a cubic Bézier curve, the frame turning with the curve's tangent:
+/// the sweep is the tube of radius 1 about the curve (which bends nowhere tighter than 7.5)
+/// with a half ball at each end, whatever the frame does.
+#[test]
+fn ball_carried_along_a_spline_is_a_tube_round_it() {
+    let poles: Vec<Pnt> = [(0.0, 0.0), (10.0, 0.0), (20.0, 20.0), (30.0, 20.0)]
+        .iter()
+        .map(|&(x, y)| Pnt::new(x, y, 0.0))
+        .collect();
+    let curve: HCurve = Arc::new(Curve::Bezier(BezierCurve::new(poles).unwrap()));
+    let ball = MakeOneAxis::sphere_center(Pnt::new(0.0, 0.0, 0.0), 1.0)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let m = PathMotion::new(
+        curve.clone(),
+        PathOrientation::Follow {
+            up: Dir::new(0.0, 0.0, 1.0).unwrap(),
+        },
+    );
+    let t = std::time::Instant::now();
+    let s = sweep_solid_general(&ball, &m, 0.0, 1.0).unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("ball carried along a spline {:?}", t.elapsed());
+    // the curve's length by Gauss–Legendre on its exact derivative
+    let (n, mut l) = (2000, 0.0);
+    let g = [-0.577_350_269_189_625_8, 0.577_350_269_189_625_8];
+    for i in 0..n {
+        let (a, b) = (i as f64 / n as f64, (i + 1) as f64 / n as f64);
+        for x in g {
+            let d = curve.d1(0.5 * (a + b) + 0.5 * (b - a) * x).unwrap().d1;
+            l += 0.5 * (b - a) * d.magnitude();
+        }
+    }
+    let (ve, ae) = (PI * l + 4.0 * PI / 3.0, 2.0 * PI * l + 4.0 * PI);
+    let (v, a) = (vol(&s), area(&s));
+    eprintln!(
+        "ball carried along a spline: volume {v} vs {ve} ({:.2e}); area {a} vs {ae} ({:.2e})",
+        rel(v, ve),
+        rel(a, ae)
+    );
+    assert!(rel(v, ve) < 1e-7 && rel(a, ae) < 1e-7);
+}
+
+/// A ball turned a turn and a quarter while its axis slides by less than the ball's width: its
+/// path comes back over its own start, so the envelope's sheets pass through the tube already
+/// swept. The volume certificate cannot see that (the sheets wind twice round the region swept
+/// twice); the check that the result holds the tool at every instant must refuse it.
+#[test]
+fn ball_whose_path_comes_back_over_itself_is_refused() {
+    let ball = MakeOneAxis::sphere_center(Pnt::new(5.0, 0.0, 0.0), 1.0)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let z = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let m = Composed::new()
+        .then(Steady::Turn { axis: z }, 2.5 * PI)
+        .then(
+            Steady::Slide {
+                direction: Vec3::new(1.0, 0.0, 0.0),
+            },
+            1.0,
+        );
+    match sweep_solid_general(&ball, &m, 0.0, 1.0) {
+        Ok(s) => panic!("a sweep over itself was built (volume {})", vol(&s)),
+        Err(e) => eprintln!("refused: {e}"),
+    }
+}
+
+fn block(a: f64) -> Shape {
+    occt_prim::api::MakeBox::from_corners(&Pnt::new(-a, -a, -a), &Pnt::new(a, a, a))
+        .solid()
+        .unwrap()
+        .into_shape()
+}
+
+/// The quarter circle of radius 5 about (0, 5) from (0, 0), running along +x, to (5, 5).
+fn quarter_circle() -> HCurve {
+    let circ = occt_geom::Circle::new(
+        occt_gp::Ax2::new(
+            Pnt::new(0.0, 5.0, 0.0),
+            Dir::new(0.0, 0.0, 1.0).unwrap(),
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+        5.0,
+    )
+    .unwrap();
+    let tc =
+        occt_geom::TrimmedCurve::new(Arc::new(Curve::Circle(circ)), -PI / 2.0, 0.0, true, true)
+            .unwrap();
+    Arc::new(Curve::Trimmed(tc))
+}
+
+/// A 4 × 4 × 4 box carried round a quarter circle without turning: its top and bottom slide in
+/// their own planes throughout, and its sides lie along the path where it starts (two of them)
+/// and where it ends (the other two). Each plane region it sweeps has the area of the square
+/// plus the width it shows the path, `∫ 4 (|cos θ| + |sin θ|) 5 dθ = 40`.
+#[test]
+fn box_carried_round_an_arc_without_turning() {
+    let m = PathMotion::new(quarter_circle(), PathOrientation::Fixed);
+    let s = sweep_solid_general(&block(2.0), &m, -PI / 2.0, 0.0).unwrap_or_else(|e| panic!("{e}"));
+    let (v, ve) = (vol(&s), 4.0 * (16.0 + 40.0));
+    eprintln!("box round an arc: volume {v} vs {ve} ({:.2e})", rel(v, ve));
+    assert!(rel(v, ve) < 1e-7);
+}
+
+/// An upright cylinder (radius 1, height 4) carried round the same arc: its discs slide in
+/// their planes, and at the end one of its two characteristic lines lies on its seam.
+#[test]
+fn cylinder_carried_round_an_arc_without_turning() {
+    let cyl = MakeOneAxis::cylinder_axes(
+        occt_gp::Ax2::new(
+            Pnt::new(0.0, 0.0, -2.0),
+            Dir::new(0.0, 0.0, 1.0).unwrap(),
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+        1.0,
+        4.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let m = PathMotion::new(quarter_circle(), PathOrientation::Fixed);
+    let s = sweep_solid_general(&cyl, &m, -PI / 2.0, 0.0).unwrap_or_else(|e| panic!("{e}"));
+    // the disc's area and its width 2 along the arc's length
+    let (v, ve) = (vol(&s), 4.0 * (PI + 2.0 * 5.0 * PI / 2.0));
+    eprintln!(
+        "cylinder round an arc: volume {v} vs {ve} ({:.2e})",
+        rel(v, ve)
+    );
+    assert!(rel(v, ve) < 1e-7);
+}
+
+/// A line 10 long along x and the quarter circle of radius 5 turning left from its end, as one
+/// rational quadratic B-spline whose speed jumps at the joint (t = 1).
+fn line_and_arc() -> HCurve {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let poles = vec![
+        Pnt::new(0.0, 0.0, 0.0),
+        Pnt::new(5.0, 0.0, 0.0),
+        Pnt::new(10.0, 0.0, 0.0),
+        Pnt::new(15.0, 0.0, 0.0),
+        Pnt::new(15.0, 5.0, 0.0),
+    ];
+    let c = occt_geom::BSplineCurve::new_rational(
+        poles,
+        vec![1.0, 1.0, 1.0, h, 1.0],
+        vec![0.0, 1.0, 2.0],
+        vec![3, 2, 3],
+        2,
+        false,
+        true,
+    )
+    .unwrap();
+    Arc::new(Curve::BSpline(c))
+}
+
+/// A ball of radius 2 carried along the line and the arc, either way: the tube round the path
+/// with a half ball at each end. The path's speed jumps at the joint, where the motion is cut.
+#[test]
+fn ball_along_a_line_and_an_arc() {
+    let ball = MakeOneAxis::sphere_center(Pnt::new(0.0, 0.0, 0.0), 2.0)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let ve = 4.0 * PI * (10.0 + 2.5 * PI) + 32.0 * PI / 3.0;
+    let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+    for o in [PathOrientation::Fixed, PathOrientation::Follow { up }] {
+        let m = PathMotion::new(line_and_arc(), o);
+        let t = std::time::Instant::now();
+        let s = sweep_solid_general(&ball, &m, 0.0, 2.0).unwrap_or_else(|e| panic!("{o:?}: {e}"));
+        let v = vol(&s);
+        eprintln!(
+            "ball along a line and an arc, {o:?}: {:?}, volume {v} vs {ve} ({:.2e})",
+            t.elapsed(),
+            rel(v, ve)
+        );
+        assert!(rel(v, ve) < 1e-7);
+    }
+}
+
+/// The 4 × 4 × 4 box along the line and the arc. Not turning, its plane regions are the square,
+/// the line's 4 × 10 and the arc's 40. Following the path, it slides and then turns about the
+/// arc's centre: what the slide and the turn sweep on their own, less the box where they meet.
+#[test]
+fn box_along_a_line_and_an_arc() {
+    let m = PathMotion::new(line_and_arc(), PathOrientation::Fixed);
+    let s = sweep_solid_general(&block(2.0), &m, 0.0, 2.0).unwrap_or_else(|e| panic!("{e}"));
+    let (v, ve) = (vol(&s), 4.0 * (16.0 + 40.0 + 40.0));
+    eprintln!(
+        "box along a line and an arc, fixed: volume {v} vs {ve} ({:.2e})",
+        rel(v, ve)
+    );
+    assert!(rel(v, ve) < 1e-7);
+
+    let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+    let m = PathMotion::new(line_and_arc(), PathOrientation::Follow { up });
+    let s = sweep_solid_general(&block(2.0), &m, 0.0, 2.0).unwrap_or_else(|e| panic!("{e}"));
+    let slid = occt_solidsweep::sweep_solid(
+        &block(2.0),
+        &occt_solidsweep::Motion::slide(Vec3::new(1.0, 0.0, 0.0)),
+        0.0,
+        10.0,
+    )
+    .unwrap();
+    let at_joint = occt_prim::api::MakeBox::from_corners(
+        &Pnt::new(8.0, -2.0, -2.0),
+        &Pnt::new(12.0, 2.0, 2.0),
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let turned = occt_solidsweep::sweep_solid(
+        &at_joint,
+        &occt_solidsweep::Motion::turn(Ax1::new(
+            Pnt::new(10.0, 5.0, 0.0),
+            Dir::new(0.0, 0.0, 1.0).unwrap(),
+        )),
+        0.0,
+        PI / 2.0,
+    )
+    .unwrap();
+    let (v, ve) = (vol(&s), vol(&slid) + vol(&turned) - 64.0);
+    eprintln!(
+        "box along a line and an arc, following: volume {v} vs {ve} ({:.2e})",
+        rel(v, ve)
+    );
+    assert!(rel(v, ve) < 1e-7);
+}
+
+/// The bull-nose mill of brep-bench's bull-nose-along-line-arc-line (radius 2, its bottom corner
+/// rounded to 0.5, from z = −1.5 to 5), upright at the origin.
+fn bull_nose() -> Shape {
+    use occt_brepbuilder::{MakeEdge, MakeFace, MakeWire};
+    use occt_geom::{Circle, HSurface, Plane, Surface};
+    use occt_gp::{Ax2, Ax3, D};
+    let (radius, round, bottom, top) = (2.0, 0.5, -1.5, 5.0);
+    let flat = radius - round;
+    let p = [
+        Pnt::new(0.0, 0.0, bottom),
+        Pnt::new(flat, 0.0, bottom),
+        Pnt::new(radius, 0.0, bottom + round),
+        Pnt::new(radius, 0.0, top),
+        Pnt::new(0.0, 0.0, top),
+    ];
+    let circ: HCurve = Arc::new(Curve::Circle(
+        Circle::new(
+            Ax2::from_pnt_d_d(Pnt::new(flat, 0.0, bottom + round), D::NY, D::X),
+            round,
+        )
+        .unwrap(),
+    ));
+    let e = [
+        MakeEdge::from_points(&p[0], &p[1])
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone(),
+        MakeEdge::curve_points_params(&circ, &p[1], &p[2], 1.5 * PI, 2.0 * PI)
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone(),
+        MakeEdge::from_points(&p[2], &p[3])
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone(),
+        MakeEdge::from_points(&p[3], &p[4])
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone(),
+        MakeEdge::from_points(&p[4], &p[0])
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone(),
+    ];
+    let wire = MakeWire::from_edges(&e).unwrap().wire().unwrap().clone();
+    let pl: HSurface = Arc::new(Surface::Plane(Plane::new(Ax3::from_pnt_d_d(
+        Pnt::new(0.0, 0.0, 0.0),
+        D::NY,
+        D::X,
+    ))));
+    let half = MakeFace::surface_wire(&pl, &wire, true)
+        .unwrap()
+        .face_result()
+        .unwrap()
+        .clone();
+    occt_prim::revol::MakeRevol::new(half.as_shape(), &Ax1::from_d(D::Z), 2.0 * PI, true)
+        .unwrap()
+        .shape()
+        .clone()
+}
+
+/// brep-bench's bull-nose-along-line-arc-line as one path: a line to (20, 0), a quarter circle
+/// about (20, 10) to (30, 10) and a line to (30, 30), as one B-spline with the frame following
+/// (so the arc is a turn). The three steady pieces meet tangent, their caps at the joints are
+/// dropped and the rest sewn (no Boolean between them); the block less the sweep against the
+/// case's closed form.
+#[test]
+fn bull_nose_along_a_line_an_arc_and_a_line() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let poles = [
+        (0.0, 0.0),
+        (10.0, 0.0),
+        (20.0, 0.0),
+        (30.0, 0.0),
+        (30.0, 10.0),
+        (30.0, 20.0),
+        (30.0, 30.0),
+    ]
+    .iter()
+    .map(|&(x, y)| Pnt::new(x, y, 0.0))
+    .collect();
+    let c = occt_geom::BSplineCurve::new_rational(
+        poles,
+        vec![1.0, 1.0, 1.0, h, 1.0, 1.0, 1.0],
+        vec![0.0, 1.0, 2.0, 3.0],
+        vec![3, 2, 2, 3],
+        2,
+        false,
+        true,
+    )
+    .unwrap();
+    let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+    let m = PathMotion::new(Arc::new(Curve::BSpline(c)), PathOrientation::Follow { up });
+    let block = occt_prim::api::MakeBox::from_corners(
+        &Pnt::new(-10.0, -10.0, -10.0),
+        &Pnt::new(40.0, 40.0, 0.0),
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let t = std::time::Instant::now();
+    let cut = occt_solidsweep::sweep_cut_general(&block, &bull_nose(), &m, 0.0, 3.0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (v, ve) = (vol(&cut), 24653.516723445);
+    eprintln!(
+        "bull-nose along a line, an arc and a line: {:?}, volume {v} vs {ve} ({:.2e})",
+        t.elapsed(),
+        rel(v, ve)
+    );
+    assert!(rel(v, ve) < 1e-9);
+}
