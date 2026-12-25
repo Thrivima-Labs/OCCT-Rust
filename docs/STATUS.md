@@ -318,7 +318,9 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   Fuse of the two tools comes out empty while the Cut of stock by both keeps the swept material as a second solid
   (OCCT 8.0.2: 353414.076, two solids; occt-rs now 353222.699871, one solid, as cutting one tool after the other;
   `occt-bop/tests/tangent_tori.rs::dome_cutter_and_its_turn_cut_at_once`). The edge's tolerance becomes its own
-  largest distance from the two surfaces.
+  largest distance from the two surfaces. "Within tolerance" here is the geometry's own (section curve, edge,
+  faces), not the tangential tolerance, which grows as faces cross more shallowly: planes crossing at 1e-3 beside
+  an arc 1e-5 off one of them keep their own section (`shallow_crossing_beside_an_edge_keeps_its_own_section`).
 - bopds: `MakePCurveOnFace` on a surface of revolution, when the generic projection's pcurve comes out more than
   1e-3 (and ten times the requested tolerance) away from the edge, also projects through the meridian: each sampled
   point goes to the basis parameter whose (distance from the axis, height) image is nearest, and to the angle about
