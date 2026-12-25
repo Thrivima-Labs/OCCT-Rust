@@ -21,10 +21,12 @@
 //!   allows). The body is drawn in the frame at the curve's start.
 //!
 //! - [`RigidMotion::breaks`] names the instants where a motion is not smooth (a path's joints:
-//!   knots where its B-spline is less than C²; with the following frame also the instants where
-//!   it stops turning, the zeros of `c′ × c″` at an inflection, found on each knot span by
-//!   sign changes and touching minima of its components and kept where all of it vanishes; a
-//!   Bézier counts as a B-spline of one span), [`RigidMotion::piece`] gives the motion between
+//!   knots where its B-spline is less than C²; a Bézier counts as a B-spline of one span), and
+//!   [`RigidMotion::stops`] those where it is smooth but stops turning for an instant (with the
+//!   following frame, the zeros of `c′ × c″` at an inflection, found on each knot span by sign
+//!   changes and touching minima of its components and kept where all of it vanishes: a sweep
+//!   cuts there only for a tool with a face the bare slide keeps within itself),
+//!   [`RigidMotion::piece`] gives the motion between
 //!   two of them with its ends evaluated from inside, and [`RigidMotion::steady_on`] says when a
 //!   range's poses are those of a steady motion run once ([`SteadyPiece`]): a path's straight
 //!   stretch is a slide, its arc with the frame following about the arc's axis a turn, recognised
@@ -362,11 +364,19 @@ pub trait RigidMotion {
     }
 
     /// The instants inside `(t0, t1)`, in order, where the motion is not smooth: its twist or the
-    /// twist's rate jumps (the joints of a path made of a line and an arc), or where its turning
-    /// stops for an instant and changes the faces it sweeps (an inflection under a following
-    /// frame). A sweep runs each
+    /// twist's rate jumps (the joints of a path made of a line and an arc). A sweep runs each
     /// smooth piece on its own ([`RigidMotion::piece`]). The default: none.
     fn breaks(&self, t0: f64, t1: f64) -> Vec<f64> {
+        let _ = (t0, t1);
+        Vec::new()
+    }
+
+    /// The instants inside `(t0, t1)`, in order, where the motion is smooth but stops turning for
+    /// an instant (`ω = 0`: an inflection of a path under a following frame). A face of a tool
+    /// that the bare slide there keeps within itself (a flat side along the path) changes from
+    /// trailing to leading there, so a sweep of such a tool runs each side on its own
+    /// ([`RigidMotion::piece`]); other tools need no cut. The default: none.
+    fn stops(&self, t0: f64, t1: f64) -> Vec<f64> {
         let _ = (t0, t1);
         Vec::new()
     }
@@ -878,20 +888,30 @@ impl RigidMotion for PathMotion {
         // a knot where the curve is less than C²: its tangent, or its curvature (which turns a
         // following frame), may jump there
         let p = b.degree();
-        let mut out: Vec<f64> = b
-            .knots()
+        b.knots()
             .iter()
             .zip(b.multiplicities())
             .filter(|(k, m)| **k > t0 && **k < t1 && p - **m < 2)
             .map(|(k, _)| *k)
-            .collect();
-        // a following frame whose turning stops for an instant (an inflection): the faces the
-        // turn sweeps change sides there, so a sweep runs each side on its own
-        if let PathOrientation::Follow { .. } = self.orientation {
-            out.extend(self.frame_stops(&b, t0, t1));
-            out.sort_by(f64::total_cmp);
-            out.dedup_by(|x, y| (*x - *y).abs() <= 1e-12 * (1.0 + x.abs()));
-        }
+            .collect()
+    }
+
+    fn stops(&self, t0: f64, t1: f64) -> Vec<f64> {
+        // only a following frame turns
+        let PathOrientation::Follow { .. } = self.orientation else {
+            return Vec::new();
+        };
+        let Some(b) = self.bspline() else {
+            return Vec::new();
+        };
+        let joints = self.breaks(t0, t1);
+        let mut out = self.frame_stops(&b, t0, t1);
+        // a stop at a joint is that joint
+        out.retain(|x| {
+            !joints
+                .iter()
+                .any(|k| (x - k).abs() <= 1e-12 * (1.0 + x.abs()))
+        });
         out
     }
 
@@ -1582,7 +1602,7 @@ mod tests {
     }
 
     #[test]
-    fn a_following_frame_breaks_where_its_path_inflects() {
+    fn a_following_frame_stops_where_its_path_inflects() {
         // the S of brep-bench's key-carried-along-a-spline: symmetric, inflecting at its middle
         let poles = [(0.0, 0.0), (10.0, 0.0), (20.0, 20.0), (30.0, 20.0)]
             .iter()
@@ -1591,7 +1611,8 @@ mod tests {
         let c: HCurve = Arc::new(Curve::Bezier(BezierCurve::new(poles).unwrap()));
         let up = Dir::new(0.0, 0.0, 1.0).unwrap();
         let m = PathMotion::new(c.clone(), PathOrientation::Follow { up });
-        let b = m.breaks(0.0, 1.0);
+        assert!(m.breaks(0.0, 1.0).is_empty());
+        let b = m.stops(0.0, 1.0);
         assert_eq!(b.len(), 1);
         assert!((b[0] - 0.5).abs() < 1e-12, "{b:?}");
         // the frame stops turning there, and its pieces keep the poses
@@ -1601,9 +1622,9 @@ mod tests {
         for t in [0.0, 0.2, 0.5] {
             assert!(close(p.pose(t).apply(x), m.pose(t).apply(x), 1e-9));
         }
-        // a fixed frame never turns: no break
+        // a fixed frame never turns: no stop
         assert!(PathMotion::new(c, PathOrientation::Fixed)
-            .breaks(0.0, 1.0)
+            .stops(0.0, 1.0)
             .is_empty());
     }
 }

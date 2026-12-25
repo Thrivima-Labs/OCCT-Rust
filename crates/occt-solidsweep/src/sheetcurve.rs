@@ -101,6 +101,11 @@ impl<'s, 'a> Ctx<'s, 'a> {
                     "a sheet of the tool over the window's side".into(),
                 ))
             }
+            Cand::Meet { .. } => {
+                return Err(SweepError::Construction(
+                    "a sheet over a meet curve is that curve itself".into(),
+                ))
+            }
         };
         Ok(Ctx {
             sh,
@@ -331,7 +336,7 @@ impl<'s, 'a> Ctx<'s, 'a> {
 
 /// Solve the 4×4 system `m x = b` (rows of `m`) by Gaussian elimination with partial pivoting
 /// and a conditioning check.
-fn solve4(m: [Y; 4], b: [f64; 4]) -> Option<Y> {
+pub(crate) fn solve4(m: [Y; 4], b: [f64; 4]) -> Option<Y> {
     let mut a = [[0.0; 5]; 4];
     for r in 0..4 {
         let s = norm4(m[r]);

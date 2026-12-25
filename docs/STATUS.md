@@ -57,7 +57,7 @@ Speed ratios are OCCT time ÷ Rust time where the reports give them that way; se
 
 | Crate | What | Tests | Report |
 |---|---|---|---|
-| occt-envelope | Solids swept by a tool under a compound rigid motion (turns about fixed, possibly skew lines and slides, one parameter) and their Booleans with a workpiece. Prisms of polygons under planar motions (exact section-by-section Booleans); convex polyhedra and ring tori under any compound motion: closed-form offset sheets of the spine's swept surface, conical points blown up, self-crossings traced exactly, global trimming against the exact swept set, shared-edge B-rep with measured tolerances (surfaces 1e-10, curves 1e-10 of the size); the faces meeting at a swallowtail's tip rebuilt over regular graph charts, so readers of the STEP file (brep-bench's harness/mass) agree with occt-gprop to 1e-9. Entry point `sweep_solid(tool: &Shape, motion: &CompoundMotion, t0, t1)`; refusals are `EnvelopeError` with a message for the user. brep-bench: tumbling-torus half-turn and thin pass, torus and full-turn built (unsettled; agree with leancad to 6e-10), near-orthogonal tumbles built (small-angle crossings certified in space), crossed tumbles refused; worm wheel hobbed by its worm passes (`sweep_hob`, 1e-9 of the two-kernel mean), helicon refused; steady compound motions (coaxial turns) reduced to one step; convex polyhedra under any compound motion (`sweep_polyhedron`: face, edge and vertex sheets, collapsed patch sides, a membership walk certified by tangent parabolas): tumbling cube passes; a blank of revolution cut by one (`cut_revolved_blank`: tool parts certified never to reach the blank are not swept): hypoid passes (4e-10 through STEP), straight bevel built (unsettled); planar candidates overlapping along a stretch (a symmetric tool's corners on one circle) cut and merged, steady turns as exact arcs | 44 pass | [occt-envelope.md](occt-envelope.md) |
+| occt-envelope | Solids swept by a tool under a compound rigid motion (turns about fixed, possibly skew lines and slides, one parameter) and their Booleans with a workpiece. Prisms of polygons under planar motions (exact section-by-section Booleans); convex polyhedra and ring tori under any compound motion: closed-form offset sheets of the spine's swept surface, conical points blown up, self-crossings traced exactly, global trimming against the exact swept set, shared-edge B-rep with measured tolerances (surfaces 1e-10, curves 1e-10 of the size); the faces meeting at a swallowtail's tip rebuilt over regular graph charts, so readers of the STEP file (brep-bench's harness/mass) agree with occt-gprop to 1e-9. Entry point `sweep_solid(tool: &Shape, motion: &CompoundMotion, t0, t1)`; refusals are `EnvelopeError` with a message for the user. brep-bench: tumbling-torus half-turn and thin pass, torus and full-turn built (unsettled; agree with leancad to 6e-10), near-orthogonal tumbles built (small-angle crossings certified in space), crossed tumbles refused; worm wheel hobbed by its worm passes (`sweep_hob`, 1e-9 of the two-kernel mean), helicon refused; steady compound motions (coaxial turns) reduced to one step; convex polyhedra under any compound motion (`sweep_polyhedron`: face, edge and vertex sheets, collapsed patch sides, a membership walk certified by tangent parabolas): tumbling cube passes; a blank of revolution cut by one (`cut_revolved_blank`: tool parts certified never to reach the blank are not swept): hypoid passes (4e-10 through STEP), straight bevel built (unsettled); planar candidates overlapping along a stretch (a symmetric tool's corners on one circle) cut and merged, steady turns as exact arcs; steady motions of other B-rep tools handed to occt-solidsweep; membership walks with proved motion bounds (hypoid 1.2 s) | 46 pass | [occt-envelope.md](occt-envelope.md) |
 
 ## Running
 
@@ -107,6 +107,13 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   walls trimmed by fitted pcurves. The result is certified by volume against the flux of the kept sheets
   (Green's theorem, 1e-6) and by a 17 × 17 grid of exact paths. Layered cuts are also checked by carrying interior
   tool points. Screws whose axis passes through the tool use global helical coordinates (an exact slide).
+  Meet curves (round 5): where the tool's start place's trailing face meets its end place's leading face (a gap
+  between intervals equal to the motion's length) is an arc of the arrangement too, found by sign changes of the
+  gap along arcs (only near where the faces' boxes, one carried by the motion, meet; none when the places are
+  apart), followed exactly in `(u_a, v_a, u_b, v_b)`, with no wall over it and its own points as the casts.
+  brep-bench's ring slid flat short of its hole is built (25 faces, 1.6e-8 against the closed form, 0.36 s);
+  it was refused before (free edges). The path grid is met in three fixed runs, so its setup no longer grows
+  with the cores (ring pushed in past its fold took 2.5 s CPU at 16 threads against 0.8 s at one).
   Closed forms: ring slid in its plane past its hole 2.0e-8 (volume) and 2.5e-8 (area); tube slid past its bore
   7.6e-10; ring pushed past its fold (cut, against two kernels) 2.2e-9; ball on the screw axis (capsule) 9.6e-8.
   Ball screwed round a tight helix 1.0e-8 (upright) and 1.9e-9 (tilted), stem swung partway (cut) 8.1e-9, both
@@ -175,9 +182,12 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     ends along them) are classed by the twist's rate of change. Before, any face sliding within
     itself at any instant was refused.
   - **Paths in pieces.** `RigidMotion::breaks` / `piece` / `steady_on` (occt-motion): a path's joints
-    (B-spline knots below C²), and under the following frame its inflections (zeros of `c′ × c″`, where
-    the frame stops turning and the tool's flat sides lie along the path; a Bézier is a B-spline of
-    one span), cut it into smooth pieces. At such an end a face lying along the path is split by the
+    (B-spline knots below C²; a Bézier is a B-spline of one span) cut it into smooth pieces, and so do
+    its stops (`RigidMotion::stops`: under the following frame the inflections, zeros of `c′ × c″`, where
+    the frame stops turning), but only for a tool with a face the bare slide there keeps within itself
+    (a flat side along the path; `general_cuts` names the cuts): a round mill runs through in one piece,
+    as cutting it there swept it twice and united the halves (bull-nose-carried-along-a-spline 1.8 s →
+    8.7 s CPU in 6625932, back to one piece now). At such an end a face lying along the path is split by the
     characteristic curves of the twist's rate, the limit from inside: a D-shaped prism along the S of
     key-carried-along-a-spline to its inflection, 3e-8 against Green's theorem on its offsets, 0.2 s.
     The key itself is still refused there: past its outer side its corners dig further out than the
@@ -308,6 +318,35 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- bopds (PaveFiller MakeBlocks): a section pave block whose ends lie on an existing ON/IN edge (its vertices, or on
+  it within tolerance) is taken for that edge when `IsExistingPaveBlock`'s middle-point test rejects it but the edge,
+  end to end, lies on both faces' surfaces and the strip between the section line and the edge (points a quarter,
+  half and three quarters across, from seven pairs of curve point and nearest edge point) does too, within the
+  section tolerance. Two faces in tangential contact (the boundary circle of a swept cutter's leading face against
+  the cutter's corner torus) give a walked line that strays up to 4.5e-4 across the contact while within 2e-7 of both
+  surfaces; OCCT then adds it as a new edge beside the circle, the pair bound a sliver face no shell closes, and the
+  Fuse of the two tools comes out empty while the Cut of stock by both keeps the swept material as a second solid
+  (OCCT 8.0.2: 353414.076, two solids; occt-rs now 353222.699871, one solid, as cutting one tool after the other;
+  `occt-bop/tests/tangent_tori.rs::dome_cutter_and_its_turn_cut_at_once`). The edge's tolerance becomes its own
+  largest distance from the two surfaces. "Within tolerance" here is the geometry's own (section curve, edge,
+  faces), not the tangential tolerance, which grows as faces cross more shallowly: planes crossing at 1e-3 beside
+  an arc 1e-5 off one of them keep their own section (`shallow_crossing_beside_an_edge_keeps_its_own_section`).
+- bopds: `MakePCurveOnFace` on a surface of revolution, when the generic projection's pcurve comes out more than
+  1e-3 (and ten times the requested tolerance) away from the edge, also projects through the meridian: each sampled
+  point goes to the basis parameter whose (distance from the axis, height) image is nearest, and to the angle about
+  the axis from that basis point's radial direction; 65 Chebyshev-spaced samples are interpolated, and the closer of
+  the two pcurves is kept. OCCT loses itself near a parallel along which the surface is singular (the basis curve's
+  tangent along the turning direction), e.g. the swung seam circle of a ball-end cutter at its top and bottom:
+  `BOPTools_AlgoTools2D::Make2D` gives 8.0 there for an arc lying on the face, the meridian path 1.1e-5
+  (`tests/pcurve_on_revolution.rs`). In the 5-axis dome's step-1970 pair this replaces OCCT's 9.47 edge/vertex
+  tolerance by 2.05e-2; the result then fails BRepCheck's 2D closure at that vertex (the 0.0198 3D gap of a
+  tangential triple point maps to a 0.04 parametric gap at the singular parallel), which OCCT's 9.47 hid.
+- fillet (rolling ball, custom path): the station solver may carry a bounded B-spline face past its natural
+  parameter range by 4 radii (through the surface's resolution, at most half the range), evaluating the end spans'
+  polynomials, as OCCT's walk carries on past a face boundary before the blend is cut at the face where the edge
+  ends. Before, the solver was clamped to the natural range and the last station of the 3DBenchy hull's stem and
+  transom edges (contacts leaning past the deck cap) found no section; now the three rounds agree with OCCT's to
+  4e-8 in volume and area (`tests/benchy_hull_rounds.rs`).
 - inttools: the coaxial path (`coaxial.rs`) now also takes a surface of revolution whose basis curve leaves the
   meridian plane (the seam circle of a ball-end cutter, square to its axis, swung about a line across it). Its
   meridian is the image of the basis curve under p -> (|radial(p)|, h(p)), with the basis parameter; it is fitted by a

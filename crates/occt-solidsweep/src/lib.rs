@@ -75,7 +75,11 @@
 //!      path passing a hair beside a contour crosses its face twice a hair apart, which sampled
 //!      intersection misses, so that pair is solved from the contour's nearest point). The
 //!      crossings are matched across the arc (dynamic programming: matched, or a consecutive
-//!      pair folding in), and the groups compared.
+//!      pair folding in), and the groups compared. *Meet curves* are arcs too: where the start
+//!      place's trailing face meets the end place's leading face (a gap equal to `L`), three
+//!      equations `S_a(u_a, v_a) = M(S_b(u_b, v_b))` in four unknowns followed by continuation
+//!      and solved exactly at any point (`meet`); over one there is no wall, and the casts are
+//!      its own points.
 //!    - A crossing that is a group start (end) on one side only is *cast*: the curve where its
 //!      face meets the paths over the arc, followed by pseudo-arclength continuation
 //!      (`sheetcurve`) with the arc's point unknown in its own smooth terms (an edge's parameter,
@@ -92,8 +96,9 @@
 //!      a path is an edge between two faces.
 //!    - Certified twice: the B-rep volume against the flux `Σ ±∫ (s + t + C) n·V dA` of the kept
 //!      sheets (Green's theorem on their pcurves, panels per knot span), to 1e-6; and a 17 × 17
-//!      grid of exact paths whose crossings with the result must be the exact groups. A gap equal
-//!      to `L` inside a piece is refused. A cut by a layered sweep is checked too: points just
+//!      grid of exact paths whose crossings with the result must be the exact groups (met in
+//!      three fixed runs, so the work and the answer do not depend on the cores). A meet curve
+//!      that is a closed loop, or that touches no arc, is refused. A cut by a layered sweep is checked too: points just
 //!      inside the tool, carried along, must be gone from the cut wherever they are inside the
 //!      workpiece.
 //!
@@ -180,7 +185,9 @@
 //! stretch or arc, followed about its axis, run once whatever the curve's parameterization) goes to
 //! the steady routes above. A motion with breaks (`breaks`: a path of a line and an arc as one
 //! B-spline, its speed or curvature jumping at the joint) is swept piece by piece, each smooth
-//! piece by its own route. Where the pieces' envelopes run on through a joint (the characteristic
+//! piece by its own route; so is one that stops turning for an instant (`stops`: an inflection
+//! under the following frame) when the tool has a face the bare slide there keeps within itself
+//! (a flat side along the path), and not otherwise ([`general_cuts`] names the cuts). Where the pieces' envelopes run on through a joint (the characteristic
 //! curves of the two instants the same: a round mill along a path whose pieces meet tangent), the
 //! caps there are dropped, the planar regions in the planes of the tool's flat faces at the
 //! joints are made again from the edges left free, and the rest is sewn: no Boolean. Otherwise
@@ -275,6 +282,7 @@
 //! | drum 1e-5° off edge-on through a plate | 3.0e-10 |
 //! | ring slid in its plane past its hole (layered; volume, area) | 2.0e-8, 2.5e-8 |
 //! | tube slid across past its bore (layered, flat ends as walls) | 7.6e-10 |
+//! | ring slid in its plane short of its hole's width (layered, meet curves) | 1.6e-8 |
 //! | ring pushed in past its fold, cut (against two kernels, 2e-9 apart) | 2.2e-9 |
 //! | ball on a screw's axis (helical coordinates; capsule) | 9.6e-8 |
 //! | ball screwed round a tight helix, upright and tilted (against two kernels) | 1.0e-8, 1.9e-9 |
@@ -292,7 +300,8 @@
 //!   workpiece (the through route when it applies, else the envelope, else the layered sweep).
 //! - [`sweep_cut`]`(workpiece, tool, motion, t0, t1)`: the workpiece less the sweep.
 //! - [`sweep_solid_general`] and [`sweep_cut_general`]: the same for any [`RigidMotion`], with
-//!   the steady routes behind `steady()` and the general route otherwise.
+//!   the steady routes behind `steady()` and the general route otherwise; [`general_cuts`]: the
+//!   instants they cut the motion at.
 //!
 //! [`Motion`] is plain data: `Slide { direction }`, `Turn { axis }`, `Screw { axis, lead }`;
 //! `t` is the slide's fraction of `direction`, or the angle in radians for turns and screws.
@@ -304,6 +313,7 @@ pub mod error;
 mod general;
 mod inert;
 mod layered;
+mod meet;
 pub mod motion;
 mod occlusion;
 mod orbits;
@@ -317,7 +327,9 @@ mod v3;
 mod valid;
 mod volume;
 
-pub use api::{sweep_cut, sweep_cut_general, sweep_solid, sweep_solid_general, sweep_within};
+pub use api::{
+    general_cuts, sweep_cut, sweep_cut_general, sweep_solid, sweep_solid_general, sweep_within,
+};
 pub use error::{Result, SweepError};
 pub use motion::Motion;
 pub use occt_motion::{

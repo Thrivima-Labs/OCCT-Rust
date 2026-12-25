@@ -97,6 +97,9 @@ pub struct RawShell<'a> {
     /// inside, 1-Lipschitz). Nothing farther outside it than a classification's step can bound
     /// the solid, so pieces there are settled without stepping near the sheets that cross them.
     pub work_sd: Option<Box<dyn Fn(V3) -> f64 + Sync + 'a>>,
+    /// Patches that make an embedded surface of their own (a workpiece's valid closed shell):
+    /// none of them crosses another, so the SSI does not look for crossings among them.
+    pub embedded: std::ops::Range<usize>,
 }
 
 /// A triangulation of the raw boundary with glued vertices shared.
