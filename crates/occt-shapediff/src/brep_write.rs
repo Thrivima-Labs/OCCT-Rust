@@ -203,8 +203,28 @@ impl ShapeSet {
     }
 }
 
-/// `BRepTools::Write(S, stream)` (format version 3): the text OCCT writes for `s`.
+/// `BRepTools::Write(S, stream)` (format version 3): the text OCCT writes for `s`, byte for byte.
+///
+/// OCCT prints the topology's numbers (vertex points, edge ranges, tolerances, locations) to 15
+/// significant figures, so the text does not carry them exactly: 2π reads back 4 ulps long. For
+/// a copy that reads back bit for bit, use [`write_exact`].
 pub fn write(s: &Shape) -> String {
+    write_with(s, 15)
+}
+
+/// The same `.brep` text as [`write`], with every number printed to 17 significant figures
+/// (`%.17g`, which a correctly rounding reader such as `occt_topo::brep_tools::read` or OCCT's
+/// own reads back to the same double), and vertex tolerances as they are (OCCT writes one
+/// below `Precision::Confusion` as that). A departure from OCCT's writer, which rounds the
+/// topology's numbers to 15 figures: a shape written here reads back bit for bit, so a dump of a
+/// failing case fails the same way.
+pub fn write_exact(s: &Shape) -> String {
+    write_with(s, 17)
+}
+
+/// The text, with the topology's numbers printed to `prec` significant figures (the geometry's
+/// are always 17, as OCCT prints them).
+fn write_with(s: &Shape, prec: usize) -> String {
     let mut set = ShapeSet {
         shapes: Vec::new(),
         shape_index: HashMap::new(),
@@ -216,7 +236,7 @@ pub fn write(s: &Shape) -> String {
     set.add(s);
     let mut o = String::with_capacity(4096);
     o.push_str("\nCASCADE Topology V3, (c) Open Cascade\n");
-    write_locations(&set.locs, &mut o);
+    write_locations(&set.locs, prec, &mut o);
     let _ = writeln!(o, "Curve2ds {}", set.curves2d.items.len());
     for c in &set.curves2d.items {
         print_curve2d(c, &mut o);
@@ -246,7 +266,7 @@ pub fn write(s: &Shape) -> String {
             ShapeEnum::Shape => "Sp",
         });
         o.push('\n');
-        write_shape_geometry(&set, sh, &mut o);
+        write_shape_geometry(&set, sh, prec, &mut o);
         o.push('\n');
         for f in [sh.free(), sh.modified(), sh.checked(), sh.orientable(), sh.closed(), sh.infinite(), sh.convex()] {
             o.push(if f { '1' } else { '0' });
@@ -285,14 +305,14 @@ fn write_ref(set: &ShapeSet, s: &Shape, o: &mut String) {
     let _ = write!(o, "{} {} ", set.shapes.len() - i + 1, set.locs.index_of(s.location()));
 }
 
-fn write_locations(locs: &LocSet, o: &mut String) {
+fn write_locations(locs: &LocSet, prec: usize, o: &mut String) {
     let _ = writeln!(o, "Locations {}", locs.items.len());
     for l in &locs.items {
         let l2 = l.next_location();
         let p = l.first_power();
         if l2.is_identity() && p == 1 {
             o.push_str("1\n");
-            write_trsf(l.transformation(), o);
+            write_trsf(l.transformation(), prec, o);
         } else {
             let l1 = Location::from_datum(l.first_datum());
             let _ = write!(o, "2  {} {}", locs.find_index(&l1), p);
@@ -309,16 +329,16 @@ fn write_locations(locs: &LocSet, o: &mut String) {
 }
 
 /// WriteTrsf, compact.
-fn write_trsf(t: &Trsf, o: &mut String) {
+fn write_trsf(t: &Trsf, prec: usize, o: &mut String) {
     let v = t.translation_part();
     let m = t.vectorial_part();
     let vc = [v.x(), v.y(), v.z()];
     for (r, &vr) in vc.iter().enumerate() {
         for c in 1..=3 {
-            o.push_str(&setw(&g(m.value(r as i32 + 1, c).unwrap(), 15), 15));
+            o.push_str(&setw(&g(m.value(r as i32 + 1, c).unwrap(), prec), 15));
             o.push(' ');
         }
-        o.push_str(&setw(&g(vr, 15), 15));
+        o.push_str(&setw(&g(vr, prec), 15));
         o.push_str(" \n");
     }
 }
@@ -337,13 +357,17 @@ fn reg(c: occt_geom::Shape) -> &'static str {
 }
 
 /// BRepTools_ShapeSet::WriteGeometry(S, OS), version 3.
-fn write_shape_geometry(set: &ShapeSet, s: &Shape, o: &mut String) {
+fn write_shape_geometry(set: &ShapeSet, s: &Shape, prec: usize, o: &mut String) {
     let t = s.tshape().unwrap();
-    let r = |x: f64| g(x, 15);
+    let r = |x: f64| g(x, prec);
     match s.shape_type() {
         ShapeEnum::Vertex => {
             let tv = t.vertex_data().unwrap();
-            let tol = if tv.tolerance > occt_gp::precision::confusion() { tv.tolerance } else { occt_gp::precision::confusion() };
+            let tol = if tv.tolerance > occt_gp::precision::confusion() || prec > 15 {
+                tv.tolerance
+            } else {
+                occt_gp::precision::confusion()
+            };
             let _ = writeln!(o, "{}", r(tol));
             let _ = writeln!(o, "{} {} {}", r(tv.pnt.x()), r(tv.pnt.y()), r(tv.pnt.z()));
             for pr in &tv.points {

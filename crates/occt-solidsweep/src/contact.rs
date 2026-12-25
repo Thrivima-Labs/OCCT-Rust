@@ -260,41 +260,46 @@ pub(crate) fn contact_edge(tool: &Tool, fr: &Frame, ei: usize) -> bool {
     })
 }
 
-/// The distance from point `p` to edge `e` (golden-section refinement of the nearest of 64
-/// samples, so exact to rounding for a point near the edge).
+/// The distance from point `p` to edge `e`: golden-section refinement around every one of 64
+/// samples that is nearer than its neighbours, so exact to rounding for a point near the edge.
+/// Every local minimum is refined, not only the nearest sample: on a closed edge the two end
+/// samples are one point, and the nearest of them by rounding can lie on the far side of the
+/// closure from `p`.
 pub(crate) fn dist_to_edge(e: &crate::tool::EdgeGeom, p: V3) -> f64 {
     let m = 64;
     let tt = |i: usize| e.t0 + (e.t1 - e.t0) * i as f64 / m as f64;
     let d = |t: f64| norm(sub(e.point(t), p));
-    let (mut bi, mut bd) = (0usize, f64::INFINITY);
-    for i in 0..=m {
-        let di = d(tt(i));
-        if di < bd {
-            bd = di;
-            bi = i;
-        }
-    }
-    let (mut a, mut b) = (tt(bi.saturating_sub(1)), tt((bi + 1).min(m)));
+    let ds: Vec<f64> = (0..=m).map(|i| d(tt(i))).collect();
     let g = 0.5 * (5f64.sqrt() - 1.0);
-    let mut c = b - g * (b - a);
-    let mut dd = a + g * (b - a);
-    let (mut fc, mut fd) = (d(c), d(dd));
-    for _ in 0..90 {
-        if fc < fd {
-            b = dd;
-            dd = c;
-            fd = fc;
-            c = b - g * (b - a);
-            fc = d(c);
-        } else {
-            a = c;
-            c = dd;
-            fc = fd;
-            dd = a + g * (b - a);
-            fd = d(dd);
+    let mut best = ds.iter().copied().fold(f64::INFINITY, f64::min);
+    for bi in 0..=m {
+        let left = bi == 0 || ds[bi] <= ds[bi - 1];
+        let right = bi == m || ds[bi] <= ds[bi + 1];
+        if !(left && right) {
+            continue;
         }
+        let (mut a, mut b) = (tt(bi.saturating_sub(1)), tt((bi + 1).min(m)));
+        let mut c = b - g * (b - a);
+        let mut dd = a + g * (b - a);
+        let (mut fc, mut fd) = (d(c), d(dd));
+        for _ in 0..90 {
+            if fc < fd {
+                b = dd;
+                dd = c;
+                fd = fc;
+                c = b - g * (b - a);
+                fc = d(c);
+            } else {
+                a = c;
+                c = dd;
+                fc = fd;
+                dd = a + g * (b - a);
+                fd = d(dd);
+            }
+        }
+        best = best.min(fc).min(fd);
     }
-    bd.min(fc).min(fd)
+    best
 }
 
 /// Exact roots of `g_F` along every edge of face `fi`. On a contact edge, where `g ≡ 0`, a
