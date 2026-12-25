@@ -213,6 +213,19 @@ impl<'a> Orbits<'a> {
                 }
             }
         }
+        // An intersector's crossing lies on the path only to its tolerance across the path; where
+        // the path meets the face at a grazing angle (beside a contour) its place along the path
+        // is off by far more, enough to stand apart from the same crossing found exactly below.
+        // Each is solved exactly from where it was found (`π(S(u, v)) = q`), so that one
+        // crossing found twice is one point.
+        for h in &mut raw {
+            if let Some(uv) = self.solve_on(h.face, h.uv, q) {
+                if self.tl.faces[h.face].inside(uv[0], uv[1]) {
+                    h.uv = uv;
+                    h.p = self.tl.faces[h.face].point(uv[0], uv[1]);
+                }
+            }
+        }
         // A path passing close beside a contour crosses its face twice close together, where
         // sampled intersection can miss the pair: it is solved from the contour's nearest point
         // (every run of the contour's shadow within reach of `q`).
@@ -281,6 +294,35 @@ impl<'a> Orbits<'a> {
         ))
     }
 
+    /// The point of face `face` on the path through `q` (`π(S(u, v)) = q`), by Newton's method
+    /// from `uv`, to rounding; `None` where it does not converge.
+    fn solve_on(&self, face: usize, mut uv: V2, q: V2) -> Option<V2> {
+        let f = &self.tl.faces[face];
+        let fr = &self.fr;
+        let scale = self.tl.scale;
+        for _ in 0..40 {
+            let (p, su, sv) = f.d1(uv[0], uv[1]);
+            let dq = fr.dproject(p);
+            let j = [
+                [dot(dq[0], su), dot(dq[0], sv)],
+                [dot(dq[1], su), dot(dq[1], sv)],
+            ];
+            let r = sub2(fr.project(p, self.sref).0, q);
+            if norm2(r) <= 1e-13 * scale {
+                return Some(uv);
+            }
+            let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+            if det.is_nan() || det == 0.0 {
+                return None;
+            }
+            uv = [
+                uv[0] - (j[1][1] * r[0] - j[0][1] * r[1]) / det,
+                uv[1] - (j[0][0] * r[1] - j[1][0] * r[0]) / det,
+            ];
+        }
+        None
+    }
+
     /// The two crossings of the path through `q` with face `face` next to the point `uv_c` of
     /// one of its contours (where the path is tangent to the face), when the path passes on the
     /// face's side of the contour: exact solutions of `π(S(u, v)) = q`, both on the face.
@@ -291,7 +333,6 @@ impl<'a> Orbits<'a> {
     pub fn fold_pair(&self, face: usize, uv_c: V2, q: V2) -> Option<[Hit; 2]> {
         let f = &self.tl.faces[face];
         let fr = &self.fr;
-        let scale = self.tl.scale;
         let jac = |uv: V2| {
             let (p, su, sv) = f.d1(uv[0], uv[1]);
             let dq = fr.dproject(p);
@@ -323,24 +364,7 @@ impl<'a> Orbits<'a> {
             return None;
         }
         let k = mul2(k, 1.0 / kn);
-        let newton = |mut uv: V2| -> Option<V2> {
-            for _ in 0..40 {
-                let (p, j) = jac(uv);
-                let r = sub2(fr.project(p, self.sref).0, q);
-                if norm2(r) <= 1e-13 * scale {
-                    return Some(uv);
-                }
-                let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
-                if det.is_nan() || det == 0.0 {
-                    return None;
-                }
-                uv = [
-                    uv[0] - (j[1][1] * r[0] - j[0][1] * r[1]) / det,
-                    uv[1] - (j[0][0] * r[1] - j[1][0] * r[0]) / det,
-                ];
-            }
-            None
-        };
+        let newton = |uv: V2| self.solve_on(face, uv, q);
         let span = ((f.ub[1] - f.ub[0]).abs() + (f.ub[3] - f.ub[2]).abs()).max(1e-300);
         let mut eps = 0.05 * span;
         for _ in 0..16 {
