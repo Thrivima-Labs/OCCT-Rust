@@ -703,6 +703,111 @@ fn on_collapsed(shell: &RawShell, p: usize, uv: [f64; 2]) -> bool {
     on_side(d, uv[0], uv[1], 1e-9).iter().any(|(sd, _)| shell.collapsed.contains(&(p, *sd)))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: how many traces `trace_all` dropped on this thread as a crossing traced before.
+    pub(crate) static DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The first of `curves` that is the crossing `c` again.
+fn first_same(shell: &RawShell, curves: &[Traced], c: &Traced) -> Result<Option<usize>, String> {
+    for (i, e) in curves.iter().enumerate() {
+        if same_curve(shell, e, c)? {
+            #[cfg(test)]
+            DROPPED.with(|n| n.set(n.get() + 1));
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
+/// The crossing's point on the one glued side its end `q` lies on, solved from the crossing's
+/// own equations (the three of `F_a = F_b` and the side's parameter), when it is certified: the
+/// one root near (Kantorovich: `β²Lr ≤ 1/4`, `β` the inverse Jacobian's norm, `L` the Jacobian's
+/// Lipschitz constant measured next to it, `r` the residual and evaluation noise), placed in space
+/// to `NODE_ACCURACY` (next to a swallowtail's tip the parameters are ill-determined along the
+/// direction the sheet's derivative nearly loses, the point in space is not), and within 1e-6 of
+/// `q` (normalised). An end on two sides, or on none glued, is left.
+fn junction(pair: &Pair, q: [f64; 4]) -> Option<[f64; 4]> {
+    let shell = pair.shell;
+    let mut fixed: Vec<(usize, f64)> = Vec::new();
+    for (off, p) in [(0, pair.pa), (2, pair.pb)] {
+        let d = shell.patches[p].domain();
+        for (sd, _) in on_side(d, q[off], q[off + 1], 1e-9) {
+            if !shell.glue.iter().any(|g| (g.pa == p && g.a == sd) || (g.pb == p && g.b == sd)) {
+                continue;
+            }
+            let (k, at) = match sd {
+                Side::U0 => (off, d[0]),
+                Side::U1 => (off, d[1]),
+                Side::V0 => (off + 1, d[2]),
+                Side::V1 => (off + 1, d[3]),
+            };
+            fixed.push((k, at));
+        }
+    }
+    let [(k, at)] = fixed[..] else { return None };
+    let mut q0 = q;
+    q0[k] = at;
+    let mut w = [0.0; 4];
+    w[k] = 1.0;
+    let tol = 1e-12 * shell.size;
+    let x = pair.polish(pair.newton(q0, Some((w, q0)), tol)?, w).0;
+    let sc = pair.scales();
+    if (0..4).map(|c| ((x[c] - q[c]) / sc[c]).powi(2)).sum::<f64>().sqrt() > 1e-6 {
+        return None;
+    }
+    let (beta, l) = (square_inverse_norm(pair, &x, k), jacobian_lipschitz(pair, &x));
+    let r = norm(pair.residual(&x)) + 8.0 * f64::EPSILON * shell.size;
+    (beta.is_finite() && l.is_finite() && beta * beta * l * r <= 0.25 && pair.space_sensitivity(&x, w) * r <= NODE_ACCURACY * shell.size).then_some(x)
+}
+
+/// ‖J⁻¹‖ (Frobenius, an upper bound of the operator norm, normalised parameters) of the square
+/// system of the crossing equations and `q_k` fixed.
+fn square_inverse_norm(pair: &Pair, q: &[f64; 4], k: usize) -> f64 {
+    let sc = pair.scales();
+    let j = pair.jac(q);
+    let mut total = 0.0;
+    for e in 0..4 {
+        let mut m = [[0.0; 5]; 4];
+        for (i, mi) in m.iter_mut().enumerate().take(3) {
+            for c in 0..4 {
+                mi[c] = j[c][i] * sc[c];
+            }
+        }
+        m[3][k] = 1.0;
+        m[e][4] = 1.0;
+        match solve4(m) {
+            Some(x) => total += x.iter().map(|v| v * v).sum::<f64>(),
+            None => return f64::INFINITY,
+        }
+    }
+    total.sqrt()
+}
+
+/// The crossing equations' Jacobian's Lipschitz constant next to `q` (normalised parameters),
+/// measured over 1e-7 along each parameter both ways and doubled.
+fn jacobian_lipschitz(pair: &Pair, q: &[f64; 4]) -> f64 {
+    let sc = pair.scales();
+    let jn = |x: &[f64; 4]| -> [V3; 4] {
+        let j = pair.jac(x);
+        std::array::from_fn(|k| scale(j[k], sc[k]))
+    };
+    let j0 = jn(q);
+    let h = 1e-7;
+    let mut l: f64 = 0.0;
+    for c in 0..4 {
+        for sgn in [1.0, -1.0] {
+            let mut x = *q;
+            x[c] += sgn * h * sc[c];
+            let j1 = jn(&x);
+            let dj = (0..4).map(|m| norm(sub(j1[m], j0[m])).powi(2)).sum::<f64>().sqrt();
+            l = l.max(dj / h);
+        }
+    }
+    2.0 * l
+}
+
 /// Every crossing curve of the raw boundary.
 pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
     let size = shell.size;
@@ -884,6 +989,15 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
             }
         }
         along.push(*c.q.last().unwrap());
+        // a crossing traced before from another seed (next to a swallowtail's tip, where the
+        // curve's two pre-images merge, a seed can escape the spent cells): the same curve both
+        // ways round, to well within the cells, is not traced again
+        if let Some(ei) = first_same(shell, &curves, &c)? {
+            if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                eprintln!("seed {pa} {pb}: the crossing traced is curve {ei} again");
+            }
+            continue;
+        }
         for qq in &along {
             let mut keys = vec![pkey(pa, pb, qq)];
             if pa == pb {
@@ -907,8 +1021,9 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
         if curves[ci].closed {
             continue;
         }
-        for end in [curves[ci].q[0], *curves[ci].q.last().unwrap()] {
+        for idx in [0, curves[ci].q.len() - 1] {
             let (pa, pb) = (curves[ci].pa, curves[ci].pb);
+            let end = curves[ci].q[idx];
             if same_point(shell, &shell.glue, pa, [end[0], end[1]], pb, [end[2], end[3]], 1e-7) {
                 continue; // a degenerate end: nothing goes on
             }
@@ -985,6 +1100,50 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
                 }
                 let c = march(&pair, q2, mean)?;
                 if c.length() > 1e-9 {
+                    // (a continuation that runs back along a crossing traced already: next to a
+                    // swallowtail's tip it can come in across the glue it left by)
+                    if let Some(ei) = first_same(shell, &curves, &c)? {
+                        // the curve doubled ends at this exit too, placed to its own accuracy:
+                        // next to a swallowtail's tip, where the equations are ill conditioned,
+                        // the two placements differ visibly in the parameters. The junction is
+                        // solved on the glue from the crossing's own equations, and both curves
+                        // take it
+                        let sc = pair.scales();
+                        let d = |x: &[f64; 4], y: &[f64; 4]| (0..4).map(|k| ((x[k] - y[k]) / sc[k]).powi(2)).sum::<f64>().sqrt();
+                        let last = curves[ei].q.len() - 1;
+                        let j = if d(&curves[ei].q[0], &q2) <= d(&curves[ei].q[last], &q2) { 0 } else { last };
+                        let gap = d(&curves[ei].q[j], &q2);
+                        // the junction in this curve's patches, and carried across the glue as
+                        // the exit was (the images the exit took across, the same way)
+                        let carried = junction(&Pair { shell, pa, pb }, end).and_then(|x| {
+                            let take = |p: usize, uv: [f64; 2], was: [f64; 2], to: usize, at: [f64; 2]| -> Option<[f64; 2]> {
+                                if was == at {
+                                    return Some(uv);
+                                }
+                                across(p, uv).into_iter().filter(|(p2, _)| *p2 == to).map(|(_, u)| u).min_by(|u, w| {
+                                    let du = (u[0] - at[0]).hypot(u[1] - at[1]);
+                                    let dw = (w[0] - at[0]).hypot(w[1] - at[1]);
+                                    du.total_cmp(&dw)
+                                })
+                            };
+                            let a2 = take(pa, [x[0], x[1]], [end[0], end[1]], na, [q2[0], q2[1]])?;
+                            let b2 = take(pb, [x[2], x[3]], [end[2], end[3]], nb, [q2[2], q2[3]])?;
+                            Some((x, [a2[0], a2[1], b2[0], b2[1]]))
+                        });
+                        if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                            eprintln!("continuation on {na} {nb}: the crossing traced is curve {ei} again; its end {j} is {gap:.1e} from the exit; junction {:?}", carried.map(|c| c.1));
+                        }
+                        if gap <= 1e-6 {
+                            match carried {
+                                Some((x, x2)) if d(&x2, &q2) <= 1e-6 => {
+                                    curves[ci].q[idx] = x;
+                                    curves[ei].q[j] = x2;
+                                }
+                                _ => curves[ei].q[j] = q2,
+                            }
+                        }
+                        continue;
+                    }
                     curves.push(c);
                 }
             }
@@ -1883,6 +2042,185 @@ fn exit_point(pair: &Pair, inq: &[f64; 4], outq: &[f64; 4], tol: f64) -> Option<
     pair.inside(&q, 1e-9).then_some(q)
 }
 
+/// Whether `a` and `b` are one crossing, decided from the crossing equations, not from how near
+/// their polylines run: two true crossings can run as near as two traces of one (the two sides
+/// of a sliver where sheets nearly touch), and dropping one loses a real edge.
+///
+/// Polylines that part farther than the march's chords can stray from the curve (`NEAR`: steps
+/// of at most 0.02 turning under 0.15 sag under 4e-4, normalised) are different curves, or at
+/// most overlapping pieces, which are kept. Otherwise, at seven of `b`'s nodes spread along its
+/// length, the parameter `k` along which the crossing moves fastest is fixed, and the square
+/// system (the three equations of `F_a = F_b` and `q_k = p_k`) is solved from `b`'s node and
+/// from `a`'s own point on that hyperplane (its curve as [`Traced::eval`] defines it). With `β`
+/// the norm of the system's inverse Jacobian, `L` its Jacobian's Lipschitz constant (measured
+/// next to the root, doubled) and `r` the residuals plus the evaluation noise, each solution lies
+/// within `δ = 2βr` of a root (Kantorovich, checked: `β²Lr ≤ 1/4`), and two roots lie at least
+/// `2/(βL)` apart. So the two solutions are one root when `d + δ_a + δ_b < 2/(βL)` and two when
+/// `d > δ_a + δ_b`, `d` their distance. A node where neither holds, the system too near singular
+/// to tell (next to a swallowtail's tip, where a sheet's crossing with itself has its two
+/// pre-images merge), decides nothing.
+///
+/// One root at a node is a regular point of the crossing set (the 3×4 Jacobian has rank 3), on
+/// one smooth branch; each trace follows its branch through regular points, so two traces through
+/// one regular root are one branch wherever both run. The curves are one when a node says one
+/// and none says two, two when a node says two and none says one, and anything else (no node
+/// decides, or the traces part) is refused.
+pub(crate) fn same_curve(shell: &RawShell, a: &Traced, b: &Traced) -> Result<bool, String> {
+    const NEAR: f64 = 1e-3;
+    if (a.pa, a.pb) != (b.pa, b.pb) || a.q.len() < 2 || b.q.len() < 2 {
+        return Ok(false);
+    }
+    let pair = Pair { shell, pa: a.pa, pb: a.pb };
+    let (da, db) = (shell.patches[a.pa].domain(), shell.patches[a.pb].domain());
+    let sc = pair.scales();
+    let lo = [da[0], da[2], db[0], db[2]];
+    let norm4 = |q: &[f64; 4]| -> [f64; 4] { std::array::from_fn(|k| (q[k] - lo[k]) / sc[k]) };
+    // the distance (normalised) from `p` to `c`'s polyline
+    let dist_to = |p: [f64; 4], c: &Traced| -> f64 {
+        let mut best = f64::INFINITY;
+        for w in c.q.windows(2) {
+            let (x, y) = (norm4(&w[0]), norm4(&w[1]));
+            let e: [f64; 4] = std::array::from_fn(|k| y[k] - x[k]);
+            let ee: f64 = e.iter().map(|v| v * v).sum();
+            let f = if ee > 0.0 { ((0..4).map(|k| (p[k] - x[k]) * e[k]).sum::<f64>() / ee).clamp(0.0, 1.0) } else { 0.0 };
+            best = best.min((0..4).map(|k| (p[k] - x[k] - f * e[k]).powi(2)).sum::<f64>().sqrt());
+        }
+        best
+    };
+    let sw = |q: &[f64; 4]| [q[2], q[3], q[0], q[1]];
+    let within = |x: &Traced, y: &Traced, swap: bool| x.q.iter().all(|q| dist_to(norm4(&if swap { sw(q) } else { *q }), y) <= NEAR);
+    let swap = if within(a, b, false) && within(b, a, false) {
+        false
+    } else if a.pa == a.pb && within(a, b, true) && within(b, a, true) {
+        true
+    } else {
+        return Ok(false);
+    };
+    // b's nodes, in a's order of the patches (only starts: the roots are solved from them), seven
+    // spread along its length (nodes crowd where the crossing nears a swallowtail's tip, where
+    // the equations are worst conditioned)
+    let nodes: Vec<[f64; 4]> = b.q.iter().map(|q| if swap { sw(q) } else { *q }).collect();
+    let total = b.length();
+    let mut picks: Vec<usize> = (0..7)
+        .map(|i| {
+            let s = total * i as f64 / 6.0;
+            (0..b.arc.len()).min_by(|&x, &y| (b.arc[x] - s).abs().total_cmp(&(b.arc[y] - s).abs())).unwrap()
+        })
+        .collect();
+    picks.dedup();
+    let eta = 8.0 * f64::EPSILON * shell.size;
+    let tol = 1e-12 * shell.size;
+    // a's own exact point whose k-th parameter is p's: a's curve as `Traced::eval` defines it
+    // (the curve every later step uses), by bisection on its arc length over the chord nearest
+    // `p` that spans p's value; a point off its crossing (a guide where Newton failed) is none
+    let point_of = |p: [f64; 4], k: usize| -> Option<[f64; 4]> {
+        let pn = norm4(&p);
+        let mut best: Option<(f64, usize)> = None;
+        for i in 0..a.q.len() - 1 {
+            if (a.q[i][k] - p[k]) * (a.q[i + 1][k] - p[k]) > 0.0 {
+                continue;
+            }
+            let (u, v) = (norm4(&a.q[i]), norm4(&a.q[i + 1]));
+            let dd = (0..4).map(|c| (0.5 * (u[c] + v[c]) - pn[c]).powi(2)).sum::<f64>().sqrt();
+            if best.is_none_or(|b| dd < b.0) {
+                best = Some((dd, i));
+            }
+        }
+        let Some((_, i)) = best else {
+            // past a's end along `k` (two traces of one crossing end on one side, each end
+            // placed to its own accuracy): from the end of `a` nearest `p`
+            let (e0, e1) = (a.q[0], *a.q.last().unwrap());
+            let d = |e: &[f64; 4]| {
+                let en = norm4(e);
+                (0..4).map(|c| (en[c] - pn[c]).powi(2)).sum::<f64>().sqrt()
+            };
+            let e = if d(&e0) <= d(&e1) { e0 } else { e1 };
+            return (d(&e) <= NEAR && norm(pair.residual(&e)) <= 1e-11 * shell.size).then_some(e);
+        };
+        let flo = a.q[i][k] - p[k];
+        let (mut lo, mut hi) = (a.arc[i], a.arc[i + 1]);
+        for _ in 0..80 {
+            if hi - lo <= 1e-15 * a.length() {
+                break;
+            }
+            let mid = 0.5 * (lo + hi);
+            if ((a.eval(shell, mid)[k] - p[k]) > 0.0) == (flo > 0.0) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let q = a.eval(shell, 0.5 * (lo + hi));
+        (norm(pair.residual(&q)) <= 1e-11 * shell.size).then_some(q)
+    };
+    let (mut one, mut two) = (0usize, 0usize);
+    for &i in &picks {
+        let p = nodes[i];
+        let dbg = std::env::var("ENVELOPE_DEBUG").is_ok();
+        let Some((tq, _, _)) = pair.tangent(&p) else {
+            if dbg {
+                eprintln!("same_curve {}-{} node {i}: no tangent", a.pa, a.pb);
+            }
+            continue;
+        };
+        let k = (0..4).max_by(|&x, &y| tq[x].abs().total_cmp(&tq[y].abs())).unwrap();
+        let mut w = [0.0; 4];
+        w[k] = 1.0;
+        let Some(sa) = point_of(p, k) else {
+            if dbg {
+                eprintln!("same_curve {}-{} node {i}: a has no exact point on its hyperplane", a.pa, a.pb);
+            }
+            continue;
+        };
+        let solve = |x: [f64; 4]| pair.newton(x, Some((w, p)), tol).map(|q| pair.polish(q, w).0);
+        let (Some(qa), Some(qb)) = (solve(sa), solve(p)) else {
+            if dbg {
+                eprintln!("same_curve {}-{} node {i}: Newton fails from {:?} or {:?}", a.pa, a.pb, sa, p);
+            }
+            continue;
+        };
+        let beta = square_inverse_norm(&pair, &qb, k);
+        let l = jacobian_lipschitz(&pair, &qb);
+        let (ra, rb) = (norm(pair.residual(&qa)) + eta, norm(pair.residual(&qb)) + eta);
+        if !(beta.is_finite() && l.is_finite()) || beta * beta * l * ra.max(rb) > 0.25 {
+            if dbg {
+                eprintln!("same_curve {}-{} node {i}: β {beta:.2e} L {l:.2e} r {:.2e}: too near singular", a.pa, a.pb, ra.max(rb));
+            }
+            continue;
+        }
+        let (xa, xb) = (norm4(&qa), norm4(&qb));
+        let d = (0..4).map(|c| (xa[c] - xb[c]).powi(2)).sum::<f64>().sqrt();
+        let (dla, dlb) = (2.0 * beta * ra, 2.0 * beta * rb);
+        let unique = if l > 0.0 { 2.0 / (beta * l) } else { f64::INFINITY };
+        let is_one = d + dla + dlb < unique;
+        let is_two = d > dla + dlb;
+        if dbg {
+            eprintln!("same_curve {}-{} node {i}: d {d:.2e} δ {:.2e} unique {unique:.2e} β {beta:.2e} L {l:.2e}", a.pa, a.pb, dla + dlb);
+        }
+        match (is_one, is_two) {
+            (true, false) => one += 1,
+            (false, true) => two += 1,
+            (true, true) => return Err(format!("the crossing equations of patches {} and {} contradict their own bounds near {:?}", a.pa, a.pb, p)),
+            (false, false) => {}
+        }
+    }
+    if two == 0 && one >= 1 {
+        Ok(true)
+    } else if one == 0 && two >= 1 {
+        Ok(false)
+    } else {
+        if std::env::var("ENVELOPE_DEBUG").is_ok() {
+            eprintln!("same_curve undecided (swap {swap}):\n  a {} nodes {:?} .. {:?}\n  b {} nodes {:?} .. {:?}", a.q.len(), a.q[0], a.q.last().unwrap(), b.q.len(), b.q[0], b.q.last().unwrap());
+        }
+        Err(format!(
+            "two crossings of patches {} and {} run together and cannot be told one or two from their equations ({one} nodes say one, {two} say two, of {})",
+            a.pa,
+            a.pb,
+            picks.len()
+        ))
+    }
+}
+
 impl Traced {
     /// The exact point at arc length `s` (clamped; wraps when closed).
     pub fn eval(&self, shell: &RawShell, s: f64) -> [f64; 4] {
@@ -1960,5 +2298,91 @@ impl Traced {
 
     pub fn length(&self) -> f64 {
         *self.arc.last().unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::patch::Patch;
+
+    struct Plane;
+    impl Patch for Plane {
+        fn eval(&self, u: f64, v: f64) -> V3 {
+            [u, v, 0.0]
+        }
+        fn domain(&self) -> [f64; 4] {
+            [0.0, 1.0, 0.0, 1.0]
+        }
+    }
+    /// z = k (u − c0)(u − c1): crosses the plane z = 0 along u = c0 and u = c1.
+    struct Trough {
+        k: f64,
+        c0: f64,
+        c1: f64,
+    }
+    impl Patch for Trough {
+        fn eval(&self, u: f64, v: f64) -> V3 {
+            [u, v, self.k * (u - self.c0) * (u - self.c1)]
+        }
+        fn domain(&self) -> [f64; 4] {
+            [0.0, 1.0, 0.0, 1.0]
+        }
+        fn derivs(&self, u: f64, _v: f64) -> Option<(V3, V3)> {
+            Some(([1.0, 0.0, self.k * (2.0 * u - self.c0 - self.c1)], [0.0, 1.0, 0.0]))
+        }
+    }
+    fn shell(c0: f64, c1: f64) -> RawShell<'static> {
+        RawShell {
+            patches: vec![Box::new(Plane), Box::new(Trough { k: 4.0, c0, c1 })],
+            glue: Vec::new(),
+            inside: Box::new(|_| 1.0),
+            size: 1.0,
+            free: Vec::new(),
+            collapsed: Vec::new(),
+            work_sd: None,
+            embedded: 0..0,
+        }
+    }
+    /// The crossing u = c of the plane (patch 0) and the trough (patch 1), as traced: exact nodes
+    /// along v, offset by `jitter` (a second trace of one crossing lands within the solver's
+    /// tolerance of the first, not on it).
+    fn line(c: f64, jitter: f64, n: usize) -> Traced {
+        let q: Vec<[f64; 4]> = (0..=n).map(|i| {
+            let v = i as f64 / n as f64;
+            [c + jitter, v, c + jitter, v + jitter]
+        }).collect();
+        let arc = (0..=n).map(|i| i as f64 / n as f64).collect();
+        Traced { pa: 0, pb: 1, m2: vec![[0.0; 4]; q.len()], soft: vec![false; q.len()], q, arc, closed: false }
+    }
+
+    /// Two true crossings 1e-5 apart (closer, in normalised parameters, than the 1e-4 the
+    /// polylines' distance used to call one) both survive: from each one's nodes Newton settles
+    /// on its own root, and the roots are far apart against their certified errors.
+    #[test]
+    fn two_crossings_1e_5_apart_are_two() {
+        let (c0, c1) = (0.5, 0.5 + 1e-5);
+        let sh = shell(c0, c1);
+        assert_eq!(same_curve(&sh, &line(c0, 0.0, 10), &line(c1, 0.0, 10)), Ok(false));
+        assert_eq!(same_curve(&sh, &line(c1, 0.0, 10), &line(c0, 0.0, 13)), Ok(false));
+    }
+
+    /// One crossing traced twice, the second within the solver's tolerance of the first and with
+    /// other nodes, is one.
+    #[test]
+    fn one_crossing_traced_twice_is_one() {
+        let (c0, c1) = (0.5, 0.5 + 1e-5);
+        let sh = shell(c0, c1);
+        assert_eq!(same_curve(&sh, &line(c0, 0.0, 10), &line(c0, 3e-14, 13)), Ok(true));
+        assert_eq!(same_curve(&sh, &line(c1, 2e-14, 7), &line(c1, 0.0, 10)), Ok(true));
+    }
+
+    /// Where the sheets are too near tangent for the equations to tell the roots apart (the
+    /// trough's two crossings 1e-12 apart, at an angle of 4e-12), the question is refused.
+    #[test]
+    fn crossings_too_near_tangent_to_tell_are_refused() {
+        let (c0, c1) = (0.5, 0.5 + 1e-12);
+        let sh = shell(c0, c1);
+        assert!(same_curve(&sh, &line(c0, 0.0, 10), &line(c1, 0.0, 10)).is_err());
     }
 }

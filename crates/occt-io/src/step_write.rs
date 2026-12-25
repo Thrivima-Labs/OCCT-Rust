@@ -954,6 +954,139 @@ impl StepWriter {
         Some((sph, flip_sense))
     }
 
+    /// Points of a face's boundary away from its ends, on its surface (three to each edge with a
+    /// curve on the face).
+    fn face_samples(face: &Face, surf: &dyn GeomSurface) -> Vec<(Pnt, Vec3)> {
+        let mut out = Vec::new();
+        let mut ex = Explorer::find(face.as_shape(), ShapeEnum::Edge);
+        while ex.more() {
+            let e = Edge::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            if bt::degenerated(&e) {
+                continue;
+            }
+            let (pc_opt, pf, pl, _) = bt::curve_on_surface(&e, face);
+            let Some(pc) = pc_opt else {
+                continue;
+            };
+            if !pf.is_finite() || !pl.is_finite() {
+                continue;
+            }
+            for &frac in &[0.25, 0.5, 0.75] {
+                if let Ok(uv) = pc.value(pf + (pl - pf) * frac) {
+                    if let Ok(d1) = surf.d1(uv.x(), uv.y()) {
+                        out.push((d1.p, d1.d1u.crossed(&d1.d1v)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// A surface of revolution of a circle in a plane through its axis is a torus. Written as one
+    /// (`TOROIDAL_SURFACE`, or `DEGENERATE_TOROIDAL_SURFACE` where the circle reaches the axis,
+    /// with the part of it the face is on), a reader knows its closed form and where it meets its
+    /// axis, rather than finding them on a general profile: (frame, major, minor, the outer part
+    /// or the inner where degenerate, and whether the face's sense flips against the torus's).
+    /// None where the face lies on both parts of a degenerate one, or no sample tells its side.
+    fn revolution_as_torus(
+        rev: &SurfaceOfRevolution,
+        face: &Face,
+    ) -> Option<(Ax3, f64, f64, Option<bool>, bool)> {
+        let mut basis = rev.basis_curve().clone();
+        while let Curve::Trimmed(tc) = &*basis {
+            basis = tc.basis_curve().clone();
+        }
+        let Curve::Circle(circ) = &*basis else {
+            return None;
+        };
+        let c_pos = *circ.location();
+        let n = Vec3::from_dir(circ.axis().direction());
+        let minor = circ.radius();
+        let o = *rev.axis().location();
+        let ax_dir = *rev.axis().direction();
+        let d = Vec3::from_dir(&ax_dir);
+        let co = Vec3::from_points(&o, &c_pos);
+        let scale = 1.0 + co.magnitude() + minor;
+        // the circle's plane holds the axis: its normal is across the axis, and the axis in it
+        if n.dot(&d).abs() > 1e-12 || co.dot(&n).abs() > 1e-12 * scale {
+            return None;
+        }
+        let h = co.dot(&d);
+        let center = Pnt::new(o.x() + h * d.x(), o.y() + h * d.y(), o.z() + h * d.z());
+        let radial = Vec3::from_points(&center, &c_pos);
+        let mut major = radial.magnitude();
+        // a tube onto its axis to rounding is a horn torus, whose pole a reader must know of
+        if (major - minor).abs() <= 1e-12 * scale {
+            major = minor;
+        }
+        if major <= 1e-9 * scale {
+            return None;
+        }
+        let x_dir = Dir::from_vec(radial).ok()?;
+        let ax3 = Ax3::new(center, ax_dir, x_dir).ok()?;
+        Self::torus_part(face, rev, ax3, major, minor)
+    }
+
+    /// A face on the torus of frame `ax3` (right-handed, as STEP writes it), `major`, `minor`,
+    /// whose surface is `surf`: as `revolution_as_torus` gives it. A Geom torus read back from a
+    /// DEGENERATE_TOROIDAL_SURFACE is whole; the part and the sense come again from the face.
+    fn torus_part(
+        face: &Face,
+        surf: &dyn GeomSurface,
+        ax3: Ax3,
+        major: f64,
+        minor: f64,
+    ) -> Option<(Ax3, f64, f64, Option<bool>, bool)> {
+        let center = *ax3.location();
+        let d = Vec3::from_dir(ax3.direction());
+        // each sample: its tube centre on its own side of the axis (the outer part) or the other
+        let (mut dot_sum, mut outer, mut inner) = (0.0, 0usize, 0usize);
+        for (p, n_rev) in Self::face_samples(face, surf) {
+            let cp = Vec3::from_points(&center, &p);
+            let across = cp.subtracted(&d.multiplied(cp.dot(&d)));
+            let Ok(e) = Dir::from_vec(across) else {
+                continue;
+            };
+            let e = Vec3::from_dir(&e);
+            let near = |side: f64| {
+                let q = Pnt::new(
+                    center.x() + side * major * e.x(),
+                    center.y() + side * major * e.y(),
+                    center.z() + side * major * e.z(),
+                );
+                (q.distance(&p) - minor).abs()
+            };
+            let side = if near(1.0) <= near(-1.0) { 1.0 } else { -1.0 };
+            if side > 0.0 {
+                outer += 1;
+            } else {
+                inner += 1;
+            }
+            let q = Pnt::new(
+                center.x() + side * major * e.x(),
+                center.y() + side * major * e.y(),
+                center.z() + side * major * e.z(),
+            );
+            // the torus's own normal d1u x d1v: away from the tube's centre on the outer part,
+            // toward it on the inner, where the circle of latitude runs the other way round
+            dot_sum += side * n_rev.dot(&Vec3::from_points(&q, &p));
+        }
+        if dot_sum.abs() <= 1e-18 {
+            return None;
+        }
+        let part = if major > minor {
+            None
+        } else if inner == 0 {
+            Some(true)
+        } else if outer == 0 {
+            Some(false)
+        } else {
+            return None;
+        };
+        Some((ax3, major, minor, part, dot_sum < 0.0))
+    }
+
     /// Face-aware surface writer: trims folded/oversized Bezier/BSpline patches to the face's
     /// UV bounds, converts exact spherical surfaces of revolution to `SPHERICAL_SURFACE`, and
     /// avoids placing sphere poles/equator/seam across tiny spherical caps.
@@ -979,6 +1112,41 @@ impl StepWriter {
                     let id = self.emit(&format!(
                         "SPHERICAL_SURFACE('',#{ax},{})",
                         fmt_real(sph.radius())
+                    ));
+                    return Ok((id, flip));
+                }
+                if let Some((ax3, major, minor, part, flip)) = Self::revolution_as_torus(rev, face)
+                {
+                    let ax = self.write_axis2_from_ax3(&ax3);
+                    let id = match part {
+                        None => self.emit(&format!(
+                            "TOROIDAL_SURFACE('',#{ax},{},{})",
+                            fmt_real(major),
+                            fmt_real(minor)
+                        )),
+                        Some(outer) => self.emit(&format!(
+                            "DEGENERATE_TOROIDAL_SURFACE('',#{ax},{},{},{})",
+                            fmt_real(major),
+                            fmt_real(minor),
+                            fmt_bool(outer)
+                        )),
+                    };
+                    return Ok((id, flip));
+                }
+                self.write_surface(surf)
+            }
+            Surface::Torus(t) if t.major_radius() <= t.minor_radius() => {
+                let pos = t.position();
+                let ax3 = Ax3::new(*pos.location(), *pos.direction(), *pos.x_direction()).ok();
+                if let Some((ax3, major, minor, Some(outer), flip)) = ax3.and_then(|ax3| {
+                    Self::torus_part(face, t, ax3, t.major_radius(), t.minor_radius())
+                }) {
+                    let ax = self.write_axis2_from_ax3(&ax3);
+                    let id = self.emit(&format!(
+                        "DEGENERATE_TOROIDAL_SURFACE('',#{ax},{},{},{})",
+                        fmt_real(major),
+                        fmt_real(minor),
+                        fmt_bool(outer)
                     ));
                     return Ok((id, flip));
                 }

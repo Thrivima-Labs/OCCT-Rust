@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use occt_bnd::{brep_bnd_lib, BndBox};
 use occt_geom::{GeomAdaptorSurface, SurfaceType};
-use occt_gp::precision;
+use occt_gp::{precision, Trsf};
 use occt_shapeanalysis::shape_analysis::{outer_wire, ShapeAnalysisWire, WireOrder};
 use occt_shapeanalysis::shape_extend::{Status, WireData as SaWireData};
 use occt_topo::brep::tool as bt;
@@ -73,8 +73,54 @@ fn edge_key(e: &Edge) -> (usize, u64) {
     shape_key(e.as_shape())
 }
 
-fn face_key(f: &Face) -> usize {
-    f.as_shape().tshape_addr()
+fn face_key(f: &Face) -> (usize, u64) {
+    shape_key(f.as_shape())
+}
+
+/// The occurrence of a face that is meshed for each occurrence of it, and what moves one to the other (None where it
+/// is itself).
+///
+/// OCCT meshes a face once and shows it wherever it is used, its triangles being stored in the TShape. Within one
+/// shell that leaves cracks: the two ends of a prism are one face, but their rims are two edges, each cut by the faces
+/// around it. So a face is meshed at each of its places in a shell, where it must meet its neighbours; a whole shell
+/// used again (the parts of an assembly) is meshed once and moved, all its faces alike.
+type FaceHomes = HashMap<(usize, u64), ((usize, u64), Option<Trsf>)>;
+
+fn face_homes(shape: &Shape) -> FaceHomes {
+    let mut homes = FaceHomes::new();
+    let mut shells: HashMap<usize, (Location, Vec<(usize, u64)>)> = HashMap::new();
+    let faces_in = |s: &Shape, avoid| -> Vec<Face> {
+        Explorer::new(s, ShapeEnum::Face, avoid).map(|f| Face::from_shape_unchecked(f.clone())).collect()
+    };
+    for shell in Explorer::new(shape, ShapeEnum::Shell, ShapeEnum::Shape) {
+        let keys: Vec<_> = faces_in(&shell, ShapeEnum::Shape).iter().map(face_key).collect();
+        if let Some((loc, first)) = shells.get(&shell.tshape_addr()) {
+            let rel = shell.location().multiplied(&loc.inverted());
+            for (k, k0) in keys.iter().zip(first) {
+                // (a face of the first may itself be shown from elsewhere: then this one is meshed)
+                let home = if homes[k0].1.is_none() { (*k0, Some(*rel.transformation())) } else { (*k, None) };
+                homes.entry(*k).or_insert(home);
+            }
+        } else {
+            for k in &keys {
+                homes.entry(*k).or_insert((*k, None));
+            }
+            shells.insert(shell.tshape_addr(), (shell.location().clone(), keys));
+        }
+    }
+    let mut alone: HashMap<usize, Face> = HashMap::new();
+    for f in faces_in(shape, ShapeEnum::Shell) {
+        let first = alone.entry(f.as_shape().tshape_addr()).or_insert_with(|| f.clone()).clone();
+        let (k, k0) = (face_key(&f), face_key(&first));
+        let own = k == k0 || homes.get(&k0).is_some_and(|h| h.1.is_some());
+        let home = if own {
+            (k, None)
+        } else {
+            (k0, Some(*f.location().multiplied(&first.location().inverted()).transformation()))
+        };
+        homes.entry(k).or_insert(home);
+    }
+    homes
 }
 
 /// Fallback bounding box when `occt_bnd::brep_bnd_lib::add` returns void/Err
@@ -208,11 +254,12 @@ pub fn build_model(shape: &Shape, params: &Parameters) -> Option<ModelData> {
     }
 
     // Faces in ReverseSortFaces order
-    let mut seen_faces: HashSet<usize> = HashSet::new();
+    let homes = face_homes(shape);
+    let mut index_of: HashMap<(usize, u64), usize> = HashMap::new();
+    let mut seen_faces: HashSet<(usize, u64)> = HashSet::new();
     for face in reverse_sort_faces(shape) {
-        let _ = shape_key(face.as_shape());
         let fkey = face_key(&face);
-        if !seen_faces.insert(fkey) {
+        if homes.get(&fkey).is_some_and(|h| h.1.is_some()) || !seen_faces.insert(fkey) {
             continue;
         }
         if !is_face_geometric(&face) {
@@ -229,6 +276,7 @@ pub fn build_model(shape: &Shape, params: &Parameters) -> Option<ModelData> {
         // Store only FORWARD face in model (IMeshTools_ShapeExplorer.cxx:101).
         let fwd_face = Face::from_shape_unchecked(face.as_shape().oriented(Orientation::Forward));
         let face_idx = model.add_face(fwd_face.clone());
+        index_of.insert(fkey, face_idx);
 
         let ow = outer_wire(&fwd_face);
         if !add_wire(&mut model, &edge_map, face_idx, &ow) {
@@ -247,5 +295,9 @@ pub fn build_model(shape: &Shape, params: &Parameters) -> Option<ModelData> {
         }
     }
 
+    model.occurrences = homes
+        .into_iter()
+        .filter_map(|(k, (home, moved))| Some((k, (*index_of.get(&home)?, moved))))
+        .collect();
     Some(model)
 }

@@ -38,7 +38,11 @@
 //! faces by Green's theorem on their parameter domains, so independent of the walls and the
 //! sewing); and by paths, the solid's crossings with a grid of paths against the exact `S(q)`.
 //! A gap equal to `L` left inside a cell (a meet curve closed on itself, or one no arc's probes
-//! see) is refused: by the tracer for a closed loop, otherwise by the certificates.
+//! see) is refused: by the tracer for a closed loop, otherwise by the certificates. A closed meet
+//! curve comes from a tool with a cavity slid by less than the cavity's width (a hollow ball, a
+//! closed hollow box): the paths cross the shell in two intervals whose gap equals `L` along a
+//! loop between the outer and inner silhouettes, touching neither. Open tools (rings, tubes,
+//! cups slid any way) meet along curves that end on contours or edges.
 
 /// A point of a curve on the tool: its face and parameters when it lies on a face, and the point.
 type Lifted = (Option<(usize, V2)>, V3);

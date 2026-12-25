@@ -331,6 +331,15 @@ pub struct SteadyPiece {
     pub base: Pose,
 }
 
+/// A line every pose of a motion turns about and slides along (see
+/// [`RigidMotion::fixed_axis`]).
+#[derive(Clone, Copy, Debug)]
+pub struct FixedAxis {
+    pub axis: Ax1,
+    /// Whether the motion slides along the axis while it runs; when not, it only turns about it.
+    pub slides: bool,
+}
+
 /// A rigid motion driven by one parameter: the body point `x` is at `pose(t)·x` in the world.
 pub trait RigidMotion {
     /// The placement at `t`.
@@ -406,6 +415,15 @@ pub trait RigidMotion {
         })
     }
 
+    /// The line, fixed in the world and in the body, that every pose turns about and slides
+    /// along, when there is one: known from the motion's form, not from samples. Every surface
+    /// of revolution about it is carried within itself by a motion that only turns, and every
+    /// cylinder about it by any. `None` (the default) when the motion has no such line or does
+    /// not know it.
+    fn fixed_axis(&self) -> Option<FixedAxis> {
+        None
+    }
+
     /// Velocity at `t` of the carried world point `y`.
     fn point_d1(&self, y: V3, t: f64) -> V3 {
         self.twist(t).velocity(y)
@@ -451,6 +469,20 @@ impl RigidMotion for Steady {
             offset: 0.0,
         })
     }
+    fn fixed_axis(&self) -> Option<FixedAxis> {
+        match *self {
+            Steady::Slide { .. } => None,
+            Steady::Turn { axis } => Some(FixedAxis {
+                axis,
+                slides: false,
+            }),
+            Steady::Screw { axis, lead } => Some(FixedAxis {
+                axis,
+                slides: lead != 0.0,
+            }),
+        }
+    }
+
     fn speed_bound(&self, y: V3, _t0: f64, _t1: f64) -> Option<f64> {
         // the twist is constant and its field is constant along the orbit through y in size
         Some(norm(self.twist_const().velocity(y)))
@@ -679,6 +711,13 @@ impl RigidMotion for VariableScrew {
             },
             rate: 1.0,
             offset: 0.0,
+        })
+    }
+
+    fn fixed_axis(&self) -> Option<FixedAxis> {
+        Some(FixedAxis {
+            axis: self.axis,
+            slides: self.rise.iter().skip(1).any(|c| *c != 0.0),
         })
     }
 
@@ -1599,6 +1638,27 @@ mod tests {
             let q = p.motion.pose_at(t).then_after(&p.base).apply(x);
             assert!(close(q, m.pose(t).apply(x), 1e-12));
         }
+    }
+
+    #[test]
+    fn screws_and_turns_know_their_fixed_axis() {
+        let axis = Ax1::new(Pnt::new(1.0, 2.0, 0.0), Dir::DZ);
+        let grow = VariableScrew::new(axis, vec![0.0, 1.0, 0.05]);
+        let fa = grow.fixed_axis().unwrap();
+        assert!(fa.slides);
+        // every pose keeps the axis: its points stay on it
+        for t in [-1.0, 0.3, 7.0] {
+            let p = grow.pose(t).apply([1.0, 2.0, 3.0]);
+            assert!((p[0] - 1.0).abs() < 1e-12 && (p[1] - 2.0).abs() < 1e-12);
+        }
+        let still = VariableScrew::new(axis, vec![2.0]);
+        assert!(!still.fixed_axis().unwrap().slides);
+        assert!(!Steady::Turn { axis }.fixed_axis().unwrap().slides);
+        assert!(Steady::Slide {
+            direction: Vec3::new(1.0, 0.0, 0.0)
+        }
+        .fixed_axis()
+        .is_none());
     }
 
     #[test]

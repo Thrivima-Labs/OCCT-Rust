@@ -420,24 +420,26 @@ fn tessellate_shape(
                 continue;
             };
 
+            let v = [
+                [p0.x() as f32, p0.y() as f32, p0.z() as f32],
+                [p1.x() as f32, p1.y() as f32, p1.z() as f32],
+                [p2.x() as f32, p2.y() as f32, p2.z() as f32],
+            ];
+            // Two corners written as one point: its two other sides close on each other without it. A triangle that is
+            // only flat stays, its sides being its neighbours' too, and so does a small one, whatever its size.
+            if v[0] == v[1] || v[1] == v[2] || v[2] == v[0] {
+                continue;
+            }
             let (cross, len2) = triangle_cross_f64(
                 [p0.x(), p0.y(), p0.z()],
                 [p1.x(), p1.y(), p1.z()],
                 [p2.x(), p2.y(), p2.z()],
             );
-            if !len2.is_finite() || len2 <= 1e-24 {
-                continue;
-            }
-            let inv = 1.0 / len2.sqrt();
+            let inv = if len2 > 0.0 && len2.is_finite() { 1.0 / len2.sqrt() } else { 0.0 };
             let normal = [
                 (cross[0] * inv) as f32,
                 (cross[1] * inv) as f32,
                 (cross[2] * inv) as f32,
-            ];
-            let v = [
-                [p0.x() as f32, p0.y() as f32, p0.z() as f32],
-                [p1.x() as f32, p1.y() as f32, p1.z() as f32],
-                [p2.x() as f32, p2.y() as f32, p2.z() as f32],
             ];
             triangles.push(StlTriangle { normal, v });
         }

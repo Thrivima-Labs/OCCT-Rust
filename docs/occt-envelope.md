@@ -350,9 +350,147 @@ The sweep found three refusals with general causes, now fixed:
 
 `tumbles_round_their_public_numbers` locks the first two in.
 
+## Crossed tumbles (round 8)
+
+*Cuspidal edges and tips from their own equations* (`canal/cusp.rs`). An offset sheet
+`x = σ + k n` keeps σ's normal, so `x_θ × x_t = D n` with `D = (x_θ × x_t)·n` closed-form
+(`sheet_jac`). The cuspidal edge is `D = 0` (a simple zero: the sheet's orientation flips across
+it). A swallowtail tip is where the Jacobian's kernel `κ` is tangent to the edge: `∇D·κ = 0`.
+Tips solve by Newton with `D` at 1e-16 and the tangency at 1e-10 (∇D by differences, step 1e-6:
+closed-form second derivatives would remove that floor). Forward: two tips on the inner sheet
+away from the conical point, at (θ, t) = (0.32514344, 0.27496233) and (2.97299855, 0.62270863);
+the crossings' polynomial continuation had put them 6e-8 (θ) and 1e-7 (v) off. Reverse: six on
+the inner sheet and one on the outer (the probe test, `--ignored`, lists them). Not yet used by
+the build.
+
+*Forward builds.* Its refusal at a tip beside the conical point was a side error, not accuracy:
+the face is a sliver (1.1e-6 across its chart, in a cell 0.04 wide, its crossing hugging the
+cusp), and the graph chart's side was set from a probe placed by the cell's size, which missed
+the face. The side now comes from the face's own loop. 8 tip faces; surface error 6.2e-10, curve
+1.0e-9, edges 1e-7; volume 16.610999701619 (gprop, eps 1e-9) against 16.61099981025777 through
+STEP in the harness (1.1e-7 apart, within the bound area × curve error ≈ 8e-8 to 1e-7). 30–55 s,
+most of it the graded tip fits. Tightening (4× and 16×, the test-only `assemble::FIT_SCALE` in the
+ignored study `forward_crossed_tumble_tightening`) is refused: the graded
+graph-chart fits stall at 1.9e-10 and 4.7e-11 past 5000 × 150 spans. So forward is accurate to
+about 1e-7, not 1e-9; better needs the cusp-regular chart below.
+
+*Reverse.* A crossing next to a tip was traced twice (a continuation came back across the glue
+it left by; tips 6e-7 apart), which kept the tip cell refusing at every size. Duplicates are now
+dropped (`ssi::same_curve`), decided from the crossing equations rather than from how near the
+polylines run (two true crossings can run 1e-5 apart, the sides of a sliver): at nodes of one
+trace the parameter the crossing moves fastest along is fixed, the square system is solved from
+both traces, and Kantorovich's bounds (β = ‖J⁻¹‖, L the Jacobian's Lipschitz constant, residual
+r: each solution within 2βr of a root, roots at least 2/(βL) apart) say one root or two. A node
+where they cannot (β²Lr > 1/4) decides nothing. One root is a regular point of the crossing set,
+on one branch, so two traces through it are one branch; a node saying two and none saying one
+makes two curves; anything else is refused. On reverse the double trace runs wholly next to the
+tip (β 1e6 to 2e7 at its inner nodes): it is decided at its glue end (β 8e4, d 4e-11 against
+δ 4e-9 and a uniqueness radius 6e-7). Tests: the double trace on reverse, two crossings 1e-5
+apart kept as two, one traced twice taken as one, and crossings 1e-12 apart (too near tangent)
+refused.
+
+*Reverse's junction (round 9).* The next refusal was "a crossing curve on patch 16 ends inside it
+(curve 22 side 0 at (8.0922, 0.1863))": curve 22 runs from the tip at (θ 1.8311, t 1.0781) to the
+glue at u = 8.13617, and the curve it goes on as across the glue (curve 24, patches 16–21) had
+placed that end 5.8e-8 (normalised) away. Both are certified roots: next to the tip the equations
+are ill conditioned (β ≈ 8e4), and the march's tolerance, 1e-12 of the size, leaves β times that
+in the parameters (the point in space is fixed far better). Where a continuation turns out to
+double a curve traced before, the junction is now solved on the glue from the crossing's own
+equations (`ssi::junction`: the three equations and the side's parameter, Newton then polishing
+down to the evaluation noise, accepted when Kantorovich certifies the one root near, β²Lr ≤ 1/4,
+and the point in space is placed to `NODE_ACCURACY`), and both curves take it, carried across the
+glue the way the exit was. On the reverse tumble curve 22's end moves 5.8e-11 and curve 24's
+5.8e-8. (Solving every glue end again this way moved the tumbling cube's ends by up to 6e-11, and
+a continuation's degenerate end then found no accurate solutions: only the junctions that two
+traces disagree on are touched.) Test: on the reverse trace every two curves meeting on a patch
+meet to 1e-13 (they were 5.8e-8 apart).
+
+*Reverse's next obstacle: a run wholly next to a tip.* Reverse now refuses at "a piece of a
+trimming curve on patch 1 cannot be classified anywhere along its length". Curve 28 is a sheet's
+crossing with itself on patch 1 (sheet −1, the outer patch row), 3.7e-3 long, from a swallowtail
+tip at (5.71534, 0.86974) to the glue v = 0.87031 with patch 2 (it goes on as curve 2, patches
+1–2). It hugs the cuspidal edge the whole way: D (the normalised cusp function) is 1e-6 to 1e-5
+along it, and the classification probes 1e-5 to 6.4e-4 (normalised) off it fall on both sides of
+`D = 0`. Every verdict is None for one reason: the normal step is bounded by a quarter of the
+distance to the crossing's other sheet, and for a sheet's crossing with itself that other sheet is
+the same patch, so the foot search (`trim::sheet_distance`, Gauss–Newton from the partner
+pre-image, which is only 1.4e-3 away in u) slides onto the probe's own point and returns 1e-16.
+Two ways on, both tried far enough to know what is left:
+- *Inherit along the crossing.* Side 0 (patch 1's own image) runs into curve 2's side 0 at a
+  point inside patch 1, where exactly two runs end with agreeing tangents: the kept side runs on
+  across the joint, and inheriting curve 2's verdict there classifies it ((−1, true)). Side 1 (the
+  partner image) ends on patch 1's side, where its continuation is on patch 2, so inheriting there
+  needs the glue's map between the two patches' verdicts (classification is per patch now). The
+  working code is kept outside the tree (a5-scratch/trim_inherit.rs), not committed, because it
+  does not settle the run alone.
+- *Measure the other sheet properly.* For a crossing of a patch with itself, the foot must stay
+  on the partner's piece: Gauss–Newton held to a parameter ball round the partner pre-image
+  smaller than half its distance to the probe's, refusing a foot on the ball's rim. That is the
+  general fix (it also covers the side-1 run). With the cusp-aligned chart below it also makes
+  the probes well conditioned: across `b` (off the edge) the sheet is regular.
+
+*Union, intersection, difference* need reverse. Not tried in occt-bop yet.
+
+*The chart regular across the cusp* (the next step for accuracy). On a cusp-adjacent face, use
+`(a, b) ↦ (θ, t) = c(a) + b m(a)` with `c` the traced edge (`D = 0`, solved exactly) and `m` a
+transversal. The sheet is analytic in `(a, b)`, rank one only on `b = 0`, which bounds the box and
+touches the face only at the tip. Evaluation is direct (no inversion, unlike the graph chart,
+whose Newton inversion is what costs seconds per tip face), and the box never crosses the cusp,
+so no point has a second pre-image in it.
+
+*Helicon and tapered worms.* n5 (round 8) found a chart without the pole: parametrise a flank's
+contact by the axial position `x` instead of θ. The flank is a helicoid of lead
+`l = 1/(1 − s κ τ)` (`κ` the cone's taper, `τ = tan 20°`). At given `(x, r)`,
+`A cos θ + B sin θ = D` with `A = s τ x − n_x r`, `B = x / r`, `D = n_x (a − N l)`, `n_x = 1 − s κ τ`.
+So `θ = atan2(B, A) ± acos(D / hypot(A, B))`, and `n_y = 0` is `x = ∞`. n5 writes it
+(`hob_taper.rs`) for `κ = 0` too. The tip edge's active set at the pole is a half-line on one
+side, not the interval between contacts (above).
+
+## Fit size and the triangles (round 9)
+
+*Fits refined where they are needed.* Every face away from a tip was fitted on a uniform grid
+refined by doubling (`fit::fit_surface`): one hard place, such as the side of a sheet cell next to
+a conical point's blown-up wedges, cost spans across the whole face in both directions. The
+forward crossed tumble's STEP file was 31 MB for 68 faces (313077 poles), and the benchmark's
+measurer took 31 s of CPU over it (its limit is 30 s). Faces are now fitted by
+`fit::fit_surface_local`: breakpoints start as the union of what curve fits along five lines each
+way need, and the surface's own failing spans are split from there (`fit_surface_graded`). Same
+tolerance, same checks. Forward, spans per face (u × v), before → after:
+
+| face | patch | before | after |
+|---|---|---|---|
+| 22 | 9 (sheet cell) | 328 × 336 | 92 × 101 |
+| 3 | 3 (sheet cell) | 196 × 336 | 49 × 84 |
+| 1 | 1 | 136 × 40 | 72 × 20 |
+| 23 | 10 | 146 × 32 | 83 × 16 |
+| 51 | 26 | 94 × 52 | 56 × 26 |
+| 38, 57, 12, 5 | tip charts | 98 × 152, 84 × 152, 70 × 76, 61 × 76 | unchanged |
+
+Total 313077 → 100473 poles; STEP 30.9 → 10.1 MB; the measurer 30.8 → 14.6 s CPU; volume
+16.61099981025777 → 16.610999810120692 (1.4e-10 apart, within the fit tolerance); build 31 → 21 s
+wall. The crate's tests run in 56 s instead of 244 s. What is left is the tip charts (four faces,
+about 52000 poles): the graded graph-chart fits need 152 spans across the chart next to the tip,
+which is the cusp-aligned chart's job (below, under Crossed tumbles).
+
+*The triangles do not close (not the solid's fault, mostly).* Run without a STEP path, the harness
+grades a runner's STL, joining vertices on equal single-precision coordinates. Forward's STL has
+6 unmatched edges: two triangular holes, each exactly one tip face (faces 7 and 14, the slivers
+1.1e-6 across their charts). occt-mesh gives them no triangulation: their three vertices are nearly
+collinear, so the nodes of their boundary span 1.3e-14 across in the chart's w, the range splitter
+measures 1.4e-14 across in space, under `Precision::PConfusion`, and refuses the face
+(`STATUS_FAILURE`). Meshed alone they fail the same way. (The faces are kept outside the tree,
+a5-scratch/fwd/face7.step and face14.step.) A second cause shows on the tumbling cube (194
+unmatched edges, though it passes by its STEP file): occt-io's `write_stl_binary` drops every
+triangle with `|cross| ≤ 1e-12`, also when its three vertices are distinct, which opens the mesh
+along zero-area slivers the mesher made. Keeping them (vertices distinct, normal from the cross
+product) closes the cube's STL but for one folded sliver face (2 edges used twice each way).
+Of the 88 swept cases that pass, 37 have open STLs this way, envelope or not (box-slid-any-way
+among them, STL volume 1002.7 against 812.0), so this is the mesher and the writer, not the
+envelope.
+
 ## Open
 
-- The crossed tumbles. Their degenerate ends are now placed, with nodes and uncertainty measured in
+- The crossed tumbles: see the section above. Their degenerate ends are now placed, with nodes and uncertainty measured in
   space. But the swallowtail is thin (crossing angle about 0.1·ρ), and its crossing hugs the
   cuspidal edges along its whole length. There the sheet's parameters are fixed only to about
   √ε, the guide polynomial misses by 1e-7, and the faces beside it are near-singular well outside

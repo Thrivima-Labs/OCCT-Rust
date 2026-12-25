@@ -383,6 +383,9 @@ pub(crate) fn boundary_roots(tool: &Tool, fr: &Frame, fi: usize) -> Vec<Root> {
 
 /// Whether the motion slides face `fi` within itself (`g ≡ 0`: a plane along a slide, a surface of
 /// revolution about a turn's axis…): it has no characteristic curve and sweeps nothing new.
+/// Taken where `|n̂·V̂|` is at most [`crate::envelope::INERT_COS`] at every sample: such a face
+/// moves off itself by at most that fraction of the distance the motion carries it (1e-10 of
+/// the slide), far below any tolerance; any more and it leads or trails, and its sliver is built.
 pub(crate) fn inert(tool: &Tool, fr: &Frame, fi: usize) -> bool {
     let f = &tool.faces[fi];
     let [u0, u1, v0, v1] = f.ub;
@@ -394,7 +397,7 @@ pub(crate) fn inert(tool: &Tool, fr: &Frame, fi: usize) -> bool {
             let (p, _, _) = f.d1(u, v);
             let g = contact_gn(f, fr, u, v);
             let vel = norm(fr.velocity(p)).max(1e-300);
-            if g.is_finite() && g.abs() > 1e-10 * vel {
+            if g.is_finite() && g.abs() > crate::envelope::INERT_COS * vel {
                 return false;
             }
         }
