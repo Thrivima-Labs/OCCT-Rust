@@ -308,6 +308,7 @@
 
 mod api;
 mod band;
+mod exact;
 mod contact;
 mod envelope;
 pub mod error;
