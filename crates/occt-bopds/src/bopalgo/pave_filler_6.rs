@@ -1112,7 +1112,9 @@ impl PaveFiller {
     /// across the contact while staying within tolerance of both, and the two edges then bound a sliver face that
     /// the solid builders cannot close. Points of the curve are paired with their nearest points on the edge; the
     /// strip passes when the points a quarter, half and three quarters across each pair are within the tolerance of
-    /// both faces' surfaces, which two distinct branches of an intersection (crossing, not touching) never are.
+    /// both faces' surfaces. The tolerance is the geometry's own (curve, edge, faces), never the tangential one: an
+    /// edge running beside the section line of two faces that cross, however shallowly, leaves one of the surfaces
+    /// by more than that (`occt-bop/tests/tangent_tori.rs::shallow_crossing_beside_an_edge_keeps_its_own_section`).
     /// Returns the edge's own largest distance from the two surfaces as its new tolerance.
     #[allow(clippy::too_many_arguments)]
     fn is_existing_tangent_strip(
@@ -1180,7 +1182,15 @@ impl PaveFiller {
             else {
                 return None;
             };
-            let tol = tol_r3d.max(bt::tolerance_edge(&sp)) + self.options.fuzzy_value();
+            // The geometry's own tolerances only (the section curve's, the edge's and the faces'), not the
+            // tangential tolerance in `tol_r3d`: that one grows as two faces cross at a shallower angle (3e-4 for
+            // planes 1e-3 apart), and within it a shallow crossing would pass for a contact.
+            let tol = ic
+                .tolerance()
+                .max(bt::tolerance_edge(&sp))
+                .max(bt::tolerance_face(f1))
+                .max(bt::tolerance_face(f2))
+                + self.options.fuzzy_value();
             let dist_to = |p: &Pnt, surf: &occt_geom::HSurface| -> Option<f64> {
                 occt_extrema::ext_ps::ProjectPointOnSurf::new(p, surf)
                     .ok()
@@ -1235,6 +1245,7 @@ impl PaveFiller {
         }
         None
     }
+
     pub(crate) fn get_stick_vertices_indexed(
         &self,
         nf1: i32,
