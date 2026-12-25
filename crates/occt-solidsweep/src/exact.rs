@@ -1,7 +1,12 @@
 //! Characteristic curves and walls in closed form, where the face's surface and the motion give
 //! them: a slide over a sphere touches it along the great circle square to the slide, over a
 //! cylinder or a cone along generators; a circle square to a slide sweeps a circular cylinder,
-//! any other circle its extrusion, a segment a parallelogram of a plane.
+//! any other circle its extrusion, a segment a parallelogram of a plane. A turn touches a sphere
+//! along the great circle whose plane holds the turn's axis, a cylinder, cone or torus whose own
+//! axis shares a plane with the turn's along the generators or the tube circles in that plane, and
+//! a plane along a line; such a circle sweeps a stretch of a torus (a sphere, when it is centred on
+//! the axis), such a line a stretch of a plane, a cylinder or a cone, and any other circle or line
+//! its surface of revolution.
 //!
 //! The surface is recognised from its own data (its type, centre, radius) and the curve derived
 //! from it and the motion, never from the traced points; those only check that the traced piece
@@ -52,46 +57,164 @@ pub(crate) fn exact_piece(
     samples: &[V3],
     scale: f64,
 ) -> Option<ExactPiece> {
-    let Frame::Linear { d, .. } = *fr else {
-        return None;
+    let tr = Traced {
+        at,
+        sa,
+        sb,
+        whole,
+        samples,
+        scale,
     };
-    match Elem::of_face(&f.face)? {
-        Elem::Sphere(sp) => sphere_piece(f, d, &sp, at, sa, sb, whole, samples, scale),
-        Elem::Cyl(c) => {
-            generator_piece(d, c.position(), c.radius(), 0.0, at, sa, sb, samples, scale)
-        }
-        Elem::Cone(c) => generator_piece(
-            d,
-            c.position(),
-            c.ref_radius(),
-            c.semi_angle(),
-            at,
-            sa,
-            sb,
-            samples,
-            scale,
-        ),
+    let el = Elem::of_face(&f.face);
+    match *fr {
+        Frame::Linear { d, .. } => match el? {
+            Elem::Sphere(sp) => sphere_piece(f, d, &sp, &tr),
+            Elem::Cyl(c) => generator_piece(d, c.position(), c.radius(), 0.0, &tr),
+            Elem::Cone(c) => {
+                generator_piece(d, c.position(), c.ref_radius(), c.semi_angle(), &tr)
+            }
+            Elem::Torus(_) => None,
+        },
+        Frame::Axial { o, a, k: 0.0, .. } => match el {
+            // n · (a × (p − o)) = 0 with p = c + r n: n square to the velocity of the centre
+            Some(Elem::Sphere(sp)) => {
+                let v = cross(a, sub(from_pnt(sp.location()), o));
+                if norm(v) <= 1e-9 * scale {
+                    return None;
+                }
+                sphere_piece(f, v, &sp, &tr)
+            }
+            Some(Elem::Cyl(c)) => {
+                let m = common_plane(o, a, c.position(), scale)?;
+                generator_piece(m, c.position(), c.radius(), 0.0, &tr)
+            }
+            Some(Elem::Cone(c)) => {
+                let m = common_plane(o, a, c.position(), scale)?;
+                generator_piece(m, c.position(), c.ref_radius(), c.semi_angle(), &tr)
+            }
+            Some(Elem::Torus(t)) => {
+                let m = common_plane(o, a, t.position(), scale)?;
+                torus_piece(f, m, &t, &tr)
+            }
+            None => plane_piece(f, o, a, &tr),
+        },
         _ => None,
     }
 }
 
+/// A characteristic piece as traced: its parameters on the face over `[sa, sb]`, whether it is a
+/// whole closed curve crossing no seam, exact points inside it, and the tool's size.
+struct Traced<'a> {
+    at: &'a dyn Fn(f64) -> V2,
+    sa: f64,
+    sb: f64,
+    whole: bool,
+    samples: &'a [V3],
+    scale: f64,
+}
+
+/// The unit normal of the plane that holds both the turn's axis (through `o` along `a`) and a
+/// surface's own axis, when the two share one and are not the same line. The surface is its own
+/// mirror image in that plane and the turn's velocity is square to it all over it, so the turn
+/// touches the surface wherever the plane cuts it.
+fn common_plane(o: V3, a: V3, pos: &Ax3, scale: f64) -> Option<V3> {
+    let (p, e) = (from_pnt(pos.location()), from_dir(pos.direction()));
+    let across = cross(a, e);
+    if norm(across) > 1e-12 {
+        let m = unit(across);
+        return (dot(sub(p, o), m).abs() <= 1e-12 * scale).then_some(m);
+    }
+    let v = cross(a, sub(p, o));
+    (norm(v) > 1e-9 * scale).then(|| unit(v))
+}
+
 /// A slide along `d` touches a sphere where its normal is square to `d`: the great circle in the
-/// plane through the centre square to `d`.
-#[allow(clippy::too_many_arguments)]
+/// plane through the centre square to `d`. (So does a turn, `d` the velocity of the centre.)
 fn sphere_piece(
     f: &FaceGeom,
     d: V3,
     sp: &occt_gp::sphere::Sphere,
-    at: &dyn Fn(f64) -> V2,
-    sa: f64,
-    sb: f64,
-    whole: bool,
-    samples: &[V3],
-    scale: f64,
+    tr: &Traced,
 ) -> Option<ExactPiece> {
     let c = from_pnt(sp.location());
-    let r = sp.radius();
-    let n = unit(d);
+    circle_piece(f, &Elem::Sphere(*sp), c, sp.radius(), unit(d), tr)
+}
+
+/// The plane through a torus's axis square to `m` cuts it in two of its tube circles; the piece
+/// is the one its samples lie on.
+fn torus_piece(f: &FaceGeom, m: V3, t: &occt_gp::torus::Torus, tr: &Traced) -> Option<ExactPiece> {
+    let (c, e) = (
+        from_pnt(t.position().location()),
+        from_dir(t.position().direction()),
+    );
+    let x = unit(cross(m, e));
+    let q = sub(*tr.samples.first()?, c);
+    let side = if dot(q, x) >= 0.0 { 1.0 } else { -1.0 };
+    let centre = add(c, mul(x, side * t.major_radius()));
+    circle_piece(f, &Elem::Torus(*t), centre, t.minor_radius(), m, tr)
+}
+
+/// A turn about the axis through `o` along `a` touches a plane face of normal `n` where
+/// `n · (a × (p − o)) = 0`: a line of the plane, straight in the face's parameters too.
+fn plane_piece(f: &FaceGeom, o: V3, a: V3, tr: &Traced) -> Option<ExactPiece> {
+    use occt_geom::SurfaceType;
+    let sa = occt_brepadaptor::BRepAdaptorSurface::new(&f.face, true).ok()?;
+    if sa.get_type() != SurfaceType::Plane {
+        return None;
+    }
+    let (uva, uvb) = ((tr.at)(tr.sa), (tr.at)(tr.sb));
+    let (pa, pb) = (f.point(uva[0], uva[1]), f.point(uvb[0], uvb[1]));
+    let m = cross(unit(f.normal(uva[0], uva[1])), a);
+    let len = norm(sub(pb, pa));
+    if norm(m) <= 1e-9 || len <= 1e-9 * tr.scale {
+        return None;
+    }
+    let (m, g) = (unit(m), unit(sub(pb, pa)));
+    let on_line = |p: V3| {
+        norm(cross(sub(p, pa), g)).max(dot(sub(p, o), m).abs()) <= 1e-7 * tr.scale
+    };
+    if !tr.samples.iter().chain([&pa, &pb]).all(|p| on_line(*p)) {
+        return None;
+    }
+    let line = occt_geom::Line::new(occt_gp::Ax1::new(
+        pnt(pa),
+        Dir::new(g[0], g[1], g[2]).ok()?,
+    ));
+    let c2 = BSplineCurve2d::new(
+        vec![Pnt2d::new(uva[0], uva[1]), Pnt2d::new(uvb[0], uvb[1])],
+        vec![0.0, len],
+        vec![2, 2],
+        1,
+        false,
+    )
+    .ok()?;
+    Some(ExactPiece {
+        c3: Rc::new(Curve::Line(line)),
+        a: 0.0,
+        b: len,
+        c2,
+        err: 0.0,
+    })
+}
+
+/// The piece as an arc of the circle about `c` of radius `r` square to `n`, which lies on the
+/// face (surface `el`): its ends and samples must be on that circle.
+fn circle_piece(
+    f: &FaceGeom,
+    el: &Elem,
+    c: V3,
+    r: f64,
+    n: V3,
+    tr: &Traced,
+) -> Option<ExactPiece> {
+    let Traced {
+        at,
+        sa,
+        sb,
+        whole,
+        samples,
+        scale,
+    } = *tr;
     let on_circle = |p: V3| {
         let q = sub(p, c);
         (norm(q) - r).abs().max(dot(q, n).abs()) <= 1e-7 * scale
@@ -135,8 +258,7 @@ fn sphere_piece(
     .ok()?;
     let circle = Circle::new(ax, r).ok()?;
     let c3: HCurve = Rc::new(Curve::Circle(circle));
-    let el = Elem::Sphere(*sp);
-    let c2 = pcurve(f, &el, &c3, 0.0, b, at(sa), at(sb), scale)?;
+    let c2 = pcurve(f, el, &c3, 0.0, b, at(sa), at(sb), scale)?;
     Some(ExactPiece {
         c3,
         a: 0.0,
@@ -150,19 +272,24 @@ fn sphere_piece(
 /// where its normal is square to `d`: on a cylinder of frame `pos` the two where the radial
 /// direction is square to `d`, on a cone those where `cos α (r(u)·d) = sin α (a·d)`. Each is a
 /// line of the surface at a fixed `u`, its height `v` the line's own length, so the edge is that
-/// line and its parameter curve the straight line `u = u*` on the face, both exact.
-#[allow(clippy::too_many_arguments)]
+/// line and its parameter curve the straight line `u = u*` on the face, both exact. (A turn whose
+/// axis shares a plane with the surface's touches it along the generators in that plane: the same
+/// with `d` the plane's normal, square to `a`.)
 fn generator_piece(
     d: V3,
     pos: &Ax3,
     radius: f64,
     alpha: f64,
-    at: &dyn Fn(f64) -> V2,
-    sa: f64,
-    sb: f64,
-    samples: &[V3],
-    scale: f64,
+    tr: &Traced,
 ) -> Option<ExactPiece> {
+    let Traced {
+        at,
+        sa,
+        sb,
+        samples,
+        scale,
+        ..
+    } = *tr;
     let (o, x, y, a) = (
         from_pnt(pos.location()),
         from_dir(pos.x_direction()),
@@ -250,11 +377,25 @@ fn pcurve(
         let (_, su, sv) = f.d1(uv[0], uv[1]);
         let (gu, gv, guv) = (dot(su, su), dot(sv, sv), dot(su, sv));
         let det = gu * gv - guv * guv;
-        if det <= 1e-12 * (gu * gv).max(1e-300) || gu * gv == 0.0 {
+        // at a pole su vanishes while guv is zero too, so det == gu * gv is not caught by
+        // comparing det against gu * gv alone
+        let s2 = scale * scale;
+        if gu <= 1e-12 * (gv + s2)
+            || gv <= 1e-12 * (gu + s2)
+            || det <= 1e-12 * (gu * gv).max(1e-300)
+        {
             return None;
         }
         let (bu, bv) = (dot(dc, su), dot(dc, sv));
         Some([(gv * bu - guv * bv) / det, (gu * bv - guv * bu) / det])
+    };
+    let v_periodic = matches!(el, Elem::Torus(_));
+    let unwind_v = |v: f64, near: f64| {
+        if v_periodic {
+            v + 2.0 * PI * ((near - v) / (2.0 * PI)).round()
+        } else {
+            v
+        }
     };
     // a dense table of the inverse along the curve, unwound from the start: where the curve
     // passes near a pole `u` turns fast, and the interpolation points are spread evenly in the
@@ -273,14 +414,16 @@ fn pcurve(
             let prev = tab_uv[k - 1];
             [
                 q[0] + 2.0 * PI * ((prev[0] - q[0]) / (2.0 * PI)).round(),
-                q[1],
+                unwind_v(q[1], prev[1]),
             ]
         };
         tab_t.push(t);
         tab_uv.push(uv);
     }
     // the last stretch must arrive where the traced piece ends
-    if (tab_uv[m - 1][0] - uvb[0]).abs() > 0.5 * PI {
+    if (tab_uv[m - 1][0] - uvb[0]).abs() > 0.5 * PI
+        || (v_periodic && (tab_uv[m - 1][1] - uvb[1]).abs() > 0.5 * PI)
+    {
         return None;
     }
     let mut len = vec![0.0f64; m + 1];
@@ -305,7 +448,7 @@ fn pcurve(
         let q = el.params(p3(t)?);
         Some([
             q[0] + 2.0 * PI * ((near[0] - q[0]) / (2.0 * PI)).round(),
-            q[1],
+            unwind_v(q[1], near[1]),
         ])
     };
     let mut n = 8usize;
@@ -322,12 +465,14 @@ fn pcurve(
             })
             .collect();
         let uvs: Vec<V2> = ts.iter().map(|&t| uv_at(t)).collect::<Option<_>>()?;
-        // affine in the curve's parameter: a straight parameter line, exactly
+        // affine in the curve's parameter: a straight parameter line, exactly (also when a pole
+        // end's `u` carries tracing rounding that vanishes in space)
         let lerp = |t: f64| add2(uva, mul2(sub2(uvb, uva), (t - a) / (b - a)));
-        let affine = ts
-            .iter()
-            .zip(&uvs)
-            .all(|(&t, uv)| norm2(sub2(*uv, lerp(t))) <= 1e-12 * (1.0 + norm2(uva)));
+        let affine = ts.iter().zip(&uvs).all(|(&t, uv)| {
+            let l = lerp(t);
+            norm2(sub2(*uv, l)) <= 1e-12 * (1.0 + norm2(uva))
+                || norm(sub(f.point(l[0], l[1]), f.point(uv[0], uv[1]))) <= 0.5 * tol
+        });
         let c2 = if affine {
             BSplineCurve2d::new(
                 vec![Pnt2d::new(uva[0], uva[1]), Pnt2d::new(uvb[0], uvb[1])],
@@ -368,7 +513,7 @@ fn pcurve(
         if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
             eprintln!("exact pcurve: n {n} affine {affine} err {err:.2e}");
         }
-        if affine || err <= tol {
+        if err <= tol {
             return Some((c2, err));
         }
         if n >= 1024 {
@@ -380,8 +525,9 @@ fn pcurve(
 
 /// The wall that curve `c3` over `[a, b]` sweeps from `t0` to `t1`, as a face of an elementary
 /// surface where it is one: a circle square to a slide sweeps a stretch of a circular cylinder,
-/// its angle the circle's own parameter and its height the distance slid. `None` where the wall
-/// is not elementary (built from the curve's B-spline form instead).
+/// its angle the circle's own parameter and its height the distance slid (for a turn, see
+/// [`turn_wall`]). `None` where the wall is not elementary (built from the curve's B-spline form
+/// instead).
 pub(crate) fn exact_wall(
     fr: &Frame,
     c3: &HCurve,
@@ -390,6 +536,9 @@ pub(crate) fn exact_wall(
     t0: f64,
     t1: f64,
 ) -> Result<Option<Shape>> {
+    if let Frame::Axial { o, a: w, k: 0.0, .. } = *fr {
+        return turn_wall(o, w, c3, a, b, t0, t1);
+    }
     let Frame::Linear { d, .. } = *fr else {
         return Ok(None);
     };
@@ -609,6 +758,220 @@ fn line_wall(fr: &Frame, c3: &HCurve, a: f64, b: f64, t0: f64, t1: f64) -> Resul
     }
     let w = MakeWire::from_edges(&edges).map_err(cons("wall"))?;
     let mf = MakeFace::surface_wire(&s, w.wire().map_err(cons("wall"))?, true)
+        .map_err(cons("wall face"))?;
+    Ok(Some(
+        mf.face_result()
+            .map_err(cons("wall face"))?
+            .as_shape()
+            .clone(),
+    ))
+}
+
+/// The wall that a line or a circle over `[a, b]` sweeps turning about the axis through `o` along
+/// `w` from `t0` to `t1`, on the surface of revolution it is:
+/// - a circle whose plane holds the axis: a torus, or a sphere when it is centred on the axis;
+/// - a line sharing a plane with the axis: a cylinder (parallel to it), a plane (square to it) or a
+///   cone;
+/// - any other: the curve's surface of revolution, exact but not elementary.
+///
+/// The first parameter is the angle turned (on a plane, the sector is bounded by its arcs), the
+/// second runs along the curve. `None` for what is none of these (a torus that meets its own
+/// axis, a curve that slides within itself).
+fn turn_wall(
+    o: V3,
+    w: V3,
+    c3: &HCurve,
+    a: f64,
+    b: f64,
+    t0: f64,
+    t1: f64,
+) -> Result<Option<Shape>> {
+    use occt_geom::elementary::{
+        ConicalSurface, CylindricalSurface, SphericalSurface, ToroidalSurface,
+    };
+    let point = |t: f64| -> Result<V3> {
+        c3.value(t)
+            .map(|p| from_pnt(&p))
+            .map_err(cons("wall curve"))
+    };
+    let (pa, pb) = (point(a)?, point(b)?);
+    // the part of `p − o` square to the axis
+    let radial = |p: V3| {
+        let q = sub(p, o);
+        sub(q, mul(w, dot(q, w)))
+    };
+    let foot = |p: V3| add(o, mul(w, dot(sub(p, o), w)));
+    let size = norm(sub(pa, o)).max(norm(sub(pb, o)));
+    let frame = |at: V3, x: V3| -> Result<Ax3> {
+        Ax3::new(
+            pnt(at),
+            Dir::new(w[0], w[1], w[2]).map_err(cons("wall"))?,
+            Dir::new(x[0], x[1], x[2]).map_err(cons("wall"))?,
+        )
+        .map_err(cons("wall"))
+    };
+    let bounded = |s: Surface, v0: f64, v1: f64| -> Result<Option<Shape>> {
+        let s: HSurface = Rc::new(s);
+        let mf = MakeFace::surface_bounds(&s, t0, t1, v0, v1, 1e-9).map_err(cons("wall face"))?;
+        Ok(Some(
+            mf.face_result()
+                .map_err(cons("wall face"))?
+                .as_shape()
+                .clone(),
+        ))
+    };
+    let revolved = || -> Result<Option<Shape>> {
+        let ax = occt_gp::Ax1::new(pnt(o), Dir::new(w[0], w[1], w[2]).map_err(cons("wall"))?);
+        bounded(
+            Surface::Revolution(occt_geom::SurfaceOfRevolution::new(c3.clone(), &ax)),
+            a,
+            b,
+        )
+    };
+    match &**c3 {
+        Curve::Circle(circ) => {
+            let c = from_pnt(circ.position().location());
+            let n = from_dir(circ.position().direction());
+            let (r, across) = (circ.radius(), radial(c));
+            let big = norm(across);
+            if norm(cross(n, w)) <= 1e-12 && big <= 1e-12 * size {
+                return Ok(None);
+            }
+            if dot(n, w).abs() > 1e-12 || dot(sub(c, o), n).abs() > 1e-12 * size {
+                return revolved();
+            }
+            let x = if big > 1e-12 * size {
+                unit(across)
+            } else {
+                // centred on the axis: the side of the axis the arc is on
+                let m = radial(point(0.5 * (a + b))?);
+                if norm(m) <= 1e-9 * size {
+                    return Ok(None);
+                }
+                unit(m)
+            };
+            if big > 1e-12 * size && big <= r {
+                return revolved();
+            }
+            // the tube angle: the circle's own, from another start and maybe the other way round
+            let angle = |p: V3| {
+                let q = sub(p, c);
+                dot(q, w).atan2(dot(q, x))
+            };
+            let va = angle(pa);
+            let sg = if dot(cross(n, x), w) > 0.0 { 1.0 } else { -1.0 };
+            let vb = va + sg * (b - a);
+            let (v0, v1) = (va.min(vb), va.max(vb));
+            if big > 1e-12 * size {
+                let t = ToroidalSurface::new(frame(foot(c), x)?, big, r).map_err(cons("wall"))?;
+                if (v1 - v0) >= 2.0 * PI - 1e-9 {
+                    return bounded(Surface::Torus(t), 0.0, 2.0 * PI);
+                }
+                let shift = 2.0 * PI * (v0 / (2.0 * PI)).floor();
+                return bounded(Surface::Torus(t), v0 - shift, v1 - shift);
+            }
+            if v0 < -0.5 * PI - 1e-12 || v1 > 0.5 * PI + 1e-12 {
+                return Ok(None);
+            }
+            let t = SphericalSurface::new(frame(foot(c), x)?, r).map_err(cons("wall"))?;
+            bounded(
+                Surface::Sphere(t),
+                v0.max(-0.5 * PI),
+                v1.min(0.5 * PI),
+            )
+        }
+        Curve::Line(_) => {
+            let e = unit(sub(pb, pa));
+            let (ra, rb) = (radial(pa), radial(pb));
+            let (na, nb) = (norm(ra), norm(rb));
+            if na.max(nb) <= 1e-12 * size {
+                return Ok(None);
+            }
+            // the segment's plane with the axis, and the side of the axis it is on
+            let x = unit(if na >= nb { ra } else { rb });
+            let m = cross(w, x);
+            if dot(ra, m).abs().max(dot(rb, m).abs()) > 1e-12 * size {
+                return revolved();
+            }
+            if dot(ra, x) < -1e-12 * size || dot(rb, x) < -1e-12 * size {
+                return Ok(None);
+            }
+            let (ha, hb) = (dot(sub(pa, o), w), dot(sub(pb, o), w));
+            let along = dot(e, w);
+            if norm(cross(e, w)) <= 1e-12 {
+                let s = CylindricalSurface::new(frame(o, x)?, dot(ra, x)).map_err(cons("wall"))?;
+                return bounded(Surface::Cylinder(s), ha.min(hb), ha.max(hb));
+            }
+            if along.abs() <= 1e-12 {
+                return sector(foot(pa), w, x, dot(ra, x), dot(rb, x), t0, t1);
+            }
+            // a cone: its reference circle through the end farther from the axis, its generators
+            // run away from the axis along `w` or against it, `v` their length
+            let (e, p0, r0) = if na >= nb { (e, pa, na) } else { (mul(e, -1.0), pb, nb) };
+            let e = if dot(e, w) >= 0.0 { e } else { mul(e, -1.0) };
+            let alpha = dot(e, x).atan2(dot(e, w));
+            let s = ConicalSurface::new(frame(foot(p0), x)?, alpha, r0).map_err(cons("wall"))?;
+            let (va, vb) = (dot(sub(pa, p0), e), dot(sub(pb, p0), e));
+            bounded(Surface::Cone(s), va.min(vb), va.max(vb))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The sector of a ring that a segment on a line through the axis and square to it sweeps, as a
+/// face of the plane square to `w` through `c`: from radius `r0` to `r1` along `x` turned by
+/// `t0` to `t1`.
+fn sector(c: V3, w: V3, x: V3, r0: f64, r1: f64, t0: f64, t1: f64) -> Result<Option<Shape>> {
+    use occt_brepbuilder::{MakeEdge, MakeVertex, MakeWire};
+    let (lo, hi) = (r0.min(r1), r0.max(r1));
+    if hi <= 1e-12 {
+        return Ok(None);
+    }
+    let ax = Ax2::new(
+        pnt(c),
+        Dir::new(w[0], w[1], w[2]).map_err(cons("wall"))?,
+        Dir::new(x[0], x[1], x[2]).map_err(cons("wall"))?,
+    )
+    .map_err(cons("wall"))?;
+    let y = cross(w, x);
+    let at = |r: f64, t: f64| add(c, add(mul(x, r * t.cos()), mul(y, r * t.sin())));
+    let arc = |r: f64, p: &occt_topo::Vertex, q: &occt_topo::Vertex| -> Result<occt_topo::Edge> {
+        let circle: HCurve = Rc::new(Curve::Circle(Circle::new(ax, r).map_err(cons("wall"))?));
+        let me = MakeEdge::curve_vertices_params(&circle, p, q, t0, t1).map_err(cons("wall"))?;
+        Ok(me.edge().map_err(cons("wall"))?.clone())
+    };
+    let seg = |p: &occt_topo::Vertex, q: &occt_topo::Vertex| -> Result<occt_topo::Edge> {
+        let me = MakeEdge::from_vertices(p, q).map_err(cons("wall"))?;
+        Ok(me.edge().map_err(cons("wall"))?.clone())
+    };
+    let edges = if lo <= 1e-12 * hi {
+        let vc = MakeVertex::new(&pnt(c));
+        let v1 = MakeVertex::new(&pnt(at(hi, t0)));
+        let v2 = MakeVertex::new(&pnt(at(hi, t1)));
+        vec![seg(&vc, &v1)?, arc(hi, &v1, &v2)?, seg(&v2, &vc)?]
+    } else {
+        let v: Vec<occt_topo::Vertex> = [(lo, t0), (hi, t0), (hi, t1), (lo, t1)]
+            .iter()
+            .map(|&(r, t)| MakeVertex::new(&pnt(at(r, t))))
+            .collect();
+        vec![
+            seg(&v[0], &v[1])?,
+            arc(hi, &v[1], &v[2])?,
+            seg(&v[2], &v[3])?,
+            arc(lo, &v[0], &v[3])?,
+        ]
+    };
+    let wire = MakeWire::from_edges(&edges).map_err(cons("wall"))?;
+    let pl = occt_geom::Plane::new(
+        Ax3::new(
+            pnt(c),
+            Dir::new(w[0], w[1], w[2]).map_err(cons("wall"))?,
+            Dir::new(x[0], x[1], x[2]).map_err(cons("wall"))?,
+        )
+        .map_err(cons("wall"))?,
+    );
+    let s: HSurface = Rc::new(Surface::Plane(pl));
+    let mf = MakeFace::surface_wire(&s, wire.wire().map_err(cons("wall"))?, true)
         .map_err(cons("wall face"))?;
     Ok(Some(
         mf.face_result()
