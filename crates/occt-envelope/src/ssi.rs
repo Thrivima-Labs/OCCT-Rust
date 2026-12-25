@@ -32,6 +32,20 @@ pub struct Traced {
     pub soft: Vec<bool>,
     /// second derivatives of the guiding cubic spline at the points
     pub m2: Vec<[f64; 4]>,
+    /// where the crossing goes on as another traced curve across a glue (filled by
+    /// [`trace_all`]): the trace's events, not a proximity guess
+    pub joins: Vec<Join>,
+}
+
+/// End `end` (0 first, 1 last) of a curve is end `other_end` of curve `curve`: the crossing left
+/// one of its patches across a glue there and goes on in the patch glued beyond. `swap` when the
+/// other curve's patches are in the other order (its side 0 is this curve's side 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Join {
+    pub end: usize,
+    pub curve: usize,
+    pub other_end: usize,
+    pub swap: bool,
 }
 
 pub(crate) struct Pair<'a> {
@@ -1062,21 +1076,25 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
                 // share (on a sliver of a patch the two solutions differ visibly in its
                 // normalised parameters)
                 let m = |x: &[f64; 4], y: &[f64; 4]| (0..4).all(|k| (x[k] - y[k]).abs() <= 1e-8 * (1.0 + y[k].abs()));
-                let mut known = false;
-                for c in curves.iter_mut() {
+                let here = if idx == 0 { 0 } else { 1 };
+                let mut known = Vec::new();
+                for (cj, c) in curves.iter_mut().enumerate() {
                     let last = c.q.len() - 1;
-                    for idx in [0, last] {
-                        let e = c.q[idx];
+                    for (je, jdx) in [(0, 0), (1, last)] {
+                        let e = c.q[jdx];
                         if c.pa == na && c.pb == nb && m(&e, &q2) {
-                            c.q[idx] = q2;
-                            known = true;
+                            c.q[jdx] = q2;
+                            known.push(Join { end: here, curve: cj, other_end: je, swap: false });
                         } else if c.pa == nb && c.pb == na && m(&[e[2], e[3], e[0], e[1]], &q2) {
-                            c.q[idx] = [q2[2], q2[3], q2[0], q2[1]];
-                            known = true;
+                            c.q[jdx] = [q2[2], q2[3], q2[0], q2[1]];
+                            known.push(Join { end: here, curve: cj, other_end: je, swap: true });
                         }
                     }
                 }
-                if known {
+                if !known.is_empty() {
+                    for j in known {
+                        join(&mut curves, ci, j);
+                    }
                     continue;
                 }
                 let pair = Pair { shell, pa: na, pb: nb };
@@ -1134,6 +1152,8 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
                             eprintln!("continuation on {na} {nb}: the crossing traced is curve {ei} again; its end {j} is {gap:.1e} from the exit; junction {:?}", carried.map(|c| c.1));
                         }
                         if gap <= 1e-6 {
+                            let swap = curves[ei].pa != na;
+                            join(&mut curves, ci, Join { end: here, curve: ei, other_end: if j == 0 { 0 } else { 1 }, swap });
                             match carried {
                                 Some((x, x2)) if d(&x2, &q2) <= 1e-6 => {
                                     curves[ci].q[idx] = x;
@@ -1144,12 +1164,227 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
                         }
                         continue;
                     }
+                    // the march starts at the exit, which ends it: the march's first half
+                    // leaves the patch at once (its end may be placed again by the end fixes,
+                    // so the exit is the nearer end when not the same point)
+                    let cj = curves.len();
+                    let sc = pair.scales();
+                    let d = |x: &[f64; 4]| (0..4).map(|k| ((x[k] - q2[k]) / sc[k]).powi(2)).sum::<f64>();
+                    let other_end = if c.q[0] == q2 || d(&c.q[0]) <= d(c.q.last().unwrap()) { 0 } else { 1 };
                     curves.push(c);
+                    join(&mut curves, ci, Join { end: here, curve: cj, other_end, swap: false });
                 }
             }
         }
     }
+    snap_saddles(shell, &mut curves);
     Ok(curves)
+}
+
+/// Solves for a tangential contact (saddle) point of `pair`'s two surfaces near `q0`:
+/// `P_a(u_a, v_a) = P_b(u_b, v_b)` and `n_a · P_{b,u} = n_a · P_{b,v} = 0` (5 equations in 4
+/// unknowns, solved by Gauss–Newton). Returns `q*` when the two surfaces meet within
+/// `1e-12 * size` with `|n_a × n_b| ≤ 1e-7`.
+fn solve_saddle(pair: &Pair, mut q: [f64; 4]) -> Option<[f64; 4]> {
+    let sc = pair.scales();
+    let size = pair.shell.size;
+    let res = |x: [f64; 4]| -> Option<[f64; 5]> {
+        let pa = &*pair.shell.patches[pair.pa];
+        let pb = &*pair.shell.patches[pair.pb];
+        let a = pa.eval(x[0], x[1]);
+        let b = pb.eval(x[2], x[3]);
+        let (pau, pav) = derivs(pa, x[0], x[1]);
+        let (pbu, pbv) = derivs(pb, x[2], x[3]);
+        let na = cross(pau, pav);
+        let lna = norm(na);
+        let lbu = norm(pbu);
+        let lbv = norm(pbv);
+        if lna < 1e-14 * norm(pau) * norm(pav) || lbu < 1e-14 || lbv < 1e-14 {
+            return None;
+        }
+        let na = scale(na, 1.0 / lna);
+        Some([
+            (a[0] - b[0]) / size,
+            (a[1] - b[1]) / size,
+            (a[2] - b[2]) / size,
+            dot(na, scale(pbu, 1.0 / lbu)),
+            dot(na, scale(pbv, 1.0 / lbv)),
+        ])
+    };
+    let mut f = res(q)?;
+    let mut err2: f64 = f.iter().map(|v| v * v).sum();
+    for _ in 0..30 {
+        if err2 < 1e-28 {
+            break;
+        }
+        let mut jac = [[0.0; 4]; 5];
+        for k in 0..4 {
+            let h = 1e-7 * sc[k];
+            let mut qp = q;
+            let mut qm = q;
+            qp[k] += h;
+            qm[k] -= h;
+            let fp = res(qp)?;
+            let fm = res(qm)?;
+            for r in 0..5 {
+                jac[r][k] = (fp[r] - fm[r]) / (2.0 * h);
+            }
+        }
+        let mut m = [[0.0; 5]; 4];
+        for i in 0..4 {
+            for j in 0..4 {
+                m[i][j] = (0..5).map(|r| jac[r][i] * jac[r][j]).sum();
+            }
+            m[i][4] = -(0..5).map(|r| jac[r][i] * f[r]).sum::<f64>();
+        }
+        let dq = solve4(m)?;
+        let mut step = 1.0;
+        let mut moved = false;
+        for _ in 0..12 {
+            let nq = [q[0] + step * dq[0], q[1] + step * dq[1], q[2] + step * dq[2], q[3] + step * dq[3]];
+            if let Some(nf) = res(nq) {
+                let ne2: f64 = nf.iter().map(|v| v * v).sum();
+                if ne2 < err2 {
+                    q = nq;
+                    f = nf;
+                    err2 = ne2;
+                    moved = true;
+                    break;
+                }
+            }
+            step *= 0.5;
+        }
+        if !moved {
+            break;
+        }
+    }
+    let pa = &*pair.shell.patches[pair.pa];
+    let pb = &*pair.shell.patches[pair.pb];
+    let da = pa.domain();
+    let db = pb.domain();
+    let sl = 1e-9;
+    if q[0] < da[0] - sl * sc[0] || q[0] > da[1] + sl * sc[0] || q[1] < da[2] - sl * sc[1] || q[1] > da[3] + sl * sc[1]
+        || q[2] < db[0] - sl * sc[2] || q[2] > db[1] + sl * sc[2] || q[3] < db[2] - sl * sc[3] || q[3] > db[3] + sl * sc[3]
+    {
+        return None;
+    }
+    let gap = norm(sub(pa.eval(q[0], q[1]), pb.eval(q[2], q[3])));
+    let na = unit(cross(derivs(pa, q[0], q[1]).0, derivs(pa, q[0], q[1]).1));
+    let nb = unit(cross(derivs(pb, q[2], q[3]).0, derivs(pb, q[2], q[3]).1));
+    let sin = norm(cross(na, nb));
+    (gap <= 1e-12 * size && sin <= 1e-7).then_some(q)
+}
+
+/// Inserts exact tangential saddle points where two traced branches of the same pair of patches
+/// cross each other. At such a point `n_a × n_b = 0`, so the 4×4 crossing Newton has a quadratic
+/// floor of order `√ε` in the parameters; inserting the exact root of the 5-equation tangency
+/// system lets both curves share the vertex to machine precision.
+fn snap_saddles(shell: &RawShell, curves: &mut [Traced]) {
+    let n = curves.len();
+    let mut inserts: Vec<Vec<(usize, f64, [f64; 4])>> = vec![Vec::new(); n];
+    for ci in 0..n {
+        for cj in (ci + 1)..n {
+            let swap = if curves[ci].pa == curves[cj].pa && curves[ci].pb == curves[cj].pb {
+                false
+            } else if curves[ci].pa == curves[cj].pb && curves[ci].pb == curves[cj].pa {
+                true
+            } else {
+                continue;
+            };
+            let pair = Pair { shell, pa: curves[ci].pa, pb: curves[cj].pb };
+            let pair = if swap { Pair { shell, pa: curves[ci].pa, pb: curves[ci].pb } } else { pair };
+            let sc = pair.scales();
+            let qj_of = |k: usize| -> [f64; 4] {
+                let q = curves[cj].q[k];
+                if swap { [q[2], q[3], q[0], q[1]] } else { q }
+            };
+            let na = if curves[ci].closed { curves[ci].q.len() } else { curves[ci].q.len() - 1 };
+            let nb = if curves[cj].closed { curves[cj].q.len() } else { curves[cj].q.len() - 1 };
+            let mut found_here: Vec<[f64; 4]> = Vec::new();
+            for ia in 0..na {
+                let a0 = curves[ci].q[ia];
+                let a1 = curves[ci].q[(ia + 1) % curves[ci].q.len()];
+                let da = [(a1[0] - a0[0]) / sc[0], (a1[1] - a0[1]) / sc[1]];
+                for jb in 0..nb {
+                    let b0 = qj_of(jb);
+                    let b1 = qj_of((jb + 1) % curves[cj].q.len());
+                    let db = [(b1[0] - b0[0]) / sc[0], (b1[1] - b0[1]) / sc[1]];
+                    let den = da[0] * db[1] - da[1] * db[0];
+                    if den.abs() < 1e-300 {
+                        continue;
+                    }
+                    let w = [(b0[0] - a0[0]) / sc[0], (b0[1] - a0[1]) / sc[1]];
+                    let u = (w[0] * db[1] - w[1] * db[0]) / den;
+                    let v = (w[0] * da[1] - w[1] * da[0]) / den;
+                    if !(-1e-6..=1.0 + 1e-6).contains(&u) || !(-1e-6..=1.0 + 1e-6).contains(&v) {
+                        continue;
+                    }
+                    let qa: [f64; 4] = std::array::from_fn(|k| a0[k] + u * (a1[k] - a0[k]));
+                    let qb: [f64; 4] = std::array::from_fn(|k| b0[k] + v * (b1[k] - b0[k]));
+                    if ((qa[2] - qb[2]) / sc[2]).hypot((qa[3] - qb[3]) / sc[3]) > 0.05 {
+                        continue;
+                    }
+                    let q0: [f64; 4] = std::array::from_fn(|k| 0.5 * (qa[k] + qb[k]));
+                    let Some(qs) = solve_saddle(&pair, q0) else { continue };
+                    let dist4 = |x: &[f64; 4], y: &[f64; 4]| (0..4).map(|k| ((x[k] - y[k]) / sc[k]).powi(2)).sum::<f64>().sqrt();
+                    if dist4(&qs, &q0) > 0.05 || found_here.iter().any(|p| dist4(p, &qs) < 1e-6) {
+                        continue;
+                    }
+                    found_here.push(qs);
+                    let qs_j = if swap { [qs[2], qs[3], qs[0], qs[1]] } else { qs };
+                    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                        eprintln!("saddle on {}-{} between curves {ci} and {cj}: {qs:?}", pair.pa, pair.pb);
+                    }
+                    inserts[ci].push((ia, u.clamp(0.0, 1.0), qs));
+                    inserts[cj].push((jb, v.clamp(0.0, 1.0), qs_j));
+                }
+            }
+        }
+    }
+    for (ci, mut list) in inserts.into_iter().enumerate() {
+        if list.is_empty() {
+            continue;
+        }
+        let c = &mut curves[ci];
+        let pair = Pair { shell, pa: c.pa, pb: c.pb };
+        let sc = pair.scales();
+        let chord = |a: &[f64; 4], b: &[f64; 4]| (0..4).map(|k| ((a[k] - b[k]) / sc[k]).powi(2)).sum::<f64>().sqrt();
+        // sort descending by (seg, frac) so earlier indices stay valid while inserting
+        list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+        for (seg, _, qs) in list {
+            let next = (seg + 1) % c.q.len();
+            if chord(&c.q[seg], &qs) < 1e-10 {
+                c.q[seg] = qs;
+                c.soft[seg] = true;
+            } else if chord(&c.q[next], &qs) < 1e-10 {
+                c.q[next] = qs;
+                c.soft[next] = true;
+            } else {
+                c.q.insert(seg + 1, qs);
+                c.soft.insert(seg + 1, true);
+            }
+        }
+        let mut arc = vec![0.0];
+        for w in c.q.windows(2) {
+            arc.push(arc.last().unwrap() + chord(&w[0], &w[1]));
+        }
+        if c.closed {
+            arc.push(arc.last().unwrap() + chord(c.q.last().unwrap(), &c.q[0]));
+        }
+        c.arc = arc;
+        c.m2 = spline_m2(&c.q, &c.arc, c.closed);
+    }
+}
+
+/// Records a join at both curves (once).
+fn join(curves: &mut [Traced], ci: usize, j: Join) {
+    let back = Join { end: j.other_end, curve: ci, other_end: j.end, swap: j.swap };
+    if !curves[ci].joins.contains(&j) {
+        curves[ci].joins.push(j);
+    }
+    if !curves[j.curve].joins.contains(&back) {
+        curves[j.curve].joins.push(back);
+    }
 }
 
 /// Second derivatives of the C2 cubic spline through `q` at parameters `arc` (periodic when
@@ -1511,7 +1746,7 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
     }
     let soft: Vec<bool> = q.iter().map(|p| soft_pts.contains(&p.map(f64::to_bits))).collect();
     let m2 = spline_m2(&q, &arc, closed);
-    Ok(Traced { pa: pair.pa, pb: pair.pb, q, arc, closed, soft, m2 })
+    Ok(Traced { pa: pair.pa, pb: pair.pb, q, arc, closed, soft, m2, joins: Vec::new() })
 }
 
 /// The exact point where the curve from `inq` (inside) to `outq` (outside a domain) leaves it.
@@ -2242,6 +2477,28 @@ pub(crate) fn same_curve(shell: &RawShell, a: &Traced, b: &Traced) -> Result<boo
 
 impl Traced {
     /// The exact point at arc length `s` (clamped; wraps when closed).
+    /// The guide spline's derivative at `s`: the curve's tangent in both patches' parameters.
+    /// Next to a cuspidal edge the exact points are fixed across the edge only to about √ε, so a
+    /// difference quotient of [`Traced::eval`] over a short step is noise there; the guide is
+    /// smooth, and its tangent is the curve's to the trace's resolution (directions only: the
+    /// points themselves are still the exact ones).
+    pub fn guide_tangent(&self, s: f64) -> [f64; 4] {
+        let n = self.q.len();
+        let total = *self.arc.last().unwrap();
+        let s = if self.closed { s.rem_euclid(total) } else { s.clamp(0.0, total) };
+        let k = match self.arc.binary_search_by(|x| x.total_cmp(&s)) {
+            Ok(i) => i.min(self.arc.len() - 2),
+            Err(i) => i - 1,
+        };
+        let (s0, s1) = (self.arc[k], self.arc[k + 1]);
+        let h = (s1 - s0).max(1e-300);
+        let (q0, q1) = (self.q[k % n], self.q[(k + 1) % n]);
+        let (m0, m1) = (self.m2[k % n], self.m2[(k + 1) % n]);
+        let a = (s1 - s) / h;
+        let b = 1.0 - a;
+        std::array::from_fn(|c| (q1[c] - q0[c]) / h - (3.0 * a * a - 1.0) / 6.0 * h * m0[c] + (3.0 * b * b - 1.0) / 6.0 * h * m1[c])
+    }
+
     pub fn eval(&self, shell: &RawShell, s: f64) -> [f64; 4] {
         let n = self.q.len();
         let total = *self.arc.last().unwrap();
@@ -2372,7 +2629,7 @@ mod tests {
             [c + jitter, v, c + jitter, v + jitter]
         }).collect();
         let arc = (0..=n).map(|i| i as f64 / n as f64).collect();
-        Traced { pa: 0, pb: 1, m2: vec![[0.0; 4]; q.len()], soft: vec![false; q.len()], q, arc, closed: false }
+        Traced { pa: 0, pb: 1, m2: vec![[0.0; 4]; q.len()], soft: vec![false; q.len()], q, arc, closed: false, joins: Vec::new() }
     }
 
     /// Two true crossings 1e-5 apart (closer, in normalised parameters, than the 1e-4 the
