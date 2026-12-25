@@ -9,8 +9,13 @@
 //!
 //! The structure — how many crossings, on which faces, grouped how — is constant on each cell of
 //! the planar arrangement of the shadows of the tool's edges and characteristic curves (every
-//! crossing solved on the exact curves), as long as no gap between two intervals equals `L`
-//! inside a cell. So the solid is assembled arc by arc:
+//! crossing solved on the exact curves) and of the *meet curves* (`meet`), where a gap between two
+//! intervals equals `L`: the tool's start place's trailing face meets its end place's leading
+//! face there (the tips of the lens a ring slid by less than its hole's width keeps). The meet
+//! curves are found where a gap less `L` changes sign between probes along an arc (a meet ends on
+//! a contour or an edge of its faces, so on an arc; arcs are probed only near where the two faces'
+//! boxes, one carried by the motion, meet), and followed exactly. So the solid is assembled arc
+//! by arc:
 //!
 //! - Each arc is probed on both sides by the exact path–tool intersection. Across an arc the
 //!   crossings differ at most by the pair the arc's contour folds in or out; the crossings on
@@ -23,15 +28,17 @@
 //! - Over the arc the two sides' sets differ by their symmetric difference: a few spans of the
 //!   path, each bounded by two of the sheets (shifted by `t0` or `t1`). Each span sweeps a wall,
 //!   the exact orbit surface over the lower curve (an extrusion, a revolution or a helicoid of its
-//!   B-spline) trimmed by the upper curve.
+//!   B-spline) trimmed by the upper curve. Over a meet curve the span has no length, so there is
+//!   no wall; its casts are the meet's own points on its two faces, one kept at `t0` and one at
+//!   `t1`, a single edge of the solid.
 //!
 //! The pieces are sewn into one closed shell. The solid is then certified two ways, and refused if
 //! either fails: by volume, the solid's volume against the flux `Σ ±∫ (s + shift) |n · V| dA`
 //! of the kept sheets (the divergence theorem in orbit coordinates, integrated on the tool's own
 //! faces by Green's theorem on their parameter domains, so independent of the walls and the
 //! sewing); and by paths, the solid's crossings with a grid of paths against the exact `S(q)`.
-//! A gap equal to `L` inside a cell (two groups that close up partway across it) is detected on
-//! the probes and refused.
+//! A gap equal to `L` left inside a cell (a meet curve closed on itself, or one no arc's probes
+//! see) is refused: by the tracer for a closed loop, otherwise by the certificates.
 
 /// A point of a curve on the tool: its face and parameters when it lies on a face, and the point.
 type Lifted = (Option<(usize, V2)>, V3);
@@ -315,6 +322,9 @@ fn analyse(
             }
         })
     };
+    // over a meet curve the two sides' sets are the same but for a span of no length, where the
+    // start and end places meet: no wall
+    let meet_arc = matches!(sh.cands[arc.cand], Cand::Meet { .. });
     // symmetric difference of the two sides' sets, by a sweep over their ends; an end both
     // sides share (the same sheet, start or end) cancels
     let mut ev: Vec<(f64, Key, bool, bool)> = Vec::new(); // value, key, start, left
@@ -334,7 +344,7 @@ fn analyse(
             (true, None) => open = Some((k, st, left)),
             (false, Some((ok, ost, oleft))) => {
                 open = None;
-                if ok.same(&k) && ost == st && oleft != left {
+                if (ok.same(&k) && ost == st && oleft != left) || meet_arc {
                     continue;
                 }
                 plan.walls.push(WallPiece {
@@ -372,6 +382,221 @@ fn analyse(
     Ok(plan)
 }
 
+/// Probes along each arc on both sides, this far off it (of the tool's size), and how many.
+const MEET_PROBE: f64 = 1e-6;
+const MEET_PROBES: usize = 24;
+
+/// The curves where the tool's start and end places meet ([`crate::meet`]): found where the gap
+/// between two consecutive intervals of a path, less the motion's length, changes sign between
+/// neighbouring probes along an arc (bisected to the crossing, whose exit and next entry seed the
+/// curve), then followed to their ends. A meet curve that reaches no arc (a closed loop inside a
+/// cell) is not found here; the path grid certifying the solid refuses it.
+fn find_meets(sh: &Shadow, ob: &mut Orbits, len: f64) -> Result<Vec<crate::meet::MeetCurve>> {
+    let tl = sh.tool;
+    let scale = tl.scale;
+    let fr = sh.fr;
+    let map = crate::meet::Rigid::of_trsf(&motion_trsf(&fr, len));
+    let delta = MEET_PROBE * scale;
+    let gaps = |h: &[Hit]| -> Vec<f64> {
+        (1..h.len() / 2)
+            .map(|i| h[2 * i].s - h[2 * i - 1].s - len)
+            .collect()
+    };
+    // A meet's point on its trailing face `fa` is in that face's box and in the image of the
+    // leading face `fb`'s box, its point on `fb` in `fb`'s box and in the preimage of `fa`'s; its
+    // ends are on contours or edges of those faces at those points. So only arcs of such faces
+    // that come near those boxes are probed, and none when no two boxes meet (the tool's start
+    // and end places apart).
+    let inv = map.inverse();
+    let fbox: Vec<Option<[f64; 6]>> = tl
+        .faces
+        .iter()
+        .map(|f| {
+            let mut b = occt_bnd::bnd_box::BndBox::new();
+            occt_bnd::brep_bnd_lib::add(f.face.as_shape(), &mut b, false)
+                .ok()
+                .and_then(|_| b.get().ok())
+                .map(|(x0, y0, z0, x1, y1, z1)| {
+                    let g = 1e-6 * scale;
+                    [x0 - g, y0 - g, z0 - g, x1 + g, y1 + g, z1 + g]
+                })
+        })
+        .collect();
+    let meet_box = |a: [f64; 6], b: [f64; 6]| -> Option<[f64; 6]> {
+        let c = [
+            a[0].max(b[0]),
+            a[1].max(b[1]),
+            a[2].max(b[2]),
+            a[3].min(b[3]),
+            a[4].min(b[4]),
+            a[5].min(b[5]),
+        ];
+        (c[0] <= c[3] && c[1] <= c[4] && c[2] <= c[5]).then_some(c)
+    };
+    let mut near: Vec<Vec<[f64; 6]>> = vec![Vec::new(); tl.faces.len()];
+    for (fa, ba) in fbox.iter().enumerate() {
+        for (fb, bb) in fbox.iter().enumerate() {
+            let (Some(ba), Some(bb)) = (ba, bb) else {
+                // a face without a box: every arc of it may hold an end
+                near[fa].push([
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::INFINITY,
+                ]);
+                continue;
+            };
+            if let Some(ia) = meet_box(*ba, map.box_image(*bb)) {
+                near[fa].push(ia);
+            }
+            if let Some(ib) = meet_box(*bb, inv.box_image(*ba)) {
+                near[fb].push(ib);
+            }
+        }
+    }
+    if near.iter().all(|n| n.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let off_box = |x: V3, b: &[f64; 6]| -> f64 {
+        let mut d2 = 0.0;
+        for a in 0..3 {
+            let e = (b[a] - x[a]).max(x[a] - b[3 + a]).max(0.0);
+            d2 += e * e;
+        }
+        d2.sqrt()
+    };
+    let mut out: Vec<crate::meet::MeetCurve> = Vec::new();
+    let (mut dbg_probes, mut dbg_cross, mut dbg_bis) = (0, 0, 0);
+    for arc in &sh.all_arcs {
+        let faces: Vec<usize> = match sh.cands[arc.cand] {
+            Cand::Line { .. } | Cand::Meet { .. } => continue,
+            Cand::Contact { curve, .. } => vec![sh.curves[curve].face],
+            Cand::Edge { edge, .. } => tl.edges[edge].sides.iter().map(|(f, _)| *f).collect(),
+        };
+        if faces.iter().all(|&f| near[f].is_empty()) {
+            continue;
+        }
+        // the arc's points at the probes, and the longest chord between them: the arc comes
+        // within that of a box if any of its points does
+        let pts: Vec<V3> = (0..=MEET_PROBES)
+            .map(|k| {
+                let s = arc.s0 + (arc.s1 - arc.s0) * k as f64 / MEET_PROBES as f64;
+                cand_point(sh, &sh.curves, &sh.cands[arc.cand], s)
+            })
+            .collect::<Result<_>>()?;
+        let chord = pts
+            .windows(2)
+            .map(|w| norm(sub(w[1], w[0])))
+            .fold(0.0, f64::max);
+        let close = faces.iter().any(|&f| {
+            near[f]
+                .iter()
+                .any(|b| pts.iter().any(|&x| off_box(x, b) <= chord + 1e-6 * scale))
+        });
+        if !close {
+            continue;
+        }
+        let (r0, r1) = sh.cands[arc.cand].range();
+        let (rl, rh) = (r0.min(r1), r0.max(r1));
+        let ht = 1e-6 * (arc.s1 - arc.s0).abs();
+        for side in [1.0, -1.0] {
+            let mut probes: Vec<(V2, Option<Vec<Hit>>)> = Vec::with_capacity(MEET_PROBES);
+            for k in 0..MEET_PROBES {
+                let s = arc.s0 + (arc.s1 - arc.s0) * (k as f64 + 0.5) / MEET_PROBES as f64;
+                let pm = sh.eval(arc.cand, s);
+                let tg = sub2(
+                    sh.eval(arc.cand, (s + ht).clamp(rl, rh)),
+                    sh.eval(arc.cand, (s - ht).clamp(rl, rh)),
+                );
+                let l = norm2(tg);
+                if l.is_nan() || l <= 0.0 {
+                    probes.push((pm, None));
+                    continue;
+                }
+                let q = add2(pm, mul2([-tg[1] / l, tg[0] / l], side * delta));
+                dbg_probes += 1;
+                probes.push((q, ob.hits(q)?));
+            }
+            for w in probes.windows(2) {
+                let ((qa, Some(ha)), (qb, Some(hb))) = (&w[0], &w[1]) else {
+                    continue;
+                };
+                if ha.len() != hb.len() || ha.len() < 4 {
+                    continue;
+                }
+                let (ga, gb) = (gaps(ha), gaps(hb));
+                for i in 0..ga.len() {
+                    if ga[i].signum() == gb[i].signum() {
+                        continue;
+                    }
+                    dbg_cross += 1;
+                    // bisect along the segment between the probes
+                    let (mut lo, mut hi, mut glo) = (0.0, 1.0, ga[i]);
+                    let mut at: Option<Vec<Hit>> = None;
+                    for _ in 0..60 {
+                        let m = 0.5 * (lo + hi);
+                        dbg_bis += 1;
+                        let Some(hm) = ob.hits(lerp2(*qa, *qb, m))? else {
+                            break;
+                        };
+                        if hm.len() != ha.len() {
+                            break;
+                        }
+                        let gm = gaps(&hm)[i];
+                        if gm.signum() == glo.signum() {
+                            lo = m;
+                            glo = gm;
+                        } else {
+                            hi = m;
+                        }
+                        at = Some(hm);
+                    }
+                    let _ = (lo, hi);
+                    let Some(h) = at else {
+                        continue;
+                    };
+                    let (entry, exit) = (&h[2 * i + 2], &h[2 * i + 1]);
+                    let seed = [entry.uv[0], entry.uv[1], exit.uv[0], exit.uv[1]];
+                    // already traced: the entry on a known curve's start points
+                    let known = out.iter().any(|m| {
+                        m.fa == entry.face
+                            && m.fb == exit.face
+                            && m.nodes.windows(2).any(|nw| {
+                                let pa = tl.faces[m.fa].point(nw[0][0], nw[0][1]);
+                                let pb = tl.faces[m.fa].point(nw[1][0], nw[1][1]);
+                                let d = sub(pb, pa);
+                                let l2 = dot(d, d);
+                                let wv = if l2 > 0.0 {
+                                    (dot(sub(entry.p, pa), d) / l2).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                norm(sub(entry.p, add(pa, mul(d, wv)))) <= 1e-4 * scale
+                            })
+                    });
+                    if known {
+                        continue;
+                    }
+                    if let Some(m) =
+                        crate::meet::trace(tl, &fr, sh.sref, map, entry.face, exit.face, seed)?
+                    {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+    }
+    if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+        eprintln!(
+            "meets: {} probes, {} crossings, {} bisect hits",
+            dbg_probes, dbg_cross, dbg_bis
+        );
+    }
+    Ok(out)
+}
+
 /// The 3D point of a candidate at its parameter.
 fn cand_point(sh: &Shadow, curves: &[ContactCurve], c: &Cand, t: f64) -> Result<V3> {
     let tl = sh.tool;
@@ -385,6 +610,9 @@ fn cand_point(sh: &Shadow, curves: &[ContactCurve], c: &Cand, t: f64) -> Result<
         Cand::Edge { edge, .. } => Ok(tl.edges[edge].point(t)),
         Cand::Line { .. } => Err(SweepError::Construction(
             "a side of the window has no contour".into(),
+        )),
+        Cand::Meet { .. } => Err(SweepError::Construction(
+            "where the tool's start and end places meet is no contour".into(),
         )),
     }
 }
@@ -1234,6 +1462,28 @@ pub(crate) fn layered_solid(
     let mut ob = Orbits::new(tl, *fr, sref)?.with_contours(&sh.curves);
     let len = t1 - t0;
     crate::timing::mark("layered: arrangement");
+    // the curves where the start and end places meet, arcs of the arrangement too
+    let meets = find_meets(&sh, &mut ob, len)?;
+    let sh = if meets.is_empty() {
+        sh
+    } else {
+        if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+            for m in &meets {
+                eprintln!(
+                    "meet: faces {} {} nodes {} from {:?} to {:?}",
+                    m.fa,
+                    m.fb,
+                    m.nodes.len(),
+                    m.qs[0],
+                    m.qs[m.qs.len() - 1]
+                );
+            }
+        }
+        let sh = crate::shadow::build_arrangement_meets(tl, *fr, window, meets)?;
+        ob = Orbits::new(tl, *fr, sref)?.with_contours(&sh.curves);
+        crate::timing::mark("layered: meets");
+        sh
+    };
     // 1. the orbit test and the plan, arc by arc
     let mut plans = Vec::with_capacity(sh.all_arcs.len());
     let mut multi = false;
@@ -1262,6 +1512,46 @@ pub(crate) fn layered_solid(
         }
         let (a, b) = (arc.s0.min(arc.s1), arc.s0.max(arc.s1));
         let f = &tl.faces[c.face];
+        if let Cand::Meet { curve, .. } = sh.cands[arc.cand] {
+            // the cast is the meet curve's own point on the face: the start's on its trailing
+            // face, the end's on its leading face
+            let m = &sh.meets[curve];
+            let on_a = c.start && c.face == m.fa;
+            if !on_a && (c.start || c.face != m.fb) {
+                return Err(SweepError::Envelope(
+                    "a group changes across a meet curve at a crossing that is not one of its own"
+                        .into(),
+                ));
+            }
+            let ev = |ws: &[f64]| -> Result<Vec<Lifted>> {
+                Ok(ws
+                    .iter()
+                    .map(|&w| {
+                        let (y, pa) = m.point(tl, fr, sref, w);
+                        if on_a {
+                            (Some((c.face, [y[0], y[1]])), pa)
+                        } else {
+                            let uv = [y[2], y[3]];
+                            (Some((c.face, uv)), f.point(uv[0], uv[1]))
+                        }
+                    })
+                    .collect())
+            };
+            let ft = fit(&ev, Some(f), a, b, tol, 8, None)?;
+            let c3: HCurve = Rc::new(Curve::BSpline(ft.c3.clone()));
+            let len3 = ft.par[ft.par.len() - 1];
+            let me = MakeEdge::curve_params(&c3, 0.0, len3).map_err(cons("cast edge"))?;
+            let e = me.edge().map_err(cons("cast edge"))?.clone();
+            let etol = (2.0 * ft.err).max(tol);
+            max_tol = max_tol.max(etol);
+            if let Some(c2) = ft.c2 {
+                bld.update_edge_pcurve_face(&e, Some(Rc::new(Curve2d::BSpline(c2))), &f.face, etol)
+                    .map_err(cons("cast pcurve"))?;
+            }
+            bld.update_edge_tol(&e, etol).map_err(cons("cast edge"))?;
+            casts[c.face].push((e, c.start));
+            continue;
+        }
         let sc = SheetCurve::trace(&sh, arc, c.face, c.uv, c.tau)?;
         let ev = |ws: &[f64]| -> Result<Vec<Lifted>> {
             ws.iter()
@@ -1511,6 +1801,10 @@ fn path_agrees(
     Ok(true)
 }
 
+/// Runs the certifying paths are met in, each with its own copy of the tool and the solid: a
+/// fixed number, so that neither the work nor the answer depends on the machine's cores.
+const PATH_RUNS: usize = 3;
+
 fn certify_paths(
     solid: &Shape,
     fr: &Frame,
@@ -1551,15 +1845,15 @@ fn certify_paths(
             ]);
         }
     }
-    // the paths are independent: each thread meets them with its own intersectors (the results
+    // the paths are independent: each run meets them with its own intersectors (the results
     // come back in order, so the first disagreement reported is the same on any number of cores)
     // (the tools hold caches no two threads may share: each run of paths builds its own from the
-    // shapes; the runs are fixed by the grid alone, so the answer is the same on any number of
-    // cores)
+    // shapes; there are PATH_RUNS runs whatever the number of cores, so the work and the answer
+    // are the same on any machine, the setup not growing with the cores)
     let tool_shape = sh.tool.shape.clone();
     let curves = &sh.curves;
     let fr_c = *fr;
-    let runs = occt_parallel::threads().clamp(1, n);
+    let runs = PATH_RUNS;
     let mut chunks: Vec<Vec<V2>> = qs
         .chunks(qs.len().div_ceil(runs))
         .map(|c| c.to_vec())

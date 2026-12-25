@@ -107,6 +107,13 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   walls trimmed by fitted pcurves. The result is certified by volume against the flux of the kept sheets
   (Green's theorem, 1e-6) and by a 17 × 17 grid of exact paths. Layered cuts are also checked by carrying interior
   tool points. Screws whose axis passes through the tool use global helical coordinates (an exact slide).
+  Meet curves (round 5): where the tool's start place's trailing face meets its end place's leading face (a gap
+  between intervals equal to the motion's length) is an arc of the arrangement too, found by sign changes of the
+  gap along arcs (only near where the faces' boxes, one carried by the motion, meet; none when the places are
+  apart), followed exactly in `(u_a, v_a, u_b, v_b)`, with no wall over it and its own points as the casts.
+  brep-bench's ring slid flat short of its hole is built (25 faces, 1.6e-8 against the closed form, 0.36 s);
+  it was refused before (free edges). The path grid is met in three fixed runs, so its setup no longer grows
+  with the cores (ring pushed in past its fold took 2.5 s CPU at 16 threads against 0.8 s at one).
   Closed forms: ring slid in its plane past its hole 2.0e-8 (volume) and 2.5e-8 (area); tube slid past its bore
   7.6e-10; ring pushed past its fold (cut, against two kernels) 2.2e-9; ball on the screw axis (capsule) 9.6e-8.
   Ball screwed round a tight helix 1.0e-8 (upright) and 1.9e-9 (tilted), stem swung partway (cut) 8.1e-9, both
