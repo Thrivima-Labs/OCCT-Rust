@@ -82,6 +82,13 @@ pub(super) enum Spot {
         sides: [usize; 2],
         wall: usize,
     },
+    /// One round ends in a point: its two supports and the face they end at are tangent there, as
+    /// where the rounds of two walls at a floor, meeting in a mitre, run out on the floor. `sides`
+    /// are that face's edges with them.
+    Fade {
+        round: (usize, usize),
+        sides: [usize; 2],
+    },
     /// Two rounds share the face `common`, and a convex edge runs off between their other faces
     /// (ChFi3d_Builder::PerformTwoCornerbyInter). `seam` is one of `common` that ends there.
     Two {
@@ -233,6 +240,19 @@ impl Body {
         Some(dot(cross(n(f)?, n(g)?), tan))
     }
 
+    /// Whether the faces beside an edge and the one it ends at have one normal there.
+    fn fades(&self, beside: [usize; 2], wall: usize, e: &BodyEdge, end: usize) -> bool {
+        let p = from_pnt(&brep_tool::pnt(&e.vertex[end]));
+        let normal = |f: usize| {
+            let (u, v) = self.supports[f].project(p)?;
+            self.supports[f].normal(u, v)
+        };
+        let [Some(a), Some(b), Some(c)] = [beside[0], beside[1], wall].map(normal) else {
+            return false;
+        };
+        dist(a, b).max(dist(a, c)) < 1e-4
+    }
+
     /// Whether two of the edges meet at the vertex at an angle and one of the faces of such edges is
     /// curved.
     pub(super) fn curved_corner(&self, v: usize, edges: &[usize]) -> bool {
@@ -297,15 +317,19 @@ impl Body {
                     && self.edges[sides[1]].has_face(f1)
                     && wall != f0
                     && wall != f1;
-                ok.then_some(Spot::End {
-                    round: (k, end),
-                    sides,
-                    wall,
+                let round = (k, end);
+                ok.then(|| {
+                    if self.fades([f0, f1], wall, e, end) {
+                        Spot::Fade { round, sides }
+                    } else {
+                        Spot::End { round, sides, wall }
+                    }
                 })
             }
             (&[a, b], _) => {
                 let (da, db) = (edge(a.0).leaving(a.1)?, edge(b.0).leaving(b.1)?);
-                if norm(add(da, db)) < 1e-6 {
+                // An intersection curve's direction is not known better than this at its ends.
+                if norm(add(da, db)) < 1e-4 {
                     return Some(Spot::Joint {
                         rounds: [a, b],
                         others,

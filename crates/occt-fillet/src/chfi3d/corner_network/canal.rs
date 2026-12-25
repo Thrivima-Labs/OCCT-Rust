@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use occt_geom::{
-    BSplineSurface, Curve, CylindricalSurface, GeomAdaptorSurface, GeomCurve, GeomSurface, HCurve,
-    HSurface, Surface, ToroidalSurface,
+    BSplineSurface, Curve, CylindricalSurface, GeomCurve, GeomSurface, HCurve, HSurface, Surface,
+    ToroidalSurface,
 };
 use occt_gp::Ax3;
 use occt_topo::Face;
@@ -86,12 +86,21 @@ impl Support {
         if !ends {
             return Ok(());
         }
-        let ad = GeomAdaptorSurface::new(&self.surf)?;
-        for (k, more) in [ad.u_resolution(reach), ad.v_resolution(reach)]
-            .into_iter()
-            .enumerate()
-        {
-            let more = more.min(0.5 * (self.hi[k] - self.lo[k]));
+        // How fast it goes at most each way. (A surface's resolution is a bound from its poles: far
+        // too short a way for a rational one.)
+        const N: usize = 8;
+        let mut fast = [0.0_f64; 2];
+        for i in 0..=N * N + 2 * N {
+            let [u, v] = [(0, i % (N + 1)), (1, i / (N + 1))]
+                .map(|(k, j)| self.lo[k] + (self.hi[k] - self.lo[k]) * j as f64 / N as f64);
+            let d = self.surf.d1(u, v)?;
+            fast = [
+                fast[0].max(d.d1u.magnitude()),
+                fast[1].max(d.d1v.magnitude()),
+            ];
+        }
+        for (k, fast) in fast.into_iter().enumerate() {
+            let more = (reach / fast).min(0.5 * (self.hi[k] - self.lo[k]));
             if more.is_finite() {
                 self.lo[k] -= more;
                 self.hi[k] += more;
@@ -282,6 +291,13 @@ impl Path {
         if w == 0.0 {
             return Ok(*near);
         }
+        // Where a round fades out there is no finding the ball again.
+        if let Some(s) = self.st.get(k.saturating_sub(1)..).and_then(|s| {
+            let close = |s: &&Station| (s.a - a).abs() <= 1e-13 * (1.0 + a.abs());
+            s.iter().take(2).find(close)
+        }) {
+            return Ok(*s);
+        }
         let mut s = self.walk(near, w).ok_or_else(lost)?;
         for _ in 0..8 {
             let e = s.a - a;
@@ -319,12 +335,84 @@ impl Path {
         (dist(s.c, q) < 1e-6).then_some(s.a)
     }
 
-    /// Follow the ball along the whole of an edge (its curve on `[u0, u1]`).
+    /// The ball where the round fades out next to the point `v`, touching both supports in one point
+    /// with one normal, when the path's tangent there is `t`.
+    ///
+    /// The edge between the supports is known the worse at such an end the less they still cross, and
+    /// with it `v`: the point is found on the supports.
+    fn faded(&self, v: V3, t: V3) -> Option<Station> {
+        let r = self.r;
+        let (p, q) = (self.sup[0].project(v)?, self.sup[1].project(v)?);
+        let n = self.sup[0].normal(p.0, p.1)?;
+        let x = unit(sub(t, mul(n, dot(t, n))))?;
+        let y = cross(n, x);
+        let x = newton(
+            [p.0, p.1, q.0, q.1],
+            1e-9,
+            r,
+            |z| {
+                let a = self.sup[0].offset(z[0], z[1], r)?;
+                let b = self.sup[1].offset(z[2], z[3], r)?;
+                let (d, m) = (sub(a.c, b.c), sub(a.n, b.n));
+                let row = |w: V3, k: f64| {
+                    [
+                        dot(w, a.cu) * (1.0 - k) + dot(w, a.nu) * k,
+                        dot(w, a.cv) * (1.0 - k) + dot(w, a.nv) * k,
+                        -dot(w, b.cu) * (1.0 - k) - dot(w, b.nu) * k,
+                        -dot(w, b.cv) * (1.0 - k) - dot(w, b.nv) * k,
+                    ]
+                };
+                Some((
+                    [dot(d, x), dot(d, y), dot(m, x), dot(m, y)],
+                    [row(x, 0.0), row(y, 0.0), row(x, 1.0), row(y, 1.0)],
+                ))
+            },
+            |dz, j| {
+                let col = |k: usize| j[0][k].hypot(j[1][k]);
+                (0..4).map(|k| dz[k].abs() * col(k)).fold(0.0, f64::max)
+            },
+        )?;
+        let a = self.sup[0].offset(x[0], x[1], r)?;
+        let b = self.sup[1].offset(x[2], x[3], r)?;
+        (dist(a.c, b.c) < 1e-7 && dist(a.p, v) < 1e-4).then_some(())?;
+        let p = mul(add(a.p, b.p), 0.5);
+        Some(Station {
+            a: 0.0,
+            x,
+            c: mul(add(a.c, b.c), 0.5),
+            t: unit(sub(t, mul(a.n, dot(t, a.n))))?,
+            p: [p, p],
+        })
+    }
+
+    /// The last ball `to` of a round that fades out, its arc length from the ball `from`: solved up
+    /// to just before it, where the supports are not yet tangent.
+    fn walk_to(&self, from: &Station, to: &Station) -> Option<Station> {
+        let h = dot(sub(to.c, from.c), from.t);
+        let (mut g, mut len) = (from.x, 0.0);
+        for (x, w) in GAUSS5 {
+            let s = self.station(g, from.c, from.t, x * h)?;
+            g = s.x;
+            let k = dot(s.t, from.t);
+            if k < 0.2 {
+                return None;
+            }
+            len += w * h / k;
+        }
+        Some(Station {
+            a: from.a + len,
+            ..*to
+        })
+    }
+
+    /// Follow the ball along the whole of an edge (its curve on `[u0, u1]`). At the ends where it
+    /// `fades` the round ends in a point.
     pub(super) fn along_edge(
         sup: [Support; 2],
         r: f64,
         curve: &HCurve,
         (u0, u1): (f64, f64),
+        fades: [bool; 2],
     ) -> Result<Path> {
         let lost = || Error::NotDone("a corner's round could not be started on its edge");
         let um = 0.5 * (u0 + u1);
@@ -377,7 +465,9 @@ impl Path {
             return Err(lost());
         }
         // March to both ends, following the foot of the ball's plane on the edge.
-        let h = (len / 16.0).min(pace);
+        // Where the path is at an angle to the edge the ball comes to its end only some way further
+        // on, however short the edge.
+        let h = (len / 16.0).clamp(pace / 16.0, pace);
         let max_steps = 64 + 4 * (len / h).ceil() as usize;
         let mut both: [Vec<Station>; 2] = [Vec::new(), Vec::new()];
         for (side, sgn) in [(0usize, -1.0), (1usize, 1.0)] {
@@ -387,7 +477,25 @@ impl Path {
             let mut u = um;
             let mut step = h;
             let mut done = false;
+            let end = if fades[side] {
+                let t = unit(from_vec(&curve.d1(u_end)?.d1)).ok_or_else(lost)?;
+                Some(path.faded(v, t).ok_or_else(lost)?)
+            } else {
+                None
+            };
             for _ in 0..max_steps {
+                if let Some(end) = &end {
+                    let left = sgn * dot(sub(end.c, cur.c), cur.t);
+                    if left < 1.5 * step {
+                        if let Some(end) = path.walk_to(&cur, end) {
+                            both[side].push(end);
+                            cur = end;
+                            done = true;
+                            break;
+                        }
+                        step = 0.5 * left;
+                    }
+                }
                 // A face whose surface ends with it lets the ball go only so far.
                 let Some(next) = path.walk(&cur, sgn * step) else {
                     step *= 0.5;
@@ -424,18 +532,28 @@ impl Path {
                 path.at_vertex[side] = cur.a;
                 continue;
             }
+            if end.is_some() {
+                path.at_vertex[side] = cur.a;
+                continue;
+            }
             let mut s = cur;
             let mut a = cur.a;
             path.st = both[side].clone();
             path.st.push(first);
             path.st.sort_by(|p, q| p.a.total_cmp(&q.a));
-            for _ in 0..30 {
+            // Where the path bends about as sharply as the ball is large, its plane goes past the
+            // vertex faster than the ball moves on.
+            let mut slope = 1.0;
+            for _ in 0..60 {
                 let e = dot(sub(v, s.c), s.t);
                 if e.abs() < 1e-12 * (1.0 + norm(v)) {
                     break;
                 }
-                a += e;
-                s = path.at(a)?;
+                let da = e / slope;
+                let next = path.at(a + da)?;
+                slope = ((e - dot(sub(v, next.c), next.t)) / da).clamp(0.5 * slope, 4.0 * slope);
+                a += da;
+                s = next;
             }
             path.at_vertex[side] = a;
         }
@@ -874,11 +992,13 @@ fn skin_of(path: &Path) -> Result<RoundSurface> {
     };
     // The ball must not turn back on itself: the envelope folds where its path bends inside the arc.
     for s in path.stations() {
+        // Where it fades out the arc is a point and goes no way.
+        let arc = dist(s.p[0], s.p[1]) > 1e-7;
         for k in 0..=4 {
             let (p, pa, ps) = out
                 .d1(s.a, k as f64 / 4.0)
                 .ok_or(Error::NotDone("a corner's round has no regular surface"))?;
-            if dot(cross(pa, ps), sub(p, s.c)).abs() < 1e-3 * path.r * norm(ps)
+            if arc && dot(cross(pa, ps), sub(p, s.c)).abs() < 1e-3 * path.r * norm(ps)
                 || dot(pa, s.t) < 1e-3
             {
                 return Err(Error::RadiusTooBig(

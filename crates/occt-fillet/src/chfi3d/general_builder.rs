@@ -368,6 +368,30 @@ fn shape_volume(s: &Shape) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// How much larger `after` is than `before`, measured on the faces they do not share.
+fn volume_between(before: &Shape, after: &Shape) -> Result<f64> {
+    let faces = |s: &Shape| {
+        let mut m = IndexedMapOfShape::new();
+        top_exp::map_shapes(s, ShapeEnum::Face, &mut m);
+        m
+    };
+    let (old, new) = (faces(before), faces(after));
+    let of = |a: &IndexedMapOfShape, b: &IndexedMapOfShape| -> Result<f64> {
+        let bb = BRepBuilder;
+        let all = bb.make_compound();
+        for i in 1..=a.extent() {
+            if !b.contains(a.find_key(i)) {
+                bb.add(all.as_shape(), a.find_key(i))?;
+            }
+        }
+        // (from the same origin for both: neither compound is located)
+        occt_gprop::brep_gprop::volume_properties_full(all.as_shape(), 1e-9, false)
+            .map(|v| v.0.mass())
+            .map_err(|_| Error::NotDone("a solid's volume could not be measured"))
+    };
+    Ok(of(&new, &old)? - of(&old, &new)?)
+}
+
 /// Unwrap a single-solid Compound returned by `occt_bop` into its Solid.
 fn unwrap_single_solid(s: Shape) -> Result<Shape> {
     if s.is_null() {
@@ -3707,26 +3731,54 @@ fn advance_history_shapes(
 /// caps share one `TShape` with different `Location` translations, so `occt_bop` always
 /// sees distinct identity-location faces and edges.
 fn bake_non_identity_locations(s: &Shape) -> Result<(Shape, IndexedDataMapOfShape<Shape>)> {
-    let mut has_loc = !s.location().is_identity();
-    if !has_loc {
-        let mut ex = occt_topo::Explorer::find(s, ShapeEnum::Face);
-        while ex.more() {
-            if !ex.current().location().is_identity() {
-                has_loc = true;
-                break;
+    rebuilt(s, false)
+}
+
+/// The solid to work on: its locations baked in, and edges that are not marked as running along their curves on
+/// the faces at the same parameters (a prism's over a B-spline are not) made to. The Booleans do that to their
+/// arguments; a round that needs none keeps the edges beside it as they are.
+fn ready_to_round(s: &Shape) -> Result<(Shape, IndexedDataMapOfShape<Shape>)> {
+    let unmarked = |s: &Shape| -> Result<Vec<Edge>> {
+        let mut m = IndexedMapOfShape::new();
+        top_exp::map_shapes(s, ShapeEnum::Edge, &mut m);
+        let mut out = Vec::new();
+        for i in 1..=m.extent() {
+            let e = to_edge(m.find_key(i))?;
+            let marked = brep_tool::same_range(&e) && brep_tool::same_parameter(&e);
+            if !marked && !brep_tool::degenerated(&e) {
+                out.push(e);
             }
-            ex.next();
         }
+        Ok(out)
+    };
+    let any = !unmarked(s)?.is_empty();
+    let out = rebuilt(s, any)?;
+    if any {
+        let apart = |_| Error::NotDone("the solid's edges do not run along their curves on its faces");
+        for e in unmarked(&out.0)? {
+            occt_brepbuilder2::brep_lib::same_range(&e, 1e-5).map_err(apart)?;
+        }
+        occt_brepbuilder2::brep_lib::same_parameter_shape(&out.0, 1e-5, false).map_err(apart)?;
     }
-    if !has_loc {
-        let mut ex = occt_topo::Explorer::find(s, ShapeEnum::Edge);
-        while ex.more() {
-            if !ex.current().location().is_identity() {
-                has_loc = true;
-                break;
-            }
-            ex.next();
-        }
+    Ok(out)
+}
+
+/// The solid with new vertices, edges and faces where any of them is placed, or `anyway`.
+fn rebuilt(s: &Shape, anyway: bool) -> Result<(Shape, IndexedDataMapOfShape<Shape>)> {
+    let mut has_loc = anyway || !s.location().is_identity();
+    // A face or an edge may also lie where its own surface or curve is placed: a Boolean's result keeps the place
+    // of a prism's moved cap there.
+    let mut ex = occt_topo::Explorer::find(s, ShapeEnum::Face);
+    while !has_loc && ex.more() {
+        let f = to_face(ex.current())?;
+        has_loc = !f.location().is_identity() || !brep_tool::surface(&f).1.is_identity();
+        ex.next();
+    }
+    let mut ex = occt_topo::Explorer::find(s, ShapeEnum::Edge);
+    while !has_loc && ex.more() {
+        let e = to_edge(ex.current())?;
+        has_loc = !e.location().is_identity() || !brep_tool::curve(&e).1.is_identity();
+        ex.next();
     }
     let mut face_map: IndexedDataMapOfShape<Shape> = IndexedDataMapOfShape::new();
     if !has_loc {
@@ -5613,7 +5665,13 @@ fn round_corner_networks(
         };
         let vol_before = vol.unwrap_or_else(|| shape_volume(current));
         let vol_after = shape_volume(&out.solid);
-        let grown = if net.convex { vol_before - vol_after } else { vol_after - vol_before };
+        let mut grown = if net.convex { vol_before - vol_after } else { vol_after - vol_before };
+        if grown <= 1e-12 {
+            // On trimmed splines the quick volume may be off by more than a round is worth.
+            if let Ok(more) = volume_between(current, &out.solid) {
+                grown = if net.convex { -more } else { more };
+            }
+        }
         if !grown.is_finite() || grown <= 1e-12 {
             if net.optional {
                 continue;
@@ -5706,7 +5764,7 @@ fn run_general_ops(
     }
 
     let unwrapped = unwrap_single_solid(input.clone())?;
-    let (mut current, baked_faces) = bake_non_identity_locations(&unwrapped)?;
+    let (mut current, baked_faces) = ready_to_round(&unwrapped)?;
     let mut gen_tracks: Vec<(Shape, Vec<Shape>)> = Vec::new();
     let mut mod_tracks: Vec<(Shape, Vec<Shape>)> = Vec::new();
 

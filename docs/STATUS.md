@@ -680,8 +680,7 @@ One rule, for every builder that grows or shrinks a solid around a hole or a rou
   along them all. Its contacts pass the smooth edges beside the chain at two places; between them the ball rests on
   the next face at one side only, and that stretch is a round of its own (OCCT splits its `SurfData` there). Convex
   chains are rounded as the concave ones of the solid turned inside out. A chain round one flat face stays with the
-  exact tangent-chain tools, and one the network refuses goes on to the older tools as before; corners of convex edges
-  are not built here. Curves are fitted by halving only the spans that are off (at most 4 : 1 between neighbours), so a
+  exact tangent-chain tools, and one the network refuses goes on to the older tools as before. Curves are fitted by halving only the spans that are off (at most 4 : 1 between neighbours), so a
   wall that is a C2 spline (its curvature's slope jumps at the knots) is met to 1e-9 with a few short spans. Before
   this such a chain was refused ("rolling-ball curved edge no longer present on solid") or came out invalid. A chain
   along a spline wall is within 1e-6 of quadrature where OCCT 8.0.2, at any `SetParams`, stays 1.1e-3 off
@@ -697,6 +696,23 @@ One rule, for every builder that grows or shrinks a solid around a hole or a rou
     across it then found corners where there are none).
   - a ball may roll on past the end of a B-spline face by four radii on its end spans' polynomials, as the older step
     does since the 3DBenchy hull; a face that would itself have to grow past its surface is refused.
+  - corners of convex edges are built here too when one of their faces is curved (between planes the older tools round
+    them exactly). They were refused ("rolling-ball curved edge no longer present on solid", "boolean cut failed").
+  - a round may end in a point, where its two faces and the one it runs out on are tangent: two rounds of a pocket's
+    floor meet in a mitre, and the round up the pocket's corner goes on down the mitre until it is no more. The last
+    ball is found where the two faces share point and normal (their edge is known too badly there), and the round's
+    face closes with a degenerated edge. This was refused ("degenerate rolling-ball arc angle").
+  - the check that a round takes away or adds something measures the changed faces to 1e-9 when the quick volume says
+    it does not: that is off by 1e-4 of the part on trimmed splines, more than a small round is worth.
+  - a ring round one flat face goes to the older exact steps only when its edges are lines and arcs; one with elliptic
+    corners (a leaning post under a plate) is built here. It was refused ("closed rolling-ball loops with > 2 split
+    edges"), as was any ring next to a face whose surface is placed inside the face (a Boolean leaves a prism's moved
+    cap so): such places are now baked in first, like those of the faces themselves. Edges of the solid not marked as
+    running along their curves on the faces at the same parameters are made to first, as a Boolean does.
+  Exact: a mitre's crease takes 0.436655316 (quadrature; OCCT 8.0.2 0.43856), a drum over a floor and a ramp with all
+  edges rounded has 3290.513243 (Steiner's formula; OCCT 3290.5156), the ring round a post with elliptic corners adds
+  12.290011494 (Steiner; OCCT 12.290011163), all within 1e-7. tests/fading_rounds.rs,
+  tests/data/fading_rounds{.cpp,_exact.py}.
 - brepfill (bench/a3): `developable::developable_surface(c1, c2, from, to, tol)` builds the developable surface
   ruled between two curves (each ruling where one plane touches both), which OCCT does not have (its
   `ThruSections` joins equal parameters). The relation is traced by pseudo-arclength continuation and the
