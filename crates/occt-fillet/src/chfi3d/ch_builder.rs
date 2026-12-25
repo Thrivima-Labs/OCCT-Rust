@@ -21,6 +21,8 @@ pub struct ChFi3dChBuilder {
     pub(crate) mode: ChamfMode,
     pub(crate) specs: Vec<ChamferEdgeSpec>,
     pub(crate) contour_set: Vec<bool>,
+    /// Mitre the corners where chamfers meet (not in OCCT): see `mitre_chamfer`.
+    pub(crate) mitre: bool,
 }
 
 impl ChFi3dChBuilder {
@@ -30,6 +32,7 @@ impl ChFi3dChBuilder {
             mode: ChamfMode::ClassicChamfer,
             specs: Vec::new(),
             contour_set: Vec::new(),
+            mitre: false,
         }
     }
 
@@ -39,6 +42,14 @@ impl ChFi3dChBuilder {
 
     pub fn mode(&self) -> ChamfMode {
         self.mode
+    }
+
+    pub fn set_mitre(&mut self, mitre: bool) {
+        self.mitre = mitre;
+    }
+
+    pub fn mitre(&self) -> bool {
+        self.mitre
     }
 
     pub fn add_edge(&mut self, e: Edge) {
@@ -260,7 +271,12 @@ impl ChFi3dChBuilder {
             return Err(Error::NotDone("no active contours with distance set"));
         }
 
-        match build_chamfer(&self.base.my_shape, &active_specs) {
+        let built = if self.mitre {
+            crate::chfi3d::mitre_chamfer::build_mitred_chamfer(&self.base.my_shape, &active_specs)
+        } else {
+            build_chamfer(&self.base.my_shape, &active_specs)
+        };
+        match built {
             Ok((shape, hist)) => {
                 self.base.my_r_shape = Some(shape);
                 self.base.my_history = hist;
