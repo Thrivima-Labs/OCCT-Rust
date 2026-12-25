@@ -45,6 +45,18 @@ fn shadow_box(fr: &Frame, sref: f64, pts: &[V3], margin: f64) -> [f64; 4] {
 /// its volume certifies it: refused when some path of the motion meets the tool twice or the
 /// envelope folds through itself.
 pub fn sweep_solid(tool: &Shape, motion: &Motion, t0: f64, t1: f64) -> Result<Shape> {
+    crate::timing::start();
+    let s = solid(tool, motion, t0, t1)?;
+    crate::timing::mark("swept solid");
+    crate::tolerance::honest(&s)?;
+    crate::timing::mark("tolerances");
+    crate::valid::check(&s, "the swept solid")?;
+    crate::timing::mark("checked");
+    Ok(s)
+}
+
+/// [`sweep_solid`] before the gate.
+fn solid(tool: &Shape, motion: &Motion, t0: f64, t1: f64) -> Result<Shape> {
     check_range(t0, t1)?;
     let tool = &crate::tool::healed(tool)?;
     let fr = motion.frame()?;
@@ -82,26 +94,42 @@ fn partial(
             }
         }
     }
-    let fr = &fr;
-    let sref = angular_frame(tl, fr)?;
     let pts = tl.samples(24);
-    if let Frame::Axial { k, .. } = *fr {
-        if k == 0.0 {
-            // the turn must not bring the tool back over where it started
-            let mut lo = f64::INFINITY;
-            let mut hi = f64::NEG_INFINITY;
-            for p in &pts {
-                let (_, s) = fr.project(*p, sref);
-                lo = lo.min(s);
-                hi = hi.max(s);
-            }
-            if (t1 - t0) + (hi - lo) >= 2.0 * PI - 1e-3 {
-                return Err(SweepError::Envelope(
-                    "the turn carries the tool round onto where it started; only a whole turn is swept then".into(),
-                ));
+    // Axial coordinates hold one branch of angles: the sweep must fit in it. A turn that does not
+    // brings the tool back over where it started; a screw that does not may bring it back over
+    // its earlier turns (a pin taller than the lead), and is swept in global helical
+    // coordinates, where the paths are whole helices (the layered route unites the turns).
+    if let Frame::Axial { k, .. } = fr {
+        let sref = angular_frame(tl, &fr)?;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for p in &pts {
+            let (_, s) = fr.project(*p, sref);
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+        // (the samples are a hair inside the tool's angular extent: the margin covers it)
+        if (t1 - t0) + (hi - lo) >= 2.0 * PI - 1e-3 {
+            match motion {
+                Motion::Screw { axis, .. } if k != 0.0 => {
+                    fr = Frame::helical(axis, k);
+                    // the turns overlap where a helix meets the tool more than once: the
+                    // layered route, which also says when none does
+                    let win = shadow_box(&fr, 0.0, &pts, 0.05 * tl.scale);
+                    if let Some(s) = crate::layered::layered_solid(tl, &fr, t0, t1, win)? {
+                        return Ok((s, true));
+                    }
+                }
+                _ => {
+                    return Err(SweepError::Envelope(
+                        "the turn carries the tool round onto where it started; only a whole turn is swept then".into(),
+                    ))
+                }
             }
         }
     }
+    let fr = &fr;
+    let sref = angular_frame(tl, fr)?;
     // the certificate: the motion sweeps (t1 − t0) times the shadow's measure in orbit coordinates
     let window = shadow_box(fr, sref, &pts, 0.05 * tl.scale);
     let sh = build_shadow(tl, *fr, window)?;
@@ -127,9 +155,11 @@ fn partial(
         };
         crate::layered::layered_solid(tl, &lfr, t0, t1, lwin)
     };
-    match crate::envelope::envelope_solid(tl, motion, fr, t0, t1, (t1 - t0) * measure, tool_volume)
-        .map(|s| (s, false))
-    {
+    crate::timing::mark("shadow and profile");
+    let r =
+        crate::envelope::envelope_solid(tl, motion, fr, t0, t1, (t1 - t0) * measure, tool_volume);
+    crate::timing::mark("envelope route");
+    match r.map(|s| (s, false)) {
         // The single-interval route refused: if some path meets the tool more than once, the
         // layered route builds the sweep; otherwise the refusal stands.
         Err(SweepError::Envelope(why)) => match layered() {
@@ -179,9 +209,16 @@ pub fn sweep_cut(
     t0: f64,
     t1: f64,
 ) -> Result<Shape> {
+    crate::timing::start();
     let (swept, layered) = within(workpiece, tool, motion, t0, t1)?;
+    crate::timing::mark("swept solid");
+    crate::tolerance::honest(&swept)?;
+    crate::timing::mark("tolerances");
+    crate::valid::check(&swept, "the swept solid")?;
+    crate::timing::mark("swept solid checked");
     let mut op = occt_bop::Cut::new(workpiece.clone(), swept.clone());
     op.build();
+    crate::timing::mark("cut");
     if !op.is_done() {
         return Err(SweepError::Construction(
             "the Boolean cut of the swept solid failed".into(),
@@ -190,6 +227,7 @@ pub fn sweep_cut(
     let out = op.shape().clone();
     if layered {
         cut_misses_nothing(workpiece, tool, motion, t0, t1, &out)?;
+        crate::timing::mark("cut checked");
     }
     if !loops_close(&out) {
         return Err(SweepError::Construction(
@@ -198,6 +236,8 @@ pub fn sweep_cut(
                 .into(),
         ));
     }
+    crate::valid::check(&out, "the workpiece less the sweep")?;
+    crate::timing::mark("cut result checked");
     Ok(out)
 }
 
@@ -258,7 +298,14 @@ pub fn sweep_within(
     t0: f64,
     t1: f64,
 ) -> Result<Shape> {
-    within(workpiece, tool, motion, t0, t1).map(|r| r.0)
+    crate::timing::start();
+    let s = within(workpiece, tool, motion, t0, t1)?.0;
+    crate::timing::mark("swept solid");
+    crate::tolerance::honest(&s)?;
+    crate::timing::mark("tolerances");
+    crate::valid::check(&s, "the swept solid")?;
+    crate::timing::mark("checked");
+    Ok(s)
 }
 
 /// [`sweep_within`], with whether the layered route built it.
@@ -276,7 +323,9 @@ fn within(
     if let (Motion::Turn { .. }, true) = (motion, t1 - t0 >= 2.0 * PI - 1e-12) {
         return whole_turn(&tl, &fr).map(|s| (s, false));
     }
-    match through(workpiece, &tl, &fr, t0, t1).map(|s| (s, false)) {
+    let r = through(workpiece, &tl, &fr, t0, t1);
+    crate::timing::mark("through route");
+    match r.map(|s| (s, false)) {
         Err(SweepError::NotThrough(why)) => {
             partial(tool, &tl, motion, &fr, t0, t1).map_err(|e| match e {
                 SweepError::Envelope(env) => SweepError::Envelope(format!("{why}; and {env}")),
@@ -551,7 +600,13 @@ fn loops_close(shape: &Shape) -> bool {
             let mut ex = Explorer::find(wx.current(), ShapeEnum::Edge);
             while ex.more() {
                 let e = Edge::from_shape_unchecked(ex.current().clone());
-                if !bt::degenerated(&e) {
+                // Internal and external edges bound nothing (a fuse leaves pieces of a tangent
+                // profile inside a face, dangling, as OCCT does): only the loops are checked.
+                let bounding = !matches!(
+                    ex.current().orientation(),
+                    occt_topo::Orientation::Internal | occt_topo::Orientation::External
+                );
+                if bounding && !bt::degenerated(&e) {
                     let (va, vz) = (first_vertex(&e, true), last_vertex(&e, true));
                     if va.as_shape().is_null() || vz.as_shape().is_null() {
                         return false;
@@ -592,6 +647,7 @@ pub fn sweep_solid_general(
         let (a, b) = f.range(t0, t1);
         return sweep_solid(tool, &Motion::from(f.motion), a, b);
     }
+    crate::timing::start();
     let tool = &crate::tool::healed(tool)?;
     let tl = Tool::new(tool)?;
     let tool_volume = occt_gprop::volume_properties_eps(tool, 1e-10, false, false)
@@ -599,7 +655,12 @@ pub fn sweep_solid_general(
         .0
         .mass()
         .abs();
-    crate::general::general_solid(&tl, motion, t0, t1, tool_volume)
+    let s = crate::general::general_solid(&tl, motion, t0, t1, tool_volume)?;
+    crate::tolerance::honest(&s)?;
+    crate::timing::mark("tolerances");
+    crate::valid::check(&s, "the swept solid")?;
+    crate::timing::mark("checked");
+    Ok(s)
 }
 
 /// `workpiece` with everything `tool` passes through under any rigid motion removed: the steady
@@ -631,5 +692,64 @@ pub fn sweep_cut_general(
             "the Boolean cut of the swept solid left a face whose boundary does not close".into(),
         ));
     }
+    crate::valid::check(&out, "the workpiece less the sweep")?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use occt_brepbuilder::{MakeEdge, MakeFace, MakePolygon};
+    use occt_geom::{HSurface, Plane, Surface};
+    use occt_gp::{Ax3, Pnt};
+    use occt_topo::topods::Builder;
+    use std::sync::Arc;
+
+    /// A face with an internal edge dangling inside it (as a fuse of a slide and an arc sweep
+    /// leaves, from the tangent profile at the join) has closed loops; only the internal edge
+    /// has no vertices taken as its ends.
+    #[test]
+    fn an_internal_dangling_edge_leaves_the_loops_closed() {
+        let pts = [
+            Pnt::new(0.0, 0.0, 0.0),
+            Pnt::new(4.0, 0.0, 0.0),
+            Pnt::new(4.0, 3.0, 0.0),
+            Pnt::new(0.0, 3.0, 0.0),
+        ];
+        let outer = MakePolygon::from_points(&pts, true)
+            .unwrap()
+            .wire()
+            .unwrap()
+            .clone();
+        let plane: HSurface = Arc::new(Surface::Plane(Plane::new(Ax3::default())));
+        let mut mf = MakeFace::surface_wire(&plane, &outer, true).unwrap();
+        let inner = MakeEdge::from_points(&Pnt::new(1.0, 1.0, 0.0), &Pnt::new(2.0, 1.5, 0.0))
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone();
+        let b = Builder;
+        let w = b.make_wire();
+        b.add(
+            w.as_shape(),
+            &inner.as_shape().oriented(occt_topo::Orientation::Internal),
+        )
+        .unwrap();
+        mf.add(&w).unwrap();
+        let face = mf.face_result().unwrap().clone().into_shape();
+        assert!(loops_close(&face));
+        // an open loop is still found
+        let open = MakePolygon::from_points(&pts[..3], false)
+            .unwrap()
+            .wire()
+            .unwrap()
+            .clone();
+        let face = MakeFace::surface_wire(&plane, &open, true)
+            .unwrap()
+            .face_result()
+            .unwrap()
+            .clone()
+            .into_shape();
+        assert!(!loops_close(&face));
+    }
 }

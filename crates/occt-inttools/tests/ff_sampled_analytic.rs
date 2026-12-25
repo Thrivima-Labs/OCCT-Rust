@@ -43,3 +43,15 @@ fn sampled_analytic_arcs_keep_their_points() {
         assert!(t < 9.0e-5, "tolerance {t:e}");
     }
 }
+
+/// A cylinder and a sphere meeting near the sphere's pole, along a curve that runs nearly along
+/// the cylinder's axis: the analytic line's parameter (an angle of the cylinder) hardly turns
+/// there, so the two vertices of the section were closer than ALineToWLine's parameter tolerance
+/// and nothing was put between them. The chord came out with a tolerance of 4.65e-4 (OCCT 8.0.2
+/// too) and its pcurve on the sphere sagged out of the face.
+#[test]
+fn sampled_analytic_fast_stretch_gets_points() {
+    let tols = curve_tolerances(include_str!("data/cylinder_sphere_near_pole.brep"));
+    assert_eq!(tols.len(), 1);
+    assert!(tols[0] < 1.0e-7, "tolerance {:e}", tols[0]);
+}

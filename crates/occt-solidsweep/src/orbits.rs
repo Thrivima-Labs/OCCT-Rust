@@ -38,6 +38,12 @@ pub(crate) struct Orbits<'a> {
     pub fr: Frame,
     pub sref: f64,
     ints: Vec<CurvesFaceIntersector>,
+    /// Each face's box (from its surface's poles and its tolerance, so holding the whole face),
+    /// a little enlarged: a piece of path whose poles' box misses it cannot meet the face.
+    boxes: Vec<Option<[f64; 6]>>,
+    /// Faces made of paths (`n̂ · V ≡ 0`, the walls of a swept solid): a path never crosses one,
+    /// it can only lie in it, which no path the callers probe does.
+    made_of_paths: Vec<bool>,
     /// Range of the orbit parameter over which a path can meet the tool (helical frames), or of
     /// the length along a line (slides).
     lo: f64,
@@ -49,8 +55,19 @@ pub(crate) struct Orbits<'a> {
 impl<'a> Orbits<'a> {
     pub fn new(tl: &'a Tool, fr: Frame, sref: f64) -> Result<Orbits<'a>> {
         let mut ints = Vec::with_capacity(tl.faces.len());
+        let mut boxes = Vec::with_capacity(tl.faces.len());
         for f in &tl.faces {
             ints.push(CurvesFaceIntersector::new(&f.face, true).map_err(cons("path intersector"))?);
+            let mut b = occt_bnd::bnd_box::BndBox::new();
+            boxes.push(
+                occt_bnd::brep_bnd_lib::add(f.face.as_shape(), &mut b, false)
+                    .ok()
+                    .and_then(|_| b.get().ok())
+                    .map(|(x0, y0, z0, x1, y1, z1)| {
+                        let g = 1e-6 * tl.scale;
+                        [x0 - g, y0 - g, z0 - g, x1 + g, y1 + g, z1 + g]
+                    }),
+            );
         }
         let margin = 0.01 * tl.scale;
         let (lo, hi) = match fr {
@@ -71,6 +88,10 @@ impl<'a> Orbits<'a> {
             fr,
             sref,
             ints,
+            boxes,
+            made_of_paths: (0..tl.faces.len())
+                .map(|fi| crate::contact::inert(tl, &fr, fi))
+                .collect(),
             lo,
             hi,
             contours: Vec::new(),
@@ -129,6 +150,9 @@ impl<'a> Orbits<'a> {
                     Dir::new(dh[0], dh[1], dh[2]).map_err(cons("path"))?,
                 ));
                 for (fi, it) in self.ints.iter_mut().enumerate() {
+                    if self.made_of_paths[fi] {
+                        continue;
+                    }
                     it.perform(&lin, self.lo, self.hi)
                         .map_err(cons("path intersection"))?;
                     collect(it, fi, self.tl, &mut raw, |w| add(x, mul(dh, w)))?;
@@ -140,9 +164,29 @@ impl<'a> Orbits<'a> {
                     let a0 = self.lo + (self.hi - self.lo) * i as f64 / n as f64;
                     let a1 = self.lo + (self.hi - self.lo) * (i + 1) as f64 / n as f64;
                     let trig = trig_bspline(a0, a1);
-                    let poles = (0..trig.cos.len())
+                    let poles: Vec<occt_gp::Pnt> = (0..trig.cos.len())
                         .map(|j| pnt(lift_trig(&fr, q, trig.cos[j], trig.sin[j], trig.phi[j])))
                         .collect();
+                    let pb = poles.iter().fold(
+                        [
+                            f64::INFINITY,
+                            f64::INFINITY,
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                            f64::NEG_INFINITY,
+                            f64::NEG_INFINITY,
+                        ],
+                        |b: [f64; 6], p: &occt_gp::Pnt| {
+                            [
+                                b[0].min(p.x()),
+                                b[1].min(p.y()),
+                                b[2].min(p.z()),
+                                b[3].max(p.x()),
+                                b[4].max(p.y()),
+                                b[5].max(p.z()),
+                            ]
+                        },
+                    );
                     let c =
                         BSplineCurve::new(poles, trig.knots.clone(), trig.mults.clone(), 9, false)
                             .map_err(cons("path"))?;
@@ -150,6 +194,15 @@ impl<'a> Orbits<'a> {
                     let hc: HCurve = std::sync::Arc::new(Curve::BSpline(c));
                     let ad = GeomAdaptorCurve::new(&hc).map_err(cons("path"))?;
                     for (fi, it) in self.ints.iter_mut().enumerate() {
+                        if self.made_of_paths[fi] {
+                            continue;
+                        }
+                        // (the piece lies in its poles' hull)
+                        if let Some(fb) = self.boxes[fi] {
+                            if (0..3).any(|k| pb[k] > fb[k + 3] || pb[k + 3] < fb[k]) {
+                                continue;
+                            }
+                        }
                         it.perform_curve(&ad, lo, hi)
                             .map_err(cons("path intersection"))?;
                         collect(it, fi, self.tl, &mut raw, |w| match hc.d0(w) {
@@ -157,6 +210,19 @@ impl<'a> Orbits<'a> {
                             Err(_) => [f64::NAN; 3],
                         })?;
                     }
+                }
+            }
+        }
+        // An intersector's crossing lies on the path only to its tolerance across the path; where
+        // the path meets the face at a grazing angle (beside a contour) its place along the path
+        // is off by far more, enough to stand apart from the same crossing found exactly below.
+        // Each is solved exactly from where it was found (`π(S(u, v)) = q`), so that one
+        // crossing found twice is one point.
+        for h in &mut raw {
+            if let Some(uv) = self.solve_on(h.face, h.uv, q) {
+                if self.tl.faces[h.face].inside(uv[0], uv[1]) {
+                    h.uv = uv;
+                    h.p = self.tl.faces[h.face].point(uv[0], uv[1]);
                 }
             }
         }
@@ -228,6 +294,35 @@ impl<'a> Orbits<'a> {
         ))
     }
 
+    /// The point of face `face` on the path through `q` (`π(S(u, v)) = q`), by Newton's method
+    /// from `uv`, to rounding; `None` where it does not converge.
+    fn solve_on(&self, face: usize, mut uv: V2, q: V2) -> Option<V2> {
+        let f = &self.tl.faces[face];
+        let fr = &self.fr;
+        let scale = self.tl.scale;
+        for _ in 0..40 {
+            let (p, su, sv) = f.d1(uv[0], uv[1]);
+            let dq = fr.dproject(p);
+            let j = [
+                [dot(dq[0], su), dot(dq[0], sv)],
+                [dot(dq[1], su), dot(dq[1], sv)],
+            ];
+            let r = sub2(fr.project(p, self.sref).0, q);
+            if norm2(r) <= 1e-13 * scale {
+                return Some(uv);
+            }
+            let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+            if det.is_nan() || det == 0.0 {
+                return None;
+            }
+            uv = [
+                uv[0] - (j[1][1] * r[0] - j[0][1] * r[1]) / det,
+                uv[1] - (j[0][0] * r[1] - j[1][0] * r[0]) / det,
+            ];
+        }
+        None
+    }
+
     /// The two crossings of the path through `q` with face `face` next to the point `uv_c` of
     /// one of its contours (where the path is tangent to the face), when the path passes on the
     /// face's side of the contour: exact solutions of `π(S(u, v)) = q`, both on the face.
@@ -238,7 +333,6 @@ impl<'a> Orbits<'a> {
     pub fn fold_pair(&self, face: usize, uv_c: V2, q: V2) -> Option<[Hit; 2]> {
         let f = &self.tl.faces[face];
         let fr = &self.fr;
-        let scale = self.tl.scale;
         let jac = |uv: V2| {
             let (p, su, sv) = f.d1(uv[0], uv[1]);
             let dq = fr.dproject(p);
@@ -270,24 +364,7 @@ impl<'a> Orbits<'a> {
             return None;
         }
         let k = mul2(k, 1.0 / kn);
-        let newton = |mut uv: V2| -> Option<V2> {
-            for _ in 0..40 {
-                let (p, j) = jac(uv);
-                let r = sub2(fr.project(p, self.sref).0, q);
-                if norm2(r) <= 1e-13 * scale {
-                    return Some(uv);
-                }
-                let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
-                if det.is_nan() || det == 0.0 {
-                    return None;
-                }
-                uv = [
-                    uv[0] - (j[1][1] * r[0] - j[0][1] * r[1]) / det,
-                    uv[1] - (j[0][0] * r[1] - j[1][0] * r[0]) / det,
-                ];
-            }
-            None
-        };
+        let newton = |uv: V2| self.solve_on(face, uv, q);
         let span = ((f.ub[1] - f.ub[0]).abs() + (f.ub[3] - f.ub[2]).abs()).max(1e-300);
         let mut eps = 0.05 * span;
         for _ in 0..16 {

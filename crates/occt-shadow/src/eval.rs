@@ -11686,10 +11686,12 @@ mod tests {
         let area = PI / 4.0 * (23.0f64.powi(2) - 17.0f64.powi(2)) - 2.0 * (f(23.0) - f(17.0));
         let want = 484.0 * 4.0 - area * 4.0;
         let plate = w.bodies.iter().find(|b| b.id == "plate").expect("plate");
+        // The cut's walls come from the envelope as B-spline faces: the body's own volume
+        // (`body_volume_props`, adaptive there), not the fixed rule, which is 3e-5 off on them.
         assert!(
-            (body_volume(plate) - want).abs() < 1e-6,
+            (mass_of(plate).mass() - want).abs() < 1e-6,
             "{} vs {want}",
-            body_volume(plate)
+            mass_of(plate).mass()
         );
         let pin = w.bodies.iter().find(|b| b.id == "pin").expect("pin");
         assert!(

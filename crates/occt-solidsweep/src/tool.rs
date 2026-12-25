@@ -173,6 +173,15 @@ impl EdgeGeom {
         }
     }
 
+    /// The edge's curve in world coordinates.
+    pub fn world_curve(&self) -> Option<occt_geom::Curve> {
+        let c = self.curve.as_ref()?;
+        match &self.tr {
+            Some(tr) => c.transformed(tr).ok(),
+            None => Some((**c).clone()),
+        }
+    }
+
     /// The edge's point and derivative (world coordinates).
     pub fn d1(&self, t: f64) -> (V3, V3) {
         let Some(c) = &self.curve else {
@@ -391,7 +400,12 @@ impl Tool {
                 let k = emap.find_index(e.as_shape());
                 let idx = if k == 0 {
                     emap.add(e.as_shape());
-                    let (c, loc, t0, t1) = bt::curve(&e);
+                    let (c, loc, mut t0, mut t1) = bt::curve(&e);
+                    if c.is_none() {
+                        // a degenerate edge: no 3D curve, and the range is its pcurves' (a
+                        // null 3D representation can carry any range at all)
+                        (t0, t1) = bt::range(&e);
+                    }
                     let tr = if loc.is_identity() {
                         None
                     } else {

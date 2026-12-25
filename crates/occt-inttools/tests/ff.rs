@@ -147,9 +147,10 @@ fn inttools_ff_differential() {
                     let pm = c3d.d0(0.5 * (fp + lp)).unwrap();
                     let pl = c3d.d0(lp).unwrap();
                     if name == "bez_bez" {
-                        // Closed Bezier/Bezier loop: IntTools_TopolTool sampling override is not yet
-                        // injectable into occt-intss's concrete TopolTool, so PrmPrm starts at a
-                        // different seam point. Verify exact closed loop & on-surface accuracy.
+                        // Closed Bezier/Bezier loop: the start points follow IntTools_TopolTool's
+                        // sampling now, so the loop starts and ends at OCCT's point; the approximation
+                        // (its tolerance and its parametrisation) is still not OCCT's. Verify the ends,
+                        // the closed loop and on-surface accuracy.
                         let bz = |p: &Pnt, z0: f64, b: f64| {
                             let (u, v) = (p.x() / 2.0, p.y() / 2.0);
                             z0 + b * (2.0 * u * (1.0 - u)) * (2.0 * v * (1.0 - v))
@@ -160,6 +161,16 @@ fn inttools_ff_differential() {
                             assert!(err < 1e-7, "bez_bez surface residual {err:e}");
                         }
                         assert!(ic.tolerance() < 1e-6, "bez_bez tol {}", ic.tolerance());
+                        ag.check_all(
+                            &format!("ff.{name}[{i}].pf"),
+                            &[pf.x(), pf.y(), pf.z()],
+                            &fa::<3>(&ec["pf"]),
+                        );
+                        ag.check_all(
+                            &format!("ff.{name}[{i}].pl"),
+                            &[pl.x(), pl.y(), pl.z()],
+                            &fa::<3>(&ec["pl"]),
+                        );
                     } else {
                         ag.check(|| format!("ff.{name}[{i}].tol"), ic.tolerance(), f(&ec["tol"]));
                         ag.check_all(&format!("ff.{name}[{i}].pf"), &[pf.x(), pf.y(), pf.z()], &fa::<3>(&ec["pf"]));

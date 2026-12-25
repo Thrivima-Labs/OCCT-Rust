@@ -175,3 +175,108 @@ fn root_chain_ends_on_the_leaning_face_mirrored() {
         .clone();
     check("mirrored", &rounded(part, true));
 }
+
+// A root round running out under a notch whose curved wall is tangent to the root's wall: a plate
+// with a quarter-round notch (radius 25 about (25, 60)) on a block that runs on under the notch.
+// The root edge, x = 50 on the plate's underside from y = 0 to the tangent point y = 60, is
+// rounded 10. Its contact line on the underside runs off the underside over the notch's foot, so
+// the round ends on the notch's cylinder (the blend stays out of it), as NIST CTC-01's lug roots
+// end on the waist walls.
+//
+// OCCT 8.0.2 builds no valid solid here (BRepCheck fails, volume about 37,000 too big), so the
+// golden is exact instead: the plate is 10 × (7375 − 625π/4) and the block 150,000. The round is
+// ∫ from x = 40 to 50 of (10 − √(100 − (x − 40)²)) · (60 − √(625 − (x − 25)²)) dx
+// = 1089.49318462728813, which is the round's section times its length outside the cylinder.
+const NOTCH_GOLDEN: f64 = 219930.75466339324;
+
+fn notched_plate_on_block() -> Shape {
+    let line = |a: (f64, f64), b: (f64, f64)| {
+        MakeEdge::from_points(&Pnt::new(a.0, a.1, 0.0), &Pnt::new(b.0, b.1, 0.0))
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone()
+    };
+    let circ: HCurve = Arc::new(Curve::Circle(
+        Circle::new(
+            Ax2::new(Pnt::new(25.0, 60.0, 0.0), Dir::DZ, Dir::DX).unwrap(),
+            25.0,
+        )
+        .unwrap(),
+    ));
+    let edges = vec![
+        line((0.0, 0.0), (100.0, 0.0)),
+        line((100.0, 0.0), (100.0, 100.0)),
+        line((100.0, 100.0), (50.0, 100.0)),
+        line((50.0, 100.0), (50.0, 60.0)),
+        MakeEdge::curve_params(&circ, 1.5 * PI, TAU)
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone(),
+        line((25.0, 35.0), (0.0, 35.0)),
+        line((0.0, 35.0), (0.0, 0.0)),
+    ];
+    let wire = MakeWire::from_edges(&edges)
+        .unwrap()
+        .wire()
+        .unwrap()
+        .clone();
+    let pl: HSurface = Arc::new(Surface::Plane(Plane::new(
+        Ax3::new(Pnt::new(0.0, 0.0, 0.0), Dir::DZ, Dir::DX).unwrap(),
+    )));
+    let face = MakeFace::surface_wire(&pl, &wire, true)
+        .unwrap()
+        .face_result()
+        .unwrap()
+        .clone();
+    let plate = MakePrism::new(face.as_shape(), &Vec3::new(0.0, 0.0, 10.0), true, true)
+        .unwrap()
+        .shape
+        .clone();
+    let block = MakeBox::from_corners(&Pnt::new(50.0, 0.0, -30.0), &Pnt::new(100.0, 100.0, 0.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    Fuse::new(plate, block).shape().clone()
+}
+
+#[test]
+fn root_round_ends_on_a_tangent_notch_wall() {
+    let part = notched_plate_on_block();
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut ex = Explorer::find(&part, ShapeEnum::Edge);
+    while ex.more() {
+        let e = to_edge(ex.current()).unwrap();
+        ex.next();
+        let (Some(cv), f, l) = brep_tool::curve_transformed(&e).unwrap() else {
+            continue;
+        };
+        let m = cv.value(0.5 * (f + l)).unwrap();
+        if m.z().abs() < 1e-7
+            && (m.x() - 50.0).abs() < 1e-7
+            && m.y() < 60.0
+            && !edges.iter().any(|o| o.as_shape().is_same(e.as_shape()))
+        {
+            edges.push(e);
+        }
+    }
+    assert_eq!(edges.len(), 1, "the root edge under the plate");
+    let mut f = MakeFillet::new(part);
+    f.add_radius(10.0, &edges[0]);
+    f.build();
+    assert!(f.is_done(), "{:?}", f.last_error());
+    let s = f.shape().unwrap().clone();
+    let ana = occt_check::Analyzer::new(&s, true).unwrap();
+    assert!(
+        ana.is_valid(&s).unwrap(),
+        "the rounded part is a valid solid"
+    );
+    let v = brep_gprop::volume_properties(&s, false, false)
+        .unwrap()
+        .mass();
+    assert!(
+        (v - NOTCH_GOLDEN).abs() <= 1e-9 * NOTCH_GOLDEN,
+        "volume {v} against the exact {NOTCH_GOLDEN}"
+    );
+}

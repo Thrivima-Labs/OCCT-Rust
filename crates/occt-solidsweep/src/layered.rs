@@ -393,15 +393,18 @@ fn cand_point(sh: &Shadow, curves: &[ContactCurve], c: &Cand, t: f64) -> Result<
 /// over the same piece of shadow, and the candidates whose shadows coincide with its own.
 fn contour_sources(sh: &Shadow, ai: usize) -> Vec<(Cand, f64, f64)> {
     let arc = &sh.all_arcs[ai];
-    let mut out = vec![(sh.cands[arc.cand].clone(), arc.s0, arc.s1)];
-    for b in &sh.arc_aliases[ai] {
+    let mut out = Vec::new();
+    // each arc over this piece of shadow, with the candidates dropped as coinciding with its own
+    // (a face made of paths has several edges over one shadow: the arc of one of them can stand
+    // for an edge whose own candidate was dropped as an alias of another arc's)
+    for b in std::iter::once(arc).chain(&sh.arc_aliases[ai]) {
         out.push((sh.cands[b.cand].clone(), b.s0, b.s1));
-    }
-    let (a0, a1) = sh.cands[arc.cand].range();
-    for c in &sh.aliases[arc.cand] {
-        let (b0, b1) = c.range();
-        let at = |s: f64| b0 + (b1 - b0) * (s - a0) / (a1 - a0);
-        out.push((c.clone(), at(arc.s0), at(arc.s1)));
+        let (a0, a1) = sh.cands[b.cand].range();
+        for c in &sh.aliases[b.cand] {
+            let (c0, c1) = c.range();
+            let at = |s: f64| c0 + (c1 - c0) * (s - a0) / (a1 - a0);
+            out.push((c.clone(), at(b.s0), at(b.s1)));
+        }
     }
     out
 }
@@ -426,14 +429,23 @@ fn contour_point(
     let q = sh.eval(arc.cand, t);
     let proj =
         |x: f64| -> Result<V2> { Ok(sh.fr.project(cand_point(sh, curves, al, x)?, sh.sref).0) };
+    // which way round the other contour runs: the nearer of the two proportional guesses, or
+    // on an arc whose ends are one point of the shadow (a closed contour, where near its ends
+    // both guesses are near), as decided inside the arc
     let w = (t - arc.s0) / (arc.s1 - arc.s0);
-    let g1 = b0 + (b1 - b0) * w;
-    let g2 = b1 + (b0 - b1) * w;
-    let mut x = if dist2(proj(g1)?, q) <= dist2(proj(g2)?, q) {
-        g1
-    } else {
-        g2
-    };
+    let (g1, g2) = (b0 + (b1 - b0) * w, b1 + (b0 - b1) * w);
+    let looped =
+        dist2(sh.eval(arc.cand, arc.s0), sh.eval(arc.cand, arc.s1)) <= VERTEX_TOL * sh.tool.scale;
+    let mut same = dist2(proj(g2)?, q) - dist2(proj(g1)?, q);
+    if looped {
+        same = 0.0;
+        for wk in [0.3, 0.7] {
+            let qk = sh.eval(arc.cand, arc.s0 + (arc.s1 - arc.s0) * wk);
+            same += dist2(proj(b1 + (b0 - b1) * wk)?, qk) - dist2(proj(b0 + (b1 - b0) * wk)?, qk);
+        }
+    }
+    let guess = if same >= 0.0 { g1 } else { g2 };
+    let mut x = guess;
     let (lo, hi) = (b0.min(b1), b0.max(b1));
     let h = 1e-7 * (hi - lo);
     for _ in 0..60 {
@@ -450,7 +462,44 @@ fn contour_point(
             break;
         }
     }
-    let p = cand_point(sh, curves, al, x)?;
+    let mut p = cand_point(sh, curves, al, x)?;
+    if dist2(sh.fr.project(p, sh.sref).0, q) > 1e-9 * sh.tool.scale {
+        // Newton strayed (a contour parameterized unevenly against the arc's, round a closed
+        // shadow where its two ends meet): every point of the contour on `q`, the one nearest
+        // the proportional guess
+        let d = |x: f64| -> f64 { proj(x).map_or(f64::INFINITY, |r| dist2(r, q)) };
+        let m = 128;
+        let hs = (hi - lo) / m as f64;
+        let ds: Vec<f64> = (0..=m).map(|i| d(lo + hs * i as f64)).collect();
+        let g = 0.5 * (5f64.sqrt() - 1.0);
+        let mut best: Option<f64> = None;
+        for i in 0..=m {
+            if (i > 0 && ds[i] > ds[i - 1]) || (i < m && ds[i] > ds[i + 1]) {
+                continue;
+            }
+            let (mut l, mut h) = (
+                (lo + hs * (i as f64 - 1.0)).max(lo),
+                (lo + hs * (i as f64 + 1.0)).min(hi),
+            );
+            for _ in 0..200 {
+                let (xa, xb) = (h - g * (h - l), l + g * (h - l));
+                if d(xa) < d(xb) {
+                    h = xb;
+                } else {
+                    l = xa;
+                }
+            }
+            let xm = 0.5 * (l + h);
+            if d(xm) <= 1e-9 * sh.tool.scale
+                && best.is_none_or(|bx| (xm - guess).abs() < (bx - guess).abs())
+            {
+                best = Some(xm);
+            }
+        }
+        if let Some(bx) = best {
+            p = cand_point(sh, curves, al, bx)?;
+        }
+    }
     if dist2(sh.fr.project(p, sh.sref).0, q) > 1e-9 * sh.tool.scale {
         return Err(SweepError::Envelope(
             "a contour whose shadow coincides with another could not be followed".into(),
@@ -878,34 +927,37 @@ fn wall(
             false,
         )
         .map_err(cons("wall pcurve"))?;
-        // checked at the midpoints between the nodes
+        // checked at the midpoints between the nodes: against the other curve, and against the
+        // wall's own point for it (solved as at the nodes). Only the second is the pcurve's
+        // error, and only it is refined: the first also holds the two fits' own errors, which
+        // no pcurve can remove (refining on it would split forever where they add up)
         err = f_b.err.max(f_o.err);
         let mut bad = Vec::new();
         for k in 0..par_n.len() - 1 {
             let wm = 0.5 * (par_n[k] + par_n[k + 1]);
+            let tm = 0.5 * (tau_n[k] + tau_n[k + 1]);
             let q2 = c2.value(wm).map_err(cons("wall pcurve"))?;
             let on = from_pnt(&surf.d0(q2.x(), q2.y()).map_err(cons("wall"))?);
-            let ex = from_pnt(&f_o.c3.value(wm).map_err(cons("wall"))?);
-            let e = norm(sub(on, ex));
-            if e > tol {
-                bad.push(k);
-            }
-            err = err.max(e);
-        }
-        rounds += 1;
-        if bad.is_empty() || rounds > 12 {
-            break c2;
-        }
-        for &k in bad.iter().rev() {
-            let wm = 0.5 * (par_n[k] + par_n[k + 1]);
-            let tm = 0.5 * (tau_n[k] + tau_n[k + 1]);
             let pm = from_pnt(&f_o.c3.value(wm).map_err(cons("wall"))?);
+            err = err.max(norm(sub(on, pm)));
             let mut q = pcurve_point(tm, pm)?;
             q[1] = if base_is_lo {
                 q[1].max(0.0)
             } else {
                 q[1].min(0.0)
             };
+            let onq = from_pnt(&surf.d0(q[0], q[1]).map_err(cons("wall"))?);
+            // (and only where the solved point is nearer the other curve than the pcurve is:
+            // a solve that lands elsewhere is no refinement)
+            if norm(sub(on, onq)) > tol && norm(sub(onq, pm)) < norm(sub(on, pm)) {
+                bad.push((k, wm, tm, q));
+            }
+        }
+        rounds += 1;
+        if bad.is_empty() || rounds > 12 {
+            break c2;
+        }
+        for &(k, wm, tm, q) in bad.iter().rev() {
             par_n.insert(k + 1, wm);
             tau_n.insert(k + 1, tm);
             uv_n.insert(k + 1, q);
@@ -1152,6 +1204,7 @@ pub(crate) fn layered_solid(
     let sref = sh.sref;
     let mut ob = Orbits::new(tl, *fr, sref)?.with_contours(&sh.curves);
     let len = t1 - t0;
+    crate::timing::mark("layered: arrangement");
     // 1. the orbit test and the plan, arc by arc
     let mut plans = Vec::with_capacity(sh.all_arcs.len());
     let mut multi = false;
@@ -1166,6 +1219,7 @@ pub(crate) fn layered_solid(
     let curves = &sh.curves;
     let split = split_tool(tl, fr, true)?;
     let mut max_tol = split.max_tol;
+    crate::timing::mark("layered: plans");
     // 2. cast curves, as edges on their faces
     let mut casts: Vec<Vec<(Edge, bool)>> = vec![Vec::new(); tl.faces.len()];
     let bld = Builder;
@@ -1209,6 +1263,7 @@ pub(crate) fn layered_solid(
         casts[c.face].push((e, c.start));
         let _ = &ft.taus;
     }
+    crate::timing::mark("layered: casts");
     // 3. sheets: pieces split along the casts, kept where a probe finds a group end
     let speed_tol = 1e-6 * scale;
     let mut faces: Vec<Shape> = Vec::new();
@@ -1323,6 +1378,7 @@ pub(crate) fn layered_solid(
             }
         }
     }
+    crate::timing::mark("layered: sheets");
     // 4. walls
     for p in &plans {
         for w in &p.walls {
@@ -1361,8 +1417,10 @@ pub(crate) fn layered_solid(
             faces.len()
         );
     }
+    crate::timing::mark("layered: walls");
     // 5. sew and certify
     let solid = sew_solid(&faces, max_tol, scale)?;
+    crate::timing::mark("layered: sewn");
     let v = occt_gprop::volume_properties_eps(&solid, 1e-9, false, false)
         .map_err(cons("volume"))?
         .0
@@ -1379,7 +1437,9 @@ pub(crate) fn layered_solid(
             "the layered sweep does not bound the volume its sheets sweep (it has {v:.9}, its sheets {expect:.9})"
         )));
     }
+    crate::timing::mark("layered: volume certified");
     certify_paths(&solid, &mut ob, fr, sref, t0, t1, &sh)?;
+    crate::timing::mark("layered: paths certified");
     Ok(Some(solid))
 }
 

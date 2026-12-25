@@ -284,6 +284,19 @@ impl MakeChamfer {
         self.my_builder.mode()
     }
 
+    /// Mitre the corners (not in OCCT 8.0.2, whose chamfers close a corner of three or more with
+    /// a corner face, and give up at four): each chamfer runs on until it meets its neighbours, so
+    /// where chamfers meet at a corner the solid is cut by all of their planes. Every face at a
+    /// chamfered edge and at its corners must be planar, and the edges convex; otherwise `build`
+    /// refuses with the reason.
+    pub fn set_mitre(&mut self, mitre: bool) {
+        self.my_builder.set_mitre(mitre);
+    }
+
+    pub fn mitre(&self) -> bool {
+        self.my_builder.mitre()
+    }
+
     /// `Add(E)`: add an edge without a chamfer distance set yet.
     pub fn add(&mut self, e: &Edge) {
         self.my_builder.add_edge(e.clone());

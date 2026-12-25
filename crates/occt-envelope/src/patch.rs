@@ -85,6 +85,14 @@ pub struct RawShell<'a> {
     pub inside: Box<dyn Fn(V3) -> f64 + Sync + 'a>,
     /// The size of the problem.
     pub size: f64,
+    /// Sides glued to nothing. A raw boundary need not close where it lies wholly outside the
+    /// solid (a sheet carried past a workpiece it cuts): nothing of it is kept there, and a kept
+    /// face that reached such a side would leave its loop open and be refused.
+    pub free: Vec<(usize, Side)>,
+    /// Sides that are single points in space (a sheet born at a point, a fan's centre): glued to
+    /// nothing, closed by themselves. A trimmed face that runs along one has a degenerate edge
+    /// there.
+    pub collapsed: Vec<(usize, Side)>,
 }
 
 /// A triangulation of the raw boundary with glued vertices shared.
@@ -164,6 +172,19 @@ pub fn mesh(shell: &RawShell, grids: &[(usize, usize)]) -> Result<Mesh, String> 
             }
         }
     }
+    // a collapsed side's points are one vertex
+    for &(p, side) in &shell.collapsed {
+        let (nu, nv) = grids[p];
+        let (i0, j0) = side_index(side, 0, nu, nv);
+        for k in 1..=side_len(side, nu, nv) {
+            let (i, j) = side_index(side, k, nu, nv);
+            let x = find(&mut parent, id(p, i0, j0));
+            let y = find(&mut parent, id(p, i, j));
+            if x != y {
+                parent[x.max(y)] = x.min(y);
+            }
+        }
+    }
     // representatives
     let mut rep = vec![0usize; total];
     for (k, r) in rep.iter_mut().enumerate() {
@@ -187,6 +208,10 @@ pub fn mesh(shell: &RawShell, grids: &[(usize, usize)]) -> Result<Mesh, String> 
                 let c = id(p, i + 1, j + 1);
                 let e = id(p, i, j + 1);
                 for t in [[a, b, c], [a, c, e]] {
+                    // a triangle on a collapsed side is a segment
+                    if rep[t[0]] == rep[t[1]] || rep[t[1]] == rep[t[2]] || rep[t[0]] == rep[t[2]] {
+                        continue;
+                    }
                     tris.push([rep[t[0]], rep[t[1]], rep[t[2]]]);
                     tri_patch.push(p);
                     tri_uv.push([uvs[t[0]], uvs[t[1]], uvs[t[2]]]);

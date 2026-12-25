@@ -474,8 +474,12 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report)
         let hi = if i + 1 < cs.len() { cs[i + 1] } else { cs[0] + c.len };
         Ok((i, cs[i], hi))
     };
-    let mut pool = VertexPool { pts: Vec::new(), tol: 1e-6 * size };
+    // ends that are one vertex meet to the curves' accuracy (the widest merge measured on the
+    // bench's tumbles is 2e-11 of the size); a coarser pool would fold a short piece between
+    // two near cuts into one vertex
+    let mut pool = VertexPool { pts: Vec::new(), tol: 1e-8 * size };
     let mut edges: HashMap<(usize, usize), EdgeRec> = HashMap::new();
+    let mut degenerate: HashMap<(usize, usize), Edge> = HashMap::new();
     let mut faces: Vec<(Face, HSurface, bool)> = Vec::new();
     for (fi, df) in tr.faces.iter().enumerate() {
         let fit = fits[fi].as_ref().unwrap();
@@ -487,6 +491,31 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report)
                 let (i, lo, hi) = piece(e)?;
                 let forward = e.sb > e.sa;
                 let key = (e.g, i);
+                if let crate::trim::GKind::Collapsed { patch, .. } = tr.curves[e.g].kind {
+                    // a side that is one point: a degenerate edge, with its pcurve on this face
+                    // alone (no other face sees a collapsed side)
+                    if charts[fi].is_some() {
+                        return Err(EnvelopeError::Topology("a face at a swallowtail's tip runs along a collapsed side".into()));
+                    }
+                    if degenerate.contains_key(&key) {
+                        return Err(EnvelopeError::Topology("a collapsed side bounds two faces".into()));
+                    }
+                    let lc = LCurve { g: e.g, side: 0 };
+                    let at = |w: f64| ctx.uv(lc, lo + (hi - lo) * w);
+                    let mid = at(0.5);
+                    let v = pool.get(shell.patches[patch].eval(mid[0], mid[1]));
+                    let pc = fit_escalating::<2>(&at, 0.5 * etol).map_err(approx)?;
+                    let edge = Builder.make_edge(None, 1e-7);
+                    Builder.add(edge.as_shape(), &v.as_shape().oriented(Orientation::Forward)).map_err(kernel("degenerate edge"))?;
+                    Builder.add(edge.as_shape(), &v.as_shape().oriented(Orientation::Reversed)).map_err(kernel("degenerate edge"))?;
+                    Builder.update_edge_pcurve(&edge, Some(pcurve_of(&pc)?), Some(&surf), &Location::default(), 1e-7).map_err(kernel("degenerate edge"))?;
+                    Builder.degenerated(&edge, true).map_err(kernel("degenerate edge"))?;
+                    Builder.range(&edge, 0.0, 1.0, false).map_err(kernel("degenerate edge"))?;
+                    let o = if forward { Orientation::Forward } else { Orientation::Reversed };
+                    Builder.add(wire.as_shape(), &edge.as_shape().oriented(o)).map_err(kernel("wire"))?;
+                    degenerate.insert(key, edge);
+                    continue;
+                }
                 if let std::collections::hash_map::Entry::Vacant(slot) = edges.entry(key) {
                     // the 3D curve, and each view's pcurve with its error measured in space on its
                     // patch (next to a degenerate end the crossing's parameters are known to
@@ -543,7 +572,17 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report)
                     let v1 = pool.get(c3.eval(0.0));
                     let v2 = if tr.curves[e.g].closed && tr.cuts[e.g].len() <= 1 { v1.clone() } else { pool.get(c3.eval(1.0)) };
                     let curve = bspline_curve(&c3)?;
-                    let edge = MakeEdge::curve_vertices_params(&curve, &v1, &v2, 0.0, 1.0)
+                    let made = MakeEdge::curve_vertices_params(&curve, &v1, &v2, 0.0, 1.0);
+                    if made.as_ref().map_or(true, |m| m.edge().is_err()) && std::env::var("ENVELOPE_DEBUG").is_ok() {
+                        eprintln!(
+                            "edge not made: curve {:?} piece {lo}..{hi} from {:?} to {:?}, same vertex {}",
+                            tr.curves[e.g],
+                            c3.eval(0.0),
+                            c3.eval(1.0),
+                            v1.is_same(&v2)
+                        );
+                    }
+                    let edge = made
                         .map_err(kernel("edge"))?
                         .edge()
                         .map_err(kernel("edge"))?
@@ -651,6 +690,10 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report)
             let t = vtol.entry(id).or_insert(0.0);
             *t = t.max(etol_e);
         }
+    }
+    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+        let worst = pool.pts.iter().map(|x| x.2).fold(0.0, f64::max);
+        eprintln!("vertices: {}, widest merge {worst:.2e} ({:.2e} of the size)", pool.pts.len(), worst / size);
     }
     for (_, v, spread) in &pool.pts {
         let t = vtol.get(&v.as_shape().tshape_addr()).copied().unwrap_or(1e-7).max(1.5 * spread).max(1e-7);

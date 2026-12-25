@@ -2352,6 +2352,132 @@ fn concave_planar_end_clip_plane(
     trim.map(|(_, n_end)| (*end_pnt, n_end))
 }
 
+/// A cylindrical wall at a concave blend's end that hollows into the part (a notch's curved wall)
+/// and stands on one of the blend's faces, across the blend's contact line on that face. The
+/// contact line runs off that face over the wall's foot, so the blend is bounded by the wall's
+/// cylinder, as OCCT bounds a blend that meets a face at its end
+/// (ChFi3d_Builder::PerformIntersectionAtEnd): the blend keeps out of the cylinder.
+#[derive(Clone, Copy)]
+struct CylinderEndClip {
+    axis: Lin,
+    radius: f64,
+}
+
+impl CylinderEndClip {
+    fn contains(&self, p: &Pnt) -> bool {
+        self.axis.distance(p) < self.radius - precision::confusion()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn concave_cylinder_end_clip(
+    current_solid: &Shape,
+    current_vol: f64,
+    end_pnt: &Pnt,
+    n1: &Vec3,
+    n2: &Vec3,
+    w1: &Vec3,
+    w2: &Vec3,
+    d1: f64,
+    d2: f64,
+    f1_fp: &FaceFingerprint,
+    f2_fp: &FaceFingerprint,
+) -> Option<CylinderEndClip> {
+    let vol_sign = if current_vol >= 0.0 { 1.0 } else { -1.0 };
+    let mut ex_f = occt_topo::Explorer::find(current_solid, ShapeEnum::Face);
+    while ex_f.more() {
+        let f_sh = ex_f.current().clone();
+        ex_f.next();
+        let Ok(face) = to_face(&f_sh) else { continue };
+        let fp = FaceFingerprint::from_face(&face);
+        if fp.matches(f1_fp) || fp.matches(f2_fp) {
+            continue;
+        }
+        let mut touches = false;
+        let mut ex_v = occt_topo::Explorer::find(&f_sh, ShapeEnum::Vertex);
+        while ex_v.more() {
+            if let Ok(v) = occt_topo::topods::vertex(ex_v.current()) {
+                if brep_tool::pnt(&v).distance(end_pnt) < 1e-4 {
+                    touches = true;
+                    break;
+                }
+            }
+            ex_v.next();
+        }
+        if !touches {
+            continue;
+        }
+        let (Some(hs), loc) = brep_tool::surface(&face) else { continue };
+        let hs_w = if loc.is_identity() {
+            hs
+        } else if let Ok(s) = hs.transformed(loc.transformation()) {
+            Arc::new(s)
+        } else {
+            continue;
+        };
+        let Surface::Cylinder(cyl) = hs_w.as_ref() else { continue };
+        let pos = cyl.position();
+        // The surface's own normal points away from the axis on a right-handed frame.
+        let handed = if pos.direct() { 1.0 } else { -1.0 };
+        let s_ori = if f_sh.orientation() == Orientation::Reversed { -1.0 } else { 1.0 };
+        if handed * s_ori * vol_sign > 0.0 {
+            // The part lies inside the cylinder: a boss's wall, not a notch's.
+            continue;
+        }
+        let a = Vec3::from_dir(pos.direction());
+        let (w, d) = if a.dot(n1).abs() > 1.0 - 1e-9 {
+            (w1, d1)
+        } else if a.dot(n2).abs() > 1.0 - 1e-9 {
+            (w2, d2)
+        } else {
+            continue;
+        };
+        let clip = CylinderEndClip {
+            axis: Lin::from_pnt_dir(*pos.location(), *pos.direction()),
+            radius: cyl.radius(),
+        };
+        if clip.contains(&end_pnt.translated(&w.scaled(d))) {
+            return Some(clip);
+        }
+    }
+    None
+}
+
+/// Cut a cylinder end clip out of a tool solid and its tracked blend faces, near `end_pnt`.
+fn clip_tool_by_cylinder(
+    tool: Shape,
+    blend_faces: Vec<Shape>,
+    clip: &CylinderEndClip,
+    end_pnt: &Pnt,
+    span: f64,
+) -> Result<(Shape, Vec<Shape>)> {
+    let h = span.max(1.0) * 4.0;
+    let along = Vec3::from_dir(clip.axis.direction());
+    let foot = clip.axis.location().translated(
+        &along.scaled(Vec3::from_points(clip.axis.location(), end_pnt).dot(&along) - 0.5 * h),
+    );
+    let axes = Ax2::from_pnt_dir(foot, *clip.axis.direction());
+    let cyl = occt_prim::api::MakeOneAxis::cylinder_axes(axes, clip.radius, h)
+        .solid()
+        .map_err(|e| Error::Message(e.to_string()))?
+        .into_shape();
+    let bop = Cut::new(tool, cyl);
+    if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
+        return Err(Error::NotDone("cylinder clip failed on concave fillet tool"));
+    }
+    let clipped = unwrap_single_solid(bop.shape().clone())?;
+    let mut out_blends = Vec::new();
+    for bf in &blend_faces {
+        let m = bop.modified(bf);
+        if !m.is_empty() {
+            out_blends.extend(m.iter().cloned());
+        } else if !bop.is_deleted(bf) {
+            out_blends.push(bf.clone());
+        }
+    }
+    Ok((clipped, out_blends))
+}
+
 /// Clip a tool solid and its tracked blend faces to the half-space `n_out · (x - pt) <= 0`.
 fn clip_tool_by_halfspace(
     tool: Shape,
@@ -2540,8 +2666,25 @@ fn build_step_tool(
                 )
             };
 
-            // Validate setback doesn't wildly overshoot the adjacent faces.
             let ue_v = Vec3::from_dir(u_e);
+            let concave_round = !*is_convex
+                && matches!(&spec.op, OpParams::Fillet { variable: false, .. });
+            let cyl_clip = |end: &Pnt| {
+                concave_round
+                    .then(|| {
+                        concave_cylinder_end_clip(
+                            current_solid, current_vol, end, n1, n2, &w1, &w2, d1, d2, f1_fp,
+                            f2_fp,
+                        )
+                    })
+                    .flatten()
+            };
+            let (cyl0, cyl1) = (cyl_clip(p0), cyl_clip(p1));
+            let in_cyl_clip =
+                |p: &Pnt| cyl0.iter().chain(cyl1.iter()).any(|c| c.contains(p));
+
+            // Validate setback doesn't wildly overshoot the adjacent faces. A contact point the
+            // end's cylinder clip cuts away is bounded by that clip, not by the face.
             let anchors = [
                 p0.translated(&ue_v.scaled(0.5 * len)),
                 p0.translated(&ue_v.scaled(0.25 * len)),
@@ -2553,10 +2696,10 @@ fn build_step_tool(
             for &anc in &anchors {
                 let p_t1 = anc.translated(&w1.scaled(d1)).translated(&n1.scaled(-tiny_in));
                 let p_t2 = anc.translated(&w2.scaled(d2)).translated(&n2.scaled(-tiny_in));
-                if matches!(classify_pnt(clf, &p_t1), State::In | State::On) {
+                if in_cyl_clip(&p_t1) || matches!(classify_pnt(clf, &p_t1), State::In | State::On) {
                     t1_ok = true;
                 }
-                if matches!(classify_pnt(clf, &p_t2), State::In | State::On) {
+                if in_cyl_clip(&p_t2) || matches!(classify_pnt(clf, &p_t2), State::In | State::On) {
                     t2_ok = true;
                 }
             }
@@ -2723,6 +2866,13 @@ fn build_step_tool(
                 let (t_cl, bf_cl) = clip_tool_by_halfspace(tool, blend_faces, &pt, &nc, span)?;
                 tool = t_cl;
                 blend_faces = bf_cl;
+            }
+            for (clip, end) in [(cyl0, p0), (cyl1, p1)] {
+                if let Some(c) = clip {
+                    let (t_cl, bf_cl) = clip_tool_by_cylinder(tool, blend_faces, &c, end, span)?;
+                    tool = t_cl;
+                    blend_faces = bf_cl;
+                }
             }
 
             if shape_volume(&tool) < 0.0 {

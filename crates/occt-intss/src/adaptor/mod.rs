@@ -6,6 +6,7 @@
 
 pub mod hsurface_tool;
 pub mod hvertex;
+mod int_tools_sampling;
 pub mod topol_tool;
 
 pub use hvertex::{HVertex, HVertexHandle};

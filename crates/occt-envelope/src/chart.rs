@@ -119,8 +119,7 @@ pub struct Graph {
     fpos: Vec<f64>,
     pub ylo: f64,
     pub yhi: f64,
-    /// the range Y follows the curves over; beyond, it goes on as its Taylor polynomial of
-    /// degree two at the range's end
+    /// the range Y follows the curves over; beyond, it goes on along its tangent
     clo: f64,
     ihi: f64,
     /// the face's side of the split line: coordinate `axis` on side `sign` of `at`; the half
@@ -230,12 +229,13 @@ impl Graph {
         let dx = 1e-3 * len;
         // (where the crossing ends or turns back before the range does, Y goes on smoothly past
         // its last point: only along the face's own edges must it be the curve's)
-        let outside = |x: f64| {
+        let outside = |x: f64, slack: f64| {
             let q = c.eval(shell, if tip.end == 0 { x } else { len - x });
-            (0..2).all(|side| !cell.contains([q[2 * side], q[2 * side + 1]], 0.0))
+            (0..2).all(|side| !cell.contains([q[2 * side], q[2 * side + 1]], slack))
         };
         let mut left = false;
-        while cs.last().unwrap().1 > ylo {
+        // (followed as far as it can bound the cell's faces: a little past the cell)
+        while cs.last().unwrap().1 > ylo && !(left && outside(x, 0.25)) {
             x += dx;
             if x > len {
                 break;
@@ -245,7 +245,7 @@ impl Graph {
                 break;
             }
             cs.push((x, s));
-            left |= outside(x);
+            left |= outside(x, 0.0);
         }
         if !left {
             return Err(format!(
@@ -258,7 +258,7 @@ impl Graph {
         let (flo, fhi) = if tip.axis == 0 { (fd[2], fd[3]) } else { (fd[0], fd[1]) };
         let mut is: Vec<(f64, f64)> = vec![(free0, 0.0)];
         let df = 1e-3 * (fhi - flo);
-        while is.last().unwrap().1 < yhi {
+        while is.last().unwrap().1 < yhi && (is.last().unwrap().0 - free0).abs() <= 1.25 * hfree {
             let f = is.last().unwrap().0 + dir * df;
             if f < flo || f > fhi {
                 break;
@@ -277,6 +277,14 @@ impl Graph {
             return Err("the split line at a swallowtail's tip turns back inside its cell".into());
         }
         let (clo, ihi) = (cs.last().unwrap().1, is.last().unwrap().1);
+        if std::env::var("ENVELOPE_CHART").is_ok() {
+            eprintln!(
+                "chart: s range [{smin:.3e}, {smax:.3e}], crossing to {clo:.3e} ({} samples, x {:.3e} of {len:.3e}), split line to {ihi:.3e} ({} samples)",
+                cs.len(),
+                cs.last().unwrap().0,
+                is.len()
+            );
+        }
         // y at s on either, by bisection between the samples
         let y_of = |samples: &[(f64, f64)], point: &dyn Fn(f64) -> V3, s: f64| -> f64 {
             let k = samples.windows(2).position(|w| (w[0].1 - s) * (w[1].1 - s) <= 0.0).unwrap_or(samples.len() - 2);
@@ -363,14 +371,11 @@ impl Graph {
             return None;
         }
         if s < self.clo || s > self.ihi {
+            // on along its tangent: the chart needs Y only C¹ (a second derivative estimated at
+            // the curve's last points would be as noisy as those points)
             let e = if s < self.clo { self.clo } else { self.ihi };
-            let h = 1e-4 * (self.ihi - self.clo);
-            let k = if s < self.clo { 1.0 } else { -1.0 };
             let (y0, d0) = self.y_in(e);
-            let (_, d1) = self.y_in(e + k * h);
-            let d2 = (d1 - d0) / (k * h);
-            let x = s - e;
-            return Some((y0 + d0 * x + 0.5 * d2 * x * x, d0 + d2 * x));
+            return Some((y0 + d0 * (s - e), d0));
         }
         Some(self.y_in(s))
     }
