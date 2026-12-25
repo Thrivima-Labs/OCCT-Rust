@@ -87,7 +87,7 @@
 //! * Refused: other tool shapes (non-convex polyhedra, tapered worms), a face sliding in its own
 //!   plane at an instant (a bevel pinion's tooth centred on the line of contact, at mid-mesh),
 //!   polyhedral sheets that run along each other (a hypoid tooth sliding along its length: their
-//!   crossings cannot be classified), hobs whose flanks' contact runs off to infinity over the
+//!   crossings' ends and pieces are not certified), hobs whose flanks' contact runs off to infinity over the
 //!   blank (helicons), small-angle crossings not certified in space, conical points too near an
 //!   end pose or degenerate, and ends of crossings whose continuation is not accurate to 1e-6.
 //!

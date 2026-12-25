@@ -160,7 +160,7 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 | hob whose flanks' contact runs off to infinity across the blank (helicon) | refused |
 | convex polyhedron, any compound motion (tumbling cube, prisms under crossed axes) | built when every step is vouched for; the tumbling cube passes |
 | a face sliding in its own plane at an instant (straight bevel pinion tooth at mid-mesh) | refused (`Unsupported`, names the time) |
-| hypoid pinion tooth | refused: the sheets of its long edges run nearly along each other, and a crossing piece cannot be classified |
+| hypoid pinion tooth | refused: the sheets of its long edges run nearly along each other; their crossings' degenerate ends and pieces are not certified |
 | non-convex polyhedra, spiroid gears, tapered threads | refused (`Unsupported`) |
 
 ## Tests
@@ -190,7 +190,7 @@ two-kernel consensus to 1e-9 (optimised builds only: about 3 minutes unoptimised
 | swept/plus-cut-wheel (planar, prism Boolean) | pass | 0.6 s (was 9.7 s) |
 | swept/tumbling-cube | pass (volume 2.6e-10, area 6.0e-10 from the two-kernel consensus, through STEP) | 1.2 s |
 | swept/straight-bevel-gear-cut-by-its-pinion | refused (a face slides in its own plane at t = 0) | 0.2 s |
-| swept/hypoid-gear-cut-by-its-pinion | refused (a crossing piece on an edge sheet cannot be classified) | 0.8 s |
+| swept/hypoid-gear-cut-by-its-pinion | refused (a crossing's degenerate end uncertain to 1.1e-5; before the least-squares continuation, a crossing piece on an edge sheet that could not be classified) | 0.4 s |
 
 Times come from a shared machine under load (load average 12 to 20 on 16 cores). The tip charts
 and the exact solves on soft crossing segments cost about 0.3 to 1 s per tumbling case. Planar
@@ -284,5 +284,6 @@ The sweep found three refusals with general causes, now fixed:
   swap. Building it needs that face as a sheet of its own at the instant (a planar patch glued to
   the edge sheets on either side), not a contact line's limit.
 - The hypoid pinion: the gear's turn slides the tooth nearly along its length, so the sheets of
-  its long edges cross each other at small angles along whole stretches; a piece of one crossing
-  is left with no step that tells it from the partner sheet.
+  its long edges cross each other at small angles along whole stretches; a degenerate end of one
+  crossing is placed only to 1.1e-5, and a piece of another is left with no step that tells it
+  from the partner sheet.
