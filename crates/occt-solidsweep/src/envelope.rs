@@ -996,10 +996,7 @@ pub(crate) fn envelope_solid(
             "the envelope does not bound the swept volume (it has about {v:.6}, the motion sweeps {expect:.9}): some path of the motion meets the tool twice, or the envelope folds through itself"
         )));
     }
-    let v = occt_gprop::volume_properties_eps(&solid, 1e-9, false, false)
-        .map_err(cons("volume"))?
-        .0
-        .mass();
+    let v = crate::volume::volume(&solid, fr, 1e-9)?;
     if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
         eprintln!(
             "envelope: volume {v} expected {expect} ({:.2e})",

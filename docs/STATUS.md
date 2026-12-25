@@ -156,6 +156,18 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     and each pcurve (it was up to 6.9 times below it). Together with skipping internal and external
     edges in the loop check, this makes the cuts of t-slot-round-a-corner and bull-nose-along-line-arc-line,
     and the drum 2e-6° off edge-on, pass.
+- **Round 6:**
+  - **STEP export.** Internal edges are left out of face bounds, and the file's uncertainty carries the
+    largest edge tolerance (the reader starts from it, as OCCT's does). bull-nose-along-line-arc-line's
+    cut now reads back closed and valid through occt-io, OCCT 7.9.3 and the harness measurer (occt-io).
+  - **flat-ring-swung.** The distance to a closed contact edge is refined around every local minimum
+    (a seam range 4 ulps off flipped the case to refused). Path crossings found by the intersector
+    are solved exactly, so a grazing crossing found twice is one point. `brep_write::write_exact`
+    (occt-shapediff) writes a `.brep` that reads back bit for bit.
+  - **Volume certificate along boundaries.** Faces made of the motion's paths are integrated round
+    their boundaries by Stokes (`volume.rs`), the rest by gprop: 11–31 ms where gprop took 180–540 ms,
+    agreeing with it to 1e-15–1e-10. bar-swung 724 -> 541 ms, bull-nose swung 465 -> 270 ms, drill
+    swung 555 -> 294 ms. The layered route's path certificate is now its largest cost (850 ms on flat-ring).
 
 ## Open follow-ups across crates
 

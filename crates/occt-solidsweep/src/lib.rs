@@ -119,6 +119,13 @@
 //! whose shadow ends in slivers 5e-8 wide, failed the gate without it). It costs 1–5% of a call (0.8–8 ms on the a2 repros).
 //! `OCCT_SWEEP_TIMING=1` prints the time of each stage.
 //!
+//! **The volume certificate's integral** (`volume`). On a face made of the motion's paths (an orbit
+//! sheet, a wall, a face the motion keeps in itself) the velocity is tangent, so the flux of `x/3`
+//! through it equals that of `x/3 − τV` for any `τ`, which with `V·∇τ = 1` is a curl: Stokes turns
+//! the face into a line integral round its boundary (taken on the face, through its pcurves), by
+//! adaptive Gauss–Kronrod. The other faces go to gprop at 1e-9. On the routes' solids it agrees with
+//! gprop to 1e-15–1e-12 (1e-10 on a screw) and takes 11–31 ms where gprop took 180–540 ms.
+//!
 //! An envelope whose coarse volume (Gauss–Kronrod to 1e-4, a few milliseconds) is already ten
 //! times its error estimate off the certificate's value is refused without the fine integral
 //! (hundreds of milliseconds): the screen can only refuse a route early, never pass a solid.
@@ -276,6 +283,7 @@ mod tolerance;
 mod tool;
 mod v3;
 mod valid;
+mod volume;
 
 pub use api::{sweep_cut, sweep_cut_general, sweep_solid, sweep_solid_general, sweep_within};
 pub use error::{Result, SweepError};
