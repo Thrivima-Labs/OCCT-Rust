@@ -26,11 +26,13 @@ pub mod face;
 pub mod gauss;
 pub mod gprops;
 pub mod inert;
+pub mod vinert_full;
 pub mod vinert_gk;
 
 pub use brep_gprop::{
     linear_properties, surface_properties, surface_properties_eps, volume_properties,
-    volume_properties_eps, volume_properties_gk, volume_properties_gk_plane,
+    volume_properties_eps, volume_properties_full, volume_properties_gk,
+    volume_properties_gk_plane,
 };
 pub use gprops::{GProps, PrincipalProps};
 
