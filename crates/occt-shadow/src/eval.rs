@@ -3963,7 +3963,34 @@ fn name_revol_faces(
     axis_origin: [f64; 3],
     axis_dir: [f64; 3],
 ) -> Vec<String> {
-    let faces = shape_faces_ordered(mr.shape());
+    let first: Vec<Shape> = mr.first_shape().into_iter().cloned().collect();
+    let last: Vec<Shape> = mr.last_shape().into_iter().cloned().collect();
+    name_revolved(
+        fid,
+        mr.shape(),
+        &first,
+        &last,
+        &mut |e: &Shape| mr.generated(e),
+        edge_tags,
+        axis_origin,
+        axis_dir,
+    )
+}
+
+/// gc-features' names for a revolved solid's faces: `start`, `end` and `rev.<edge>` (by the
+/// revolve's history, else by where a face sits along and away from the axis).
+#[allow(clippy::too_many_arguments)]
+fn name_revolved(
+    fid: &str,
+    shape: &Shape,
+    first: &[Shape],
+    last: &[Shape],
+    generated: &mut dyn FnMut(&Shape) -> Vec<Shape>,
+    edge_tags: &[(Edge, String)],
+    axis_origin: [f64; 3],
+    axis_dir: [f64; 3],
+) -> Vec<String> {
+    let faces = shape_faces_ordered(shape);
     let mut names: Vec<Option<String>> = vec![None; faces.len()];
     let centroids: Vec<[f64; 3]> = faces.iter().map(|f| extract_face_geom(f).centroid).collect();
 
@@ -3980,11 +4007,11 @@ fn name_revol_faces(
         }
     };
 
-    if let Some(first) = mr.first_shape() {
-        mark_shape_faces(first, &format!("{fid}.start"), &mut names);
+    for f in first {
+        mark_shape_faces(f, &format!("{fid}.start"), &mut names);
     }
-    if let Some(last) = mr.last_shape() {
-        mark_shape_faces(last, &format!("{fid}.end"), &mut names);
+    for l in last {
+        mark_shape_faces(l, &format!("{fid}.end"), &mut names);
     }
 
     for (edge, eid) in edge_tags {
@@ -3993,7 +4020,7 @@ fn name_revol_faces(
             edge.oriented(Orientation::Forward),
             edge.oriented(Orientation::Reversed),
         ] {
-            let gen_shapes = mr.generated(cand.as_shape());
+            let gen_shapes = generated(cand.as_shape());
             if !gen_shapes.is_empty() {
                 let label = format!("{fid}.rev.{eid}");
                 for gs in &gen_shapes {
@@ -4062,6 +4089,7 @@ fn eval_revolve(
     }
 
     let end = param_choice(params, "end", "blind");
+    let mut until: Option<(Shape, Face)> = None;
     let (start_deg, angle_deg) = match end {
         "full" => (0.0, 360.0),
         "two_directions" => {
@@ -4078,7 +4106,23 @@ fn eval_revolve(
             }
             (-a2, (a1 + a2).min(360.0))
         }
-        "up_to" => return FeatureOutcome::Skipped("revolve end `up_to`".to_string()),
+        // `up_to_rule` 2 (gc-features): Up to a face ends on the face's own shape. The angle to a
+        // plane through the axis, an edge or a point (and revolves saved before the stamp) is
+        // left to OCCT.
+        "up_to" => {
+            let target = param_refs(params, "up_to").first().copied();
+            match target.filter(|_| param_i64(params, "up_to_rule", 1) >= 2) {
+                Some(t) => match revolve_until_target(t, origin, dir, state) {
+                    Ok(Some(x)) => {
+                        until = Some(x);
+                        (0.0, 0.0)
+                    }
+                    Ok(None) => return FeatureOutcome::Skipped("revolve end `up_to`".to_string()),
+                    Err(e) => return FeatureOutcome::Err(e),
+                },
+                None => return FeatureOutcome::Skipped("revolve end `up_to`".to_string()),
+            }
+        }
         _ => {
             let a = param_angle_deg(params, "angle", vars, &state.angle_vars).unwrap_or(360.0);
             if a.abs() <= 1e-9 {
@@ -4126,6 +4170,22 @@ fn eval_revolve(
             (bp.face.as_shape().clone(), bp.edge_tags.clone())
         };
 
+        if let Some((sbase, target)) = &until {
+            match revolve_until_face(
+                fid,
+                &face_shape,
+                &edge_tags,
+                &ax1,
+                sbase,
+                target,
+                origin,
+                dir,
+            ) {
+                Ok(x) => built.push(x),
+                Err(e) => return FeatureOutcome::Err(e),
+            }
+            continue;
+        }
         let mr = match MakeRevol::new(&face_shape, &ax1, angle_deg.to_radians(), true) {
             Ok(m) => m,
             Err(e) => return FeatureOutcome::Err(format!("MakeRevol: {e}")),
@@ -4151,6 +4211,124 @@ fn eval_revolve(
         }
     }
     apply_body_op(fid, op, tool_shape, tool_names, &scope_ids, state)
+}
+
+/// Revolve Up to face, `up_to_rule` 2: the target face and its part, when the revolve must end on
+/// the face's surface. `None` for a target that is no face, or a plane through the axis (the
+/// angle to it is the same either way).
+fn revolve_until_target(
+    target: &str,
+    origin: [f64; 3],
+    dir: [f64; 3],
+    state: &EvalState,
+) -> Result<Option<(Shape, Face)>, String> {
+    let Some(entry) = state.find_face(target) else {
+        return Ok(None);
+    };
+    let g = extract_face_geom(&entry.face);
+    if let SurfKind::Plane { normal, .. } = g.surf {
+        let d = scale3(dir, 1.0 / len3(dir));
+        if dot3(normal, d).abs() < 1e-9 && dot3(sub3(origin, g.centroid), normal).abs() < 1e-6 {
+            return Ok(None);
+        }
+    }
+    let sbase = state
+        .bodies
+        .get(&entry.body_id)
+        .ok_or("the Up to face's part is gone")?
+        .clone();
+    Ok(Some((sbase, entry.face.clone())))
+}
+
+/// The revolve of `face` about `ax1` up to `target`, a face of `sbase`
+/// (`occt_feat::MakeRevol`, the feature alone, `perform_until`), with gc-features' face names.
+/// The form ends on the target's surface extended without bound, so first every sampled point of
+/// the profile's boundary must meet the face itself on its circle about the axis.
+#[allow(clippy::too_many_arguments)]
+fn revolve_until_face(
+    fid: &str,
+    face: &Shape,
+    edge_tags: &[(Edge, String)],
+    ax1: &Ax1,
+    sbase: &Shape,
+    target: &Face,
+    origin: [f64; 3],
+    dir: [f64; 3],
+) -> Result<(Shape, Vec<String>), String> {
+    let mut inter = occt_classify::brep_class3d::CurvesFaceIntersector::with_tolerance(
+        target, 1e-7, true, false,
+    )
+    .map_err(|e| format!("Up to face: {e}"))?;
+    let line = occt_gp::Lin::new(*ax1);
+    let (o, d) = (ax1.location(), ax1.direction());
+    let mut ex = occt_topo::Explorer::find(face, ShapeEnum::Edge);
+    while ex.more() {
+        let e = Edge::from_shape_unchecked(ex.current().clone());
+        ex.next();
+        let Ok((Some(c), f, l)) = bt::curve_transformed(&e) else {
+            continue;
+        };
+        for k in 0..=16 {
+            let p = c
+                .d0(f + (l - f) * k as f64 / 16.0)
+                .map_err(|e| format!("profile edge: {e}"))?;
+            let r = line.distance(&p);
+            if r < 1e-9 {
+                continue;
+            }
+            let along = (p.x() - o.x()) * d.x() + (p.y() - o.y()) * d.y() + (p.z() - o.z()) * d.z();
+            let foot = Pnt::new(
+                o.x() + d.x() * along,
+                o.y() + d.y() * along,
+                o.z() + d.z() * along,
+            );
+            let frame = occt_gp::Ax2::new(
+                foot,
+                *ax1.direction(),
+                Dir::new(p.x() - foot.x(), p.y() - foot.y(), p.z() - foot.z())
+                    .map_err(|e| format!("revolve: {e:?}"))?,
+            )
+            .map_err(|e| format!("revolve: {e:?}"))?;
+            inter
+                .perform_circle(
+                    &occt_gp::Circ::new(frame, r).map_err(|e| format!("revolve: {e:?}"))?,
+                    -1e-9,
+                    2.0 * std::f64::consts::PI,
+                )
+                .map_err(|e| format!("Up to face: {e}"))?;
+            if !(1..=inter.nb_pnt()).any(|i| inter.state(i) != occt_topo::top_abs::State::Out) {
+                return Err("the Up to face does not cross the whole profile as it turns: pick an Up to face that lies across the whole profile".to_string());
+            }
+        }
+    }
+    let mut mr = occt_feat::MakeRevol::new(sbase, face, None, ax1, 2, false);
+    mr.perform_until(target.as_shape())
+        .map_err(|e| format!("{e}: pick an Up to face that lies across the whole profile"))?;
+    if !mr.is_done() {
+        return Err("the revolve cannot end on the Up to face: pick a face that lies across the whole profile".to_string());
+    }
+    let shape = ensure_positive_solid(mr.shape().clone());
+    let first = mr.form.first_shape().to_vec();
+    let last = mr.form.last_shape().to_vec();
+    let mut names = name_revolved(
+        fid,
+        &shape,
+        &first,
+        &last,
+        &mut |e: &Shape| mr.form.generated(e).to_vec(),
+        edge_tags,
+        origin,
+        dir,
+    );
+    // The form's last shape for Until is not the end face: the end is the face on the target's
+    // surface.
+    let tg = extract_face_geom(target);
+    for (i, f) in shape_faces_ordered(&shape).iter().enumerate() {
+        if face_match_score(&tg, &extract_face_geom(f), true).is_some() {
+            names[i] = format!("{fid}.end");
+        }
+    }
+    Ok((shape, names))
 }
 
 /// Apply `new` / `add` / `remove` / `intersect` of `tool_shape` against `state.bodies`,
@@ -11688,6 +11866,111 @@ mod tests {
         assert_eq!(w.features_status["ms"]["status"], "error");
         let msg = w.features_status["ms"]["message"].as_str().unwrap();
         assert!(msg.contains("corner"), "{msg}");
+    }
+
+    #[test]
+    fn revolve_up_to_face_ends_on_the_face_itself() {
+        // A 4 × 4 square at x 10…14, z 0…4 turned about z towards +y. A block's face y = 5 is met
+        // at θ = asin(5 / r): 4 ∫ r asin(5 / r) dr over [10, 14] = 4 [F(14) − F(10)],
+        // F(r) = r²/2 asin(5/r) + 5/2 √(r² − 25). A cylinder r 8 standing at (0, 15) is met at
+        // sin θ = (r² + 161) / 30r (Gauss–Legendre against the same integral).
+        let base = |x1: f64| {
+            vec![
+                ms_rect(
+                    "sk_blk",
+                    "A",
+                    "frame:0,0,-2;0,0,1;1,0,0",
+                    0.0,
+                    5.0,
+                    x1,
+                    15.0,
+                ),
+                ms_extrude("blk", "B", "region:sk_blk:l1+l2+l3+l4", 8.0),
+                ms_circle("sk_cy", "C", "frame:0,0,-2;0,0,1;1,0,0", 0.0, 15.0, 8.0),
+                ms_extrude("cy", "D", "region:sk_cy:c1", 8.0),
+                ms_rect(
+                    "sk_sq",
+                    "E",
+                    "frame:0,0,0;0,-1,0;1,0,0",
+                    10.0,
+                    0.0,
+                    14.0,
+                    4.0,
+                ),
+            ]
+        };
+        let rev = |target: &str| {
+            feat(
+                "rv",
+                "F",
+                "revolve",
+                json!({
+                    "profiles": {"t": "refs", "v": ["region:sk_sq:l1+l2+l3+l4"]},
+                    "axis": {"t": "refs", "v": ["axis:z"]},
+                    "operation": {"t": "choice", "v": "new"},
+                    "end": {"t": "choice", "v": "up_to"},
+                    "up_to": {"t": "refs", "v": [target]},
+                    "up_to_rule": {"t": "json", "v": 2}
+                }),
+            )
+        };
+        let gl = |g: &dyn Fn(f64) -> f64, a: f64, b: f64| {
+            let x = [0.0, 0.538_469_310_105_683_1, 0.906_179_845_938_664];
+            let w = [
+                0.568_888_888_888_888_9,
+                0.478_628_670_499_366_5,
+                0.236_926_885_056_189_1,
+            ];
+            let n = 64;
+            let mut s = 0.0;
+            for i in 0..n {
+                let (lo, hi) = (
+                    a + (b - a) * i as f64 / n as f64,
+                    a + (b - a) * (i + 1) as f64 / n as f64,
+                );
+                let (m, h) = (0.5 * (lo + hi), 0.5 * (hi - lo));
+                s += h * w[0] * g(m);
+                for k in 1..3 {
+                    s += h * w[k] * (g(m + h * x[k]) + g(m - h * x[k]));
+                }
+            }
+            s
+        };
+        let big_f = |r: f64| r * r / 2.0 * (5.0 / r).asin() + 2.5 * (r * r - 25.0).sqrt();
+        for (target, want) in [
+            ("face:blk.side.l1", 4.0 * (big_f(14.0) - big_f(10.0))),
+            (
+                "face:cy.side.c1",
+                4.0 * gl(
+                    &|r: f64| r * ((r * r + 161.0) / (30.0 * r)).asin(),
+                    10.0,
+                    14.0,
+                ),
+            ),
+        ] {
+            let mut f = base(20.0);
+            f.push(rev(target));
+            let w = eval_studio_for_worker(&ms_kind(f));
+            assert!(w.eligible, "{:?}", w.fallback_reason);
+            assert_eq!(
+                w.features_status["rv"]["status"], "ok",
+                "{target}: {:?}",
+                w.features_status["rv"]
+            );
+            let v = part_volume(&w, "rv");
+            assert!(
+                (v - want).abs() < 1e-7 * want,
+                "up to {target}: {v} vs {want}"
+            );
+            let names = &w.bodies.iter().find(|b| b.id == "rv").unwrap().face_names;
+            assert!(names.iter().any(|n| n == "rv.end"), "{names:?}");
+        }
+        // A face the profile's outer corners pass beside (the block only to x 10) is refused.
+        let mut f = base(10.0);
+        f.push(rev("face:blk.side.l1"));
+        let w = eval_studio_for_worker(&ms_kind(f));
+        let msg = format!("{:?} {:?}", w.fallback_reason, w.features_status.get("rv"));
+        assert!(msg.contains("whole profile"), "{msg}");
     }
 
     #[test]
