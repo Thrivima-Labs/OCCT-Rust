@@ -1049,6 +1049,7 @@ pub(crate) fn envelope_solid(
         wall_samples,
         max_tol,
     } = split_tool(tl, fr, true)?;
+
     // faces sliding within themselves: their swept regions in their own planes
     let flat = crate::inert::swept_inert_faces(tl, fr, t0, t1)?;
     crate::timing::mark("envelope: inert faces");
@@ -1077,6 +1078,10 @@ pub(crate) fn envelope_solid(
             crate::occlusion::refuse_hidden(&flags, "a curve the slide carries")?;
         }
     }
+    // pieces of one face on one side split only by its seam, as one face (after the test
+    // above, which reads the pieces in the tool face's own parameters)
+    let trailing = crate::exact::merge_across_seams(trailing, &tl.faces)?;
+    let leading = crate::exact::merge_across_seams(leading, &tl.faces)?;
     let mut faces: Vec<Shape> = Vec::new();
     let loc0 = Location::new(&motion_trsf(fr, t0));
     let loc1 = Location::new(&motion_trsf(fr, t1));

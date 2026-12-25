@@ -60,12 +60,11 @@ fn ball_slid_is_a_capsule_with_a_cylinder() {
         );
         assert!(rel(vol(&s), ve) < 1e-10, "{d:?}: {} vs {ve}", vol(&s));
         assert!(rel(area(&s), ae) < 1e-10, "{d:?}: {} vs {ae}", area(&s));
+        // the wall one face, each half ball one face (its pieces across the seam merged)
         let t = face_types(&s);
         assert_eq!(t.get("Cylinder"), Some(&1), "{d:?}: {t:?}");
-        assert!(
-            t.keys().all(|k| k == "Cylinder" || k == "Sphere"),
-            "{d:?}: {t:?}"
-        );
+        assert_eq!(t.get("Sphere"), Some(&2), "{d:?}: {t:?}");
+        assert_eq!(t.len(), 2, "{d:?}: {t:?}");
     }
 }
 
@@ -108,9 +107,12 @@ fn leaning_cylinder_slid_aslant() {
             .unwrap_or_else(|e| panic!("{d:?}: {e}"));
         let ve = convex_slid(PI * r * r * h, 2.0 * r * h * sin + PI * r * r * cos, d);
         assert!(rel(vol(&s), ve) < 1e-10, "{d:?}: {} vs {ve}", vol(&s));
+        // each half of the side one face, two generator planes and the two ends (an end the
+        // slide runs in sweeps a plane region; one it crosses, its circle sweeps an extrusion)
         let t = face_types(&s);
         assert!(!t.contains_key("BSplineSurface"), "{d:?}: {t:?}");
-        assert!(t.get("Plane").is_some_and(|n| *n >= 2), "{d:?}: {t:?}");
+        assert_eq!(t.get("Cylinder"), Some(&2), "{d:?}: {t:?}");
+        assert_eq!(t.get("Plane"), Some(&4), "{d:?}: {t:?}");
     }
 }
 
@@ -153,8 +155,18 @@ fn ball_end_mill_slid_aslant() {
         eprintln!("mill slid {d:?}: {:?}", t.elapsed());
         let ve = convex_slid(v0, 2.0 * r * h * sin + PI * r * r * (1.0 + cos) / 2.0, d);
         assert!(rel(vol(&s), ve) < 1e-10, "{d:?}: {} vs {ve}", vol(&s));
+        // the shank's two halves, the ball's wall, the two generator planes, the top, the two
+        // ball pieces, and (unless the slide is level) the extrusion of the top circle's arc
         let t = face_types(&s);
         assert!(!t.contains_key("BSplineSurface"), "{d:?}: {t:?}");
+        assert_eq!(t.get("Cylinder"), Some(&3), "{d:?}: {t:?}");
+        assert_eq!(t.get("Plane"), Some(&3), "{d:?}: {t:?}");
+        assert_eq!(t.get("Sphere"), Some(&2), "{d:?}: {t:?}");
+        assert_eq!(
+            t.get("SurfaceOfExtrusion").copied().unwrap_or(0),
+            usize::from(d[2] != 0.0),
+            "{d:?}: {t:?}"
+        );
     }
 }
 

@@ -21,7 +21,7 @@ use crate::v3::*;
 use occt_approx::interpolate::Interpolator;
 use occt_brepbuilder::MakeFace;
 use occt_geom::geom2d::{BSplineCurve2d, GeomCurve2d};
-use occt_geom::{Circle, Curve, GeomCurve, HCurve, HSurface, Surface};
+use occt_geom::{Circle, Curve, GeomCurve, GeomSurface, HCurve, HSurface, Surface};
 use occt_gp::{Ax2, Ax3, Dir, Pnt2d};
 use occt_topo::Shape;
 use std::f64::consts::PI;
@@ -494,12 +494,25 @@ pub(crate) fn merge_circles(
                 }) else {
                     continue;
                 };
-                let (Some(end_i), Some(start_j)) = (at(&ci, bi), at(&cj, aj)) else {
+                let (Some(start_i), Some(end_i), Some(start_j), Some(end_j)) =
+                    (at(&ci, ai), at(&ci, bi), at(&cj, aj), at(&cj, bj))
+                else {
                     continue;
                 };
                 let total = (bi - ai) + (bj - aj);
-                if norm(sub(end_i, start_j)) <= 1e-9 * scale && total <= 2.0 * PI + 1e-12 {
-                    circles[i] = (ci, ai, ai + total.min(2.0 * PI));
+                if total > 2.0 * PI + 1e-12 {
+                    continue;
+                }
+                // i then j, or j then i, both now turning the same way
+                let joined = if norm(sub(end_i, start_j)) <= 1e-9 * scale {
+                    Some((ci, ai, ai + total.min(2.0 * PI)))
+                } else if norm(sub(end_j, start_i)) <= 1e-9 * scale {
+                    Some((cj, aj, aj + total.min(2.0 * PI)))
+                } else {
+                    None
+                };
+                if let Some(c) = joined {
+                    circles[i] = c;
                     circles.remove(j);
                     merged = true;
                     break 'pairs;
@@ -603,4 +616,206 @@ fn line_wall(fr: &Frame, c3: &HCurve, a: f64, b: f64, t0: f64, t1: f64) -> Resul
             .as_shape()
             .clone(),
     ))
+}
+
+/// Pieces of one tool face of revolution (a cylinder, cone, sphere or torus) on the same side,
+/// split from each other only by a stretch of the face's seam, made one face: built on the same
+/// surface turned about its axis so that its seam falls outside the merged region, every edge
+/// kept with its parameter curve moved by the turn (and the second piece's by the period it was
+/// across the seam). The merged face must have the two pieces' area; a pair that does not is
+/// left as it was (two faces, which is valid, only less simple).
+pub(crate) fn merge_across_seams(
+    pieces: Vec<(occt_topo::Face, usize)>,
+    faces: &[FaceGeom],
+) -> Result<Vec<(occt_topo::Face, usize)>> {
+    let mut list = pieces;
+    'again: loop {
+        for i in 0..list.len() {
+            for j in 0..list.len() {
+                if i == j || list[i].1 != list[j].1 {
+                    continue;
+                }
+                if let Some(f) = merged_pair(&list[i].0, &list[j].0, &faces[list[i].1].face)? {
+                    let fi = list[i].1;
+                    list.remove(i.max(j));
+                    list.remove(i.min(j));
+                    list.push((f, fi));
+                    continue 'again;
+                }
+            }
+        }
+        return Ok(list);
+    }
+}
+
+/// [`merge_across_seams`] for one pair: the merged face, or `None`.
+fn merged_pair(
+    p: &occt_topo::Face,
+    q: &occt_topo::Face,
+    tool_face: &occt_topo::Face,
+) -> Result<Option<occt_topo::Face>> {
+    use occt_topo::brep::tool as bt;
+    use occt_topo::{Builder, Edge, Face, Orientation, ShapeEnum};
+    let (Some(hs), loc) = bt::surface(tool_face) else {
+        return Ok(None);
+    };
+    let axis = match &*hs {
+        Surface::Cylinder(c) => *c.axis(),
+        Surface::Cone(c) => *c.axis(),
+        Surface::Sphere(c) => *c.axis(),
+        Surface::Torus(c) => *c.axis(),
+        _ => return Ok(None),
+    };
+    let pf = Face::from_shape_unchecked(p.as_shape().oriented(Orientation::Forward));
+    let qf = Face::from_shape_unchecked(q.as_shape().oriented(Orientation::Forward));
+    for f in [&pf, &qf] {
+        match bt::surface(f) {
+            (Some(s), _) if Rc::ptr_eq(&s, &hs) => {}
+            _ => return Ok(None),
+        }
+    }
+    // each face's loops in order, the outer first, each edge as the loop runs it
+    let loops = |f: &Face| -> Result<Vec<Vec<Edge>>> {
+        let outer = occt_brepbuilder::tools::outer_wire(f).map_err(cons("outer wire"))?;
+        let mut ws = vec![outer.clone()];
+        let mut ex = occt_topo::top_exp::Explorer::find(f.as_shape(), ShapeEnum::Wire);
+        while ex.more() {
+            let w = occt_topo::Wire::from_shape_unchecked(ex.current().clone());
+            if !w.as_shape().is_same(outer.as_shape()) {
+                ws.push(w);
+            }
+            ex.next();
+        }
+        let mut out = Vec::new();
+        for w in ws {
+            let mut l = Vec::new();
+            let mut we = occt_brepadaptor::WireExplorer::with_face(&w, f).map_err(cons("wire"))?;
+            while we.more() {
+                l.push(we.current().clone());
+                we.next().map_err(cons("wire"))?;
+            }
+            out.push(l);
+        }
+        Ok(out)
+    };
+    let (lp, lq) = (loops(&pf)?, loops(&qf)?);
+    // the one stretch of seam the outer loops share
+    let shared: Vec<(usize, usize)> = (0..lp[0].len())
+        .flat_map(|i| (0..lq[0].len()).map(move |j| (i, j)))
+        .filter(|&(i, j)| lp[0][i].as_shape().is_same(lq[0][j].as_shape()))
+        .collect();
+    let [(ip, iq)] = shared[..] else {
+        return Ok(None);
+    };
+    let seam = &lp[0][ip];
+    if !bt::is_closed_on_surface(seam, Some(&hs), &loc) {
+        return Ok(None);
+    }
+    let pc_mid = |e: &Edge, f: &Face| -> Option<V2> {
+        let (Some(c), a, b, _) = bt::curve_on_surface(e, f) else {
+            return None;
+        };
+        c.value(0.5 * (a + b)).ok().map(|p| [p.x(), p.y()])
+    };
+    let (Some(up), Some(uq)) = (pc_mid(seam, &pf), pc_mid(&lq[0][iq], &qf)) else {
+        return Ok(None);
+    };
+    let delta = up[0] - uq[0];
+    if (delta.abs() - 2.0 * PI).abs() > 1e-9 || (up[1] - uq[1]).abs() > 1e-9 {
+        return Ok(None);
+    }
+    // the merged region's spread in u
+    let (mut umin, mut umax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (ls, f, du) in [(&lp, &pf, 0.0), (&lq, &qf, delta)] {
+        for e in ls.iter().flatten() {
+            if e.as_shape().is_same(seam.as_shape()) {
+                continue;
+            }
+            let (Some(c), a, b, _) = bt::curve_on_surface(e, f) else {
+                return Ok(None);
+            };
+            for k in 0..=8 {
+                let Ok(q2) = c.value(a + (b - a) * k as f64 / 8.0) else {
+                    return Ok(None);
+                };
+                umin = umin.min(q2.x() + du);
+                umax = umax.max(q2.x() + du);
+            }
+        }
+    }
+    if umax - umin >= 2.0 * PI - 1e-9 {
+        return Ok(None);
+    }
+    // the surface turned so that u + s on it is u on the face's own (s centring the region)
+    let s = PI - 0.5 * (umin + umax);
+    let probe = [0.5 * (umin + umax), up[1]];
+    let p0 = hs.value(probe[0], probe[1]).map_err(cons("seam merge"))?;
+    let mut turned: Option<HSurface> = None;
+    for ang in [-s, s] {
+        let mut rot = occt_gp::Trsf::new();
+        rot.set_rotation(&axis, ang);
+        let t = Rc::new(hs.transformed(&rot).map_err(cons("seam merge"))?);
+        let p1 = t
+            .value(probe[0] + s, probe[1])
+            .map_err(cons("seam merge"))?;
+        if p0.distance(&p1) <= 1e-12 * (1.0 + from_pnt(&p0).iter().map(|x| x.abs()).sum::<f64>()) {
+            turned = Some(t);
+            break;
+        }
+    }
+    let Some(ns) = turned else {
+        return Ok(None);
+    };
+    // the merged loops: p's outer loop with the seam replaced by the rest of q's, then holes
+    let n_p = lp[0].len();
+    let n_q = lq[0].len();
+    let mut outer: Vec<(Edge, &Face, f64)> = Vec::new();
+    // q's loop from just after the seam round to just before it, then p's
+    outer.extend((1..n_q).map(|k| (lq[0][(iq + k) % n_q].clone(), &qf, s + delta)));
+    outer.extend((1..n_p).map(|k| (lp[0][(ip + k) % n_p].clone(), &pf, s)));
+    let mut all: Vec<Vec<(Edge, &Face, f64)>> = vec![outer];
+    all.extend(
+        lp[1..]
+            .iter()
+            .map(|l| l.iter().map(|e| (e.clone(), &pf, s)).collect()),
+    );
+    all.extend(
+        lq[1..]
+            .iter()
+            .map(|l| l.iter().map(|e| (e.clone(), &qf, s + delta)).collect()),
+    );
+    let bld = Builder;
+    let nf = bld.make_face_loc(Some(ns.clone()), &loc, bt::tolerance_face(tool_face));
+    for l in &all {
+        let w = bld.make_wire();
+        for (e, f, du) in l {
+            let (Some(c), a, b, _) = bt::curve_on_surface(e, f) else {
+                return Ok(None);
+            };
+            let mut sh = occt_gp::Trsf2d::new();
+            sh.set_translation(&occt_gp::Vec2d::new(*du, 0.0));
+            let c2 = c.transformed(&sh).map_err(cons("seam merge"))?;
+            let tol = bt::tolerance_edge(e);
+            bld.update_edge_pcurve(e, Some(Rc::new(c2)), Some(&ns), &loc, tol)
+                .map_err(cons("seam merge"))?;
+            bld.range_on_surface(e, Some(&ns), &loc, a, b)
+                .map_err(cons("seam merge"))?;
+            bld.add(w.as_shape(), e.as_shape())
+                .map_err(cons("seam merge"))?;
+        }
+        bld.add(nf.as_shape(), w.as_shape())
+            .map_err(cons("seam merge"))?;
+    }
+    let area = |f: &Face| {
+        occt_gprop::surface_properties_eps(f.as_shape(), 1e-9, false)
+            .map(|r| r.0.mass())
+            .unwrap_or(f64::NAN)
+    };
+    let (a0, a1) = (area(&pf) + area(&qf), area(&nf));
+    if (a1 - a0).abs().is_nan() || (a1 - a0).abs() > 1e-9 * a0.abs() {
+        return Ok(None);
+    }
+    Ok(Some(Face::from_shape_unchecked(
+        nf.as_shape().oriented(p.as_shape().orientation()),
+    )))
 }

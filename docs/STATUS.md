@@ -135,6 +135,12 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   generator: exact, to 1e-10 against the convex closed form. A slide shorter than the tolerance faces are sewn with
   (1e-6 of the tool's size) is refused with that reason (it was refused before too, by a construction failure or the
   certificate); a ball slid 1e-5 is still the capsule.
+- **Fewer faces (round 5, a):** pieces of one tool face of revolution on one side, split only by its seam, are made
+  one face on the surface turned about its axis (the seam moved out of the region; every edge keeps its exact
+  parameter curve, moved by the turn; checked by area, else left as two valid faces); wall pieces of one circle cut
+  at a seam or a pole are one wall. A ball-end mill slid aslant is now 9 faces with no fitted surface (3 cylinders,
+  3 planes, 2 sphere pieces, 1 extrusion; was 12 with 5 B-splines), 14–28 ms CPU a move (was 30–62): the shadow
+  measure (~9 ms) and the volume certificate (~8 ms) are most of it.
 - **Cylinders slid along their axes (round 5):** the steady slide refused any face sliding within itself that was not
   flat (a ball-end mill's shank plunged or raised). A face on a cylinder whose axis runs along the slide now sweeps
   its region of the cylinder, built in the face's own parameters (the slide shifts `v` only) as a flat face's region
