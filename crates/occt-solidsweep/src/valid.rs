@@ -23,24 +23,13 @@ pub(crate) fn check(s: &Shape, what: &str) -> Result<()> {
         }
         ex.next();
     }
-    // The port does not yet follow OCCT through every geometric control (a free-form pcurve's
-    // self-intersection, in the wire check); there the check runs again without the geometric
-    // controls, so that topology, orientation and closure are still checked. A failure of the
-    // check itself, anything else, is a refusal.
+    // A check that cannot be completed (a path of OCCT the port does not cover) is a refusal
+    // too: a result is returned only when it is known to be valid.
     let an = match Analyzer::new(s, true) {
         Ok(a) => a,
-        Err(occt_check::Error::NotImplemented(_)) => match Analyzer::new(s, false) {
-            Ok(a) => a,
-            Err(e) => return refuse(format!("could not be checked: {e}")),
-        },
         Err(e) => return refuse(format!("could not be checked: {e}")),
     };
-    let verdict = match an.is_valid_shape() {
-        Err(occt_check::Error::NotImplemented(_)) => {
-            Analyzer::new(s, false).and_then(|a| a.is_valid_shape())
-        }
-        v => v,
-    };
+    let verdict = an.is_valid_shape();
     match verdict {
         Ok(true) => Ok(()),
         Ok(false) => {

@@ -111,9 +111,8 @@
 //! closed, and the B-rep check of `occt-check` (`BRepCheck_Analyzer` with geometric controls:
 //! vertices, edges, wires, faces, shells with their orientation, solids). The certificates
 //! measure the solid; a solid whose parts overlap one another measures right too, the overlap
-//! counted twice, and only the check sees it. Where the port does not follow OCCT's geometric
-//! controls (a free-form pcurve's self-intersection) the check runs without them. A failure is
-//! a refusal. It costs 1–5% of a call (0.8–8 ms on the a2 repros).
+//! counted twice, and only the check sees it. A failure, or a check that cannot be completed,
+//! is a refusal. It costs 1–5% of a call (0.8–8 ms on the a2 repros).
 //! `OCCT_SWEEP_TIMING=1` prints the time of each stage.
 //!
 //! Faces whose boundary runs into a pole along one meridian and out along another with no
