@@ -147,6 +147,18 @@ impl fmt::Display for EnvelopeError {
 
 impl std::error::Error for EnvelopeError {}
 
+impl EnvelopeError {
+    /// The same refusal with `note` added to its message.
+    pub fn with_note(self, note: &str) -> Self {
+        match self {
+            EnvelopeError::Unsupported(s) => EnvelopeError::Unsupported(format!("{s} ({note})")),
+            EnvelopeError::Topology(s) => EnvelopeError::Topology(format!("{s} ({note})")),
+            EnvelopeError::Approximation(s) => EnvelopeError::Approximation(format!("{s} ({note})")),
+            EnvelopeError::Kernel(s) => EnvelopeError::Kernel(format!("{s} ({note})")),
+        }
+    }
+}
+
 impl From<planar::PlanarError> for EnvelopeError {
     fn from(e: planar::PlanarError) -> Self {
         EnvelopeError::Topology(e.0)
