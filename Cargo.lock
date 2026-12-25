@@ -295,6 +295,7 @@ dependencies = [
  "occt-motion",
  "occt-parallel",
  "occt-prim",
+ "occt-solidsweep",
  "occt-topo",
 ]
 

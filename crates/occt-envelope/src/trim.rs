@@ -631,7 +631,9 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
             let mut verdicts = Vec::new();
             // every sample's verdict at every step, for the finest step that settles the
             // whole piece alike (below)
-            let mut by_step: Vec<[Option<(i32, bool)>; 4]> = Vec::new();
+            // (each verdict asked for once: a sample's verdict at each step is kept)
+            let mut by_step: Vec<[Option<Option<(i32, bool)>>; 4]> = Vec::new();
+            let mut samples: Vec<Box<dyn Fn(f64) -> Option<(i32, bool)> + '_>> = Vec::new();
             for &f in &[0.5, 0.25, 0.75] {
                 let s = a + (b - a) * f;
                 let p = ctx.uv(*lc, s);
@@ -652,7 +654,7 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                     }
                     _ => None,
                 };
-                let verdict = |delta: f64| {
+                let verdict = move |delta: f64| {
                     let left = [p[0] + delta * nl[0] * sc[0], p[1] + delta * nl[1] * sc[1]];
                     let right = [p[0] - delta * nl[0] * sc[0], p[1] - delta * nl[1] * sc[1]];
                     // a crossing's point off the patch (the curve running along a side, as from
@@ -703,11 +705,12 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                 // times the first (still well short of the piece's length, and each checked
                 // against the other sheet), decide, if at least two do and all agree; steps that
                 // disagree leave the sample out
-                by_step.push([1.0, 4.0, 16.0, 64.0].map(|m| verdict(m * delta)));
+                let mut cache: [Option<Option<(i32, bool)>>; 4] = [None; 4];
+                let mut at = |mi: usize| *cache[mi].get_or_insert_with(|| verdict([1.0, 4.0, 16.0, 64.0][mi] * delta));
                 let found = {
                     let mut vs = Vec::new();
-                    for m in [1.0, 4.0, 16.0, 64.0] {
-                        if let Some(v) = verdict(m * delta) {
+                    for (mi, m) in [1.0, 4.0, 16.0, 64.0].into_iter().enumerate() {
+                        if let Some(v) = at(mi) {
                             vs.push(v);
                         }
                         // the first two steps decide when both are told apart, as before
@@ -718,19 +721,23 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                     (vs.len() >= 2 && vs.iter().all(|v| *v == vs[0])).then(|| vs[0])
                 };
                 if std::env::var("ENVELOPE_DEBUG").is_ok() && found.is_none() {
-                    eprintln!("  unclassified on patch {k}: {:?} side {} s {s} of {a}..{b}: {:?}", ctx.g[lc.g].kind, lc.side, [1.0, 4.0, 16.0, 64.0].map(|m| verdict(m * delta)));
+                    eprintln!("  unclassified on patch {k}: {:?} side {} s {s} of {a}..{b}: {:?}", ctx.g[lc.g].kind, lc.side, [0, 1, 2, 3].map(&mut at));
                 }
-                let Some(v) = found else { continue };
-                verdicts.push(v);
+                by_step.push(cache);
+                samples.push(Box::new(verdict));
+                if let Some(v) = found {
+                    verdicts.push(v);
+                }
             }
             // the finest step at which all three samples are told apart and agree settles the
             // piece: a longer step may reach past a third sheet running close beside the curve
             // (two near-parallel sheets crossing a workpiece's face a hair apart), where it
             // disagrees with the finer steps and the samples' own rule leaves them out
             if by_step.len() == 3 {
+                let mut get = |si: usize, mi: usize| *by_step[si][mi].get_or_insert_with(|| samples[si]([1.0, 4.0, 16.0, 64.0][mi] * delta));
                 if let Some(v) = (0..4).find_map(|m| {
-                    let v = by_step[0][m]?;
-                    by_step.iter().all(|b| b[m] == Some(v)).then_some(v)
+                    let v = get(0, m)?;
+                    (1..3).all(|si| get(si, m) == Some(v)).then_some(v)
                 }) {
                     verdicts = vec![v];
                 }

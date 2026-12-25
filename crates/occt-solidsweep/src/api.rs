@@ -645,7 +645,10 @@ fn loops_close(shape: &Shape) -> bool {
 /// instant other than an end (faces kept in their own planes throughout sweep planar regions).
 ///
 /// A motion with breaks ([`RigidMotion::breaks`]: a path of a line and an arc) is swept piece by
-/// piece, each smooth piece by its own route, and the pieces are united. The union is certified
+/// piece, each smooth piece by its own route, and the pieces are united. So is one that stops
+/// turning for an instant ([`RigidMotion::stops`]: an inflection under a following frame), but
+/// only when the tool has a face that the bare slide there keeps within itself (a flat side
+/// along the path); any other tool is swept through the stop in one piece. The union is certified
 /// against the same flux: `vol(tool) + Σ (vol(piece) − vol(tool))`, which it reaches only when no
 /// point is passed through in two pieces. Should that fail, the whole range is tried on the
 /// general route.
@@ -656,14 +659,50 @@ pub fn sweep_solid_general(
     t1: f64,
 ) -> Result<Shape> {
     check_range(t0, t1)?;
-    let breaks = motion.breaks(t0, t1);
+    let (breaks, prepared) = cuts(tool, motion, t0, t1)?;
     if breaks.is_empty() {
+        if let Some((healed, tl)) = prepared {
+            // the tool, healed and analysed, is the one the general route sweeps
+            return general_sweep(&healed, &tl, motion, t0, t1);
+        }
         return smooth_sweep(tool, motion, t0, t1);
     }
     match pieces_sweep(tool, motion, t0, t1, &breaks) {
         Ok(s) => Ok(s),
         Err(e) => smooth_sweep(tool, motion, t0, t1).map_err(|_| e),
     }
+}
+
+/// The instants at which [`sweep_solid_general`] cuts the motion of `tool` over `[t0, t1]` into
+/// pieces, in order: the motion's breaks ([`RigidMotion::breaks`]), and those of its stops
+/// ([`RigidMotion::stops`]) at which a face of the tool that does not keep to its own plane
+/// throughout slides within itself.
+pub fn general_cuts(tool: &Shape, motion: &dyn RigidMotion, t0: f64, t1: f64) -> Result<Vec<f64>> {
+    check_range(t0, t1)?;
+    Ok(cuts(tool, motion, t0, t1)?.0)
+}
+
+/// A tool healed, and its analysis.
+type Prepared = (Shape, Tool);
+
+/// [`general_cuts`], with the healed tool and its analysis when they were needed.
+fn cuts(
+    tool: &Shape,
+    motion: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<(Vec<f64>, Option<Prepared>)> {
+    let mut breaks = motion.breaks(t0, t1);
+    let stops = motion.stops(t0, t1);
+    if stops.is_empty() {
+        return Ok((breaks, None));
+    }
+    let healed = crate::tool::healed(tool)?;
+    let tl = Tool::new(&healed)?;
+    breaks.extend(crate::general::stops_to_cut(&tl, motion, t0, t1, &stops)?);
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup_by(|x, y| (*x - *y).abs() <= 1e-12 * (1.0 + x.abs()));
+    Ok((breaks, Some((healed, tl))))
 }
 
 /// One smooth range: steady when it is, otherwise the general route.
@@ -675,15 +714,26 @@ fn smooth_sweep(tool: &Shape, motion: &dyn RigidMotion, t0: f64, t1: f64) -> Res
         let placed = tool.moved(&occt_topo::Location::new(&sp.base.trsf()));
         return sweep_solid(&placed, &Motion::from(sp.motion), sp.a, sp.b);
     }
-    crate::timing::start();
     let tool = &crate::tool::healed(tool)?;
     let tl = Tool::new(tool)?;
+    general_sweep(tool, &tl, motion, t0, t1)
+}
+
+/// The general route for a smooth range of `tool`, healed, analysed as `tl`.
+fn general_sweep(
+    tool: &Shape,
+    tl: &Tool,
+    motion: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<Shape> {
+    crate::timing::start();
     let tool_volume = occt_gprop::volume_properties_eps(tool, 1e-10, false, false)
         .map_err(|e| SweepError::BadTool(format!("volume: {e}")))?
         .0
         .mass()
         .abs();
-    let s = crate::general::general_solid(&tl, motion, t0, t1, tool_volume)?;
+    let s = crate::general::general_solid(tl, motion, t0, t1, tool_volume)?;
     crate::tolerance::honest(&s)?;
     crate::timing::mark("tolerances");
     crate::valid::check(&s, "the swept solid")?;

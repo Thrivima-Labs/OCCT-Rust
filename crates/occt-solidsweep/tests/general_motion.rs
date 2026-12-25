@@ -4,7 +4,9 @@ use occt_geom::{BezierCurve, Curve, GeomCurve, HCurve};
 use occt_gp::{Ax1, Dir, Pnt, Vec3};
 use occt_gprop::{surface_properties_eps, volume_properties_eps};
 use occt_prim::api::MakeOneAxis;
-use occt_solidsweep::{sweep_solid_general, Composed, PathMotion, PathOrientation, Steady};
+use occt_solidsweep::{
+    general_cuts, sweep_solid_general, Composed, PathMotion, PathOrientation, Steady,
+};
 use occt_topo::Shape;
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -496,29 +498,7 @@ fn d_prism_carried_along_a_spline_to_its_inflection() {
     let curve = s_curve();
     let up = Dir::new(0.0, 0.0, 1.0).unwrap();
     let m = PathMotion::new(curve.clone(), PathOrientation::Follow { up });
-    let cyl = occt_prim::api::MakeOneAxis::cylinder_axes(
-        occt_gp::Ax2::new(
-            Pnt::new(0.0, 0.0, -1.5),
-            up,
-            Dir::new(1.0, 0.0, 0.0).unwrap(),
-        )
-        .unwrap(),
-        1.5,
-        4.0,
-    )
-    .solid()
-    .unwrap()
-    .into_shape();
-    let half = occt_prim::api::MakeBox::from_corners(
-        &Pnt::new(-3.0, -3.0, -3.0),
-        &Pnt::new(3.0, 0.8, 3.0),
-    )
-    .solid()
-    .unwrap()
-    .into_shape();
-    let mut op = occt_bop::Common::new(cyl, half);
-    op.build();
-    let tool = op.shape().clone();
+    let tool = d_prism();
     let t = std::time::Instant::now();
     let s = sweep_solid_general(&tool, &m, 0.0, 0.5).unwrap_or_else(|e| panic!("{e}"));
     let took = t.elapsed();
@@ -599,4 +579,142 @@ fn d_prism_carried_along_a_spline_to_its_inflection() {
         rel(v, ve)
     );
     assert!(rel(v, ve) < 1e-6, "{v} vs {ve}");
+}
+
+/// The cylinder of radius 1.5 about z (z from −1.5 to 2.5) cut flat at y = 0.8.
+fn d_prism() -> Shape {
+    let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+    let cyl = occt_prim::api::MakeOneAxis::cylinder_axes(
+        occt_gp::Ax2::new(
+            Pnt::new(0.0, 0.0, -1.5),
+            up,
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+        1.5,
+        4.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let half = occt_prim::api::MakeBox::from_corners(
+        &Pnt::new(-3.0, -3.0, -3.0),
+        &Pnt::new(3.0, 0.8, 3.0),
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let mut op = occt_bop::Common::new(cyl, half);
+    op.build();
+    op.shape().clone()
+}
+
+/// Where the S stops turning (t = 1/2) the general sweep is cut only for a tool with a face that
+/// the bare slide there keeps within itself: the D-shaped prism's flat side and the key's sides
+/// lie along the path then, while the bull-nose's faces are round or kept in their planes, and
+/// its sweep runs through in one piece (cut there, it was swept twice and united, 6× the work).
+#[test]
+fn the_s_is_cut_at_its_inflection_only_for_tools_with_sides_along_it() {
+    let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+    let m = PathMotion::new(s_curve(), PathOrientation::Follow { up });
+    let key = occt_prim::api::MakeBox::from_corners(
+        &Pnt::new(-1.5, -0.8, -1.5),
+        &Pnt::new(1.5, 0.8, 2.5),
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let one = |v: Vec<f64>| v.len() == 1 && (v[0] - 0.5).abs() < 1e-12;
+    assert!(general_cuts(&bull_nose(), &m, 0.0, 1.0).unwrap().is_empty());
+    assert!(one(general_cuts(&d_prism(), &m, 0.0, 1.0).unwrap()));
+    assert!(one(general_cuts(&key, &m, 0.0, 1.0).unwrap()));
+    // away from the stop nothing is cut
+    assert!(general_cuts(&key, &m, 0.0, 0.4).unwrap().is_empty());
+}
+
+/// ∫ f over [a, b] by 32 panels of 8-point Gauss–Legendre (f smooth on [a, b]).
+fn gauss8(f: &dyn Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    const X: [f64; 4] = [
+        0.183_434_642_495_649_8,
+        0.525_532_409_916_329,
+        0.796_666_477_413_626_7,
+        0.960_289_856_497_536_3,
+    ];
+    const W: [f64; 4] = [
+        0.362_683_783_378_362,
+        0.313_706_645_877_887_3,
+        0.222_381_034_453_374_5,
+        0.101_228_536_290_376_3,
+    ];
+    let n = 32;
+    let h = (b - a) / n as f64;
+    let mut acc = 0.0;
+    for i in 0..n {
+        let c = a + h * (i as f64 + 0.5);
+        for k in 0..4 {
+            acc += W[k] * (f(c - 0.5 * h * X[k]) + f(c + 0.5 * h * X[k]));
+        }
+    }
+    0.5 * h * acc
+}
+
+/// brep-bench's square thread at a growing lead, its tool alone: the bar `x ≥ 4`, `|z| ≤ 1`
+/// within the cylinder `r ≤ 6` about the screw's axis, screwed one turn at a lead growing 0.3 a
+/// turn. The cylinder slides within itself under every screw about its axis (whatever the rise):
+/// its face sweeps a helical band of the cylinder, no sheet. In cylinder coordinates the bar at
+/// radius `r = 4 / cos α` spans the angles `|φ| ≤ α` and the heights `|z| ≤ 1`, so the point
+/// `(r, φ, z)` is swept when `|z − ρ(t)| ≤ 1` for some `t` within `α` of `φ` (the turns do not
+/// overlap): with `ρ` increasing, the heights `[ρ(a) − 1, ρ(b) + 1]` over the turns
+/// `[a, b] = [max(t0, φ − α), min(t1, φ + α)]`. Integrated over `φ` piecewise (polynomial on
+/// each piece) and over `α` (smooth), against the general sweep's band, sheets and flux.
+#[test]
+fn cylinder_sided_bar_screwed_at_a_growing_lead() {
+    let tp = 2.0 * PI;
+    let (c1, c2) = (6.0 / tp, 0.3 / (tp * tp));
+    let rho = |t: f64| c1 * t + c2 * t * t;
+    let bar = occt_prim::api::MakeBox::from_corners(
+        &Pnt::new(4.0, -8.0, -1.0),
+        &Pnt::new(12.0, 8.0, 1.0),
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let within = MakeOneAxis::cylinder_axes(
+        occt_gp::Ax2::new(Pnt::new(0.0, 0.0, -10.0), Dir::DZ, Dir::DX).unwrap(),
+        6.0,
+        20.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let mut op = occt_bop::Common::new(bar, within);
+    op.build();
+    let tool = op.shape().clone();
+    let m = occt_solidsweep::VariableScrew::new(Ax1::from_d(occt_gp::D::Z), vec![0.0, c1, c2]);
+    let (t0, t1) = (0.0, tp);
+    let t = std::time::Instant::now();
+    let s = sweep_solid_general(&tool, &m, t0, t1).unwrap_or_else(|e| panic!("{e}"));
+    let took = t.elapsed();
+    let g = |al: f64| -> f64 {
+        let h = |a: f64, b: f64| rho(b) - rho(a) + 2.0;
+        gauss8(&|p| h(t0, p + al), t0 - al, t0 + al)
+            + gauss8(&|p| h(p - al, p + al), t0 + al, t1 - al)
+            + gauss8(&|p| h(p - al, t1), t1 - al, t1 + al)
+    };
+    let amax = (4.0f64 / 6.0).acos();
+    let ve = gauss8(
+        &|al: f64| {
+            let r = 4.0 / al.cos();
+            let dr = 4.0 * al.sin() / (al.cos() * al.cos());
+            r * dr * g(al)
+        },
+        0.0,
+        amax,
+    );
+    let v = vol(&s);
+    eprintln!(
+        "cylinder-sided bar at a growing lead: {v} vs {ve} ({:.1e}), {took:.2?}",
+        rel(v, ve)
+    );
+    assert!(rel(v, ve) < 1e-7, "{v} vs {ve}");
 }

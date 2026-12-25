@@ -28,6 +28,7 @@ pub mod gprops;
 pub mod inert;
 pub mod vinert_full;
 pub mod vinert_gk;
+pub mod volume_memo;
 
 pub use brep_gprop::{
     linear_properties, surface_properties, surface_properties_eps, surface_properties_full,
@@ -35,6 +36,7 @@ pub use brep_gprop::{
     volume_properties_gk_plane,
 };
 pub use gprops::{GProps, PrincipalProps};
+pub use volume_memo::VolumeMemo;
 
 /// An OCCT exception raised on the BRepGProp paths, or a path this port does not cover.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -147,6 +147,18 @@ impl fmt::Display for EnvelopeError {
 
 impl std::error::Error for EnvelopeError {}
 
+impl EnvelopeError {
+    /// The same refusal with `note` added to its message.
+    pub fn with_note(self, note: &str) -> Self {
+        match self {
+            EnvelopeError::Unsupported(s) => EnvelopeError::Unsupported(format!("{s} ({note})")),
+            EnvelopeError::Topology(s) => EnvelopeError::Topology(format!("{s} ({note})")),
+            EnvelopeError::Approximation(s) => EnvelopeError::Approximation(format!("{s} ({note})")),
+            EnvelopeError::Kernel(s) => EnvelopeError::Kernel(format!("{s} ({note})")),
+        }
+    }
+}
+
 impl From<planar::PlanarError> for EnvelopeError {
     fn from(e: planar::PlanarError) -> Self {
         EnvelopeError::Topology(e.0)
@@ -456,6 +468,27 @@ mod tests {
             let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
             assert!((v - ev).abs() < 1e-9 * ev, "volume {v} vs {ev} ({rep:?})");
         }
+    }
+
+    /// The forward crossed tumble was refused at a swallowtail's tip beside its conical point:
+    /// the face there is a sliver (1.1e-6 across its chart, in a cell 0.04 wide), the probe that
+    /// set its graph chart's side was placed by the cell's size and missed it, and the chart took
+    /// the far side of the crossing (1678 of 1681 grid points unevaluable). The side now comes
+    /// from the face's own loop. It builds, every surface and curve fitted to its tolerance.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn the_forward_crossed_tumble_builds() {
+        // the benchmark's own number, not 1/√2
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let (l, a) = (45f64.to_radians(), 20f64.to_radians());
+        let (q, u) = ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()]);
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, -1.0);
+        let (s, rep) = sweep_canal_report(&tool, &m, -100f64.to_radians(), 100f64.to_radians()).unwrap();
+        assert!(rep.max_surface_error <= 1e-9 && rep.max_curve_error <= 1e-8, "{rep:?}");
+        let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-6, false, false).unwrap().0.mass();
+        assert!((v - 16.610999701619).abs() < 1e-5 * v, "volume {v} ({rep:?})");
     }
 
     /// The tumbling torus at tube ×1.105 (r = 0.5525, not a bench number) was refused: a

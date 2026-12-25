@@ -28,7 +28,10 @@
 //! divergence, so `V = ∇ × A` with `A = ½ v × x + ⅓((ω·x) x − |x|² ω)`, and the flux through the
 //! leading region is the circulation of `A` round its boundary, which is exactly the set of
 //! sections at that instant, each taken with the leading region on its left. The time integral
-//! is Simpson's rule over the refined nodes.
+//! is Simpson's rule over the refined nodes. (Refinement halves the intervals whose midpoint
+//! is off; when two rounds running fail to halve the worst error, the error sits just under the
+//! tolerance all along and each halving pushes the next interval over, so the run of intervals
+//! within half the tolerance round each bad one is halved with it.)
 //!
 //! Faces that slide within themselves:
 //! - a flat face the motion keeps in its own plane throughout (a box's top carried along a path
@@ -39,6 +42,17 @@
 //!   Such faces must all be square to one direction `n` (the motion is then planar, `ω ∥ n`,
 //!   `v ⊥ n`), and the flux is taken with the potential `A = ψ n`, square to their planes, so their
 //!   edges, which bound the leading side too, add nothing to it;
+//! - a curved face the motion keeps on its own surface throughout: a cylinder about the line a
+//!   screw turns about and slides along, whatever its rise (a [`occt_motion::VariableScrew`]'s growing lead),
+//!   or a cone, sphere or torus about the line of a motion that only turns. It is recognised
+//!   exactly, from the surface's own data and the motion's [`RigidMotion::fixed_axis`], never
+//!   from samples alone. Like a flat one it has no characteristic curve and its edges sweep no
+//!   sheet; what it sweeps is a region of its surface bounded by the edges the rest leaves free
+//!   there, built in the surface's parameters with the angle unwound and cut into faces less
+//!   than a turn wide ([`crate::band`]); a region whose turns overlap is refused. In the flux it
+//!   carries no normal velocity and adds nothing, but the stretches of its edges where a leading
+//!   face meets it bound the leading region too, and no potential is square to a curved surface:
+//!   their circulation is integrated on the exact edges and added;
 //! - a face that lies along the motion at an end of the range only (a box's side where the path
 //!   starts along it, or where a following frame stops turning at an inflection, which
 //!   [`RigidMotion::breaks`] makes an end) is taken as it is just inside the range, where its
@@ -174,8 +188,19 @@ struct Ctx {
     /// `plane_n`): they sweep planar regions, bounded by the sheets' ends and the caps' edges.
     flat: Vec<bool>,
     plane_n: Option<V3>,
+    /// Curved faces the motion keeps on their own surfaces (a cylinder about the line a screw
+    /// turns about and slides along; see [`crate::band`]), known exactly from the surface and the
+    /// motion's [`RigidMotion::fixed_axis`]: they sweep regions of those surfaces.
+    round: Vec<Option<crate::band::Elem>>,
     t0: f64,
     t1: f64,
+}
+
+impl Ctx {
+    /// Whether the motion keeps face `fi` within its own surface throughout.
+    fn kept(&self, fi: usize) -> bool {
+        self.flat[fi] || self.round[fi].is_some()
+    }
 }
 
 /// A sampled section: exact points (tool frame) at `ŝ = i / (2m)`, `i = 0 ..= 2m`, with the unit
@@ -267,7 +292,7 @@ fn analyse(tl: &Tool, m: &dyn RigidMotion, t: f64, ctx: &Ctx) -> Result<Analysis
     let mut over: Vec<Option<Frame>> = vec![None; tl.faces.len()];
     for (fi, cl) in class.iter_mut().enumerate() {
         let inert = crate::contact::inert(tl, &fr, fi);
-        if ctx.flat[fi] {
+        if ctx.kept(fi) {
             if !inert {
                 return Err(SweepError::Envelope(format!(
                     "at t = {t} a face of the tool stops sliding within itself; the general route does not sweep such motions yet"
@@ -743,7 +768,7 @@ fn sources(tl: &Tool, a: &Analysis, ctx: &Ctx) -> Result<Vec<(Key, Source)>> {
     for (ei, g) in tl.edges.iter().enumerate() {
         // an edge of a face kept in its own plane moves in that plane: it bounds the face's
         // swept region, it is no sheet
-        if g.degenerate || g.smooth || g.sides.len() != 2 || g.sides.iter().any(|s| ctx.flat[s.0]) {
+        if g.degenerate || g.smooth || g.sides.len() != 2 || g.sides.iter().any(|s| ctx.kept(s.0)) {
             continue;
         }
         let (lo, hi) = (g.t0.min(g.t1), g.t0.max(g.t1));
@@ -1046,22 +1071,7 @@ impl Analysis {
 /// are no sections. The potential is then taken as `A = ψ n`, `ψ = −(ω·n)|q⊥|²/2 − (v × n)·q`
 /// (`∇ψ × n = ω × q + v`): it is square to those planes, so the stretches add nothing.
 fn circulation(tw: &Twist, c0: V3, pts: &[V3], plane_n: Option<V3>) -> Result<f64> {
-    let w = tw.w;
-    let v = add(tw.v, cross(tw.w, c0));
-    let pot = |p: V3| -> V3 {
-        let q = sub(p, c0);
-        match plane_n {
-            Some(n) => {
-                let qp = sub(q, mul(n, dot(q, n)));
-                let psi = -0.5 * dot(w, n) * dot(qp, qp) - dot(cross(v, n), q);
-                mul(n, psi)
-            }
-            None => add(
-                mul(cross(v, q), 0.5),
-                mul(sub(mul(q, dot(w, q)), mul(w, dot(q, q))), 1.0 / 3.0),
-            ),
-        }
-    };
+    let pot = |p: V3| potential(tw, c0, plane_n, p);
     let n = pts.len() - 1;
     let par: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
     let c = interp3(pts, &par)?;
@@ -1086,6 +1096,146 @@ fn circulation(tw: &Twist, c0: V3, pts: &[V3], plane_n: Option<V3>) -> Result<f6
             let d = c.d1(x).map_err(cons("section"))?;
             let p = from_pnt(&d.p);
             sum += 0.5 * (b - a) * gw[k] * dot(pot(p), from_vec(&d.d1));
+        }
+    }
+    Ok(sum)
+}
+
+/// Intervals whose error is above this fraction of the tolerance are halved along with those
+/// above it (see the refinement in [`general_solid`]).
+const REFINE_ALONG: f64 = 0.5;
+
+/// The vector potential `A` of the instant's velocity field at `p` (see [`circulation`]).
+fn potential(tw: &Twist, c0: V3, plane_n: Option<V3>, p: V3) -> V3 {
+    let w = tw.w;
+    let v = add(tw.v, cross(tw.w, c0));
+    let q = sub(p, c0);
+    match plane_n {
+        Some(n) => {
+            let qp = sub(q, mul(n, dot(q, n)));
+            let psi = -0.5 * dot(w, n) * dot(qp, qp) - dot(cross(v, n), q);
+            mul(n, psi)
+        }
+        None => add(
+            mul(cross(v, q), 0.5),
+            mul(sub(mul(q, dot(w, q)), mul(w, dot(q, q))), 1.0 / 3.0),
+        ),
+    }
+}
+
+/// The circulation of `A` along the stretches of edges where a leading face meets a face kept
+/// on its curved surface ([`Ctx::round`]). Those stretches bound the leading region too but are
+/// no sections (the edge moves within the kept surface: it sweeps no sheet), and no potential
+/// is square to a curved surface as `A = ψ n` is to a plane, so they are integrated here, each
+/// taken with the leading face on its left (about the face's outward normal), on the exact edge
+/// (its parameter curve on the leading face) by Gauss–Legendre. The kept face itself carries no
+/// normal velocity and adds nothing.
+fn kept_edges_circulation(tl: &Tool, a: &Analysis, c0: V3, ctx: &Ctx) -> Result<f64> {
+    const GX: [f64; 4] = [
+        0.183_434_642_495_649_8,
+        0.525_532_409_916_329,
+        0.796_666_477_413_626_7,
+        0.960_289_856_497_536_3,
+    ];
+    const GW: [f64; 4] = [
+        0.362_683_783_378_362,
+        0.313_706_645_877_887_3,
+        0.222_381_034_453_374_5,
+        0.101_228_536_290_376_3,
+    ];
+    let mut sum = 0.0;
+    for g in &tl.edges {
+        if g.degenerate || g.sides.len() != 2 {
+            continue;
+        }
+        let (r0, r1) = (
+            ctx.round[g.sides[0].0].is_some(),
+            ctx.round[g.sides[1].0].is_some(),
+        );
+        if r0 == r1 {
+            continue;
+        }
+        let (fi, pc) = if r0 {
+            (g.sides[1].0, &g.sides[1].1)
+        } else {
+            (g.sides[0].0, &g.sides[0].1)
+        };
+        if ctx.flat[fi] {
+            continue;
+        }
+        let f = &tl.faces[fi];
+        let lead = |t: f64| -> f64 {
+            if let Some(s) = a.class[fi] {
+                return s;
+            }
+            let uv = uv_on(pc, t);
+            contact_gn(f, a.frame_of(fi), uv[0], uv[1])
+        };
+        let (lo, hi) = (g.t0.min(g.t1), g.t0.max(g.t1));
+        // the stretches where the face leads: between the sign changes, solved by bisection
+        let n = 64;
+        let ts: Vec<f64> = (0..=n)
+            .map(|i| lo + (hi - lo) * i as f64 / n as f64)
+            .collect();
+        let gs: Vec<f64> = ts.iter().map(|&t| lead(t)).collect();
+        if gs.iter().any(|x| x.is_nan()) {
+            return Err(SweepError::Construction(
+                "the contact function is undefined on an edge of a kept face".into(),
+            ));
+        }
+        let mut cuts = vec![lo];
+        for i in 0..n {
+            if (gs[i] > 0.0) != (gs[i + 1] > 0.0) {
+                let (mut x, mut y, gx) = (ts[i], ts[i + 1], gs[i] > 0.0);
+                for _ in 0..80 {
+                    let m = 0.5 * (x + y);
+                    if (lead(m) > 0.0) == gx {
+                        x = m;
+                    } else {
+                        y = m;
+                    }
+                }
+                cuts.push(0.5 * (x + y));
+            }
+        }
+        cuts.push(hi);
+        let eps = 1e-6 * ((f.ub[1] - f.ub[0]).abs() + (f.ub[3] - f.ub[2]).abs());
+        for w in cuts.windows(2) {
+            let (ta, tb) = (w[0], w[1]);
+            if tb <= ta || lead(0.5 * (ta + tb)) <= 0.0 {
+                continue;
+            }
+            // the leading face on the left of the edge's direction
+            let tm = 0.5 * (ta + tb);
+            let (uv, duv) = uv_d1(pc, tm);
+            let (_, su, sv) = f.d1(uv[0], uv[1]);
+            let dl = add(mul(su, duv[0]), mul(sv, duv[1]));
+            let left = [-duv[1], duv[0]];
+            let ln = norm2(left);
+            let side = if f.inside(uv[0] + eps * left[0] / ln, uv[1] + eps * left[1] / ln) {
+                1.0
+            } else {
+                -1.0
+            };
+            let d_in = mul(add(mul(su, left[0]), mul(sv, left[1])), side);
+            let sigma = dot(cross(f.normal(uv[0], uv[1]), dl), d_in).signum();
+            // A · dp over [ta, tb]
+            let panels = 16;
+            let h = (tb - ta) / panels as f64;
+            let mut acc = 0.0;
+            for i in 0..panels {
+                let c = ta + h * (i as f64 + 0.5);
+                for k in 0..4 {
+                    for sgn in [-1.0, 1.0] {
+                        let t = c + sgn * 0.5 * h * GX[k];
+                        let (uv, duv) = uv_d1(pc, t);
+                        let (p, su, sv) = f.d1(uv[0], uv[1]);
+                        let dp = add(mul(su, duv[0]), mul(sv, duv[1]));
+                        acc += GW[k] * dot(potential(&a.tw, c0, ctx.plane_n, p), dp);
+                    }
+                }
+            }
+            sum += sigma * 0.5 * h * acc;
         }
     }
     Ok(sum)
@@ -1222,6 +1372,33 @@ fn closed_cut(tl: &Tool, a: &Analysis, ci: usize, dir: V3) -> Result<f64> {
     Ok(l)
 }
 
+/// The instants of `stops` ([`RigidMotion::stops`]: the motion stops turning there) at which
+/// the sweep of `tl` must be cut: those where a face that does not keep to its own plane
+/// throughout (see [`Ctx`]) slides within itself, as a flat side lying along the path does. Such
+/// a face changes from trailing to leading there, which the general route sweeps only at an end
+/// of its range; a tool with no such face (a mill whose sides are round) is swept through the
+/// stop in one piece.
+pub(crate) fn stops_to_cut(
+    tl: &Tool,
+    m: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+    stops: &[f64],
+) -> Result<Vec<f64>> {
+    if stops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ctx = flat_faces(tl, m, t0, t1)?;
+    let mut out = Vec::new();
+    for &t in stops {
+        let (_, _, fr) = instant(m, t, tl.scale)?;
+        if (0..tl.faces.len()).any(|fi| !ctx.kept(fi) && crate::contact::inert(tl, &fr, fi)) {
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
 /// The faces the motion keeps in their own planes from start to end (sliding within themselves
 /// at the start, the middle and the end; every node checks it again): they must be flat and
 /// square to one direction.
@@ -1230,9 +1407,24 @@ fn flat_faces(tl: &Tool, m: &dyn RigidMotion, t0: f64, t1: f64) -> Result<Ctx> {
         .iter()
         .map(|&t| instant(m, t, tl.scale).map(|x| x.2))
         .collect::<Result<_>>()?;
-    let flat: Vec<bool> = (0..tl.faces.len())
+    let mut flat: Vec<bool> = (0..tl.faces.len())
         .map(|fi| frs.iter().all(|fr| crate::contact::inert(tl, fr, fi)))
         .collect();
+    // curved faces kept on their surfaces, known from the surface and the motion's fixed line
+    let mut round: Vec<Option<crate::band::Elem>> = vec![None; tl.faces.len()];
+    if let Some(fa) = m.fixed_axis() {
+        for (fi, f) in tl.faces.iter().enumerate() {
+            if !flat[fi] {
+                continue;
+            }
+            if let Some(el) = crate::band::Elem::of_face(&f.face) {
+                if el.kept_by(&fa.axis, fa.slides, tl.scale) {
+                    round[fi] = Some(el);
+                    flat[fi] = false;
+                }
+            }
+        }
+    }
     let mut plane_n: Option<V3> = None;
     for (fi, _) in flat.iter().enumerate().filter(|x| *x.1) {
         let f = &tl.faces[fi];
@@ -1249,7 +1441,7 @@ fn flat_faces(tl: &Tool, m: &dyn RigidMotion, t0: f64, t1: f64) -> Result<Ctx> {
                 let (p, n) = (f.point(u, v), unit(f.normal(u, v)));
                 if norm(sub(n, n0)) > 1e-10 || dot(sub(p, p0), n0).abs() > 1e-9 * tl.scale {
                     return Err(SweepError::Envelope(
-                        "a face of the tool that slides within itself throughout the motion is not flat; such faces are not swept yet".into(),
+                        "a face of the tool that slides within itself throughout the motion is neither flat nor a surface the motion is known to keep (a cylinder about the line a screw turns about); such faces are not swept yet".into(),
                     ));
                 }
             }
@@ -1268,6 +1460,7 @@ fn flat_faces(tl: &Tool, m: &dyn RigidMotion, t0: f64, t1: f64) -> Result<Ctx> {
     Ok(Ctx {
         flat,
         plane_n,
+        round,
         t0,
         t1,
     })
@@ -1277,13 +1470,13 @@ fn flat_faces(tl: &Tool, m: &dyn RigidMotion, t0: f64, t1: f64) -> Result<Ctx> {
 /// faces leave in its plane (the caps' edges at the start and the end, and the sheets' ends,
 /// which are the paths of the points where the face's boundary changes from trailing to
 /// leading). Loops inside others are holes.
-fn swept_flat_faces(
+fn swept_kept_faces(
     tl: &Tool,
     ctx: &Ctx,
     pose0: &Pose,
     faces: &[Shape],
     tol: f64,
-) -> Result<Vec<Shape>> {
+) -> Result<(Vec<Shape>, f64)> {
     let scale = tl.scale;
     // the planes, in the world, at the start (the motion keeps them)
     let mut planes: Vec<(V3, V3)> = Vec::new();
@@ -1299,7 +1492,25 @@ fn swept_flat_faces(
             planes.push((p, n));
         }
     }
-    regions_in_planes(faces, &planes, tol, scale)
+    // the curved surfaces, in the world (the motion keeps them), each once, with the kept face's
+    // orientation against the surface's own normal
+    let mut elems: Vec<(crate::band::Elem, f64)> = Vec::new();
+    for (fi, el) in ctx.round.iter().enumerate() {
+        let Some(el) = el else { continue };
+        let f = &tl.faces[fi];
+        let w = el.transformed(&pose0.trsf());
+        let pts: Vec<V3> = crate::occlusion::interior_points(&f.face, 3)?
+            .iter()
+            .map(|uv| pose0.apply(f.point(uv[0], uv[1])))
+            .collect();
+        if !elems
+            .iter()
+            .any(|(e, _)| pts.iter().all(|p| e.holds(*p, 1e-9 * scale)))
+        {
+            elems.push((w, f.sign()));
+        }
+    }
+    regions_on(faces, &planes, &elems, tol, FIT * scale, scale)
 }
 
 /// The planar faces that close `faces`: the edges they leave free (after sewing them with `tol`)
@@ -1310,6 +1521,20 @@ pub(crate) fn regions_in_planes(
     tol: f64,
     scale: f64,
 ) -> Result<Vec<Shape>> {
+    regions_on(faces, planes, &[], tol, FIT * scale, scale).map(|r| r.0)
+}
+
+/// [`regions_in_planes`] with the kept curved surfaces `elems` too (each with the orientation
+/// its faces take against the surface's own normal): the free edges on each bound its region
+/// there ([`crate::band::band_faces`]). Also the largest tolerance those regions took.
+fn regions_on(
+    faces: &[Shape],
+    planes: &[(V3, V3)],
+    elems: &[(crate::band::Elem, f64)],
+    tol: f64,
+    fit_tol: f64,
+    scale: f64,
+) -> Result<(Vec<Shape>, f64)> {
     let mut sewing = occt_sewing::Sewing::new(tol, true, true, true, false);
     for f in faces {
         sewing.add(f).map_err(cons("sewing"))?;
@@ -1354,18 +1579,47 @@ pub(crate) fn regions_in_planes(
             );
         out.extend(planar_regions(q, n, &wires, scale)?);
     }
+    let mut band_tol: f64 = 0.0;
+    for (el, sign) in elems {
+        let on_it = |e: &occt_topo::Edge| -> bool {
+            let Ok((Some(c), a, b)) = bt::curve_transformed(e) else {
+                return false;
+            };
+            (0..=8).all(|k| {
+                let x = a + (b - a) * k as f64 / 8.0;
+                c.d0(x)
+                    .map(|p| el.holds(from_pnt(&p), tol))
+                    .unwrap_or(false)
+            })
+        };
+        let mut edges: Vec<occt_topo::Edge> = Vec::new();
+        for (k, e) in free.iter().enumerate() {
+            if !used[k] && on_it(e) {
+                used[k] = true;
+                edges.push(e.clone());
+            }
+        }
+        if edges.is_empty() {
+            return Err(SweepError::Construction(
+                "a face's sweep on its surface left no boundary there".into(),
+            ));
+        }
+        let (fs, t) = crate::band::band_faces(el, *sign, &edges, fit_tol, scale)?;
+        band_tol = band_tol.max(t);
+        out.extend(fs);
+    }
     if used.iter().any(|u| !u) {
         return Err(SweepError::Envelope(
             "the envelope did not close: edges are left free outside the planes of its planar regions"
                 .into(),
         ));
     }
-    Ok(out)
+    Ok((out, band_tol))
 }
 
 /// Faces of the plane through `q` square to `n` bounded by `wires`: a loop inside an odd number
 /// of others is a hole of the smallest that holds it.
-fn planar_regions(q: V3, n: V3, wires: &[Shape], scale: f64) -> Result<Vec<Shape>> {
+pub(crate) fn planar_regions(q: V3, n: V3, wires: &[Shape], scale: f64) -> Result<Vec<Shape>> {
     use occt_classify::brep_class::FaceClassifier;
     use occt_topo::State;
     let xd = {
@@ -1624,6 +1878,10 @@ pub(crate) fn general_solid(
         })
         .collect();
     let mut ms: Vec<usize> = Vec::new();
+    // the worst error of the last round refined in time, and how many rounds running have failed
+    // to halve it (the refinement creeping, see below)
+    let mut last_worst = f64::INFINITY;
+    let mut creeping = 0usize;
     loop {
         // every node and midpoint, in time order
         let mut times: Vec<f64> = Vec::new();
@@ -1714,6 +1972,8 @@ pub(crate) fn general_solid(
         // sample, fit and measure
         let mut worst_s: Vec<f64> = vec![0.0; tracks.len()];
         let mut bad_interval = vec![false; nodes.len() - 1];
+        // the largest error at each interval's midpoint row, over the sheets
+        let mut interval_err = vec![0.0f64; nodes.len() - 1];
         let mut surfaces: Vec<BSplineSurface> = Vec::new();
         let mut flux: Vec<f64> = vec![0.0; idx.len()];
         let mut worst = 0.0f64;
@@ -1782,6 +2042,9 @@ pub(crate) fn general_solid(
                         tr.key, sec.t
                     );
                 }
+                if j % 2 == 1 {
+                    interval_err[j / 2] = interval_err[j / 2].max(e_row);
+                }
                 if e_row > tol {
                     if j % 2 == 0 {
                         worst_s[k] = worst_s[k].max(e_row);
@@ -1812,10 +2075,39 @@ pub(crate) fn general_solid(
                 }
             }
             if t_bad && s_bad.is_empty() {
+                // halving an interval takes its error down sixteenfold, but the interpolating
+                // sheet's error on the intervals next to it grows with the change of step. Where
+                // the error sits just under the tolerance all along, that pushes the next interval
+                // over: the refinement creeps one interval a round, each round failing to halve
+                // the worst error. After two such rounds the run of intervals within a factor of
+                // the tolerance round each bad one is halved with it.
+                creeping = if worst > 0.5 * last_worst {
+                    creeping + 1
+                } else {
+                    0
+                };
+                last_worst = worst;
+                let mut split = bad_interval.clone();
+                let near = |i: usize| interval_err[i] > REFINE_ALONG * tol;
+                let bad_at: Vec<usize> = (0..split.len())
+                    .filter(|&i| bad_interval[i] && creeping >= 2)
+                    .collect();
+                for i in bad_at {
+                    let mut k = i;
+                    while k > 0 && near(k - 1) && !split[k - 1] {
+                        k -= 1;
+                        split[k] = true;
+                    }
+                    let mut k = i;
+                    while k + 1 < split.len() && near(k + 1) && !split[k + 1] {
+                        k += 1;
+                        split[k] = true;
+                    }
+                }
                 let mut nn = Vec::with_capacity(2 * nodes.len());
                 for (i, w) in nodes.windows(2).enumerate() {
                     nn.push(w[0]);
-                    if bad_interval[i] {
+                    if split[i] {
                         nn.push(0.5 * (w[0] + w[1]));
                     }
                 }
@@ -1837,6 +2129,14 @@ pub(crate) fn general_solid(
                 tracks[k].key
             )));
         }
+        crate::timing::mark("general: sheets");
+        // the edges between leading faces and faces kept on curved surfaces
+        if ctx.round.iter().any(|r| r.is_some()) {
+            for (j, &si) in idx.iter().enumerate() {
+                flux[j] += kept_edges_circulation(tl, &secs[si], c0, &ctx)?;
+            }
+        }
+        crate::timing::mark("general: kept edges");
         // the swept volume: Simpson over each interval
         let mut swept = 0.0;
         for i in 0..nodes.len() - 1 {
@@ -1889,15 +2189,18 @@ pub(crate) fn general_solid(
             );
         }
         let max_tol = tol0.max(tol1).max(2.0 * worst).max(tol);
-        if ctx.flat.iter().any(|f| *f) {
-            let flat = swept_flat_faces(
+        let mut max_tol = max_tol;
+        if (0..tl.faces.len()).any(|fi| ctx.kept(fi)) {
+            let (kept, t) = swept_kept_faces(
                 tl,
                 &ctx,
                 &s0.pose,
                 &faces,
                 (10.0 * max_tol).max(1e-6 * scale),
             )?;
-            faces.extend(flat);
+            faces.extend(kept);
+            max_tol = max_tol.max(t);
+            crate::timing::mark("general: kept faces' regions");
         }
         let solid = sew_solid(&faces, max_tol, scale)?;
         let v = occt_gprop::volume_properties_eps(&solid, 1e-9, false, false)
@@ -1917,7 +2220,9 @@ pub(crate) fn general_solid(
                 "the envelope does not bound the swept volume (it has {v:.9}, the motion sweeps {expect:.9}): some point is passed through twice, or the envelope folds through itself"
             )));
         }
+        crate::timing::mark("general: sewn, volume");
         contains_the_tool_throughout(tl, &solid, &secs, &idx)?;
+        crate::timing::mark("general: holds the tool");
         return Ok(solid);
     }
 }

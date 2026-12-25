@@ -57,7 +57,7 @@ Speed ratios are OCCT time ÷ Rust time where the reports give them that way; se
 
 | Crate | What | Tests | Report |
 |---|---|---|---|
-| occt-envelope | Solids swept by a tool under a compound rigid motion (turns about fixed, possibly skew lines and slides, one parameter) and their Booleans with a workpiece. Prisms of polygons under planar motions (exact section-by-section Booleans); convex polyhedra and ring tori under any compound motion: closed-form offset sheets of the spine's swept surface, conical points blown up, self-crossings traced exactly, global trimming against the exact swept set, shared-edge B-rep with measured tolerances (surfaces 1e-10, curves 1e-10 of the size); the faces meeting at a swallowtail's tip rebuilt over regular graph charts, so readers of the STEP file (brep-bench's harness/mass) agree with occt-gprop to 1e-9. Entry point `sweep_solid(tool: &Shape, motion: &CompoundMotion, t0, t1)`; refusals are `EnvelopeError` with a message for the user. brep-bench: tumbling-torus half-turn and thin pass, torus and full-turn built (unsettled; agree with leancad to 6e-10), near-orthogonal tumbles built (small-angle crossings certified in space), crossed tumbles refused; worm wheel hobbed by its worm passes (`sweep_hob`, 1e-9 of the two-kernel mean), helicon refused; steady compound motions (coaxial turns) reduced to one step; convex polyhedra under any compound motion (`sweep_polyhedron`: face, edge and vertex sheets, collapsed patch sides, a membership walk certified by tangent parabolas): tumbling cube passes; a blank of revolution cut by one (`cut_revolved_blank`: tool parts certified never to reach the blank are not swept): hypoid passes (4e-10 through STEP), straight bevel built (unsettled); planar candidates overlapping along a stretch (a symmetric tool's corners on one circle) cut and merged, steady turns as exact arcs | 44 pass | [occt-envelope.md](occt-envelope.md) |
+| occt-envelope | Solids swept by a tool under a compound rigid motion (turns about fixed, possibly skew lines and slides, one parameter) and their Booleans with a workpiece. Prisms of polygons under planar motions (exact section-by-section Booleans); convex polyhedra and ring tori under any compound motion: closed-form offset sheets of the spine's swept surface, conical points blown up, self-crossings traced exactly, global trimming against the exact swept set, shared-edge B-rep with measured tolerances (surfaces 1e-10, curves 1e-10 of the size); the faces meeting at a swallowtail's tip rebuilt over regular graph charts, so readers of the STEP file (brep-bench's harness/mass) agree with occt-gprop to 1e-9. Entry point `sweep_solid(tool: &Shape, motion: &CompoundMotion, t0, t1)`; refusals are `EnvelopeError` with a message for the user. brep-bench: tumbling-torus half-turn and thin pass, torus and full-turn built (unsettled; agree with leancad to 6e-10), near-orthogonal tumbles built (small-angle crossings certified in space), crossed tumbles refused; worm wheel hobbed by its worm passes (`sweep_hob`, 1e-9 of the two-kernel mean), helicon refused; steady compound motions (coaxial turns) reduced to one step; convex polyhedra under any compound motion (`sweep_polyhedron`: face, edge and vertex sheets, collapsed patch sides, a membership walk certified by tangent parabolas): tumbling cube passes; a blank of revolution cut by one (`cut_revolved_blank`: tool parts certified never to reach the blank are not swept): hypoid passes (4e-10 through STEP), straight bevel built (unsettled); planar candidates overlapping along a stretch (a symmetric tool's corners on one circle) cut and merged, steady turns as exact arcs; steady motions of other B-rep tools handed to occt-solidsweep; membership walks with proved motion bounds (hypoid 1.2 s) | 46 pass | [occt-envelope.md](occt-envelope.md) |
 
 ## Running
 
@@ -107,6 +107,36 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   walls trimmed by fitted pcurves. The result is certified by volume against the flux of the kept sheets
   (Green's theorem, 1e-6) and by a 17 × 17 grid of exact paths. Layered cuts are also checked by carrying interior
   tool points. Screws whose axis passes through the tool use global helical coordinates (an exact slide).
+  Meet curves (round 5): where the tool's start place's trailing face meets its end place's leading face (a gap
+  between intervals equal to the motion's length) is an arc of the arrangement too, found by sign changes of the
+  gap along arcs (only near where the faces' boxes, one carried by the motion, meet; none when the places are
+  apart), followed exactly in `(u_a, v_a, u_b, v_b)`, with no wall over it and its own points as the casts.
+  brep-bench's ring slid flat short of its hole is built (25 faces, 1.6e-8 against the closed form, 0.36 s);
+  it was refused before (free edges). The path grid is met in three fixed runs, so its setup no longer grows
+  with the cores (ring pushed in past its fold took 2.5 s CPU at 16 threads against 0.8 s at one).
+  Meet curves that close on themselves are refused (a hollow ball or closed hollow box slid by less than its
+  cavity's width); open tools meet along curves that end on contours or edges.
+- **Cylinders slid along their axes (round 5):** the steady slide refused any face sliding within itself that was not
+  flat (a ball-end mill's shank plunged or raised). A face on a cylinder whose axis runs along the slide now sweeps
+  its region of the cylinder, built in the face's own parameters (the slide shifts `v` only) as a flat face's region
+  is, exactly on the face's surface, a whole ring as one face with its seam. A ball-end mill plunged 10: one sphere,
+  one cylinder, one plane, volume and area to 1e-10 against the closed form, 8 ms. Faces with holes there, and
+  curved faces sliding within themselves under turns or screws, are still refused in the steady routes.
+- **Faces almost along the motion (round 5):** a face was inert when `|n̂·V̂| ≤ 1e-10` at every sample but classed
+  leading or trailing only when some `|n̂·V|` exceeded 1e-6 (absolute): between the two it was refused (brep-bench's
+  box slid any way at a turn 1e-10 to 1.4e-7 rad off 180° or 270°, 5 of 80 seeded sizes). One bound now: past it the
+  face leads or trails and its sliver is built exactly (the five: the Minkowski volume to rounding); within it the
+  face moves off itself by at most 1e-10 of the slide.
+- **Kept curved faces in the general route (round 5):** a cylinder about the line a screw turns about and slides
+  along (any rise: the growing lead) or a surface of revolution about the line of a pure turn, recognised exactly
+  from the surface and `RigidMotion::fixed_axis` (new in occt-motion: VariableScrew, steady turns and screws), sweeps
+  a region of its own surface: built from the free edges in its parameters with the angle unwound, cut into faces
+  under a turn wide (`band`), refused where its turns overlap; its edges with leading faces add their circulation
+  to the flux. Closed form: brep-bench's growing-lead thread tool screwed one turn 9.6e-9 (1.5 s). The full case
+  (3.75 turns) builds its swept solid (7.7e-9 against the flux) but the cut is still refused (a shell of the
+  Boolean does not close), and the containment check takes 14 s there: not done. Also the general route's
+  refinement no longer creeps one interval a round where the error sits just under the tolerance (that case took
+  about 130 rounds, now 10; the spline cases are unchanged).
   Closed forms: ring slid in its plane past its hole 2.0e-8 (volume) and 2.5e-8 (area); tube slid past its bore
   7.6e-10; ring pushed past its fold (cut, against two kernels) 2.2e-9; ball on the screw axis (capsule) 9.6e-8.
   Ball screwed round a tight helix 1.0e-8 (upright) and 1.9e-9 (tilted), stem swung partway (cut) 8.1e-9, both
@@ -175,9 +205,12 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     ends along them) are classed by the twist's rate of change. Before, any face sliding within
     itself at any instant was refused.
   - **Paths in pieces.** `RigidMotion::breaks` / `piece` / `steady_on` (occt-motion): a path's joints
-    (B-spline knots below C²), and under the following frame its inflections (zeros of `c′ × c″`, where
-    the frame stops turning and the tool's flat sides lie along the path; a Bézier is a B-spline of
-    one span), cut it into smooth pieces. At such an end a face lying along the path is split by the
+    (B-spline knots below C²; a Bézier is a B-spline of one span) cut it into smooth pieces, and so do
+    its stops (`RigidMotion::stops`: under the following frame the inflections, zeros of `c′ × c″`, where
+    the frame stops turning), but only for a tool with a face the bare slide there keeps within itself
+    (a flat side along the path; `general_cuts` names the cuts): a round mill runs through in one piece,
+    as cutting it there swept it twice and united the halves (bull-nose-carried-along-a-spline 1.8 s →
+    8.7 s CPU in 6625932, back to one piece now). At such an end a face lying along the path is split by the
     characteristic curves of the twist's rate, the limit from inside: a D-shaped prism along the S of
     key-carried-along-a-spline to its inflection, 3e-8 against Green's theorem on its offsets, 0.2 s.
     The key itself is still refused there: past its outer side its corners dig further out than the
@@ -319,6 +352,67 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 - extrema: ProjLib_ComputeApprox segfaults on some curves not lying on the surface; ExtPC segfaults when a range's start is past its end.
 - geom: release-build crashes in BSpline Segment with a wide tolerance, IncreaseDegree on unclamped curves, Geom2d
   SetNotPeriodic (full list in occt-geom.md).
+
+## Holes narrower than the tolerance
+
+One rule, for every builder that grows or shrinks a solid around a hole or a round (occt-offset,
+`make_offset.rs`: `hole_after_growth`, `round_after`, `closing_change`):
+
+- **The modelling tolerance** here is `max(tol, 1e-6)`: the sewing tolerance these builders use,
+  and the least uncertainty a STEP file of the result declares (`step_write`: 1e-6, or the
+  largest edge tolerance). A circle narrower than the file's uncertainty may be merged by any
+  reader into a point, another circle or nothing, so such a hole or neck must not leave the kernel
+  as an edge of its own.
+- **A hole grown to within the tolerance of its axis is closed.** Grown by `g` a hole of radius `r`
+  keeps a wall of radius `r - g`; where `r - g <= max(tol, 1e-6)` there is no wall, and each mouth
+  is taken at radius `g`, so that the tube over the rim is a horn torus that comes onto the axis
+  exactly (its pole a true singularity, not a circle of radius 1e-8 sewn shut). The solid gains
+  `pi rho² L` of wall and `pi g rho (2g + rho - pi g/2)` (first order 1.35 g² rho) at each mouth,
+  rho = r - g. Where that is more than **1e-7 of the volume** (taken as the solid before growing,
+  which the result contains) the offset is **refused**, never returned. In brep-bench's ranges it
+  is below 1e-8 (the 13 wrong instances below: within 7.1e-10 in volume, 8.5e-9 in area). A wall
+  wider than the tolerance is kept exactly, and the sewing tolerance is held under a quarter of
+  the narrowest wall kept.
+- **A round left narrower than the tolerance is sharp** (`round_after`): a box shrunk to within
+  1e-6 of its fillet radius, or a bored block's rounds shrunk likewise, has sharp edges with its
+  faces exactly where they are. This moves the volume by (1 - pi/4) r² and the area by
+  (2 - pi/2) r per length of edge.
+- **Tori are written as tori** (`step_write::revolution_as_torus`): a circle turned about an axis in
+  its plane is `TOROIDAL_SURFACE`, or `DEGENERATE_TOROIDAL_SURFACE` where the tube reaches the axis,
+  with the part the face lies on (outer, or the inner lemon) and the face's sense taken against the
+  torus's own normal (toward the tube's centre on the inner part). A tube within 1e-12 of its axis
+  is written as a horn torus. Readers then know where the surface meets its axis; written as a
+  general SURFACE_OF_REVOLUTION, the brep-bench reader took its pole at the far crossing of a
+  spindle's profile and counted the inner lemon in the area (+3e-6 to +1.1e-4 at growth/radius
+  1 + 1e-3 to 1 + 1e-2). Our reader takes the degenerate torus as Geom_ToroidalSurface, as OCCT does.
+- The 13 wrong instances of brep-bench `offset/plate-drilled-off-center-grown` (10 of 80) and
+  `offset/blind-bored-block-grown` (3 of 80) at the trunk, by reader:
+  - growth/radius - 1 from -2e-8 to -4e-8 (wall 1.5e-8 to 3e-8, under the old 2e-6 cut, so no
+    wall, the band ending at a circle that sewing at 1e-6 shrank to a point off its axis): OCCT
+    7.9.3 read volume and area right; the harness's reader integrated to that point as a pole
+    and missed 2.5e-3 of volume (plate 7/3, 42/7, 99/1, 99/7, blind 1/13).
+  - -4e-8 to -7e-8 (wall 1.2e-7 to 2.1e-7, kept as a band edge only): OCCT read the volume right
+    but left 2 free edges (BRepCheck: self-intersecting wire); the harness said the faces do not
+    close (plate 1/15, 13/5, 13/13, 13/15, 42/11).
+  - +8.3e-4, +5.1e-3, +7.8e-3 (spindle tori, not below any tolerance): every solid and both
+    readers' volumes right; the harness's area +3e-6 to +1.1e-4 from the far pole (plate 1/7,
+    blind 1/3, 99/12). A different cause, fixed by writing the degenerate torus.
+  After: all 160 instances pass; growth/radius - 1 = +-10^k, k from -12 to -1, centred and off
+  the centre, plates and bores (168 files), all within 7.3e-9 of the closed forms by both the
+  harness's reader and OCCT 7.9.3, closed and valid in OCCT; before, 24 of 168 were wrong.
+  `occt-io/tests/offset_hair_holes_step.rs` (through STEP and back, the file's circles against
+  its uncertainty, and brep-bench's reader with `BREP_BENCH_MASS` set),
+  `occt-io/tests/revolved_circles_as_tori.rs`.
+- The same band elsewhere, run through the harness at +-10^k: shell/tray-with-a-rounded-floor
+  (thickness to its round), offset/rounded-block-shrunk (shrink to the round),
+  offset/blind-bored-block-shrunk (shrink to the fillet: a 1.5e-7 round left open by the
+  trunk, now sharp; depth to the shrink), offset/drilled-plate-with-posts-grown (growth to the
+  radius), the bore's level and cusp boundaries, shell/sphere-open-at-a-cut (its sealed neck and
+  equator), thicken/spherical-cap-outward (hemisphere), shell/prolate-spheroid-past-its-tip,
+  edit/bearing-bore-moved-through-rim: all pass.
+- The eighth-of-a-ball corners of the grown drilled plate, bored block and countersunk plate
+  keep their degenerated pole edge; dropping it left each such face's wire open in UV, and
+  every one of those solids failed BRepCheck in memory (they read back valid).
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
@@ -570,6 +664,31 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   bore down its whole length, a distance-angle bevel onto a ball's pole) by removing that face from the
   meridian; OCCT's ChFi3d refuses or fails such chamfers. Its distance-angle bevels are exact cones, where
   OCCT's `AddDA` fits a B-spline.
+- fillet (bench/n5): concave constant-radius rounds that meet at sharp corners are built together as one network
+  (`chfi3d/corner_network`): two rounds crossing over a convex edge that stays sharp (OCCT's
+  `ChFi3d_Builder::PerformTwoCornerbyInter`), three around one ball (`PerformThreeCorner`), rounds ending on a third
+  face (`PerformIntersectionAtEnd`) and edges in line, with a seam of the shared face ending at the corner or not. The
+  faces around are retrimmed along the contact and crossing curves; no Boolean takes part, since two such rounds touch
+  their common face, and so each other, where their crossing starts (fused tools left their flat ends and an overrun
+  there: the six top roots of NIST CTC-05 came out 2.9 mm³ and 59 mm² wrong, and valid). Differences from OCCT:
+  - a round is the cylinder or torus it is, or else a cubic skin through exact arcs of its ball, halved until it is
+    within 1e-9 of the ball's envelope at every mid-span (refused past 1e-7); OCCT approximates to its own tolerance.
+  - the crossing is solved on the two balls' contacts with the faces, not on the approximated surfaces. At its start
+    the surfaces are tangent, so an error e of a surface moves their crossing at the arc parameter t by about e/t.
+  - where one round's far contact is reached first, that round's far face is carried on past the sharp edge and bounds
+    the other round up to that edge, as in OCCT.
+  - results are checked and refused rather than returned: curves against their surfaces (1e-6), the loops of every
+    changed face against crossing each other, turning over or swallowing a hole, the rounds against every other face of
+    the solid whose box they meet (by intersection). Also refused, each with its reason: rounds crossing at less than
+    0.01 rad, a round that ends where the face there does not cut across it, faces that end (a B-spline's bounds)
+    before the corner is closed. A corner between planes that is refused goes on to the older mitred tools.
+  - not built: different radii at a corner, a rounded convex edge at it, a sharp concave edge at it, more than three
+    edges besides a seam of the shared face. Between planes the older tools go on taking these; where one of the
+    rounds rests on a curved face they are refused.
+  Exact references, not OCCT's: NIST CTC-05's six top roots dV 2281.662309685, dA -688.680018401 (1.4e-8 and 5.7e-10
+  of the change off), all seventeen roots at once dV 12674.316647403, dA -3935.309538159 (2.5e-9, 9.7e-11), a small
+  bar with a roof 8 degrees from flat, a 60-70-50 degree wedge, a pocket with leaning walls.
+  tests/nist_ctc_05.rs, tests/corner_network.rs; quadrature in tests/data/{nist_ctc_05_corners,roof_rounds}_exact.py.
 - brepfill (bench/a3): `developable::developable_surface(c1, c2, from, to, tol)` builds the developable surface
   ruled between two curves (each ruling where one plane touches both), which OCCT does not have (its
   `ThruSections` joins equal parameters). The relation is traced by pseudo-arclength continuation and the

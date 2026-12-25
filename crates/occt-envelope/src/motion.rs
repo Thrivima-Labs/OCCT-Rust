@@ -46,6 +46,13 @@ pub fn unit(a: V3) -> V3 {
 #[inline]
 pub fn rotate_vec(v: V3, k: V3, angle: f64) -> V3 {
     let (s, c) = angle.sin_cos();
+    rotate_vec_sc(v, k, s, c)
+}
+
+/// [`rotate_vec`] with the angle's sine and cosine given (the same arithmetic, so a caller that
+/// keeps `angle.sin_cos()` gets the same bits).
+#[inline]
+pub fn rotate_vec_sc(v: V3, k: V3, s: f64, c: f64) -> V3 {
     let kv = cross(k, v);
     let kd = dot(k, v) * (1.0 - c);
     [
@@ -110,6 +117,59 @@ impl CompoundMotion {
         speed
     }
 
+    /// A bound, over every `t` with `|t| ≤ tmax`, on the world speed of every body point within
+    /// `slack` of `p` (`|d/dt M(t)p|`). Going forward through the steps, a turn moves the intermediate point at
+    /// its rate times its distance from the turn's line, at most `|p − origin|` plus how far the
+    /// earlier steps can have carried it (`reach`), and carries it at most twice that distance;
+    /// a slide moves it at `|per_unit|`, by at most `|per_unit|·tmax`. Later steps are rigid at
+    /// each `t`, so they turn the velocity so far without changing its length.
+    pub fn body_speed_bound(&self, p: V3, slack: f64, tmax: f64) -> f64 {
+        let (mut reach, mut speed) = (slack, 0.0);
+        for s in &self.steps {
+            match *s {
+                Step::Turn { origin, rate, .. } => {
+                    let d = norm(sub(p, origin)) + reach;
+                    speed += rate.abs() * d;
+                    reach += 2.0 * d;
+                }
+                Step::Slide { per_unit } => {
+                    speed += norm(per_unit);
+                    reach += norm(per_unit) * tmax;
+                }
+            }
+        }
+        speed
+    }
+
+    /// Bounds `(V, A, J)`, over every `t` with `|t| ≤ tmax`, on `|ṗ|`, `|p̈|` and `|p⃛|` for
+    /// every `p(t) = M(t)⁻¹x` with `x` within `slack` of `x0`: the world point seen from the moving
+    /// body. `M(t)⁻¹` is itself a compound motion (the steps in reverse order, each undone), and a
+    /// point carried by one moves, going forward through the steps, as follows: a turn at rate
+    /// `ω` about a line at distance at most `d` maps `u(t)` to `R(t)u(t)`, whose derivatives are
+    /// `R(u̇ + ω×u)`, `R(ü + 2ω×u̇ + ω×(ω×u))` and `R(u⃛ + 3ω×ü + 3ω×(ω×u̇) + ω×(ω×(ω×u)))`
+    /// (`u` measured from the line, so `|u| ≤ d`), and carries the point at most `2d`; a slide
+    /// adds its speed and carries it `|per_unit|·tmax`.
+    pub fn pull_back_bounds(&self, x0: V3, slack: f64, tmax: f64) -> (f64, f64, f64) {
+        let (mut reach, mut v, mut a, mut j) = (slack, 0.0f64, 0.0f64, 0.0f64);
+        for s in self.steps.iter().rev() {
+            match *s {
+                Step::Turn { origin, rate, .. } => {
+                    let d = norm(sub(x0, origin)) + reach;
+                    let w = rate.abs();
+                    j += 3.0 * w * a + 3.0 * w * w * v + w * w * w * d;
+                    a += 2.0 * w * v + w * w * d;
+                    v += w * d;
+                    reach += 2.0 * d;
+                }
+                Step::Slide { per_unit } => {
+                    v += norm(per_unit);
+                    reach += norm(per_unit) * tmax;
+                }
+            }
+        }
+        (v, a, j)
+    }
+
     /// Where the body point `p` is at `t`.
     pub fn apply(&self, t: f64, p: V3) -> V3 {
         let mut x = p;
@@ -142,6 +202,48 @@ impl CompoundMotion {
             }
         }
         (x, dx)
+    }
+
+    /// Each step's `(sin, cos)` of its angle at `t` (`(0, 1)` for a slide): the pose the
+    /// `_with` forms take, for many points at one `t`.
+    pub fn turns_at(&self, t: f64) -> Vec<(f64, f64)> {
+        self.steps
+            .iter()
+            .map(|s| match *s {
+                Step::Turn { rate, .. } => (rate * t).sin_cos(),
+                Step::Slide { .. } => (0.0, 1.0),
+            })
+            .collect()
+    }
+
+    /// [`Self::apply_d1`] with the pose from [`Self::turns_at`]`(t)`: the same bits.
+    pub fn apply_d1_with(&self, t: f64, sc: &[(f64, f64)], p: V3) -> (V3, V3) {
+        let mut x = p;
+        let mut dx = [0.0; 3];
+        for (s, &(sn, cs)) in self.steps.iter().zip(sc) {
+            match *s {
+                Step::Turn { origin, axis, rate } => {
+                    x = add(origin, rotate_vec_sc(sub(x, origin), axis, sn, cs));
+                    dx = add(rotate_vec_sc(dx, axis, sn, cs), scale(cross(axis, sub(x, origin)), rate));
+                }
+                Step::Slide { per_unit } => {
+                    x = add(x, scale(per_unit, t));
+                    dx = add(dx, per_unit);
+                }
+            }
+        }
+        (x, dx)
+    }
+
+    /// [`Self::apply_vec`] with the pose from [`Self::turns_at`]: the same bits.
+    pub fn apply_vec_with(&self, sc: &[(f64, f64)], v: V3) -> V3 {
+        let mut x = v;
+        for (s, &(sn, cs)) in self.steps.iter().zip(sc) {
+            if let Step::Turn { axis, .. } = *s {
+                x = rotate_vec_sc(x, axis, sn, cs);
+            }
+        }
+        x
     }
 
     /// A body direction (free vector) at `t`.

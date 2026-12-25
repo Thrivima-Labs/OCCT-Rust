@@ -682,6 +682,7 @@ pub fn raw_shell(hob: &Hob) -> Result<(RawShell<'static>, Vec<(usize, usize)>), 
     let unit = size / 400.0;
     let n_along = |len: f64| ((len / unit).ceil() as usize).clamp(4, 64);
     blank_shell(&mut sh, poly, n_quarter, &n_along)?;
+    let n_blank = sh.patches.len();
     let nth = |a: f64, b: f64| (((b - a) / 0.02).ceil() as usize).clamp(4, 400);
     let (n_r, n_sigma, n_axial) = (16usize, 8usize, 8usize);
     for tooth in 0..hob.teeth {
@@ -728,7 +729,7 @@ pub fn raw_shell(hob: &Hob) -> Result<(RawShell<'static>, Vec<(usize, usize)>), 
     let (t0, t1) = (hob.t0, hob.t1);
     let inside = move |x: V3| blank_sd(&hc.blank, x).max(-cut_f(&hc, t0, t1, x));
     let grids = sh.grids;
-    Ok((RawShell { patches: sh.patches, glue: sh.glue, inside: Box::new(inside), size, free: sh.free, collapsed: Vec::new(), work_sd: None }, grids))
+    Ok((RawShell { patches: sh.patches, glue: sh.glue, inside: Box::new(inside), size, free: sh.free, collapsed: Vec::new(), work_sd: None, embedded: 0..n_blank }, grids))
 }
 
 #[cfg(test)]

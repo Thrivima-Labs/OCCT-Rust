@@ -474,6 +474,11 @@ fn exact_samples(tl: &Tool, fr: &Frame, curves: &[ContactCurve], pc: &Piece) -> 
         .collect()
 }
 
+/// `n̂ · V̂` below which, at every sample, a face slides within itself ([`crate::contact::inert`])
+/// and above which, at some sample, it leads or trails ([`classify`]): the one bound, so no face
+/// is neither.
+pub(crate) const INERT_COS: f64 = 1e-10;
+
 /// Sign of `n̂ · V` over a face (taken at an interior point where it is clearly non-zero).
 fn classify(fg: &FaceGeom, fr: &Frame, face: &Face) -> Result<f64> {
     let cls = FClass2d::new(face, 1e-9).map_err(cons("classifier"))?;
@@ -491,12 +496,13 @@ fn classify(fg: &FaceGeom, fr: &Frame, face: &Face) -> Result<f64> {
                     continue;
                 }
                 let g = contact_gn(fg, fr, u, v);
-                if g.is_finite() && g.abs() > best.0.abs() {
-                    best = (g, g.signum());
+                let vel = norm(fr.velocity(fg.point(u, v)));
+                if g.is_finite() && vel > 0.0 && g.abs() / vel > best.0.abs() {
+                    best = (g / vel, g.signum());
                 }
             }
         }
-        if best.0.abs() > 1e-6 {
+        if best.0.abs() > INERT_COS {
             return Ok(best.1);
         }
     }
