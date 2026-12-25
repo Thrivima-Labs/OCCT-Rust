@@ -172,6 +172,23 @@ impl EdgeGeom {
             Err(_) => [f64::NAN; 3],
         }
     }
+
+    /// The edge's point and derivative (world coordinates).
+    pub fn d1(&self, t: f64) -> (V3, V3) {
+        let Some(c) = &self.curve else {
+            return ([f64::NAN; 3], [f64::NAN; 3]);
+        };
+        match c.d1(t) {
+            Ok(d) => match &self.tr {
+                Some(tr) => (
+                    from_pnt(&d.p.transformed(tr)),
+                    from_vec(&d.d1.transformed(tr)),
+                ),
+                None => (from_pnt(&d.p), from_vec(&d.d1)),
+            },
+            Err(_) => ([f64::NAN; 3], [f64::NAN; 3]),
+        }
+    }
 }
 
 /// A pcurve's point and derivative.

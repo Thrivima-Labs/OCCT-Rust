@@ -649,3 +649,77 @@ fn ball_on_a_leaning_stem_swung_partway() {
     );
     assert!(rel(v, reference) < 1e-7);
 }
+
+/// A pin lying along a radius, turned 280° about the axis through a block: the pin's round end
+/// projects onto the orbit plane as two halves lying on one another, whose crossings leave
+/// slivers between the shadow's vertices too short to be edges (they used to stop the profile
+/// face). The block keeps what lies beyond the pin's reach `R(z) = √(11² + ¼ − z²)`.
+#[test]
+fn pin_swung_through_a_block_reaches_its_round_end() {
+    // laid 140° back from the block, turned 280° from there
+    let a = 140f64.to_radians();
+    let (c, sn) = (a.cos(), -a.sin());
+    let pin = MakeOneAxis::cylinder_axes(
+        Ax2::from_pnt_dir(
+            Pnt::new(6.0 * c, 6.0 * sn, 0.0),
+            Dir::new(c, sn, 0.0).unwrap(),
+        ),
+        0.5,
+        5.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let block = MakeBox::from_corners(&Pnt::new(7.0, -1.0, -1.0), &Pnt::new(11.5, 1.0, 1.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let z = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+    let s = sweep_cut(&block, &pin, &Motion::Turn { axis: z }, 0.0, 2.0 * a).unwrap();
+    // removed: for each |z| ≤ ½, the block's cross-section inside the reach (which stays short of
+    // x = 11.5 for |y| ≤ 1)
+    let section = |z: f64| {
+        let r2: f64 = 121.25 - z * z;
+        let f = |y: f64| 0.5 * y * (r2 - y * y).sqrt() + 0.5 * r2 * (y / r2.sqrt()).asin();
+        f(1.0) - f(-1.0) - 14.0
+    };
+    let (xs, ws) = gauss_legendre_10();
+    let removed: f64 = xs
+        .iter()
+        .zip(&ws)
+        .map(|(x, w)| 0.5 * w * section(0.5 * x))
+        .sum();
+    let expect = 18.0 - removed;
+    let v = vol(&s);
+    eprintln!(
+        "pin swung through a block: {v} vs {expect} ({:.2e})",
+        rel(v, expect)
+    );
+    assert!(closed(&s) && rel(v, expect) < 1e-8);
+}
+
+fn gauss_legendre_10() -> ([f64; 10], [f64; 10]) {
+    let x = [
+        0.148_874_338_981_631_2,
+        0.433_395_394_129_247_2,
+        0.679_409_568_299_024_4,
+        0.865_063_366_688_984_5,
+        0.973_906_528_517_171_7,
+    ];
+    let w = [
+        0.295_524_224_714_752_9,
+        0.269_266_719_309_996_4,
+        0.219_086_362_515_982,
+        0.149_451_349_150_580_6,
+        0.066_671_344_308_688_1,
+    ];
+    let mut xs = [0.0; 10];
+    let mut ws = [0.0; 10];
+    for i in 0..5 {
+        xs[2 * i] = x[i];
+        xs[2 * i + 1] = -x[i];
+        ws[2 * i] = w[i];
+        ws[2 * i + 1] = w[i];
+    }
+    (xs, ws)
+}

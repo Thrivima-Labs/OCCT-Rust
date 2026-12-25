@@ -311,9 +311,37 @@ pub(crate) fn fit_profile(sh: &Shadow) -> Result<Profile> {
                 fit_arc(sh, cand, s0, s1, sh.verts[v0], sh.verts[v1], 0, &mut pieces)?;
             }
         }
+        drop_slivers(&mut pieces);
         loops.push(pieces);
     }
     Ok(Profile { loops })
+}
+
+/// Below this length (ten times OCCT's `Precision::Confusion`) a curve cannot be an edge of its
+/// own: its two vertices would be one.
+const SLIVER: f64 = 1e-6;
+
+/// Takes out of a loop the pieces too short to be edges (crossings of curves lying on one
+/// another leave such slivers between arrangement vertices), joining their neighbours across
+/// them: the next piece starts where the sliver did, or, for the loop's last piece, the one before
+/// ends where it did. Each piece's control polygon bounds its length, so only pieces certainly
+/// shorter than [`SLIVER`] go, and the loop moves by less than that.
+fn drop_slivers(pieces: &mut Vec<Fit2>) {
+    let poly = |f: &Fit2| f.poles.windows(2).map(|w| dist2(w[0], w[1])).sum::<f64>();
+    let mut i = 0;
+    while pieces.len() > 2 && i < pieces.len() {
+        if poly(&pieces[i]) >= SLIVER {
+            i += 1;
+            continue;
+        }
+        let gone = pieces.remove(i);
+        if i < pieces.len() {
+            pieces[i].poles[0] = gone.poles[0];
+        } else {
+            let last = pieces.last_mut().unwrap();
+            *last.poles.last_mut().unwrap() = *gone.poles.last().unwrap();
+        }
+    }
 }
 
 impl Profile {
@@ -437,9 +465,36 @@ pub(crate) fn profile_face(fr: &Frame, prof: &Profile, s: f64) -> Result<(Face, 
                 MakeVertex::new(&pnt(end))
             };
             let (u0, u1) = (f.knots[0], *f.knots.last().unwrap());
-            let e = MakeEdge::curve_vertices_params(&c, &v_first, &v_end, u0, u1)
-                .map_err(cons("profile edge"))?;
-            let e = e.edge().map_err(cons("profile edge"))?.clone();
+            let e = MakeEdge::curve_vertices_params(&c, &v_first, &v_end, u0, u1).map_err(|e| {
+                if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+                    eprintln!(
+                        "profile edge {k} of {}: poles {:?} knots {:?} start {:?} end {:?}",
+                        lp.len(),
+                        f.poles,
+                        f.knots,
+                        fr.lift(f.poles[0], s),
+                        end
+                    );
+                }
+                SweepError::Construction(format!("profile edge: {e:?}"))
+            })?;
+            let e = match e.edge() {
+                Ok(e) => e.clone(),
+                Err(err) => {
+                    if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+                        eprintln!(
+                            "profile edge {k} of {}: poles {:?} knots {:?} start {:?} end {:?} curve end {:?}",
+                            lp.len(),
+                            f.poles,
+                            f.knots,
+                            fr.lift(f.poles[0], s),
+                            end,
+                            c.value(u1).ok()
+                        );
+                    }
+                    return Err(SweepError::Construction(format!("profile edge: {err:?}")));
+                }
+            };
             edges.push(e);
             v_first = v_end;
         }
