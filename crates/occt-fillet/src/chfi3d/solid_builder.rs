@@ -16,6 +16,8 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 use std::sync::Arc;
 
 use occt_blend::chfids::{ChamfMethod, TypeOfConcavity};
+use occt_bop::ShapeKey;
+use occt_brepbuilder2::modifier::Unplaced;
 use occt_brepbuilder::{MakeEdge, MakeFace, MakeSolid, MakeWire};
 use occt_geom::geom2d::{BSplineCurve2d, Curve2d};
 use occt_geom::{
@@ -162,14 +164,16 @@ pub enum ChamferLaw {
 /// History recorded by a fillet or chamfer build.
 #[derive(Clone, Debug, Default)]
 pub struct FilletHistory {
-    pub generated: HashMap<usize, Vec<Shape>>,
-    pub modified: HashMap<usize, Vec<Shape>>,
-    pub deleted: HashSet<usize>,
+    pub generated: HashMap<ShapeKey, Vec<Shape>>,
+    pub modified: HashMap<ShapeKey, Vec<Shape>>,
+    pub deleted: HashSet<ShapeKey>,
 }
 
 impl FilletHistory {
-    pub fn key(s: &Shape) -> usize {
-        s.tshape_addr()
+    /// Sub-shapes are told apart as they stand: the top edge of an extrusion is its bottom edge
+    /// moved.
+    pub fn key(s: &Shape) -> ShapeKey {
+        ShapeKey(s.clone())
     }
 
     pub fn record_generated(&mut self, from: &Shape, to: Shape) {
@@ -1986,7 +1990,7 @@ fn build_box_general(
     let solid = faces_to_solid(&faces)?;
 
     // Record deleted input edges (edges not modified/generated).
-    let selected_ids: HashSet<usize> = selected
+    let selected_ids: HashSet<ShapeKey> = selected
         .values()
         .map(|(_, _, e)| FilletHistory::key(e.as_shape()))
         .collect();
@@ -2446,7 +2450,7 @@ fn build_cylinder_rim(
             hist.record_deleted(f.as_shape());
         }
     }
-    let sel_keys: HashSet<usize> = [top_edge, bot_edge]
+    let sel_keys: HashSet<ShapeKey> = [top_edge, bot_edge]
         .into_iter()
         .flatten()
         .map(|e| FilletHistory::key(e.as_shape()))
@@ -3393,7 +3397,7 @@ fn try_build_sphere_plane_fillet(
     };
 
     // 3. Rebuild planar face `pf_new` replacing the wire formed by `specs` with `e_c_pln`.
-    let spec_keys: HashSet<usize> = specs.iter().map(|s| FilletHistory::key(s.edge.as_shape())).collect();
+    let spec_keys: HashSet<ShapeKey> = specs.iter().map(|s| FilletHistory::key(s.edge.as_shape())).collect();
     let mut pf_wires = Vec::new();
     let mut wmap = IndexedMapOfShape::new();
     top_exp::map_shapes(pf.as_shape(), ShapeEnum::Wire, &mut wmap);
@@ -3493,11 +3497,74 @@ fn try_build_sphere_plane_fillet(
     Ok(Some((solid.as_shape().clone(), hist)))
 }
 
+/// What a builder is asked to do on named sub-shapes of its input.
+pub(crate) trait OnSubShapes: Sized {
+    /// The same on the sub-shapes that `other` gives for these.
+    fn on(&self, other: &dyn Fn(&Shape) -> Result<Shape>) -> Result<Self>;
+}
+
+impl OnSubShapes for FilletEdgeSpec {
+    fn on(&self, other: &dyn Fn(&Shape) -> Result<Shape>) -> Result<Self> {
+        Ok(FilletEdgeSpec { edge: to_edge(&other(self.edge.as_shape())?)?, ..self.clone() })
+    }
+}
+
+impl OnSubShapes for ChamferEdgeSpec {
+    fn on(&self, other: &dyn Fn(&Shape) -> Result<Shape>) -> Result<Self> {
+        let ref_face = match &self.ref_face {
+            Some(f) => Some(to_face(&other(f.as_shape())?)?),
+            None => None,
+        };
+        Ok(ChamferEdgeSpec { edge: to_edge(&other(self.edge.as_shape())?)?, ref_face, ..self.clone() })
+    }
+}
+
+/// Runs `build` on the input with its placements worked into its geometry, and gives the history
+/// back in terms of the input. The builders know an edge by its body and read much of the geometry
+/// where it lies in the body, which is right only where each sub-shape has a body of its own.
+pub(crate) fn build_without_placements<S: OnSubShapes>(
+    input: &Shape,
+    specs: &[S],
+    build: impl FnOnce(&Shape, &[S]) -> Result<(Shape, FilletHistory)>,
+) -> Result<(Shape, FilletHistory)> {
+    let flat = Unplaced::new(input).map_err(|e| Error::Message(e.to_string()))?;
+    if flat.is_unchanged() {
+        return build(input, specs);
+    }
+    let copy = |sub: &Shape| {
+        flat.copy_of(sub).ok_or(Error::Construction("an edge or face that is not of the shape"))
+    };
+    let specs = specs.iter().map(|s| s.on(&copy)).collect::<Result<Vec<_>>>()?;
+    let (result, mut found) = build(flat.shape(), &specs)?;
+    let mut kept = IndexedMapOfShape::new();
+    top_exp::map_shapes_all(&result, &mut kept, false, true);
+    let mut history = FilletHistory::default();
+    for (original, copy) in flat.pairs() {
+        let (key, own) = (FilletHistory::key(copy), FilletHistory::key(original));
+        if let Some(list) = found.generated.remove(&key) {
+            history.generated.insert(own.clone(), list);
+        }
+        if let Some(list) = found.modified.remove(&key) {
+            history.modified.insert(own.clone(), list);
+        } else if kept.contains(copy) {
+            history.modified.insert(own.clone(), vec![copy.clone()]);
+        }
+        if found.deleted.contains(&key) {
+            history.deleted.insert(own);
+        }
+    }
+    Ok((result, history))
+}
+
 /// Top-level fillet solid builder.
 pub fn build_fillet(input: &Shape, specs: &[FilletEdgeSpec]) -> Result<(Shape, FilletHistory)> {
     if specs.is_empty() {
         return Err(Error::NotDone("no edges added to MakeFillet"));
     }
+    build_without_placements(input, specs, fillet_edges)
+}
+
+fn fillet_edges(input: &Shape, specs: &[FilletEdgeSpec]) -> Result<(Shape, FilletHistory)> {
     // The fast paths below all make circular sections square to the spine.
     if specs
         .iter()
@@ -3598,6 +3665,10 @@ pub fn build_chamfer(input: &Shape, specs: &[ChamferEdgeSpec]) -> Result<(Shape,
     if specs.is_empty() {
         return Err(Error::NotDone("no edges added to MakeChamfer"));
     }
+    build_without_placements(input, specs, chamfer_edges)
+}
+
+fn chamfer_edges(input: &Shape, specs: &[ChamferEdgeSpec]) -> Result<(Shape, FilletHistory)> {
     if specs.iter().any(|sp| sp.law.is_some()) {
         return crate::chfi3d::general_builder::build_general_variable_chamfer(input, specs);
     }
