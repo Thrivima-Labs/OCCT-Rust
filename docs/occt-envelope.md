@@ -187,7 +187,7 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 | ring torus whose sheets cross at small angles (down to sin ≈ 1e-6) | built when the crossing is certified in space (`near-orthogonal` tumbles) |
 | blank of revolution hobbed by a worm whose flanks' contact stays finite over the blank (worm wheel) | built, matches two kernels to 1e-9 |
 | hob whose flanks' contact runs off to infinity across the blank (helicon), worm on a cone (spiroid) | built (`hob_taper`), the volume within 2e-9 of an integral that uses no envelopes |
-| face gear whose teeth the worm just begins to undercut at a rim of the blank (the public spiroid with a taper of 2.9° to 3.6°; 2.5° and 3.7° build) | refused: the flank's cusp leaves a sliver (8e-5 wide at 3°) that the trimming's side steps pass over |
+| face gear whose teeth the worm just begins to undercut at a rim of the blank (the public spiroid with a taper of 2.7° to 3.9°; those tried from 1° to 2.6° and from 4° to 5° build) | refused: the flank's cusp leaves a sliver (8e-5 wide at 3°) that the trimming's side steps pass over |
 | hob whose flanks' two contacts meet inside the blank (a face gear far from `teeth · lead = axis_y`) | refused (`Unsupported`) |
 | convex polyhedron, any compound motion (tumbling cube, prisms under crossed axes) | built when every step is vouched for; the tumbling cube passes |
 | convex polyhedron cutting a blank of revolution (`cut_revolved_blank`: bevel and hypoid gears) | built when every step is vouched for; tool parts certified never to reach the blank are not swept; the hypoid passes |
