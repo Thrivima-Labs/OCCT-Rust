@@ -1435,15 +1435,55 @@ pub(crate) fn layered_solid(
         )));
     }
     crate::timing::mark("layered: volume certified");
-    certify_paths(&solid, &mut ob, fr, sref, t0, t1, &sh)?;
+    certify_paths(&solid, fr, sref, t0, t1, &sh)?;
     crate::timing::mark("layered: paths certified");
     Ok(Some(solid))
 }
 
 /// The solid's crossings with a grid of paths over the shadow against the exact `S(q)`.
+/// Whether the path through `q` crosses the swept solid (`ob_r`) where the exact sweep of the
+/// tool (`ob`) does: `Ok(false)` when it grazes either and says nothing.
+#[allow(clippy::too_many_arguments)]
+fn path_agrees(
+    ob: &mut Orbits,
+    ob_r: &mut Orbits,
+    fr: &Frame,
+    q: V2,
+    sref: f64,
+    t0: f64,
+    t1: f64,
+    scale: f64,
+) -> Result<bool> {
+    let (Some(h), Some(hr)) = (ob.hits(q)?, ob_r.hits(q)?) else {
+        return Ok(false);
+    };
+    let mut want = Vec::new();
+    for (a, z) in groups(&h, t1 - t0) {
+        want.push(h[a].s + t0);
+        want.push(h[z].s + t1);
+    }
+    let got: Vec<f64> = hr.iter().map(|x| x.s).collect();
+    let speed = norm(fr.velocity(fr.lift(q, sref))).max(1e-300);
+    let ok = want.len() == got.len()
+        && want.iter().zip(&got).all(|(w, g)| {
+            let mut d = w - g;
+            if fr.is_axial() {
+                d -= 2.0 * std::f64::consts::PI * (d / (2.0 * std::f64::consts::PI)).round();
+            }
+            d.abs() * speed <= 1e-6 * scale
+        });
+    if !ok {
+        return Err(SweepError::Envelope(format!(
+            "the layered sweep disagrees with the exact sweep along a path ({} crossings, the motion makes {})",
+            got.len(),
+            want.len()
+        )));
+    }
+    Ok(true)
+}
+
 fn certify_paths(
     solid: &Shape,
-    ob: &mut Orbits,
     fr: &Frame,
     sref: f64,
     t0: f64,
@@ -1451,13 +1491,11 @@ fn certify_paths(
     sh: &Shadow,
 ) -> Result<()> {
     let scale = sh.tool.scale;
-    let res = Tool::new(solid)?;
     let sref_r = if fr.is_axial() {
         sref + 0.5 * (t0 + t1)
     } else {
         sref
     };
-    let mut ob_r = Orbits::new(&res, *fr, sref_r)?;
     // the shadow's box, from the arcs
     let mut b = [
         f64::INFINITY,
@@ -1475,39 +1513,53 @@ fn certify_paths(
     }
     let n = 17;
     let (ja, jb) = (0.381966011250105, 0.267949192431123);
-    let mut checked = 0;
+    let mut qs: Vec<V2> = Vec::with_capacity(n * n);
     for i in 0..n {
         for j in 0..n {
-            let q = [
+            qs.push([
                 b[0] + (b[1] - b[0]) * ((i as f64 + ja) / n as f64),
                 b[2] + (b[3] - b[2]) * ((j as f64 + jb) / n as f64),
-            ];
-            let (Some(h), Some(hr)) = (ob.hits(q)?, ob_r.hits(q)?) else {
-                continue;
-            };
-            let mut want = Vec::new();
-            for (a, z) in groups(&h, t1 - t0) {
-                want.push(h[a].s + t0);
-                want.push(h[z].s + t1);
-            }
-            let got: Vec<f64> = hr.iter().map(|x| x.s).collect();
-            let speed = norm(fr.velocity(fr.lift(q, sref))).max(1e-300);
-            let ok = want.len() == got.len()
-                && want.iter().zip(&got).all(|(w, g)| {
-                    let mut d = w - g;
-                    if fr.is_axial() {
-                        d -=
-                            2.0 * std::f64::consts::PI * (d / (2.0 * std::f64::consts::PI)).round();
-                    }
-                    d.abs() * speed <= 1e-6 * scale
-                });
-            if !ok {
-                return Err(SweepError::Envelope(format!(
-                    "the layered sweep disagrees with the exact sweep along a path ({} crossings, the motion makes {})",
-                    got.len(),
-                    want.len()
-                )));
-            }
+            ]);
+        }
+    }
+    // the paths are independent: each thread meets them with its own intersectors (the results
+    // come back in order, so the first disagreement reported is the same on any number of cores)
+    // (the tools hold caches no two threads may share: each run of paths builds its own from the
+    // shapes; the runs are fixed by the grid alone, so the answer is the same on any number of
+    // cores)
+    let tool_shape = sh.tool.shape.clone();
+    let curves = &sh.curves;
+    let fr_c = *fr;
+    let runs = occt_parallel::threads().clamp(1, n);
+    let mut chunks: Vec<Vec<V2>> = qs
+        .chunks(qs.len().div_ceil(runs))
+        .map(|c| c.to_vec())
+        .collect();
+    let per_run: Vec<Result<Vec<bool>>> = occt_parallel::map_mut(
+        true,
+        true,
+        &mut chunks,
+        &mut (),
+        || (),
+        |_, _, run| -> Result<Vec<bool>> {
+            let (tool, res) = (Tool::new(&tool_shape)?, Tool::new(solid)?);
+            let mut ob = Orbits::new(&tool, fr_c, sref)?.with_contours(curves);
+            let mut ob_r = Orbits::new(&res, fr_c, sref_r)?;
+            run.iter()
+                .map(|q| path_agrees(&mut ob, &mut ob_r, &fr_c, *q, sref, t0, t1, scale))
+                .collect()
+        },
+    );
+    let mut out: Vec<Result<bool>> = Vec::new();
+    for r in per_run {
+        match r {
+            Ok(v) => out.extend(v.into_iter().map(Ok)),
+            Err(e) => out.push(Err(e)),
+        }
+    }
+    let mut checked = 0;
+    for r in out {
+        if r? {
             checked += 1;
         }
     }

@@ -2,9 +2,9 @@
 //! the tool, every crossing in order along the path.
 //!
 //! The path through `q` is a line (a slide), a helix (helical coordinates) or a circle (a turn,
-//! within the branch of angles the tool's shadow uses). Lines are met with each face as lines;
-//! helices and circles through their degree-9 B-spline interpolant (1e-13 off the exact curve) in
-//! quarter-turn pieces. Every crossing is checked on the face itself (the face's point and the
+//! within the branch of angles the tool's shadow uses). Lines are met with each face as lines,
+//! circles as circles (exactly with a quadric), in quarter-turn pieces; helices through their
+//! degree-9 B-spline interpolant (1e-13 off the exact curve). Every crossing is checked on the face itself (the face's point and the
 //! path's point agree to `1e-9 ×` the tool's size), crossings on an edge shared by two faces are
 //! one, and the crossings must alternate between entering the tool (`n̂ · V < 0`) and leaving it.
 //! A path that grazes the tool (a tangency, a crossing through a vertex) does not alternate and is
@@ -159,6 +159,9 @@ impl<'a> Orbits<'a> {
                 }
             }
             Frame::Helical { .. } | Frame::Axial { .. } => {
+                // a turn's path is a circle: met with each face as one (exactly with a quadric,
+                // and cheaper to sample against any other surface than its interpolant)
+                let turn = matches!(fr, Frame::Axial { k, .. } if k == 0.0);
                 let n = (((self.hi - self.lo) / FRAC_PI_2).ceil() as usize).max(1);
                 for i in 0..n {
                     let a0 = self.lo + (self.hi - self.lo) * i as f64 / n as f64;
@@ -187,11 +190,23 @@ impl<'a> Orbits<'a> {
                             ]
                         },
                     );
-                    let c =
-                        BSplineCurve::new(poles, trig.knots.clone(), trig.mults.clone(), 9, false)
+                    // (the circle starts where the piece does: its parameter runs from 0)
+                    let circle = if turn { self.turn_circle(q, a0)? } else { None };
+                    let (hc, lo, hi): (HCurve, f64, f64) = match circle {
+                        Some(hc) => (hc, 0.0, a1 - a0),
+                        None => {
+                            let c = BSplineCurve::new(
+                                poles,
+                                trig.knots.clone(),
+                                trig.mults.clone(),
+                                9,
+                                false,
+                            )
                             .map_err(cons("path"))?;
-                    let (lo, hi) = (c.first_parameter(), c.last_parameter());
-                    let hc: HCurve = std::sync::Arc::new(Curve::BSpline(c));
+                            let (lo, hi) = (c.first_parameter(), c.last_parameter());
+                            (std::sync::Arc::new(Curve::BSpline(c)), lo, hi)
+                        }
+                    };
                     let ad = GeomAdaptorCurve::new(&hc).map_err(cons("path"))?;
                     for (fi, it) in self.ints.iter_mut().enumerate() {
                         if self.made_of_paths[fi] {
@@ -277,6 +292,38 @@ impl<'a> Orbits<'a> {
             hits.push(h);
         }
         Ok(hits)
+    }
+
+    /// The path through `q` of a turn, as a circle whose parameter is the turn's angle from `s0`;
+    /// `None` for a screw, or a point on the axis.
+    fn turn_circle(&self, q: V2, s0: f64) -> Result<Option<HCurve>> {
+        let Frame::Axial { o, a, k: 0.0, .. } = self.fr else {
+            return Ok(None);
+        };
+        let scale = self.tl.scale;
+        if q[0].abs() <= 1e-9 * scale {
+            return Ok(None);
+        }
+        let ctr = add(o, mul(a, q[1]));
+        let x0 = sub(self.fr.lift(q, s0), ctr);
+        let r = norm(x0);
+        let xd = mul(x0, 1.0 / r);
+        let ax = occt_gp::Ax2::new(
+            pnt(ctr),
+            Dir::new(a[0], a[1], a[2]).map_err(cons("path"))?,
+            Dir::new(xd[0], xd[1], xd[2]).map_err(cons("path"))?,
+        )
+        .map_err(cons("path"))?;
+        let c = occt_geom::Circle::new(ax, r).map_err(cons("path"))?;
+        let hc: HCurve = std::sync::Arc::new(Curve::Circle(c));
+        // the circle's parameter must be the turn's angle
+        for s in [0.0, 0.5, 1.5] {
+            let p = hc.d0(s).map_err(cons("path"))?;
+            if norm(sub(from_pnt(&p), self.fr.lift(q, s0 + s))) > 1e-12 * scale {
+                return Ok(None);
+            }
+        }
+        Ok(Some(hc))
     }
 
     /// The crossings of the path through `q`, stepping a little off it (along `off`) if it grazes

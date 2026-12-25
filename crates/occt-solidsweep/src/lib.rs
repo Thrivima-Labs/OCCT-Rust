@@ -176,8 +176,12 @@
 //! B-spline, its speed or curvature jumping at the joint) is swept piece by piece, each smooth
 //! piece by its own route, the pieces united by a Boolean fuse and the union certified against
 //! `vol(tool) + Σ (vol(piece) − vol(tool))` to `1e-6` (reached only when no point is passed
-//! through in two pieces); should that fail, the whole range goes to the general route. Any other
-//! motion goes to the general route:
+//! through in two pieces); should that fail, the whole range goes to the general route. That
+//! certificate assumes consecutive pieces share exactly the tool at their joint: a correct union
+//! whose pieces overlap more (an arc swinging back over the end of the slide before it) is
+//! refused there and costs the general route's time, or a refusal. A certificate on the union's
+//! own volume, against an independent measure of it (the exact path-grid membership at sample
+//! points), would accept those; it is not built yet. Any other motion goes to the general route:
 //!
 //! 1. At each instant the body twist `(ω, v)` is that of a screw. The characteristic curves of that
 //!    screw are traced exactly, as above, at that instant. They are joined into chains across the

@@ -26,6 +26,7 @@ occt-extrema2 = { path = "../occt-extrema2" }
 occt-motion = { path = "../occt-motion" }
 occt-check = { path = "../occt-check" }
 occt-shapeanalysis = { path = "../occt-shapeanalysis" }
+occt-parallel = { path = "../occt-parallel" }
 
 [dev-dependencies]
 occt-io = { path = "../occt-io" }

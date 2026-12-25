@@ -181,6 +181,12 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     arc: 384 exactly (8e-10) fixed, 0.36 s; following, the slide and the turn united, 0.9 s. A ball
     along a line and an arc whose speed jumps at the joint was refused (its certificate off by 2.3e-5,
     the kink inside a time interval); it now passes at 2e-8.
+  - **Speed: the layered path certificate.** Its 289 paths run in parallel (each run of paths with its
+    own intersectors; the runs are fixed by the grid, so the answer does not depend on the cores),
+    and a turn's paths are met as circles rather than their degree-9 interpolants. flat-ring-swung
+    1.15 s -> 0.62 s at 3 threads (paths certified 634 -> 180 ms; 450 ms on one core);
+    square-bar-screwed 550 -> 417 ms, pin-screwed-whole-turn 739 -> 537 ms. Repro statuses and
+    volumes unchanged.
 
 ## Open follow-ups across crates
 
