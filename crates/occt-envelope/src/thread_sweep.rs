@@ -1595,6 +1595,22 @@ mod tests {
         assert!((v / 2599.2340257 - 1.0).abs() < 1e-9, "{v}");
     }
 
+    /// Two crossings of these end on a glue where the sheets touch so closely that the solutions
+    /// accurate enough to continue from lie farther than a twentieth of the patch away. (The volumes
+    /// by the same integral.)
+    #[test]
+    fn crossings_that_end_in_a_long_touch_are_placed() {
+        let mut short = public();
+        short.worm.x1 = 36.0;
+        let mut steep = public();
+        steep.worm.taper_angle = 8f64.to_radians();
+        steep.worm.r_pitch = 4.0;
+        for (sweep, volume) in [(short, 2721.948994), (steep, 4128.837417)] {
+            let (v, _) = volume_and_area(&sweep_thread(&sweep).unwrap());
+            assert!((v / volume - 1.0).abs() < 1e-8, "{v} for {volume}");
+        }
+    }
+
     #[test]
     fn what_the_construction_cannot_hold_is_refused() {
         let says = |change: &dyn Fn(&mut ThreadSweep)| {
