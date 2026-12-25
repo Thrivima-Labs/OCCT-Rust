@@ -884,6 +884,15 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
             }
         }
         along.push(*c.q.last().unwrap());
+        // a crossing traced before from another seed (next to a swallowtail's tip, where the
+        // curve's two pre-images merge, a seed can escape the spent cells): the same curve both
+        // ways round, to well within the cells, is not traced again
+        if let Some(ei) = curves.iter().position(|e| same_curve(shell, e, &c)) {
+            if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                eprintln!("seed {pa} {pb}: the crossing traced is curve {ei} again");
+            }
+            continue;
+        }
         for qq in &along {
             let mut keys = vec![pkey(pa, pb, qq)];
             if pa == pb {
@@ -985,6 +994,14 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
                 }
                 let c = march(&pair, q2, mean)?;
                 if c.length() > 1e-9 {
+                    // (a continuation that runs back along a crossing traced already: next to a
+                    // swallowtail's tip it can come in across the glue it left by)
+                    if let Some(ei) = curves.iter().position(|e| same_curve(shell, e, &c)) {
+                        if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                            eprintln!("continuation on {} {}: the crossing traced is curve {ei} again", c.pa, c.pb);
+                        }
+                        continue;
+                    }
                     curves.push(c);
                 }
             }
@@ -1881,6 +1898,37 @@ fn exit_point(pair: &Pair, inq: &[f64; 4], outq: &[f64; 4], tol: f64) -> Option<
     let mut q = q;
     q[k] = edge;
     pair.inside(&q, 1e-9).then_some(q)
+}
+
+/// Whether `a` and `b` are one crossing: on the same patches, each lying within 1e-4 (normalised
+/// parameters) of the other's polyline (a patch's own crossing either way round: `(a, b, a′, b′)`
+/// and `(a′, b′, a, b)` are one crossing point). A transversal crossing through a point is unique,
+/// so two that agree so closely along their whole lengths are the same.
+fn same_curve(shell: &RawShell, a: &Traced, b: &Traced) -> bool {
+    if (a.pa, a.pb) != (b.pa, b.pb) || a.q.len() < 2 || b.q.len() < 2 {
+        return false;
+    }
+    let (da, db) = (shell.patches[a.pa].domain(), shell.patches[a.pb].domain());
+    let norm4 = |q: &[f64; 4]| [(q[0] - da[0]) / (da[1] - da[0]), (q[1] - da[2]) / (da[3] - da[2]), (q[2] - db[0]) / (db[1] - db[0]), (q[3] - db[2]) / (db[3] - db[2])];
+    let dist_to = |p: [f64; 4], c: &Traced| {
+        let mut best = f64::INFINITY;
+        for w in c.q.windows(2) {
+            let (x, y) = (norm4(&w[0]), norm4(&w[1]));
+            let e: [f64; 4] = std::array::from_fn(|k| y[k] - x[k]);
+            let ee: f64 = e.iter().map(|v| v * v).sum();
+            let f = if ee > 0.0 { ((0..4).map(|k| (p[k] - x[k]) * e[k]).sum::<f64>() / ee).clamp(0.0, 1.0) } else { 0.0 };
+            best = best.min((0..4).map(|k| (p[k] - x[k] - f * e[k]).powi(2)).sum::<f64>().sqrt());
+        }
+        best
+    };
+    let tol = 1e-4;
+    let within = |x: &Traced, y: &Traced, swap: bool| {
+        x.q.iter().all(|q| {
+            let q = if swap { [q[2], q[3], q[0], q[1]] } else { *q };
+            dist_to(norm4(&q), y) <= tol
+        })
+    };
+    (within(a, b, false) && within(b, a, false)) || (a.pa == a.pb && within(a, b, true) && within(b, a, true))
 }
 
 impl Traced {
