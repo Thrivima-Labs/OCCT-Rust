@@ -2310,6 +2310,38 @@ pub(crate) enum BlendSection {
     Line { on_1: (f64, f64), on_2: (f64, f64) },
 }
 
+/// A wire's edges in the order they chain, each one's oriented end the next one's start.
+///
+/// The rebuilds below put a blend's bridge edge between two edges that meet at a corner and
+/// find them by their neighbours in the list, but a wire need not list its edges in chain order
+/// (a prism's side faces list both laterals, then both caps' edges). A wire already in order,
+/// or one that does not chain by its vertices (a seam, say), comes back as it was.
+fn in_wire_order(edges: Vec<Edge>) -> Vec<Edge> {
+    let n = edges.len();
+    let ends: Vec<(Vertex, Vertex)> = edges.iter().map(|e| top_exp::vertices(e, true)).collect();
+    if (0..n).all(|i| ends[i].1.as_shape().is_same(ends[(i + 1) % n].0.as_shape())) {
+        return edges;
+    }
+    let mut order = vec![0usize];
+    let mut used = vec![false; n];
+    used[0] = true;
+    while order.len() < n {
+        let last = &ends[*order.last().unwrap()].1;
+        let next = (0..n).filter(|&j| !used[j] && ends[j].0.as_shape().is_same(last.as_shape()));
+        let candidates: Vec<usize> = next.collect();
+        let [j] = candidates[..] else {
+            return edges;
+        };
+        used[j] = true;
+        order.push(j);
+    }
+    let (first, last) = (&ends[0].0, &ends[order[n - 1]].1);
+    if !last.as_shape().is_same(first.as_shape()) {
+        return edges;
+    }
+    order.into_iter().map(|i| edges[i].clone()).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_var_rad_planar_direct(
     current: &Shape,
@@ -2635,6 +2667,7 @@ pub(crate) fn apply_var_rad_planar_direct(
                 }
                 it_e.next();
             }
+            old_edges = in_wire_order(old_edges);
 
             let mut out_edges: Vec<Edge> = Vec::with_capacity(old_edges.len() + 1);
             for oe in &old_edges {
@@ -4382,6 +4415,7 @@ pub(crate) fn apply_concave_crease_into_rounds_direct(
                 }
                 it_e.next();
             }
+            old_edges = in_wire_order(old_edges);
 
             let mut chain_new_ori = Orientation::Forward;
             for oe in &old_edges {
@@ -5343,6 +5377,7 @@ pub(crate) fn apply_var_rad_plane_cyl_open_direct(
                 }
                 it_e.next();
             }
+            old_edges = in_wire_order(old_edges);
 
             let mut out_edges: Vec<(Edge, Option<Edge>)> = Vec::with_capacity(old_edges.len() + 2);
             for oe in &old_edges {
@@ -5996,6 +6031,7 @@ pub(crate) fn apply_open_rolling_ball_direct(
                 }
                 it_e.next();
             }
+            old_edges = in_wire_order(old_edges);
 
             let mut out_edges: Vec<(Edge, Option<Edge>)> = Vec::with_capacity(old_edges.len() + 2);
             for oe in &old_edges {
@@ -7133,6 +7169,7 @@ fn apply_open_planar_wall_chain_direct(
                 }
                 it_e.next();
             }
+            old_edges = in_wire_order(old_edges);
 
             let mut out_edges: Vec<(Edge, Option<Edge>)> = Vec::with_capacity(old_edges.len() + 4);
             for oe in &old_edges {
