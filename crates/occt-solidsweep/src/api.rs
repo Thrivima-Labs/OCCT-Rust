@@ -744,12 +744,157 @@ fn general_sweep(
         .0
         .mass()
         .abs();
-    let s = crate::general::general_solid(tl, motion, t0, t1, tool_volume)?;
+    let s = match crate::general::general_solid(tl, motion, t0, t1, tool_volume) {
+        Ok(s) => s,
+        Err(SweepError::Envelope(why)) => {
+            let mut built = None;
+            if let Some(ap) = motion.axis_plane(t0, t1) {
+                match cell_sweep(tool, tl, motion, t0, t1, tool_volume, ap) {
+                    Ok(Some(s)) => built = Some(s),
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(match e {
+                            SweepError::Envelope(c) => SweepError::Envelope(format!(
+                                "{why}; splitting the tool on the motion's axis plane: {c}"
+                            )),
+                            other => other,
+                        })
+                    }
+                }
+            }
+            if let Some(s) = built {
+                s
+            } else {
+                match crate::fold::sweep_split_and_unite(tool, tl, motion, t0, t1, tool_volume) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => return Err(SweepError::Envelope(why)),
+                    Err(e) => {
+                        return Err(match e {
+                            SweepError::Envelope(c) => SweepError::Envelope(format!(
+                                "{why}; trimming folds / splitting self-crossings: {c}"
+                            )),
+                            other => other,
+                        })
+                    }
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    };
     crate::tolerance::honest(&s)?;
     crate::timing::mark("tolerances");
     crate::valid::check(&s, "the swept solid")?;
     crate::timing::mark("checked");
     Ok(s)
+}
+
+/// Split `tool` on the motion's body-fixed axis plane into two cells, sweep them together sharing
+/// the sheets of the cut curves, unite the swept cells by selection, and certify the union against
+/// independent slice quadrature. Returns `Ok(None)` when the plane does not divide the tool.
+fn cell_sweep(
+    tool: &Shape,
+    tl: &Tool,
+    motion: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+    tool_volume: f64,
+    ap: occt_motion::AxisPlane,
+) -> Result<Option<Shape>> {
+    use occt_brepbuilder::MakeFace;
+    use occt_geom::{HSurface, Plane, Surface};
+    use occt_gp::{Ax3, Dir};
+    use occt_topo::top_exp::Explorer;
+    use occt_topo::ShapeEnum;
+    use std::sync::Arc;
+
+    let q = from_pnt(&ap.point);
+    let n = unit(from_dir(&ap.normal));
+    let (lo, hi) = tl.extent_along(n);
+    let d0 = dot(q, n);
+    if lo >= d0 - 1e-6 * tl.scale || hi <= d0 + 1e-6 * tl.scale {
+        return Ok(None);
+    }
+
+    // Center a cutting plane face on the projection of the tool's centroid onto the axis plane.
+    let pts = tl.samples(6);
+    let mut mid = [0.0; 3];
+    for p in &pts {
+        mid = add(mid, *p);
+    }
+    mid = mul(mid, 1.0 / pts.len().max(1) as f64);
+    let center = sub(mid, mul(n, dot(sub(mid, q), n)));
+    let e = 3.0 * tl.scale;
+    let dir_n = Dir::new(n[0], n[1], n[2]).map_err(cons("axis plane normal"))?;
+    let plane: HSurface = Arc::new(Surface::Plane(Plane::new(Ax3::from_pnt_dir(
+        pnt(center),
+        dir_n,
+    ))));
+    let cut = MakeFace::surface_bounds(&plane, -e, e, -e, e, 1e-7 * tl.scale)
+        .map_err(cons("axis plane face"))?
+        .face_result()
+        .map_err(cons("axis plane face"))?
+        .clone()
+        .into_shape();
+
+    // Split `tool` once with the plane face so the two cells share their cut edges topologically.
+    let mut sp = occt_bop::SplitterApi::new();
+    sp.set_arguments(vec![tool.clone()]);
+    sp.set_tools(vec![cut]);
+    sp.build();
+    if !sp.is_done() || sp.has_errors() {
+        return Err(SweepError::Construction(
+            "could not split the tool on the motion's axis plane".into(),
+        ));
+    }
+    let mut cells = Vec::new();
+    let mut ex = Explorer::find(sp.shape(), ShapeEnum::Solid);
+    while ex.more() {
+        cells.push(ex.current().clone());
+        ex.next();
+    }
+    if cells.len() != 2 {
+        return Ok(None);
+    }
+    let v0 = occt_gprop::volume_properties_eps(&cells[0], 1e-10, false, false)
+        .map_err(cons("cell volume"))?
+        .0
+        .mass()
+        .abs();
+    let v1 = occt_gprop::volume_properties_eps(&cells[1], 1e-10, false, false)
+        .map_err(cons("cell volume"))?
+        .0
+        .mass()
+        .abs();
+    if ((v0 + v1) - tool_volume).abs() > 1e-6 * tool_volume {
+        return Err(SweepError::Accuracy(
+            "the two halves of the tool split on the axis plane do not sum to the tool's volume"
+                .into(),
+        ));
+    }
+    let tl0 = Tool::new(&cells[0])?;
+    let tl1 = Tool::new(&cells[1])?;
+    let swept = crate::general::general_cells(&[&tl0, &tl1], motion, t0, t1, &[v0, v1])?;
+
+    // Slice direction: the fixed axis of the planar rotation (motion's angular velocity direction).
+    let mut best_w = [0.0; 3];
+    let mut best_n = 0.0;
+    for k in 0..16 {
+        let t = t0 + (t1 - t0) * (k as f64 + 0.5) / 16.0;
+        let w = motion.twist(t).w;
+        let nw = norm(w);
+        if nw > best_n {
+            best_n = nw;
+            best_w = w;
+        }
+    }
+    let slice_dir = if best_n > 1e-12 {
+        unit(best_w)
+    } else {
+        unit(perpendicular(motion.pose(t0).rotate(n)))
+    };
+
+    let united = crate::union::union_cells(&swept[0], &swept[1], slice_dir)?;
+    Ok(Some(united))
 }
 
 /// The pieces between `breaks`, each swept on its own, united and certified (see

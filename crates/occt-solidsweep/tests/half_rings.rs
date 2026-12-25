@@ -194,3 +194,52 @@ fn half_rings_carried_along_the_s_sweep_equal_volumes() {
     );
     assert!(rel(vs[0], vs[1]) < 1e-8);
 }
+
+/// A whole ring carried upright along an S-bend spline (and varied proportions / asymmetric bend):
+/// split on the motion's axis plane, swept as two cells sharing their cut-circle sheets, united by
+/// face selection and certified against independent slice quadrature to < 1e-6.
+#[test]
+fn whole_ring_carried_along_a_spline() {
+    for (label, big, small, pts) in [
+        (
+            "canonical",
+            1.5,
+            0.5,
+            [(0.0, 0.0), (10.0, 0.0), (20.0, 20.0), (30.0, 20.0)],
+        ),
+        (
+            "varied",
+            1.65,
+            0.55,
+            [(0.0, 0.0), (11.0, 0.0), (22.0, 22.0), (33.0, 22.0)],
+        ),
+    ] {
+        let ring = MakeOneAxis::torus_axes(
+            Ax2::from_pnt_dir(Pnt::new(0.0, 0.0, 0.5), Dir::new(0.0, 1.0, 0.0).unwrap()),
+            big,
+            small,
+        )
+        .solid()
+        .unwrap()
+        .into_shape();
+        let poles: Vec<Pnt> = pts.iter().map(|&(x, y)| Pnt::new(x, y, 0.0)).collect();
+        let curve: HCurve = Arc::new(Curve::Bezier(BezierCurve::new(poles).unwrap()));
+        let m = PathMotion::new(
+            curve,
+            PathOrientation::Follow {
+                up: Dir::new(0.0, 0.0, 1.0).unwrap(),
+            },
+        );
+        let swept =
+            sweep_solid_general(&ring, &m, 0.0, 1.0).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(valid(&swept), "{label}: invalid swept ring");
+        let v = vol(&swept);
+        assert!(v > 2.0 * PI * PI * big * small * small);
+        if label == "canonical" {
+            assert!(
+                rel(v, 152.355312005763) < 1e-6,
+                "canonical volume {v:.9} drifted"
+            );
+        }
+    }
+}
