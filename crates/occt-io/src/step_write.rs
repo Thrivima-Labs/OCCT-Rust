@@ -1025,9 +1025,24 @@ impl StepWriter {
         }
         let x_dir = Dir::from_vec(radial).ok()?;
         let ax3 = Ax3::new(center, ax_dir, x_dir).ok()?;
+        Self::torus_part(face, rev, ax3, major, minor)
+    }
+
+    /// A face on the torus of frame `ax3` (right-handed, as STEP writes it), `major`, `minor`,
+    /// whose surface is `surf`: as `revolution_as_torus` gives it. A Geom torus read back from a
+    /// DEGENERATE_TOROIDAL_SURFACE is whole; the part and the sense come again from the face.
+    fn torus_part(
+        face: &Face,
+        surf: &dyn GeomSurface,
+        ax3: Ax3,
+        major: f64,
+        minor: f64,
+    ) -> Option<(Ax3, f64, f64, Option<bool>, bool)> {
+        let center = *ax3.location();
+        let d = Vec3::from_dir(ax3.direction());
         // each sample: its tube centre on its own side of the axis (the outer part) or the other
         let (mut dot_sum, mut outer, mut inner) = (0.0, 0usize, 0usize);
-        for (p, n_rev) in Self::face_samples(face, rev) {
+        for (p, n_rev) in Self::face_samples(face, surf) {
             let cp = Vec3::from_points(&center, &p);
             let across = cp.subtracted(&d.multiplied(cp.dot(&d)));
             let Ok(e) = Dir::from_vec(across) else {
@@ -1116,6 +1131,23 @@ impl StepWriter {
                             fmt_bool(outer)
                         )),
                     };
+                    return Ok((id, flip));
+                }
+                self.write_surface(surf)
+            }
+            Surface::Torus(t) if t.major_radius() <= t.minor_radius() => {
+                let pos = t.position();
+                let ax3 = Ax3::new(*pos.location(), *pos.direction(), *pos.x_direction()).ok();
+                if let Some((ax3, major, minor, Some(outer), flip)) = ax3.and_then(|ax3| {
+                    Self::torus_part(face, t, ax3, t.major_radius(), t.minor_radius())
+                }) {
+                    let ax = self.write_axis2_from_ax3(&ax3);
+                    let id = self.emit(&format!(
+                        "DEGENERATE_TOROIDAL_SURFACE('',#{ax},{},{},{})",
+                        fmt_real(major),
+                        fmt_real(minor),
+                        fmt_bool(outer)
+                    ));
                     return Ok((id, flip));
                 }
                 self.write_surface(surf)
