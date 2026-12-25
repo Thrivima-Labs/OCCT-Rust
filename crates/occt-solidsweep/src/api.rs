@@ -702,19 +702,57 @@ fn pieces_sweep(
     let mut knots = vec![t0];
     knots.extend_from_slice(breaks);
     knots.push(t1);
-    let mut united: Option<Shape> = None;
+    let mut pieces: Vec<Shape> = Vec::new();
+    let mut frames: Vec<crate::motion::Frame> = Vec::new();
     let mut expect = tool_volume;
     for w in knots.windows(2) {
         let piece = motion.piece(w[0], w[1]).ok_or_else(|| {
             SweepError::BadMotion("the motion has breaks but gives no pieces between them".into())
         })?;
         let s = smooth_sweep(tool, piece.as_ref(), w[0], w[1])?;
-        let v = occt_gprop::volume_properties_eps(&s, 1e-9, false, false)
-            .map_err(cons("volume"))?
-            .0
-            .mass()
-            .abs();
+        // a steady piece's faces of paths integrate along their boundaries
+        let fr = piece
+            .steady_on(w[0], w[1])
+            .and_then(|sp| Motion::from(sp.motion).frame().ok());
+        let v = match fr {
+            Some(fr) => crate::volume::volume(&s, &fr, 1e-9)?,
+            None => occt_gprop::volume_properties_eps(&s, 1e-9, false, false)
+                .map_err(cons("volume"))?
+                .0
+                .mass(),
+        }
+        .abs();
         expect += v - tool_volume;
+        frames.extend(fr);
+        pieces.push(s);
+    }
+    let certified = |out: &Shape, how: &str| -> Result<()> {
+        let v = crate::volume::volume_of(out, &frames, 1e-9)?;
+        if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+            eprintln!(
+                "pieces: {} {how}, volume {v} expected {expect} ({:.2e})",
+                pieces.len(),
+                (v - expect).abs() / expect
+            );
+        }
+        if v.is_nan() || (v - expect).abs() > 1e-6 * expect {
+            return Err(SweepError::Envelope(format!(
+                "the motion's pieces do not unite into what it sweeps (the union has {v:.9}, the motion sweeps {expect:.9}): some point is passed through in two pieces"
+            )));
+        }
+        crate::tolerance::honest(out)?;
+        crate::valid::check(out, "the swept solid")
+    };
+    // where the pieces' envelopes run on through the joints, the caps there are dropped and the
+    // rest sewn: no Boolean (whose faces would touch along the joints' characteristic curves)
+    let joints: Vec<occt_motion::Pose> = breaks.iter().map(|&b| motion.pose(b)).collect();
+    if let Ok(out) = joined(tool, &pieces, &joints) {
+        if certified(&out, "joined").is_ok() {
+            return Ok(out);
+        }
+    }
+    let mut united: Option<Shape> = None;
+    for s in pieces.iter().cloned() {
         united = Some(match united {
             None => s,
             Some(u) => {
@@ -730,25 +768,136 @@ fn pieces_sweep(
         });
     }
     let out = united.ok_or_else(|| SweepError::Construction("no pieces".into()))?;
-    let v = occt_gprop::volume_properties_eps(&out, 1e-9, false, false)
-        .map_err(cons("volume"))?
-        .0
-        .mass();
-    if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
-        eprintln!(
-            "pieces: {} united, volume {v} expected {expect} ({:.2e})",
-            knots.len() - 1,
-            (v - expect).abs() / expect
-        );
-    }
-    if v.is_nan() || (v - expect).abs() > 1e-6 * expect {
-        return Err(SweepError::Envelope(format!(
-            "the motion's pieces do not unite into what it sweeps (the union has {v:.9}, the motion sweeps {expect:.9}): some point is passed through in two pieces"
-        )));
-    }
-    crate::tolerance::honest(&out)?;
-    crate::valid::check(&out, "the swept solid")?;
+    certified(&out, "united")?;
     Ok(out)
+}
+
+/// The pieces sewn into one solid without their caps at the joints: piece `k` ends with the
+/// tool's leading side at `joints[k]` and piece `k + 1` starts with its trailing side there, two
+/// halves of the tool's surface split along the characteristic curves of the two instants. Where
+/// those curves are the same (a round mill along a path whose pieces meet tangent), the halves
+/// are dropped and the sheets meet along them. Elsewhere the faces left do not close, and the
+/// caller unites the pieces instead.
+fn joined(tool: &Shape, pieces: &[Shape], joints: &[occt_motion::Pose]) -> Result<Shape> {
+    use occt_classify::brep_class3d::SolidClassifier;
+    use occt_topo::top_exp::Explorer;
+    use occt_topo::{Face, ShapeEnum, State};
+    let tl = Tool::new(tool)?;
+    let scale = tl.scale;
+    let posed: Vec<Shape> = joints
+        .iter()
+        .map(|p| tool.moved(&occt_topo::Location::new(&p.trsf())))
+        .collect();
+    let mut cls: Vec<SolidClassifier> = posed
+        .iter()
+        .map(|t| SolidClassifier::new(t).map_err(cons("classifier")))
+        .collect::<Result<_>>()?;
+    // the planes of the tool's flat faces at the joints: what the pieces sweep in such a plane
+    // (a mill's flat bottom carried along, a box's side) overlaps across the joint, and is made
+    // again from the edges the rest leaves free there
+    let mut planes: Vec<(V3, V3)> = Vec::new();
+    for p in joints {
+        for f in &tl.faces {
+            let uv = crate::occlusion::interior_points(&f.face, 1)?[0];
+            let flat = matches!(
+                occt_brepadaptor::BRepAdaptorSurface::new(&f.face, true)
+                    .map(|a| a.get_type())
+                    .ok(),
+                Some(occt_geom::SurfaceType::Plane)
+            );
+            if !flat {
+                continue;
+            }
+            let (q, n) = (
+                p.apply(f.point(uv[0], uv[1])),
+                p.rotate(unit(f.normal(uv[0], uv[1]))),
+            );
+            if !planes.iter().any(|(q0, n0)| {
+                norm(cross(*n0, n)) <= 1e-10 && dot(sub(q, *q0), *n0).abs() <= 1e-9 * scale
+            }) {
+                planes.push((q, n));
+            }
+        }
+    }
+    let in_plane = |f: &Face| -> Result<Option<usize>> {
+        let sa =
+            occt_brepadaptor::BRepAdaptorSurface::new(f, true).map_err(cons("face surface"))?;
+        if sa.get_type() != occt_geom::SurfaceType::Plane {
+            return Ok(None);
+        }
+        let ad = sa.transformed();
+        let pts: Vec<V3> = crate::occlusion::interior_points(f, 3)?
+            .iter()
+            .map(|uv| ad.d1(uv[0], uv[1]).map(|d| from_pnt(&d.p)))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(cons("face point"))?;
+        Ok(planes.iter().position(|(q, n)| {
+            pts.iter()
+                .all(|x| dot(sub(*x, *q), *n).abs() <= 1e-9 * scale)
+        }))
+    };
+    let mut faces: Vec<Shape> = Vec::new();
+    let mut used_planes = vec![false; planes.len()];
+    let mut max_tol: f64 = 1e-7 * scale;
+    for (k, piece) in pieces.iter().enumerate() {
+        let mut ex = Explorer::find(piece, ShapeEnum::Face);
+        while ex.more() {
+            let f = Face::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            if let Some(i) = in_plane(&f)? {
+                used_planes[i] = true;
+                continue;
+            }
+            // a cap at a joint of this piece lies wholly on the tool placed there
+            let mut on_joint = false;
+            for j in [k.wrapping_sub(1), k] {
+                if j >= joints.len() {
+                    continue;
+                }
+                let sa = occt_brepadaptor::BRepAdaptorSurface::new(&f, true)
+                    .map_err(cons("face surface"))?;
+                let ad = sa.transformed();
+                let mut all_on = true;
+                for uv in crate::occlusion::interior_points(&f, 3)? {
+                    let p = ad.d1(uv[0], uv[1]).map_err(cons("face point"))?.p;
+                    cls[j]
+                        .perform(&p, 1e-9 * scale)
+                        .map_err(cons("classifier"))?;
+                    if cls[j].state() != State::On {
+                        all_on = false;
+                        break;
+                    }
+                }
+                if all_on {
+                    on_joint = true;
+                    break;
+                }
+            }
+            if !on_joint {
+                let mut ee = Explorer::find(f.as_shape(), ShapeEnum::Edge);
+                while ee.more() {
+                    let e = occt_topo::Edge::from_shape_unchecked(ee.current().clone());
+                    max_tol = max_tol.max(occt_topo::brep::tool::tolerance_edge(&e));
+                    ee.next();
+                }
+                faces.push(f.as_shape().clone());
+            }
+        }
+    }
+    let planes: Vec<(V3, V3)> = planes
+        .into_iter()
+        .zip(used_planes)
+        .filter(|x| x.1)
+        .map(|x| x.0)
+        .collect();
+    let regions = crate::general::regions_in_planes(
+        &faces,
+        &planes,
+        (10.0 * max_tol).max(1e-6 * scale),
+        scale,
+    )?;
+    faces.extend(regions);
+    crate::envelope::sew_solid(&faces, max_tol, scale)
 }
 
 /// `workpiece` with everything `tool` passes through under any rigid motion removed: the steady

@@ -43,39 +43,52 @@ const PATH_COS: f64 = 1e-12;
 /// The volume of `solid`, to gprop's relative accuracy `eps` on the faces it integrates and
 /// better than `eps` of the solid's box on the faces of paths.
 pub(crate) fn volume(solid: &Shape, fr: &Frame, eps: f64) -> Result<f64> {
+    volume_of(solid, std::slice::from_ref(fr), eps)
+}
+
+/// [`volume`] for a solid whose faces of paths may belong to any of several motions (the pieces
+/// of a path sewn together): each face is integrated along its boundary with the first frame
+/// whose paths it is made of.
+pub(crate) fn volume_of(solid: &Shape, frs: &[Frame], eps: f64) -> Result<f64> {
     let debug = std::env::var_os("OCCT_SWEEP_DEBUG").is_some();
     let mut bx = occt_bnd::bnd_box::BndBox::new();
     occt_bnd::brep_bnd_lib::add(solid, &mut bx, false).map_err(cons("volume box"))?;
     let (x0, y0, z0, x1, y1, z1) = bx.get().map_err(cons("volume box"))?;
     let size = norm(sub([x1, y1, z1], [x0, y0, z0])).max(1e-300);
     let tol = eps * 1e-3 * size * size * size;
-    let o = match *fr {
-        Frame::Linear { .. } => [0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)],
-        Frame::Axial { o, .. } | Frame::Helical { o, .. } => o,
-    };
+    let mid = [0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)];
+    let origins: Vec<V3> = frs
+        .iter()
+        .map(|fr| match *fr {
+            Frame::Linear { .. } => mid,
+            Frame::Axial { o, .. } | Frame::Helical { o, .. } => o,
+        })
+        .collect();
     let builder = occt_topo::topods::Builder;
     let rest = builder.make_compound().into_shape();
     let mut n_rest = 0usize;
-    let mut flux = 0.0;
-    let mut area = [0.0; 3];
+    // per frame: the flux of the faces of its paths about its origin, and their vector area
+    let mut flux = vec![0.0; frs.len()];
+    let mut area = vec![[0.0; 3]; frs.len()];
     let mut ex = Explorer::find(solid, ShapeEnum::Face);
     while ex.more() {
         let f = Face::from_shape_unchecked(ex.current().clone());
         ex.next();
-        let along = if of_paths(&f, fr, size) {
-            boundary_flux(&f, fr, o, size, tol)
-        } else {
-            None
-        };
-        match along {
-            Some((fl, ar)) => {
-                flux += fl;
-                area = add(area, ar);
+        let mut done = false;
+        for (k, fr) in frs.iter().enumerate() {
+            if !of_paths(&f, fr, size) {
+                continue;
             }
-            None => {
-                builder.add(&rest, f.as_shape()).map_err(cons("volume"))?;
-                n_rest += 1;
+            if let Some((fl, ar)) = boundary_flux(&f, fr, origins[k], size, tol) {
+                flux[k] += fl;
+                area[k] = add(area[k], ar);
+                done = true;
             }
+            break;
+        }
+        if !done {
+            builder.add(&rest, f.as_shape()).map_err(cons("volume"))?;
+            n_rest += 1;
         }
     }
     let (rest_volume, p) = if n_rest > 0 {
@@ -88,15 +101,17 @@ pub(crate) fn volume(solid: &Shape, fr: &Frame, eps: f64) -> Result<f64> {
             from_pnt(&occt_gprop::brep_gprop::rough_bary_center(&rest)),
         )
     } else {
-        (0.0, o)
+        (0.0, mid)
     };
     // ∫ (x − P)/3 · n over the faces of paths = their flux about `o` + (o − P)/3 · ∫ n dA
-    let v = rest_volume + flux + dot(sub(o, p), area) / 3.0;
+    let mut v = rest_volume;
+    for k in 0..frs.len() {
+        v += flux[k] + dot(sub(origins[k], p), area[k]) / 3.0;
+    }
     if debug {
         eprintln!(
-            "volume: {v} ({} faces by gprop, {rest_volume}; faces of paths {flux} + {})",
-            n_rest,
-            dot(sub(o, p), area) / 3.0
+            "volume: {v} ({n_rest} faces by gprop, {rest_volume}; faces of paths {:?})",
+            flux
         );
     }
     Ok(v)

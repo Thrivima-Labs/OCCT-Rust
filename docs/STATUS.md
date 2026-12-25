@@ -187,6 +187,13 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     1.15 s -> 0.62 s at 3 threads (paths certified 634 -> 180 ms; 450 ms on one core);
     square-bar-screwed 550 -> 417 ms, pin-screwed-whole-turn 739 -> 537 ms. Repro statuses and
     volumes unchanged.
+  - **Paths joined without Booleans.** Pieces whose envelopes run on through a joint (a round mill
+    along a tangent line-arc-line) are sewn: caps at the joints dropped, planar regions in the tool's
+    flat planes rebuilt from the free edges. Steady pieces' volumes (and the union's) use the boundary
+    integrator, one frame per piece. bull-nose-along-line-arc-line as one PathMotion through
+    `sweep_cut_general`: 0.44 s, 7.8e-12 against the closed form (the old runner 0.62 s; three
+    `sweep_cut`s in sequence 3.8 s, nearly all in the Booleans against the previous cut's slot,
+    whose faces touch the next sweep along the joint; the fused pieces 5 s).
 
 ## Open follow-ups across crates
 

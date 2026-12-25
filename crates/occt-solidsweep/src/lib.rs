@@ -174,7 +174,11 @@
 //! stretch or arc, followed about its axis, run once whatever the curve's parameterization) goes to
 //! the steady routes above. A motion with breaks (`breaks`: a path of a line and an arc as one
 //! B-spline, its speed or curvature jumping at the joint) is swept piece by piece, each smooth
-//! piece by its own route, the pieces united by a Boolean fuse and the union certified against
+//! piece by its own route. Where the pieces' envelopes run on through a joint (the characteristic
+//! curves of the two instants the same: a round mill along a path whose pieces meet tangent), the
+//! caps there are dropped, the planar regions in the planes of the tool's flat faces at the
+//! joints are made again from the edges left free, and the rest is sewn: no Boolean. Otherwise
+//! the pieces are united by a Boolean fuse. Either way the union is certified against
 //! `vol(tool) + Σ (vol(piece) − vol(tool))` to `1e-6` (reached only when no point is passed
 //! through in two pieces); should that fail, the whole range goes to the general route. That
 //! certificate assumes consecutive pieces share exactly the tool at their joint: a correct union
@@ -222,6 +226,7 @@
 //! | cylinder carried round it (a characteristic line on its seam at the end) | 1.2e-8 | |
 //! | ball along a line and an arc (one B-spline), fixed / following | 2.3e-8 / 1.1e-8 | |
 //! | box along the line and the arc, fixed (in pieces: slide, general) | 8e-10 | |
+//! | brep-bench's bull-nose along a line, an arc and a line, as one following path (joined) | 7.8e-12 (cut) | |
 //!
 //! A ball whose path comes back over itself is refused, as it must be. Times: 0.6–1.3 s for these;
 //! on brep-bench, ball-turned-while-slid takes 0.9–1.4 s and the bull-nose mill along a spline (cut)
