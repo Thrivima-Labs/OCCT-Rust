@@ -10,11 +10,12 @@ measured by `occt-gprop` and combined by `occt-bop`.
 ## Public API
 
 ```rust
-// the tool as a solid: a prism of a polygon, or a ring torus (recognised from its faces)
+// the tool as a solid: a prism of a polygon, a ring torus or a convex polyhedron (recognised
+// from its faces; a convex prism under a motion that keeps it in no plane is swept as a polyhedron)
 pub fn sweep_solid(tool: &Shape, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError>;
 pub fn sweep_solid_with(tool: &Shape, motion: &CompoundMotion, t0: f64, t1: f64,
                         work: &Shape, op: Op /* Cut | Common | Fuse */) -> Result<Shape, EnvelopeError>;
-pub fn recognize(tool: &Shape) -> Result<Tool /* Prism(PrismTool) | Torus(CanalTool) */, EnvelopeError>;
+pub fn recognize(tool: &Shape) -> Result<Tool /* Prism(PrismTool) | Torus(CanalTool) | Polyhedron(Polyhedron) */, EnvelopeError>;
 
 // the tool as numbers
 pub fn sweep_prism(tool: &PrismTool, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError>;
@@ -23,6 +24,15 @@ pub fn sweep_prism_with(tool: &PrismTool, motion: &CompoundMotion, t0: f64, t1: 
 pub fn sweep_canal(tool: &canal::CanalTool, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError>;
 pub fn sweep_canal_report(tool: &canal::CanalTool, motion: &CompoundMotion, t0: f64, t1: f64)
     -> Result<(Shape, assemble::Report), EnvelopeError>;
+// a convex polyhedron under any rigid motion
+pub fn sweep_polyhedron(tool: &poly::Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError>;
+pub fn sweep_polyhedron_report(tool: &poly::Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64)
+    -> Result<(Shape, assemble::Report), EnvelopeError>;
+pub struct poly::Polyhedron { vertices: Vec<V3>, faces: Vec<Vec<usize>> /* counter-clockwise from outside */ }
+Polyhedron::from_loops(loops: &[Vec<V3>]) -> Result<Polyhedron, String>  // corners merged, loops turned outward
+Polyhedron::cuboid(lo: V3, hi: V3) -> Polyhedron
+Polyhedron::prism(frame: &planar::Frame, profile: &[P2], z0: f64, z1: f64) -> Result<Polyhedron, String>
+Polyhedron::check(&self) -> Result<(), String>            // closed, convex, faces planar
 // a blank of revolution about z cut by a worm's thread turning in mesh with it, over whole turns
 pub fn sweep_hob(h: &hob::Hob) -> Result<Shape, EnvelopeError>;
 pub fn sweep_hob_report(h: &hob::Hob) -> Result<(Shape, assemble::Report), EnvelopeError>;
@@ -148,11 +158,15 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 | ring torus whose sheets cross at small angles (down to sin ≈ 1e-6) | built when the crossing is certified in space (`near-orthogonal` tumbles) |
 | blank of revolution hobbed by a worm whose flanks' contact stays finite over the blank (worm wheel) | built, matches two kernels to 1e-9 |
 | hob whose flanks' contact runs off to infinity across the blank (helicon) | refused |
-| polyhedra other than prisms under non-planar motions (tumbling cube, prisms under crossed axes), bevel/hypoid/spiroid gears, tapered threads | refused (`Unsupported`) |
+| convex polyhedron, any compound motion (tumbling cube, prisms under crossed axes) | built when every step is vouched for; the tumbling cube passes |
+| a face sliding in its own plane at an instant (straight bevel pinion tooth at mid-mesh) | refused (`Unsupported`, names the time) |
+| hypoid pinion tooth | refused: the sheets of its long edges run nearly along each other, and a crossing piece cannot be classified |
+| non-convex polyhedra, spiroid gears, tapered threads | refused (`Unsupported`) |
 
 ## Tests
 
-`cargo test --release -p occt-envelope`: 31 pass (worm wheel against the two-kernel mean, coaxial turns, near-orthogonal and the tube ×1.1 tumbles included) — known volumes for prisms turned about a corner and
+`cargo test --release -p occt-envelope`: 38 pass (the tumbling cube, directly and through
+`sweep_solid` from a box; a cube slid aslant in closed form; the bevel tooth's refusal; worm wheel against the two-kernel mean, coaxial turns, near-orthogonal and the tube ×1.1 tumbles included) — known volumes for prisms turned about a corner and
 about an outside axis, a plate cut by a turning bar (compound of two solids), a torus slid along its
 axis (volume and area to 1e-8, also through `sweep_solid` from an `occt-prim` torus), the motion's
 second derivative, the sheets' closed-form derivatives, the conical-point layout of the crossed tumble
@@ -174,6 +188,9 @@ two-kernel consensus to 1e-9 (optimised builds only: about 3 minutes unoptimised
 | swept/worm-wheel-hobbed-by-its-worm | pass (volume 8.8e-10, area 1.5e-9 from the two-kernel mean, through STEP) | 7 s |
 | swept/helicon-face-gear-hobbed-by-its-worm | refused (flank contact runs off to infinity across the ring) | 0.1 s |
 | swept/plus-cut-wheel (planar, prism Boolean) | pass | 0.6 s (was 9.7 s) |
+| swept/tumbling-cube | pass (volume 2.6e-10, area 6.0e-10 from the two-kernel consensus, through STEP) | 1.2 s |
+| swept/straight-bevel-gear-cut-by-its-pinion | refused (a face slides in its own plane at t = 0) | 0.2 s |
+| swept/hypoid-gear-cut-by-its-pinion | refused (a crossing piece on an edge sheet cannot be classified) | 0.8 s |
 
 Times come from a shared machine under load (load average 12 to 20 on 16 cores). The tip charts
 and the exact solves on soft crossing segments cost about 0.3 to 1 s per tumbling case. Planar
@@ -225,7 +242,26 @@ The sweep found three refusals with general causes, now fixed:
   `(−∞, t_c]` and has to be glued to the flank blown up at that point, as the canal's conical
   points are. Spiroid and tapered threads need tapered worms, bevel and hypoid the polyhedral
   sheets below.
-- Polyhedral tools under spatial motions (tumbling cube, a prism under crossed axes, the bevel and
-  hypoid cutters) need face/edge/vertex envelope sheets: on a planar face the characteristic line
-  is linear in the point, so face sheets are ruled between vertex events, edge sheets are the
-  edges' line-swept envelopes and vertex sheets their paths; births need collapsed patch sides.
+- Polyhedral tools (`poly`). Seen from the tool a body point moves at `W = ω_b × p + v_b`; face
+  `j` bounds the swept solid where `g_j = W · n_j = 0`, a segment across it (linear in `p`), an
+  edge where its faces' `g` differ in sign, a vertex where its faces' do. The events are a
+  face's segment passing a corner (`g_j(v, t) = 0`) and an edge's velocity running along it
+  (`g_j g_k' − g_j' g_k = 0` on the edge). Between events the face, edge and vertex sheets are
+  ruled and closed-form; face and edge sheets meet tangentially at contact points, and a segment
+  born at a corner is a patch side collapsed to a point (`RawShell::collapsed`). Sheets born
+  together at a point touch there at a vanishing angle: the SSI ends crossings at such shared
+  corners, takes seeds near them only where the second sheet resolvably changes sides, and
+  classification falls back to longer normal steps where the shortest cannot be told from the
+  other sheet. Membership: `min_t max_j (n_j · M(t)⁻¹x − d_j)`, walked in steps over which some
+  face's tangent parabola (bend bounded by the sampled twist and its rate) proves it stays
+  positive. Sampling missed narrow dips (an edge's two passes close together by its pinch point)
+  and misclassified pieces; Lipschitz steps were 20–40 times slower, since the minima are
+  tangential.
+- The straight bevel pinion: at t = 0 the motion turns about the line of contact (ω_b ∥ the
+  tooth's end faces' normal), so those faces slide in their own plane; at that pose a face itself
+  bounds the solid, to third order alongside its own sheet, and the edges' exposed stretches
+  swap. Building it needs that face as a sheet of its own at the instant (a planar patch glued to
+  the edge sheets on either side), not a contact line's limit.
+- The hypoid pinion: the gear's turn slides the tooth nearly along its length, so the sheets of
+  its long edges cross each other at small angles along whole stretches; a piece of one crossing
+  is left with no step that tells it from the partner sheet.
