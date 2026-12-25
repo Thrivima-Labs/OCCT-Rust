@@ -68,14 +68,35 @@ struct Ctx {
     motion: CompoundMotion,
     t0: f64,
     t1: f64,
+    /// Which context this is, for the per-thread pose cache.
+    id: u64,
+}
+
+static NEXT_CTX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// The last pose asked for on this thread: (context, t's bits, each step's (sin, cos)). Fits
+    /// evaluate many spine angles at one t.
+    static POSE: std::cell::RefCell<(u64, u64, Vec<(f64, f64)>)> = const { std::cell::RefCell::new((u64::MAX, 0, Vec::new())) };
 }
 
 impl Ctx {
+    fn new(tool: CanalTool, motion: CompoundMotion, t0: f64, t1: f64) -> Ctx {
+        Ctx { tool, motion, t0, t1, id: NEXT_CTX.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+
     /// σ, σ_θ, σ_t, the unit normal n and the unit in-section velocity direction w.
     fn frame(&self, th: f64, t: f64) -> (V3, V3, V3) {
         let c = self.tool.spine.point(th);
-        let (s, st) = self.motion.apply_d1(t, c);
-        let sth = self.motion.apply_vec(t, self.tool.spine.tangent(th));
+        let tg = self.tool.spine.tangent(th);
+        let (s, st, sth) = POSE.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.0 != self.id || p.1 != t.to_bits() {
+                *p = (self.id, t.to_bits(), self.motion.turns_at(t));
+            }
+            let (s, st) = self.motion.apply_d1_with(t, &p.2, c);
+            (s, st, self.motion.apply_vec_with(&p.2, tg))
+        });
         let e = unit(sth);
         let w = unit(sub(st, scale(e, dot(st, e))));
         let n = unit(cross(sth, st));
@@ -327,7 +348,7 @@ fn singular_points(c: &Ctx) -> Result<Vec<(f64, f64)>, String> {
 /// it has (points where a spine point moves along the spine), each with the half-widths `(hu, hv)` of the parameter cell
 /// blown up round it, or why the sweep is refused.
 pub fn check(tool: &CanalTool, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Vec<Blow>, String> {
-    let c = Ctx { tool: *tool, motion: motion.clone(), t0, t1 };
+    let c = Ctx::new(*tool, motion.clone(), t0, t1);
     let sing = singular_points(&c)?;
     let mut out = Vec::new();
     for &(th, t) in &sing {
@@ -678,7 +699,7 @@ pub fn raw_shell(
     base: &dyn Fn(f64) -> (usize, usize, usize),
 ) -> Result<(RawShell<'static>, Vec<(usize, usize)>), String> {
     let blows = check(tool, motion, t0, t1)?;
-    let c = Arc::new(Ctx { tool: *tool, motion: motion.clone(), t0, t1 });
+    let c = Arc::new(Ctx::new(*tool, motion.clone(), t0, t1));
     // size: the extent of the spine's sweep
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
@@ -746,7 +767,7 @@ mod tests {
     fn sheet_derivatives_match_differences() {
         let tool = CanalTool { spine: CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
         let motion = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn([0.0, 0.5, 0.5], [0.94, 0.24, 0.24], -1.0);
-        let c = Arc::new(Ctx { tool, motion, t0: -1.0, t1: 1.5 });
+        let c = Arc::new(Ctx::new(tool, motion, -1.0, 1.5));
         for sign in [1.0, -1.0] {
             let sh = Sheet { c: c.clone(), sign };
             for (u, v) in [(0.3, 0.2), (2.0, 0.7), (5.0, 0.95)] {

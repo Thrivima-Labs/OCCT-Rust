@@ -146,7 +146,7 @@ fn split_lines(shell: &RawShell, curves: &[Traced]) -> (Vec<(usize, usize, f64)>
 
 /// The graph charts of the faces at the tips: the two faces of each tip's cell that have the tip
 /// for a corner, one on each side of its split line.
-fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell]) -> Result<Vec<Option<Graph>>, EnvelopeError> {
+fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell], boxes: &FaceBoxes) -> Result<Vec<Option<Graph>>, EnvelopeError> {
     let mut charts: Vec<Option<Graph>> = (0..tr.faces.len()).map(|_| None).collect();
     for cell in cells {
         let tip = cell.tip;
@@ -166,12 +166,12 @@ fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell]) -> Result<Vec<Option<Grap
             if !touches {
                 continue;
             }
-            let b = face_box(ctx, f);
+            let b = boxes.face(ctx, fi, f);
             if !cell.contains([b[0], b[2]], 1e-4) || !cell.contains([b[1], b[3]], 1e-4) {
                 if std::env::var("ENVELOPE_DEBUG").is_ok() {
                     for (gi, g) in tr.faces.iter().enumerate().filter(|(_, g)| g.patch == tip.patch) {
                         let edges: Vec<String> = g.outer.iter().map(|e| format!("{:?}[{:.4},{:.4}]", ctx.g[e.g].kind, e.sa, e.sb)).collect();
-                        eprintln!("  face {gi}: box {:?} edges {}", face_box(ctx, g), edges.join(" "));
+                        eprintln!("  face {gi}: box {:?} edges {}", boxes.face(ctx, gi, g), edges.join(" "));
                     }
                 }
                 return Err(EnvelopeError::Topology(format!(
@@ -270,8 +270,9 @@ pub fn solid_from_raw(shell: &RawShell, grids: &[(usize, usize)]) -> Result<(Sha
     if tr.faces.is_empty() {
         return Err(EnvelopeError::Topology("nothing of the raw boundary bounds the swept solid".into()));
     }
-    let charts = tip_charts(&ctx, &tr, &cells)?;
-    let solid = build(&ctx, &tr, &charts, &mut report)?;
+    let boxes = FaceBoxes::default();
+    let charts = tip_charts(&ctx, &tr, &cells, &boxes)?;
+    let solid = build(&ctx, &tr, &charts, &boxes, &mut report)?;
     if timing {
         eprintln!("time: built {:.2?}", t0.elapsed());
     }
@@ -359,6 +360,23 @@ fn face_box(ctx: &Ctx, f: &DFace) -> [f64; 4] {
 }
 
 /// The box of a face's loops seen through `map` (its patch's parameters to a chart's).
+/// Each face's box, computed once (the tip charts ask for some again).
+#[derive(Default)]
+struct FaceBoxes {
+    faces: std::cell::RefCell<std::collections::HashMap<usize, [f64; 4]>>,
+}
+
+impl FaceBoxes {
+    fn face(&self, ctx: &Ctx, fi: usize, f: &DFace) -> [f64; 4] {
+        if let Some(b) = self.faces.borrow().get(&fi) {
+            return *b;
+        }
+        let b = face_box(ctx, f);
+        self.faces.borrow_mut().insert(fi, b);
+        b
+    }
+}
+
 fn loops_box(ctx: &Ctx, f: &DFace, map: &dyn Fn(P2) -> P2) -> [f64; 4] {
     let mut d = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
     const N: usize = 256;
@@ -410,7 +428,7 @@ fn loops_box(ctx: &Ctx, f: &DFace, map: &dyn Fn(P2) -> P2) -> [f64; 4] {
     d
 }
 
-fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report) -> Result<Shape, EnvelopeError> {
+fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], boxes: &FaceBoxes, report: &mut Report) -> Result<Shape, EnvelopeError> {
     let shell = ctx.shell;
     let size = shell.size;
     let tol = crate::FIT_TOLERANCE * size;
@@ -425,7 +443,7 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report)
         let k = f.patch;
         {
             let p = &*shell.patches[k];
-            let d = face_box(ctx, f);
+            let d = boxes.face(ctx, fi, f);
             let ev = |u: f64, v: f64| p.eval(u, v);
             let fit = if let Some(g) = &charts[fi] {
                 // a face at a swallowtail's tip, over its graph chart; the tip is (0, 0)

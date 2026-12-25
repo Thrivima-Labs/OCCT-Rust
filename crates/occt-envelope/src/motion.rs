@@ -46,6 +46,13 @@ pub fn unit(a: V3) -> V3 {
 #[inline]
 pub fn rotate_vec(v: V3, k: V3, angle: f64) -> V3 {
     let (s, c) = angle.sin_cos();
+    rotate_vec_sc(v, k, s, c)
+}
+
+/// [`rotate_vec`] with the angle's sine and cosine given (the same arithmetic, so a caller that
+/// keeps `angle.sin_cos()` gets the same bits).
+#[inline]
+pub fn rotate_vec_sc(v: V3, k: V3, s: f64, c: f64) -> V3 {
     let kv = cross(k, v);
     let kd = dot(k, v) * (1.0 - c);
     [
@@ -195,6 +202,48 @@ impl CompoundMotion {
             }
         }
         (x, dx)
+    }
+
+    /// Each step's `(sin, cos)` of its angle at `t` (`(0, 1)` for a slide): the pose the
+    /// `_with` forms take, for many points at one `t`.
+    pub fn turns_at(&self, t: f64) -> Vec<(f64, f64)> {
+        self.steps
+            .iter()
+            .map(|s| match *s {
+                Step::Turn { rate, .. } => (rate * t).sin_cos(),
+                Step::Slide { .. } => (0.0, 1.0),
+            })
+            .collect()
+    }
+
+    /// [`Self::apply_d1`] with the pose from [`Self::turns_at`]`(t)`: the same bits.
+    pub fn apply_d1_with(&self, t: f64, sc: &[(f64, f64)], p: V3) -> (V3, V3) {
+        let mut x = p;
+        let mut dx = [0.0; 3];
+        for (s, &(sn, cs)) in self.steps.iter().zip(sc) {
+            match *s {
+                Step::Turn { origin, axis, rate } => {
+                    x = add(origin, rotate_vec_sc(sub(x, origin), axis, sn, cs));
+                    dx = add(rotate_vec_sc(dx, axis, sn, cs), scale(cross(axis, sub(x, origin)), rate));
+                }
+                Step::Slide { per_unit } => {
+                    x = add(x, scale(per_unit, t));
+                    dx = add(dx, per_unit);
+                }
+            }
+        }
+        (x, dx)
+    }
+
+    /// [`Self::apply_vec`] with the pose from [`Self::turns_at`]: the same bits.
+    pub fn apply_vec_with(&self, sc: &[(f64, f64)], v: V3) -> V3 {
+        let mut x = v;
+        for (s, &(sn, cs)) in self.steps.iter().zip(sc) {
+            if let Step::Turn { axis, .. } = *s {
+                x = rotate_vec_sc(x, axis, sn, cs);
+            }
+        }
+        x
     }
 
     /// A body direction (free vector) at `t`.
