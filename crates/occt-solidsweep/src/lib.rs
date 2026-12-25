@@ -169,7 +169,8 @@
 //! [`sweep_solid_general`]`(tool, &dyn RigidMotion, t0, t1)` and [`sweep_cut_general`] take any
 //! motion of the shared [`RigidMotion`] trait (crate `occt-motion`: [`Composed`] steady steps,
 //! [`PathMotion`] along a curve with a fixed or curve-following orientation, and [`Motion`]
-//! itself).
+//! itself, and [`VariableScrew`], a screw whose rise is any polynomial of the turn: a lead that
+//! grows along the thread).
 //! A motion that is steady over the range (`steady_on`: its `steady()` form, or a path's straight
 //! stretch or arc, followed about its axis, run once whatever the curve's parameterization) goes to
 //! the steady routes above. A motion with breaks (`breaks`: a path of a line and an arc as one
@@ -227,6 +228,7 @@
 //! | ball along a line and an arc (one B-spline), fixed / following | 2.3e-8 / 1.1e-8 | |
 //! | box along the line and the arc, fixed (in pieces: slide, general) | 8e-10 | |
 //! | brep-bench's bull-nose along a line, an arc and a line, as one following path (joined) | 7.8e-12 (cut) | |
+//! | ball screwed one and a half turns at a lead growing 0.6 a turn ([`VariableScrew`]: tube) | 1.3e-8 | |
 //!
 //! A ball whose path comes back over itself is refused, as it must be. Times: 0.6–1.3 s for these;
 //! on brep-bench, ball-turned-while-slid takes 0.9–1.4 s and the bull-nose mill along a spline (cut)
@@ -235,7 +237,10 @@
 //! Refused by the general route for now (each with its reason):
 //! - characteristic curves crossing inside a face (saddles: the ring standing across a spline);
 //! - faces sliding within themselves at some instant other than an end, unless they do so
-//!   throughout in planes square to one direction;
+//!   throughout in planes square to one direction (a bar trimmed by a cylinder about a variable
+//!   screw's axis, as brep-bench's square-thread-at-a-growing-lead trims it, has such a cylinder:
+//!   its swept region winds round that cylinder several turns and is not built yet; the untrimmed
+//!   bar is refused because circles about the axis meet it twice);
 //! - envelopes that fold back through themselves (a path bending tighter than the tool), detected
 //!   and not trimmed;
 //! - changes of arrangement during the motion.
@@ -312,5 +317,6 @@ pub use error::{Result, SweepError};
 pub use motion::Motion;
 pub use occt_motion::{
     Composed, PathMotion, PathOrientation, Pose, RigidMotion, Steady, SteadyForm, Twist,
+    VariableScrew,
 };
 pub use profile::FIT_TOL;
