@@ -196,6 +196,15 @@ fn body_twist(motion: &CompoundMotion, t: f64) -> Tw {
     Tw { wb: back(w), vb: back(add(cross(w, c), v0)), dwb: back(dw), dvb: back(add(cross(dw, c), dv0)), w, v0 }
 }
 
+/// `ṗ` and `p̈` for `p = M(t)⁻¹x` seen from the moving tool, from the body twist at `t`:
+/// `ṗ = −(ω_b × p + v_b)`, `p̈ = −(ω̇_b × p + ω_b × ṗ + v̇_b)` (`Tw`'s `dwb`, `dvb` are the
+/// derivatives of the body-frame `ω_b`, `v_b`).
+fn pull_d2(tw: &Tw, p: V3) -> (V3, V3) {
+    let dp = scale(add(cross(tw.wb, p), tw.vb), -1.0);
+    let ddp = scale(add(add(cross(tw.dwb, p), cross(tw.wb, dp)), tw.dvb), -1.0);
+    (dp, ddp)
+}
+
 /// `ṗ` at `t` for `p = M(t)⁻¹x` seen from the moving tool: `−(ω_b × p + v_b)`.
 pub(crate) fn pull_velocity(motion: &CompoundMotion, t: f64, p: V3) -> V3 {
     let tw = body_twist(motion, t);
@@ -317,20 +326,37 @@ impl Patch for EdgeSheet {
     }
 }
 
-/// The membership value `min_t max_j f_j(t)` over `[t0, t1]` as far as its sign, where
-/// `fd(t)` gives every `f_j(t)` with its slope and every `f_j` bends at most `c2` (`|f_j''| ≤
-/// c2`): a walk from `t0` that steps, at `t`, as far as some `f_j` provably stays positive on
-/// its tangent parabola (`f_j + min(0, f_j' w) − c2 w² / 2 > 0`), so that no dip is missed
-/// however narrow (a point by where an edge's sweep crosses itself is passed by the edge at two
-/// nearby times), and returns the first negative value met. Next to a tangential minimum the
-/// steps stay as long as the minimum is wide. Steps are at least 1e-14 of the span (where `g`
-/// is that close to zero its sign cannot matter). Returns the least value met otherwise.
-pub(crate) fn min_sign_over_t(fd: &dyn Fn(f64, &mut Vec<(f64, f64)>), t0: f64, t1: f64, c2: f64) -> f64 {
+/// The membership value `min_t max_j f_j(t)` over `[t0, t1]` as far as its sign: a walk from
+/// `t0` that steps, at `t`, as far as some `f_j` provably stays positive, so that no dip is
+/// missed however narrow (a point by where an edge's sweep crosses itself is passed by the edge
+/// at two nearby times), and returns the first negative value met; the least value met otherwise.
+///
+/// `fd(t)` gives every `f_j(t)` with its first and second derivatives `(f, d, a)`; every `f_j`
+/// has `|f_j''| ≤ acc` and `|f_j'''| ≤ jerk` over the range. Over a window `[t, t + W]`,
+/// `f_j'' ≥ a − jerk·W`, so `f_j(t + τ) ≥ f + d τ − c τ²/2` with `c = max(0, jerk·W − a)`; and
+/// always `f_j(t + τ) ≥ f + d τ − acc τ²/2`. The step is where the better of the two first
+/// reaches zero (the windowed one only within its window; windows double while the step fills
+/// them). Near the tangential minima classification asks about (a point a hair off the swept
+/// boundary), `a` is the minimum's own bend, so steps stay as long as the minimum is wide.
+/// Steps are at least 1e-14 of the span (where `f` is that close to zero its sign cannot
+/// matter).
+pub(crate) fn min_sign_over_t(fd: &dyn Fn(f64, &mut Vec<(f64, f64, f64)>), t0: f64, t1: f64, acc: f64, jerk: f64) -> f64 {
     let span = t1 - t0;
     let floor = 1e-14 * span;
     let mut best = f64::INFINITY;
     let mut t = t0;
     let mut buf = Vec::new();
+    let mut win = span / 64.0;
+    // the first positive root of f + d τ − c τ² / 2 (f > 0), infinite where there is none
+    let root = |f: f64, d: f64, c: f64| -> f64 {
+        if c > 0.0 {
+            (d + (d * d + 2.0 * c * f).sqrt()) / c
+        } else if d < 0.0 {
+            f / -d
+        } else {
+            f64::INFINITY
+        }
+    };
     loop {
         fd(t, &mut buf);
         let v = buf.iter().map(|x| x.0).fold(f64::NEG_INFINITY, f64::max);
@@ -341,17 +367,30 @@ pub(crate) fn min_sign_over_t(fd: &dyn Fn(f64, &mut Vec<(f64, f64)>), t0: f64, t
         if t >= t1 {
             return best;
         }
-        // the longest step over which one of the positive f_j stays positive
         let mut w: f64 = 0.0;
-        for &(f, d) in &buf {
-            if f <= 0.0 {
-                continue;
+        for &(f, d, _) in &buf {
+            if f > 0.0 {
+                w = w.max(root(f, d, acc));
             }
-            // f + min(0, d) w − c2 w² / 2 = 0
-            let dm = d.min(0.0);
-            let wj = if c2 > 0.0 { 2.0 * f / (-dm + (dm * dm + 2.0 * c2 * f).sqrt()) } else if dm < 0.0 { f / -dm } else { span };
-            w = w.max(wj);
         }
+        let mut big = win.max(w.min(span));
+        for _ in 0..6 {
+            let mut ok: f64 = 0.0;
+            for &(f, d, a) in &buf {
+                if f > 0.0 {
+                    ok = ok.max(root(f, d, (jerk * big - a).max(0.0)).min(big));
+                }
+            }
+            w = w.max(ok);
+            if ok < big {
+                break;
+            }
+            big *= 2.0;
+        }
+        if !w.is_finite() {
+            w = span;
+        }
+        win = w.min(span);
         t = (t + (0.999 * w).max(floor)).min(t1);
     }
 }
@@ -933,11 +972,11 @@ fn raw_shell_with(
         return Err(format!("the tool's sheets do not close: a side of class {class:?} has no partner (from {:?} to {:?})", x.xs, x.xe));
     }
     let k2 = kin.clone();
-    // t ↦ n_j · M(t)⁻¹x − d_j, with p = M(t)⁻¹x moving at ṗ = −(ω_b × p + v_b) seen from the
-    // tool, bends at most |p̈| ≤ |ω̇_b| |p| + |ω_b| |ṗ| + |v̇_b|, with |p| = |x − c(t)| (c(t) the
-    // tool frame's origin in the world); the twist's sizes from the samples above, with a margin
-    // for between them
+    // t ↦ n_j · M(t)⁻¹x − d_j, with p = M(t)⁻¹x seen from the tool: its derivatives are n_j · ṗ
+    // and n_j · p̈ (exact, from the body twist at t), and it bends at most |p̈| and its bend
+    // changes at most |p⃛|, both bounded from the motion's steps (`pull_back_bounds`)
     let mut size = size;
+    let mut embedded = 0..0;
     if let Some(bl) = blank {
         // the blank's shell joins the tool's
         let mut sh = crate::hob::Shell::default();
@@ -947,6 +986,7 @@ fn raw_shell_with(
         let n_along = |len: f64| ((len / unit).ceil() as usize).clamp(4, 64);
         crate::hob::blank_shell(&mut sh, &bl.profile, 96, &n_along)?;
         let off = patches.len();
+        embedded = off..off + sh.patches.len();
         patches.extend(sh.patches);
         grids.extend(sh.grids);
         glue.extend(sh.glue.into_iter().map(|g| Glue { pa: g.pa + off, pb: g.pb + off, ..g }));
@@ -969,26 +1009,27 @@ fn raw_shell_with(
             }
             None => None,
         };
-        // a bound on |n_j · p̈| for every face: certified over the range
-        let c2 = motion2.pull_back_bounds(x, 0.0, tmax2).1;
+        // bounds on |n_j · p̈| and |n_j · p⃛| for every face (unit normals): certified over the range
+        let (_, acc, jerk) = motion2.pull_back_bounds(x, 0.0, tmax2);
         let swept = min_sign_over_t(
-            &|t, out: &mut Vec<(f64, f64)>| {
+            &|t, out: &mut Vec<(f64, f64, f64)>| {
                 let p = k2.motion.inverse(t, x);
                 let tw = k2.tw(t);
-                let dp = scale(add(cross(tw.wb, p), tw.vb), -1.0);
+                let (dp, ddp) = pull_d2(&tw, p);
                 out.clear();
-                out.extend(k2.planes.iter().map(|(n, d)| (dot(*n, p) - d, dot(*n, dp))));
+                out.extend(k2.planes.iter().map(|(n, d)| (dot(*n, p) - d, dot(*n, dp), dot(*n, ddp))));
             },
             t0,
             t1,
-            c2,
+            acc,
+            jerk,
         );
         match bsd {
             Some(b) => b.max(-swept),
             None => swept,
         }
     };
-    Ok((RawShell { patches, glue, inside: Box::new(inside), size, free, collapsed, work_sd }, grids))
+    Ok((RawShell { patches, glue, inside: Box::new(inside), size, free, collapsed, work_sd, embedded }, grids))
 }
 
 fn span_of(t0: f64, t1: f64) -> f64 {
@@ -1036,6 +1077,41 @@ fn side_clear(p: &dyn Patch, side: Side, sd: &dyn Fn(V3) -> f64) -> bool {
 mod tests {
     use super::*;
 
+    /// The membership walk's derivatives and bounds: `ṗ`, `p̈` of `p = M(t)⁻¹x` from the body
+    /// twist against central differences, and `pull_back_bounds` and `body_speed_bound` at least
+    /// what is seen (speed, acceleration and jerk by differences over the range) for a compound
+    /// motion with turns about skew lines and a slide.
+    #[test]
+    fn pulled_back_derivatives_and_their_bounds() {
+        let m = CompoundMotion::new()
+            .turn([0.0, 12.0, 0.0], [1.0, 0.0, 0.0], 1.0)
+            .slide([0.3, -0.2, 0.5])
+            .turn([1.0, 0.0, 0.0], [0.0, 0.3, 1.0], 7.0 / 15.0);
+        let (t0, t1, tmax) = (-1.2, 1.2, 1.2);
+        for x in [[30.0, 2.0, 14.0], [-5.0, 8.0, 1.0], [0.0, 0.0, 0.0]] {
+            let p = |t: f64| m.inverse(t, x);
+            let d2 = |t: f64| pull_d2(&body_twist(&m, t), p(t));
+            let (v, a, j) = m.pull_back_bounds(x, 0.0, tmax);
+            let h = 1e-3;
+            let (mut sv, mut sa, mut sj) = (0.0f64, 0.0f64, 0.0f64);
+            for k in 0..=400 {
+                let t = t0 + (t1 - t0) * k as f64 / 400.0;
+                let (dp, ddp) = d2(t);
+                let fd1 = scale(sub(p(t + h), p(t - h)), 0.5 / h);
+                let fd2 = scale(add(sub(p(t + h), scale(p(t), 2.0)), p(t - h)), 1.0 / (h * h));
+                assert!(norm(sub(dp, fd1)) < 1e-5 * (1.0 + norm(dp)), "ṗ {dp:?} vs {fd1:?}");
+                assert!(norm(sub(ddp, fd2)) < 1e-4 * (1.0 + norm(ddp)), "p̈ {ddp:?} vs {fd2:?}");
+                sv = sv.max(norm(dp));
+                sa = sa.max(norm(ddp));
+                sj = sj.max(norm(scale(sub(d2(t + h).1, d2(t - h).1), 0.5 / h)));
+                // the world speed of the body point at p(t)
+                let ws = norm(sub(m.apply(t + h, p(t)), m.apply(t - h, p(t)))) * 0.5 / h;
+                assert!(ws <= m.body_speed_bound(p(t), 0.0, tmax) * (1.0 + 1e-6), "body speed {ws}");
+            }
+            assert!(sv <= v && sa <= a && sj <= j * (1.0 + 1e-6), "seen {sv} {sa} {sj}, bounds {v} {a} {j}");
+        }
+    }
+
     pub(crate) fn cube(c: V3, a: f64) -> Polyhedron {
         let h = 0.5 * a;
         let vertices: Vec<V3> = (0..8)
@@ -1076,7 +1152,7 @@ mod tests {
         }
         let inside = move |x: V3| pl.iter().map(|(n, d)| dot(*n, x) - d).fold(f64::NEG_INFINITY, f64::max);
         let grids = vec![(4, 4); patches.len()];
-        let raw = RawShell { patches, glue, inside: Box::new(inside), size: 3f64.sqrt(), free: Vec::new(), collapsed, work_sd: None };
+        let raw = RawShell { patches, glue, inside: Box::new(inside), size: 3f64.sqrt(), free: Vec::new(), collapsed, work_sd: None, embedded: 0..0 };
         let (s, rep) = crate::assemble::solid_from_raw(&raw, &grids).unwrap();
         assert_eq!(rep.faces, 24);
         let v = occt_gprop::brep_gprop::volume_properties(&s, false, false).unwrap().mass();

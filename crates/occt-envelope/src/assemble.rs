@@ -194,7 +194,7 @@ fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell]) -> Result<Vec<Option<Grap
 /// Builds the solid bounded by the trimmed raw boundary.
 pub fn solid_from_raw(shell: &RawShell, grids: &[(usize, usize)]) -> Result<(Shape, Report), EnvelopeError> {
     let t0 = std::time::Instant::now();
-    let timing = std::env::var("ENVELOPE_DEBUG").is_ok();
+    let timing = std::env::var("ENVELOPE_DEBUG").is_ok() || std::env::var("ENVELOPE_TIMING").is_ok();
     let mesh = crate::patch::mesh(shell, grids).map_err(EnvelopeError::Topology)?;
     if timing {
         eprintln!("time: mesh {:.2?}", t0.elapsed());

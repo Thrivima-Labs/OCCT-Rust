@@ -182,7 +182,7 @@ fn swept_sd(c: &Ctx, x: V3) -> f64 {
     let (t0, t1) = (c.t0, c.t1);
     let sp = &c.tool.spine;
     let a = unit(sp.axis);
-    let (_, acc) = c.motion.pull_back_bounds(x, 0.0, t0.abs().max(t1.abs()));
+    let (_, acc, _) = c.motion.pull_back_bounds(x, 0.0, t0.abs().max(t1.abs()));
     let span = t1 - t0;
     let floor = 1e-14 * span.abs();
     let mut best = f64::INFINITY;
@@ -695,7 +695,7 @@ pub fn raw_shell(
     }
     let size = norm(sub(hi, lo));
     let (patches, glue, grids) = layout(&c, &blows, base(size))?;
-    Ok((RawShell { patches, glue, inside: Box::new(move |x| swept_sd(&c, x)), size, free: Vec::new(), collapsed: Vec::new(), work_sd: None }, grids))
+    Ok((RawShell { patches, glue, inside: Box::new(move |x| swept_sd(&c, x)), size, free: Vec::new(), collapsed: Vec::new(), work_sd: None, embedded: 0..0 }, grids))
 }
 
 #[cfg(test)]

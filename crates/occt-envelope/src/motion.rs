@@ -134,21 +134,24 @@ impl CompoundMotion {
         speed
     }
 
-    /// Bounds `(V, A)`, over every `t` with `|t| ≤ tmax`, on `|ṗ|` and `|p̈|` for every
-    /// `p(t) = M(t)⁻¹x` with `x` within `slack` of `x0`: the world point seen from the moving body.
-    /// `M(t)⁻¹` is itself a compound motion (the steps in reverse order, each undone), and a point
-    /// carried by one moves, going forward through the steps, as follows: a turn at rate `ω` about
-    /// a line at distance at most `d` adds `|ω| d` to the speed and `ω² d + 2|ω| V_so_far` to the
-    /// acceleration (centripetal and Coriolis; earlier acceleration is turned, not changed), and
-    /// carries the point at most `2d`; a slide adds its speed and carries it `|per_unit|·tmax`.
-    pub fn pull_back_bounds(&self, x0: V3, slack: f64, tmax: f64) -> (f64, f64) {
-        let (mut reach, mut v, mut a) = (slack, 0.0f64, 0.0f64);
+    /// Bounds `(V, A, J)`, over every `t` with `|t| ≤ tmax`, on `|ṗ|`, `|p̈|` and `|p⃛|` for
+    /// every `p(t) = M(t)⁻¹x` with `x` within `slack` of `x0`: the world point seen from the moving
+    /// body. `M(t)⁻¹` is itself a compound motion (the steps in reverse order, each undone), and a
+    /// point carried by one moves, going forward through the steps, as follows: a turn at rate
+    /// `ω` about a line at distance at most `d` maps `u(t)` to `R(t)u(t)`, whose derivatives are
+    /// `R(u̇ + ω×u)`, `R(ü + 2ω×u̇ + ω×(ω×u))` and `R(u⃛ + 3ω×ü + 3ω×(ω×u̇) + ω×(ω×(ω×u)))`
+    /// (`u` measured from the line, so `|u| ≤ d`), and carries the point at most `2d`; a slide
+    /// adds its speed and carries it `|per_unit|·tmax`.
+    pub fn pull_back_bounds(&self, x0: V3, slack: f64, tmax: f64) -> (f64, f64, f64) {
+        let (mut reach, mut v, mut a, mut j) = (slack, 0.0f64, 0.0f64, 0.0f64);
         for s in self.steps.iter().rev() {
             match *s {
                 Step::Turn { origin, rate, .. } => {
                     let d = norm(sub(x0, origin)) + reach;
-                    a += rate * rate * d + 2.0 * rate.abs() * v;
-                    v += rate.abs() * d;
+                    let w = rate.abs();
+                    j += 3.0 * w * a + 3.0 * w * w * v + w * w * w * d;
+                    a += 2.0 * w * v + w * w * d;
+                    v += w * d;
                     reach += 2.0 * d;
                 }
                 Step::Slide { per_unit } => {
@@ -157,7 +160,7 @@ impl CompoundMotion {
                 }
             }
         }
-        (v, a)
+        (v, a, j)
     }
 
     /// Where the body point `p` is at `t`.
