@@ -1,6 +1,7 @@
 //! Characteristic curves and walls in closed form, where the face's surface and the motion give
-//! them: a slide over a sphere touches it along the great circle square to the slide, and a
-//! circle square to a slide sweeps a circular cylinder.
+//! them: a slide over a sphere touches it along the great circle square to the slide, over a
+//! cylinder along two of its generators; a circle square to a slide sweeps a circular cylinder,
+//! any other circle its extrusion, a segment a parallelogram of a plane.
 //!
 //! The surface is recognised from its own data (its type, centre, radius) and the curve derived
 //! from it and the motion, never from the traced points; those only check that the traced piece
@@ -56,6 +57,9 @@ pub(crate) fn exact_piece(
     };
     match Elem::of_face(&f.face)? {
         Elem::Sphere(sp) => sphere_piece(f, d, &sp, at, sa, sb, whole, samples, scale),
+        Elem::Cyl(c) => {
+            generator_piece(d, c.position(), c.radius(), 0.0, at, sa, sb, samples, scale)
+        }
         _ => None,
     }
 }
@@ -128,6 +132,85 @@ fn sphere_piece(
         b,
         c2: c2.0,
         err: c2.1,
+    })
+}
+
+/// A slide along `d` touches a cylinder (or a cone, half-angle `alpha`) along the generators
+/// where its normal is square to `d`: on a cylinder of frame `pos` the two where the radial
+/// direction is square to `d`, on a cone those where `cos α (r(u)·d) = sin α (a·d)`. Each is a
+/// line of the surface at a fixed `u`, its height `v` the line's own length, so the edge is that
+/// line and its parameter curve the straight line `u = u*` on the face, both exact.
+#[allow(clippy::too_many_arguments)]
+fn generator_piece(
+    d: V3,
+    pos: &Ax3,
+    radius: f64,
+    alpha: f64,
+    at: &dyn Fn(f64) -> V2,
+    sa: f64,
+    sb: f64,
+    samples: &[V3],
+    scale: f64,
+) -> Option<ExactPiece> {
+    let (o, x, y, a) = (
+        from_pnt(pos.location()),
+        from_dir(pos.x_direction()),
+        from_dir(pos.y_direction()),
+        from_dir(pos.direction()),
+    );
+    let (uva, uvb) = (at(sa), at(sb));
+    // the generators: A cos u + B sin u = C
+    let (ca, cb, cc) = (
+        alpha.cos() * dot(d, x),
+        alpha.cos() * dot(d, y),
+        alpha.sin() * dot(d, a),
+    );
+    let rho = ca.hypot(cb);
+    if rho <= 1e-12 * norm(d) || cc.abs() > rho {
+        return None;
+    }
+    let base = cb.atan2(ca);
+    let off = (cc / rho).clamp(-1.0, 1.0).acos();
+    // the root nearest the traced piece, in the face's own period
+    let near = |u: f64| u + 2.0 * PI * ((uva[0] - u) / (2.0 * PI)).round();
+    let u = [near(base + off), near(base - off)]
+        .into_iter()
+        .min_by(|p, q| (p - uva[0]).abs().total_cmp(&(q - uva[0]).abs()))?;
+    if (u - uva[0]).abs() > 1e-6 || (u - uvb[0]).abs() > 1e-6 {
+        return None;
+    }
+    let r = add(mul(x, u.cos()), mul(y, u.sin()));
+    let g = add(mul(r, alpha.sin()), mul(a, alpha.cos()));
+    let p0 = add(o, mul(r, radius));
+    let on_line = |p: V3| norm(cross(sub(p, p0), g)) <= 1e-7 * scale;
+    if !samples.iter().all(|p| on_line(*p)) {
+        return None;
+    }
+    // the ends' heights: the traced ends' own (they lie on the tool's edges)
+    let (va, vb) = (uva[1], uvb[1]);
+    if (vb - va).abs() <= 1e-12 * scale {
+        return None;
+    }
+    let sg = (vb - va).signum();
+    let dir = mul(g, sg);
+    let line = occt_geom::Line::new(occt_gp::Ax1::new(
+        pnt(p0),
+        Dir::new(dir[0], dir[1], dir[2]).ok()?,
+    ));
+    let c2 = BSplineCurve2d::new(
+        vec![Pnt2d::new(u, va), Pnt2d::new(u, vb)],
+        vec![sg * va, sg * vb],
+        vec![2, 2],
+        1,
+        false,
+    )
+    .ok()?;
+    Some(ExactPiece {
+        c3: Rc::new(Curve::Line(line)),
+        a: sg * va,
+        b: sg * vb,
+        c2,
+        err: 0.0,
     })
 }
 
@@ -299,13 +382,16 @@ pub(crate) fn exact_wall(
     let Frame::Linear { d, .. } = *fr else {
         return Ok(None);
     };
+    if let Curve::Line(_) = &**c3 {
+        return line_wall(fr, c3, a, b, t0, t1);
+    }
     let Curve::Circle(circ) = &**c3 else {
         return Ok(None);
     };
     let pos = circ.position();
     let nn = from_dir(pos.direction());
     if norm(cross(nn, unit(d))) > 1e-12 {
-        return Ok(None);
+        return extrusion_wall(fr, c3, a, b, t0, t1);
     }
     let ax =
         Ax3::new(*pos.location(), *pos.direction(), *pos.x_direction()).map_err(cons("wall"))?;
@@ -419,4 +505,91 @@ pub(crate) fn merge_circles(
             .map(|(c, a, b)| WallCurve::Exact(Rc::new(Curve::Circle(c)), a, b)),
     );
     out
+}
+
+/// The wall a circle sweeps under a slide neither square to its plane nor in it: the circle
+/// extruded along the slide (an elliptic cylinder), exactly; its first parameter the circle's
+/// own, its second the distance slid.
+fn extrusion_wall(
+    fr: &Frame,
+    c3: &HCurve,
+    a: f64,
+    b: f64,
+    t0: f64,
+    t1: f64,
+) -> Result<Option<Shape>> {
+    let Frame::Linear { d, .. } = *fr else {
+        return Ok(None);
+    };
+    let Curve::Circle(circ) = &**c3 else {
+        return Ok(None);
+    };
+    let du = unit(d);
+    if dot(from_dir(circ.position().direction()), du).abs() <= 1e-9 {
+        return Ok(None);
+    }
+    let o = from_pnt(circ.position().location());
+    let h = |t: f64| {
+        dot(
+            sub(from_pnt(&pnt(o).transformed(&motion_trsf(fr, t))), o),
+            du,
+        )
+    };
+    let (v0, v1) = (h(t0).min(h(t1)), h(t0).max(h(t1)));
+    let ext = occt_geom::SurfaceOfLinearExtrusion::new(
+        c3.clone(),
+        Dir::new(du[0], du[1], du[2]).map_err(cons("wall"))?,
+    );
+    let s: HSurface = Rc::new(Surface::LinearExtrusion(ext));
+    let mf = MakeFace::surface_bounds(&s, a, b, v0, v1, 1e-9).map_err(cons("wall face"))?;
+    Ok(Some(
+        mf.face_result()
+            .map_err(cons("wall face"))?
+            .as_shape()
+            .clone(),
+    ))
+}
+
+/// The wall a straight segment sweeps under a slide not along it: a parallelogram of a plane,
+/// bounded by the segment at the start and the end and the paths of its ends.
+fn line_wall(fr: &Frame, c3: &HCurve, a: f64, b: f64, t0: f64, t1: f64) -> Result<Option<Shape>> {
+    use occt_brepbuilder::{MakeEdge, MakeWire};
+    let place = |t: f64, s: f64| -> Result<V3> {
+        let p = c3.value(s).map_err(cons("wall"))?;
+        Ok(from_pnt(&p.transformed(&motion_trsf(fr, t))))
+    };
+    let (p00, p01, p11, p10) = (place(t0, a)?, place(t0, b)?, place(t1, b)?, place(t1, a)?);
+    let (e, m) = (sub(p01, p00), sub(p10, p00));
+    let nrm = cross(e, m);
+    if norm(nrm) <= 1e-12 * norm(e) * norm(m) {
+        return Ok(None);
+    }
+    let (nu, xu) = (unit(nrm), unit(e));
+    let pl = occt_geom::Plane::new(
+        Ax3::new(
+            pnt(p00),
+            Dir::new(nu[0], nu[1], nu[2]).map_err(cons("wall"))?,
+            Dir::new(xu[0], xu[1], xu[2]).map_err(cons("wall"))?,
+        )
+        .map_err(cons("wall"))?,
+    );
+    let s: HSurface = Rc::new(Surface::Plane(pl));
+    let vs: Vec<occt_topo::Vertex> = [p00, p01, p11, p10]
+        .iter()
+        .map(|p| occt_brepbuilder::MakeVertex::new(&pnt(*p)))
+        .collect();
+    let mut edges = Vec::new();
+    for k in 0..4 {
+        let me = MakeEdge::from_vertices(&vs[k], &vs[(k + 1) % 4]).map_err(cons("wall"))?;
+        edges.push(me.edge().map_err(cons("wall"))?.clone());
+    }
+    let w = MakeWire::from_edges(&edges).map_err(cons("wall"))?;
+    let mf = MakeFace::surface_wire(&s, w.wire().map_err(cons("wall"))?, true)
+        .map_err(cons("wall face"))?;
+    Ok(Some(
+        mf.face_result()
+            .map_err(cons("wall face"))?
+            .as_shape()
+            .clone(),
+    ))
 }

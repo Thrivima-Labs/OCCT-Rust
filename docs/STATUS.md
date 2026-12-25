@@ -123,6 +123,12 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   A circle square to the slide (that one, or a tool edge) sweeps a circular cylinder face; pieces of one circle cut
   at a seam or a pole make one wall. A ball slid any way: one cylinder and the two half balls, volume and area to
   1e-10, at the same speed as the fitted form (the volume certificate dominates).
+- **Elementary walls (round 5, a: cylinder):** a slide over a cylinder not along its axis touches it along the two
+  generators where the radial direction is square to the slide, solved from the cylinder's own frame: exact lines with
+  straight parameter lines. A straight segment (that, or a tool edge) slid off its line sweeps a parallelogram of a
+  plane; a circle slid neither square to its plane nor in it sweeps its exact extrusion (an elliptic cylinder, no
+  elementary type for it). A leaning cylinder and a ball-end mill slid aslant, level and rising: no fitted surface left,
+  volume to 1e-12 against the convex closed form (the fitted walls were 1e-9 off); the mill's moves 10–25 ms.
 - **Cylinders slid along their axes (round 5):** the steady slide refused any face sliding within itself that was not
   flat (a ball-end mill's shank plunged or raised). A face on a cylinder whose axis runs along the slide now sweeps
   its region of the cylinder, built in the face's own parameters (the slide shifts `v` only) as a flat face's region

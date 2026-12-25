@@ -590,7 +590,7 @@ pub(crate) fn wall_surface(
     }
 }
 
-/// A tool edge (or a piece of one) whose 3D curve is a circle: that circle (the edge's location
+/// A tool edge (or a piece of one) whose 3D curve is a line or a circle: that curve (the edge's location
 /// applied) over the edge's range.
 fn exact_edge(e: &Edge) -> Result<Option<(HCurve, f64, f64)>> {
     let (c, a, b) = bt::curve_transformed(e).map_err(cons("edge curve"))?;
@@ -598,7 +598,7 @@ fn exact_edge(e: &Edge) -> Result<Option<(HCurve, f64, f64)>> {
         return Ok(None);
     };
     Ok(match &*c {
-        Curve::Circle(_) => Some((c.clone(), a.min(b), a.max(b))),
+        Curve::Circle(_) | Curve::Line(_) => Some((c.clone(), a.min(b), a.max(b))),
         _ => None,
     })
 }
