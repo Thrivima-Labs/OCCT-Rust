@@ -187,6 +187,11 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     1.15 s -> 0.62 s at 3 threads (paths certified 634 -> 180 ms; 450 ms on one core);
     square-bar-screwed 550 -> 417 ms, pin-screwed-whole-turn 739 -> 537 ms. Repro statuses and
     volumes unchanged.
+  - **Overlapping turns (F).** A screw through the workpiece whose shadow is taller than the lead
+    is swept as the comb of one period of the shadow's copies (profile.rs comb_solid): exact inside
+    the workpiece, certified by the period's moment. fine-thread-with-sharp-crests: 4.0 s (old
+    runner 5.6 s), 6.5e-9 against the closed form; the volume uses the boundary integrator (gprop
+    took 18 s on the 21 turns of helicoids).
   - **Variable-lead screws (H, partly).** occt-motion `VariableScrew { axis, rise }`: turned `t`
     about the axis and risen by the polynomial `rise(t)` (steady when it is linear). The general
     route sweeps a ball at a growing lead (tube closed form, 1.3e-8). square-thread-at-a-growing-

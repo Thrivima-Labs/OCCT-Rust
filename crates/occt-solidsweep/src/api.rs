@@ -325,7 +325,7 @@ fn within(
     }
     let r = through(workpiece, &tl, &fr, t0, t1);
     crate::timing::mark("through route");
-    match r.map(|s| (s, false)) {
+    match r {
         Err(SweepError::NotThrough(why)) => {
             partial(tool, &tl, motion, &fr, t0, t1).map_err(|e| match e {
                 SweepError::Envelope(env) => SweepError::Envelope(format!("{why}; and {env}")),
@@ -338,7 +338,7 @@ fn within(
 
 /// The through route: the steady sweep of the shadow, when the motion carries the tool wholly
 /// through the workpiece.
-fn through(workpiece: &Shape, tl: &Tool, fr: &Frame, t0: f64, t1: f64) -> Result<Shape> {
+fn through(workpiece: &Shape, tl: &Tool, fr: &Frame, t0: f64, t1: f64) -> Result<(Shape, bool)> {
     let fr = *fr;
     let wp =
         Tool::new(workpiece).map_err(|e| SweepError::BadTool(format!("the workpiece: {e}")))?;
@@ -556,18 +556,24 @@ fn through(workpiece: &Shape, tl: &Tool, fr: &Frame, t0: f64, t1: f64) -> Result
     };
 
     let sh = build_shadow(tl, fr, window)?;
-    // A screw swept more than a turn must not lay the shadow over itself.
-    if let Frame::Axial { k, .. } = fr {
+    let prof = fit_profile(&sh)?;
+    // A screw swept more than a turn lays the shadow over itself when the shadow is taller than
+    // the lead (bounded by its pieces' poles, which hold each piece in their hull): successive
+    // turns overlap, and the sweep is the comb of one period of the shadow's copies.
+    if let (Frame::Axial { k, .. }, Order::Height(zl, zh)) = (fr, &order) {
         if k != 0.0 && sb - sa > 2.0 * PI {
-            let (wl, wh) = sh.extent(1);
-            if wh - wl >= (2.0 * PI * k).abs() {
-                return Err(SweepError::Envelope(
-                    "successive turns of the screw overlap inside the workpiece, so its groove runs into itself".into(),
-                ));
+            let (pl, ph) = prof.pole_extent(1);
+            let lead = (2.0 * PI * k).abs();
+            if ph - pl >= lead - 1e-9 * scale {
+                // the band [c, c + lead] reaches the workpiece's bottom at `a`, its top at `b`
+                let c = pl;
+                let (x0, x1) = ((zl - (c + lead)) / k, (zh - c) / k);
+                let (a, b) = (x0.min(x1), x0.max(x1));
+                let s = crate::profile::comb_solid(&fr, &prof, lead, c, a, b, scale)?;
+                return Ok((s, true));
             }
         }
     }
-    let prof = fit_profile(&sh)?;
     if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
         eprintln!(
             "sweep_within: window {window:?} orbit range [{sa}, {sb}] loops {} arcs {:?} profile area {} moment {}",
@@ -578,7 +584,7 @@ fn through(workpiece: &Shape, tl: &Tool, fr: &Frame, t0: f64, t1: f64) -> Result
         );
     }
     let _ = cons::<&str>;
-    steady_solid(&fr, &prof, sa, sb)
+    Ok((steady_solid(&fr, &prof, sa, sb)?, false))
 }
 
 /// Whether every wire of every face closes: each edge's end (as the wire runs) meets some edge's

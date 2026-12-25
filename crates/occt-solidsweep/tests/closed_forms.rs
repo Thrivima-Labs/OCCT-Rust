@@ -772,3 +772,56 @@ fn pin_taller_than_the_lead_screwed_a_whole_turn_is_the_union_of_its_turns() {
         .is_valid_shape()
         .unwrap());
 }
+
+/// brep-bench's fine-thread-with-sharp-crests: a bar 0.9 thick screwed at lead 1 through a rod of
+/// radius 5, its shadow taller than the lead so that successive turns of the groove overlap (the
+/// comb of one period of the shadow's copies). At distance ρ the groove takes `w(ρ) = 0.9 +
+/// acos(4.5/ρ)/π` of each lead, all of it beyond `ρf = 4.5/cos(π/10)`; what is left is
+/// `πρf²·20 − 20·2π ∫_{4.5}^{ρf} ρ w(ρ) dρ`.
+#[test]
+fn fine_thread_whose_turns_overlap_leaves_sharp_crests() {
+    let rod = MakeOneAxis::cylinder_axes(
+        Ax2::new(
+            Pnt::new(0.0, 0.0, 0.0),
+            Dir::new(0.0, 0.0, 1.0).unwrap(),
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+        5.0,
+        20.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let bar = MakeBox::from_corners(&Pnt::new(4.5, -8.0, -0.45), &Pnt::new(12.0, 8.0, 0.45))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let m = Motion::screw(
+        Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap()),
+        1.0,
+    );
+    let t = std::time::Instant::now();
+    let cut =
+        sweep_cut(&rod, &bar, &m, -PI, 7380f64.to_radians()).unwrap_or_else(|e| panic!("{e}"));
+    let secs = t.elapsed();
+    // ρ = 4.5/cos φ takes the square root out of the integrand: ρ w dρ = 4.5² w sin φ / cos³ φ dφ,
+    // w = 0.9 + φ/π
+    let (n, top) = (400, PI / 10.0);
+    let h = top / n as f64;
+    let f = |p: f64| 4.5 * 4.5 * (0.9 + p / PI) * p.sin() / p.cos().powi(3);
+    let mut s = f(0.0) + f(top);
+    for k in 1..n {
+        s += f(k as f64 * h) * if k % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    s *= h / 3.0;
+    let rf = 4.5 / (PI / 10.0).cos();
+    let ve = PI * rf * rf * 20.0 - 20.0 * 2.0 * PI * s;
+    let v = vol(&cut);
+    eprintln!(
+        "fine thread: {secs:?}, volume {v} vs {ve} ({:.2e})",
+        rel(v, ve)
+    );
+    assert!(closed(&cut));
+    assert!(rel(v, ve) < 1e-7);
+}
