@@ -187,23 +187,63 @@ struct Tw {
     v0: V3,
 }
 
-impl Kin {
-    fn back(&self, t: f64, a: V3) -> V3 {
-        sub(self.motion.inverse(t, a), self.motion.inverse(t, [0.0; 3]))
-    }
-    /// With `Ṙ = [ω]× R` the body twist is `(Rᵀω, Rᵀ(ω × c + v₀))` and its derivative
-    /// `(Rᵀω̇, Rᵀ(ω̇ × c + v̇₀))` (the terms in `ω × …` cancel).
-    fn tw(&self, t: f64) -> Tw {
-        let ((w, v0), (dw, dv0)) = self.motion.twist_d1(t);
-        let c = self.motion.apply(t, [0.0; 3]);
-        Tw {
-            wb: self.back(t, w),
-            vb: self.back(t, add(cross(w, c), v0)),
-            dwb: self.back(t, dw),
-            dvb: self.back(t, add(cross(dw, c), dv0)),
-            w,
-            v0,
+/// With `Ṙ = [ω]× R` the body twist is `(Rᵀω, Rᵀ(ω × c + v₀))` and its derivative
+/// `(Rᵀω̇, Rᵀ(ω̇ × c + v̇₀))` (the terms in `ω × …` cancel).
+fn body_twist(motion: &CompoundMotion, t: f64) -> Tw {
+    let back = |a: V3| sub(motion.inverse(t, a), motion.inverse(t, [0.0; 3]));
+    let ((w, v0), (dw, dv0)) = motion.twist_d1(t);
+    let c = motion.apply(t, [0.0; 3]);
+    Tw { wb: back(w), vb: back(add(cross(w, c), v0)), dwb: back(dw), dvb: back(add(cross(dw, c), dv0)), w, v0 }
+}
+
+/// How fast a point seen from the moving tool moves, and how fast that changes, over
+/// `[t0, t1]`: `ṗ = −(ω_b × p + v_b)` for `p = M(t)⁻¹x`, so `|ṗ| ≤ speed(|x|)` and `|p̈| ≤
+/// accel(|x|)`, from the body twist's sizes on 4000 samples with a margin of 1.25 for between
+/// them (the twist of turns and slides is a trigonometric polynomial of low order in `t`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PullBack {
+    wb: f64,
+    vb: f64,
+    dwb: f64,
+    dvb: f64,
+    c: f64,
+}
+
+impl PullBack {
+    pub(crate) fn new(motion: &CompoundMotion, t0: f64, t1: f64) -> PullBack {
+        let mut b = PullBack { wb: 0.0, vb: 0.0, dwb: 0.0, dvb: 0.0, c: 0.0 };
+        for k in 0..=4000 {
+            let t = t0 + (t1 - t0) * k as f64 / 4000.0;
+            let tw = body_twist(motion, t);
+            b.wb = b.wb.max(norm(tw.wb));
+            b.vb = b.vb.max(norm(tw.vb));
+            b.dwb = b.dwb.max(norm(tw.dwb));
+            b.dvb = b.dvb.max(norm(tw.dvb));
+            b.c = b.c.max(norm(motion.apply(t, [0.0; 3])));
         }
+        PullBack { wb: 1.25 * b.wb, vb: 1.25 * b.vb, dwb: 1.25 * b.dwb, dvb: 1.25 * b.dvb, c: 1.25 * b.c }
+    }
+    /// `|p| ≤ |x| + |c(t)|`, `c(t)` the tool frame's origin in the world.
+    fn pm(&self, x: V3) -> f64 {
+        norm(x) + self.c
+    }
+    pub(crate) fn speed(&self, x: V3) -> f64 {
+        self.wb * self.pm(x) + self.vb
+    }
+    /// `|p̈| ≤ |ω̇_b| |p| + |ω_b| |ṗ| + |v̇_b|`.
+    pub(crate) fn accel(&self, x: V3) -> f64 {
+        self.dwb * self.pm(x) + self.wb * self.speed(x) + self.dvb
+    }
+    /// `ṗ` at `t`.
+    pub(crate) fn velocity(motion: &CompoundMotion, t: f64, p: V3) -> V3 {
+        let tw = body_twist(motion, t);
+        scale(add(cross(tw.wb, p), tw.vb), -1.0)
+    }
+}
+
+impl Kin {
+    fn tw(&self, t: f64) -> Tw {
+        body_twist(&self.motion, t)
     }
     /// `g_j(p) = W(p) · n_j` and its time derivative.
     fn g(&self, tw: &Tw, j: usize, p: V3) -> (f64, f64) {
@@ -779,10 +819,9 @@ pub fn raw_shell(tool: &Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64) -
     // tool, bends at most |p̈| ≤ |ω̇_b| |p| + |ω_b| |ṗ| + |v̇_b|, with |p| = |x − c(t)| (c(t) the
     // tool frame's origin in the world); the twist's sizes from the samples above, with a margin
     // for between them
-    let (wb_max, vb_max, dwb_max, dvb_max, c_max) = (wb_max * 1.25, vb_max * 1.25, dwb_max * 1.25, dvb_max * 1.25, c_max * 1.25);
+    let pull = PullBack::new(motion, t0, t1);
     let inside = move |x: V3| {
-        let pm = norm(x) + c_max;
-        let c2 = dwb_max * pm + wb_max * (wb_max * pm + vb_max) + dvb_max;
+        let c2 = pull.accel(x);
         min_sign_over_t(
             &|t, out: &mut Vec<(f64, f64)>| {
                 let p = k2.motion.inverse(t, x);

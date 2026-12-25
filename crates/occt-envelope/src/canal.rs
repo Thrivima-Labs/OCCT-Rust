@@ -20,6 +20,7 @@
 
 use crate::motion::{add, cross, dot, norm, scale, sub, unit, CompoundMotion, V3};
 use crate::patch::{Glue, Patch, RawShell, Side};
+use crate::poly::PullBack;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
@@ -163,13 +164,52 @@ impl Patch for Cap {
 }
 
 /// Minimum over t ∈ [t0, t1] of the tool's signed distance at `M(t)⁻¹ x`.
-fn swept_sd(c: &Ctx, x: V3, samples: usize) -> f64 {
-    crate::planar::min_over_t(
-        &|t| c.tool.spine.distance(c.motion.inverse(t, x)) - c.tool.r,
-        c.t0,
-        c.t1,
-        samples,
-    )
+/// `min_t dist(M(t)⁻¹x, spine) − r` over `[t0, t1]` as far as its sign: a walk in `t` that
+/// steps, at `t`, as far as the value provably stays positive, and returns the first negative
+/// value met (else the least met). Sampling missed narrow dips: next to a crossing's degenerate
+/// end a point is passed by the tube at two nearby times, and a sheet's own point came out
+/// outside the swept set by 7e-10.
+///
+/// The point seen from the tool, `p(t)`, moves at `|ṗ| ≤ V` with `|p̈| ≤ A` ([`PullBack`]).
+/// The distance to a circle is 1-Lipschitz, so `f` stays positive for `f / V`. Its Hessian has
+/// eigenvalues `0`, `1/ρ` (in the meridian plane, `ρ` the distance) and `(s − R)/(ρ s)` (round
+/// the axis, `s` the distance from it): while `f ≥ 0`, `ρ ≥ r`, and over a step that moves `p`
+/// under `s/2`, `|f''| ≤ V² max(1/r, 2/s) + A`, so `f` stays above its tangent parabola.
+fn swept_sd(c: &Ctx, pull: &PullBack, x: V3) -> f64 {
+    let (t0, t1) = (c.t0, c.t1);
+    let sp = &c.tool.spine;
+    let a = unit(sp.axis);
+    let (v, acc) = (pull.speed(x), pull.accel(x));
+    let span = t1 - t0;
+    let floor = 1e-14 * span.abs();
+    let mut best = f64::INFINITY;
+    let mut t = t0;
+    loop {
+        let p = c.motion.inverse(t, x);
+        let q = sub(p, sp.centre);
+        let z = dot(q, a);
+        let radial = sub(q, scale(a, z));
+        let s = norm(radial);
+        let rho = ((s - sp.radius).powi(2) + z * z).sqrt();
+        let f = rho - c.tool.r;
+        if f < 0.0 {
+            return f;
+        }
+        best = best.min(f);
+        if t >= t1 {
+            return best;
+        }
+        let mut w = if v > 0.0 { f / v } else { span };
+        if s > 0.0 && rho > 0.0 && v > 0.0 {
+            let near = add(sp.centre, scale(radial, sp.radius / s));
+            let grad = scale(sub(p, near), 1.0 / rho);
+            let d = dot(grad, PullBack::velocity(&c.motion, t, p)).min(0.0);
+            let c2 = v * v * (1.0 / c.tool.r).max(2.0 / s) + acc;
+            let wp = 2.0 * f / (-d + (d * d + 2.0 * c2 * f).sqrt());
+            w = w.max(wp.min(0.5 * s / v));
+        }
+        t = (t + (0.999 * w).max(floor)).min(t1);
+    }
 }
 
 impl Ctx {
@@ -619,13 +659,11 @@ pub fn raw_shell(
     // size: the extent of the spine's sweep
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
-    let mut path: f64 = 0.0;
     for j in 0..=64 {
         let t = t0 + (t1 - t0) * j as f64 / 64.0;
         for i in 0..32 {
             let p = tool.spine.point(2.0 * PI * i as f64 / 32.0);
-            let (x, v) = c.motion.apply_d1(t, p);
-            path = path.max(norm(v) * (t1 - t0));
+            let x = c.motion.apply(t, p);
             for k in 0..3 {
                 lo[k] = lo[k].min(x[k] - tool.r);
                 hi[k] = hi[k].max(x[k] + tool.r);
@@ -633,10 +671,9 @@ pub fn raw_shell(
         }
     }
     let size = norm(sub(hi, lo));
-    // sample t finely enough that the tool moves under r/8 between samples
-    let samples = ((8.0 * path / tool.r).ceil() as usize).clamp(2000, 400_000);
+    let pull = PullBack::new(motion, t0, t1);
     let (patches, glue, grids) = layout(&c, &blows, base(size))?;
-    Ok((RawShell { patches, glue, inside: Box::new(move |x| swept_sd(&c, x, samples)), size, free: Vec::new(), collapsed: Vec::new() }, grids))
+    Ok((RawShell { patches, glue, inside: Box::new(move |x| swept_sd(&c, &pull, x)), size, free: Vec::new(), collapsed: Vec::new() }, grids))
 }
 
 #[cfg(test)]

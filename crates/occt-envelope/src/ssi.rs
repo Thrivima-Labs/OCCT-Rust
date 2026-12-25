@@ -1488,12 +1488,27 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
         }
         g
     };
+    // a node is a point of the crossing on the patches, or past a side of one where the
+    // patch's formula carries on into the patch glued there (a periodic seam: checked at the
+    // node, in space)
     let solve = |r: f64, seed: [f64; 4]| -> Option<[f64; 4]> {
         let g = place(r, seed);
         let q = pair.newton(g, Some((w, g)), tol)?;
-        pair.inside(&q, 1e-12).then_some(q)
+        let on = |p: usize, uv: [f64; 2]| {
+            let d = pair.shell.patches[p].domain();
+            let inside = uv[0] >= d[0] - 1e-12 * (d[1] - d[0])
+                && uv[0] <= d[1] + 1e-12 * (d[1] - d[0])
+                && uv[1] >= d[2] - 1e-12 * (d[3] - d[2])
+                && uv[1] <= d[3] + 1e-12 * (d[3] - d[2]);
+            inside || carried_across(pair.shell, p, uv)
+        };
+        (on(pair.pa, [q[0], q[1]]) && on(pair.pb, [q[2], q[3]])).then_some(q)
     };
-    const NODES: usize = 4;
+    // the fit's degree (checked against one less) and how far out it reaches, in multiples of
+    // the nearest node's distance: over 16 times, a quartic leaves terms of the size of the
+    // nodes' noise out (the tumbling torus at tube ×1.11: 5e-9 against 5e-10 for the quintic)
+    const NODES: usize = 5;
+    const FIT_SPAN: f64 = 16.0;
     // nodes close together: the continuation is fitted to all of them in the least-squares
     // sense, which averages their noise where the accurate range is short
     const RATIO: f64 = 0.9;
@@ -1508,6 +1523,44 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
         for p in pts_all.iter().rev().take(6) {
             eprintln!("    pt {p:?} rho {:.3e} sin {:?}", rho(p), pair.tangent(p).map(|t| t.2));
         }
+    }
+    // first up from the top of the marched run, where the run is short (it starts on a seam
+    // or a glue near the end), while the nodes go on across the seam: the farther nodes are the
+    // more accurate, and a fit over a short range amplifies the nearer ones' noise
+    let mut up: Vec<(f64, [f64; 4], f64)> = Vec::new();
+    if r_top < 0.05 {
+        let mut prev: Vec<[f64; 4]> = Vec::new();
+        let mut r = r_top / RATIO;
+        let mut seed = seed_at(r_top);
+        while r <= 0.05 {
+            let Some(q) = solve(r, seed) else { break };
+            // the same branch: within a step of where the last two nodes point
+            if let [.., p2, p1] = prev.as_slice() {
+                let pred: Vec<f64> = (0..4).map(|k| p1[k] + (p1[k] - p2[k]) / RATIO).collect();
+                let jump = (0..4).map(|k| ((q[k] - pred[k]) / s[k]).abs()).fold(0.0, f64::max);
+                let stride = (0..4).map(|k| ((p1[k] - p2[k]) / s[k]).abs()).fold(0.0, f64::max);
+                if jump > stride {
+                    break;
+                }
+            }
+            let acc = pair.space_sensitivity(&q, w) * eta;
+            if acc > NODE_ACCURACY * size {
+                break;
+            }
+            up.push((r, q, acc.max(f64::MIN_POSITIVE)));
+            seed = q;
+            if let Some(p1) = prev.last() {
+                for k in 0..4 {
+                    seed[k] = q[k] + (q[k] - p1[k]) / RATIO;
+                }
+            }
+            prev.push(q);
+            r /= RATIO;
+        }
+    }
+    for (r, q, a) in up.iter().rev() {
+        nodes.push((*r, *q));
+        accs.push(*a);
     }
     let mut seed = seed_at(r_top);
     let mut r = r_top;
@@ -1550,7 +1603,7 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     // higher terms the degree leaves out)
     let r_low = nodes.last().unwrap().0;
     let fit: Vec<(f64, [f64; 4], f64)> =
-        nodes.iter().zip(&accs).filter(|(n, _)| n.0 <= 16.0 * r_low * (1.0 + 1e-12)).map(|(n, a)| (n.0, n.1, *a)).collect();
+        nodes.iter().zip(&accs).filter(|(n, _)| n.0 <= FIT_SPAN * r_low * (1.0 + 1e-12)).map(|(n, a)| (n.0, n.1, *a)).collect();
     if fit.len() < NODES + 2 {
         return Err("the degenerate end of a crossing cannot be placed: too few distinct solutions near it".into());
     }
@@ -1593,9 +1646,11 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     // solved points down to the polynomial's farthest node (the curve is refined by Newton
     // there), then the polynomial, densely, from that node to the locus (not refined: nearer
     // than its farthest node the solutions are noisier, and joining them would kink the curve)
-    let mut tail: Vec<([f64; 4], bool)> = nodes.iter().filter(|n| n.0 >= r_join).map(|n| (n.1, false)).collect();
+    // (only nodes within the marched run: those past it lie beyond the patch's side)
+    let r_tail = r_join.min(r_top);
+    let mut tail: Vec<([f64; 4], bool)> = nodes.iter().filter(|n| n.0 >= r_tail && n.0 <= r_top * (1.0 + 1e-12)).map(|n| (n.1, false)).collect();
     for i in (1..48).rev() {
-        let x = r_join * i as f64 / 48.0;
+        let x = r_tail * i as f64 / 48.0;
         tail.push((poly(x, &c_hi), true));
     }
     let q = place(0.0, e_hi);
@@ -1611,6 +1666,41 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     }
     tail.push((snap, true));
     Ok((unc.max(gap.min(off)), (keep, tail)))
+}
+
+/// Whether `uv`, a little past a side of patch `p`, is carried on by the patch's own formula
+/// into the patch glued along that side: the glued patch, at the point as far in from its side
+/// as `uv` is out (in each patch's share of its domain), gives the same point in space, to
+/// 1e-12 of the size (a periodic seam does; sheets that only meet along the glue do not).
+fn carried_across(shell: &RawShell, p: usize, uv: [f64; 2]) -> bool {
+    let d = shell.patches[p].domain();
+    let (su, sv) = (d[1] - d[0], d[3] - d[2]);
+    let (fu, fv) = ((uv[0] - d[0]) / su, (uv[1] - d[2]) / sv);
+    // past exactly one side, by a little
+    let (side, out, along) = match (fu < 0.0, fu > 1.0, fv < 0.0, fv > 1.0) {
+        (true, false, false, false) => (Side::U0, -fu, fv),
+        (false, true, false, false) => (Side::U1, fu - 1.0, fv),
+        (false, false, true, false) => (Side::V0, -fv, fu),
+        (false, false, false, true) => (Side::V1, fv - 1.0, fu),
+        _ => return false,
+    };
+    if out > 0.25 {
+        return false;
+    }
+    let Some(g) = shell.glue.iter().find(|g| (g.pa == p && g.a == side) || (g.pb == p && g.b == side)) else {
+        return false;
+    };
+    let (p2, s2) = if g.pa == p && g.a == side { (g.pb, g.b) } else { (g.pa, g.a) };
+    let f2 = if g.flip { 1.0 - along } else { along };
+    let d2 = shell.patches[p2].domain();
+    let (su2, sv2) = (d2[1] - d2[0], d2[3] - d2[2]);
+    let uv2 = match s2 {
+        Side::U0 => [d2[0] + out * su2, d2[2] + f2 * sv2],
+        Side::U1 => [d2[1] - out * su2, d2[2] + f2 * sv2],
+        Side::V0 => [d2[0] + f2 * su2, d2[2] + out * sv2],
+        Side::V1 => [d2[0] + f2 * su2, d2[3] - out * sv2],
+    };
+    norm(sub(shell.patches[p].eval(uv[0], uv[1]), shell.patches[p2].eval(uv2[0], uv2[1]))) <= 1e-12 * shell.size
 }
 
 /// The least-squares solution of `rows · x = rhs` (Householder QR), or `None` when the columns
