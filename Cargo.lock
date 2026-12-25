@@ -420,6 +420,7 @@ dependencies = [
 name = "occt-gprop"
 version = "0.1.0"
 dependencies = [
+ "occt-bnd",
  "occt-bspl",
  "occt-geom",
  "occt-gp",

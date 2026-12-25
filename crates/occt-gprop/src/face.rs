@@ -670,6 +670,70 @@ impl GFace {
         }
     }
 
+    /// The parameters in `(tmin, tmax)` where the current curve crosses a V knot of the surface
+    /// (not in OCCT). The integrand of the outer integral, along the curve, follows V: at a knot
+    /// of low continuity it has a kink or a jump (a C0 knot of a B-spline surface makes the
+    /// tangent, and so the cone's integrand, jump), and an adaptive rule that does not know where
+    /// can converge on a wrong value with a small error estimate. A B-spline surface's V knots
+    /// count, and those of the basis curve of a surface of revolution (V runs along it).
+    pub fn v_knot_crossings(&self, tmin: f64, tmax: f64) -> Result<Vec<f64>> {
+        let s = self.s();
+        let knots: Vec<f64> = if s.get_type() == SurfaceType::BSplineSurface {
+            s.bspline().expect("B-spline").v_knots().to_vec()
+        } else if let Surface::Revolution(r) = &**s.surface() {
+            match &**r.basis_curve() {
+                Curve::BSpline(b) => b.knots().to_vec(),
+                _ => return Ok(Vec::new()),
+            }
+        } else {
+            return Ok(Vec::new());
+        };
+        let (_, _, v1, v2) = self.bounds();
+        let tol = occt_gp::precision::confusion();
+        let inner: Vec<f64> = knots
+            .into_iter()
+            .filter(|&k| k > v1 + tol && k < v2 - tol)
+            .collect();
+        if inner.is_empty() || tmax <= tmin {
+            return Ok(Vec::new());
+        }
+        let c = self.c();
+        let v_at = |t: f64| -> Result<f64> { Ok(c.d1(t)?.0.y()) };
+        // a sign change of V − knot between samples, then bisection; a curve that only touches a
+        // knot line has no jump there to find
+        const SAMPLES: usize = 64;
+        let mut out = Vec::new();
+        let mut t0 = tmin;
+        let mut w0 = v_at(t0)?;
+        for i in 1..=SAMPLES {
+            let t1 = tmin + (tmax - tmin) * i as f64 / SAMPLES as f64;
+            let w1 = v_at(t1)?;
+            for &k in &inner {
+                if (w0 - k) * (w1 - k) < 0. {
+                    let (mut a, mut b, mut fa) = (t0, t1, w0 - k);
+                    for _ in 0..100 {
+                        let m = 0.5 * (a + b);
+                        if !(m > a && m < b) {
+                            break;
+                        }
+                        let fm = v_at(m)? - k;
+                        if (fm < 0.) == (fa < 0.) {
+                            a = m;
+                            fa = fm;
+                        } else {
+                            b = m;
+                        }
+                    }
+                    out.push(0.5 * (a + b));
+                }
+            }
+            t0 = t1;
+            w0 = w1;
+        }
+        out.sort_by(f64::total_cmp);
+        Ok(out)
+    }
+
     /// GetTKnots(TMin, TMax): the curve's span bounds when spans are used on a B-spline surface.
     pub fn get_t_knots(&self, tmin: f64, tmax: f64) -> Vec<f64> {
         let is_bspline = self.s().get_type() == SurfaceType::BSplineSurface;

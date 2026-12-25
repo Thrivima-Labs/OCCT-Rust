@@ -12,6 +12,7 @@ occt-math = { path = "../occt-math" }
 occt-bspl = { path = "../occt-bspl" }
 occt-geom = { path = "../occt-geom" }
 occt-topo = { path = "../occt-topo" }
+occt-bnd = { path = "../occt-bnd" }
 
 [dev-dependencies]
 occt-testkit = { path = "../occt-testkit" }
