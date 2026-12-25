@@ -185,6 +185,10 @@ pub fn sweep_prism_with(
     work: &PrismWork,
     op: Op,
 ) -> Result<Shape, EnvelopeError> {
+    let motion = &motion.simplified();
+    if motion.steps.is_empty() {
+        return Err(EnvelopeError::Unsupported("the motion's steps cancel: the tool does not move".into()));
+    }
     let m = planar_motion(tool, motion)?;
     let (lo, hi) = (tool.z0.min(tool.z1), tool.z0.max(tool.z1));
     let (wlo, whi) = (work.z0.min(work.z1), work.z0.max(work.z1));
@@ -228,6 +232,10 @@ pub fn sweep_canal_report(
 ) -> Result<(Shape, assemble::Report), EnvelopeError> {
     if t1 <= t0 {
         return Err(EnvelopeError::Unsupported("the motion's range is empty".into()));
+    }
+    let motion = &motion.simplified();
+    if motion.steps.is_empty() {
+        return Err(EnvelopeError::Unsupported("the motion's steps cancel: the tool does not move".into()));
     }
     if tool.r <= 0.0 || tool.r >= tool.spine.radius {
         return Err(EnvelopeError::Unsupported("only ring tori (tube radius under the spine's) are swept".into()));

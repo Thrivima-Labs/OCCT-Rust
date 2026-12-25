@@ -280,6 +280,33 @@ impl CompoundMotion {
         Some(c)
     }
 
+    /// The same poses in the fewest steps: a motion that is steady (as `occt_motion` classifies
+    /// it: turns all about one line, slides along it) becomes one turn, a turn and a slide along
+    /// its axis (a screw), one slide, or no step at all when its steps cancel. Anything else is
+    /// returned as it is. Turns about one line traced as two motions would find every curve twice.
+    pub fn simplified(&self) -> CompoundMotion {
+        use occt_motion::{RigidMotion, Steady};
+        let Some(f) = self.composed().and_then(|c| c.steady()) else { return self.clone() };
+        let of = |p: &occt_gp::Pnt| [p.x(), p.y(), p.z()];
+        let dir = |d: &occt_gp::Dir| [d.x(), d.y(), d.z()];
+        match f.motion {
+            Steady::Slide { direction } => {
+                let v = [direction.x() * f.rate, direction.y() * f.rate, direction.z() * f.rate];
+                if norm(v) == 0.0 {
+                    CompoundMotion::new()
+                } else {
+                    CompoundMotion::new().slide(v)
+                }
+            }
+            Steady::Turn { axis } => CompoundMotion::new().turn(of(axis.location()), dir(axis.direction()), f.rate),
+            Steady::Screw { axis, lead } => {
+                let a = dir(axis.direction());
+                let k = f.rate * lead / (2.0 * std::f64::consts::PI);
+                CompoundMotion::new().turn(of(axis.location()), a, f.rate).slide([a[0] * k, a[1] * k, a[2] * k])
+            }
+        }
+    }
+
     /// Whether the pose at `t1` equals the pose at `t0` to `tol` over a body of size `size`.
     pub fn returns(&self, t0: f64, t1: f64, size: f64) -> bool {
         let pts = [[0.0, 0.0, 0.0], [size, 0.0, 0.0], [0.0, size, 0.0], [0.0, 0.0, size]];
