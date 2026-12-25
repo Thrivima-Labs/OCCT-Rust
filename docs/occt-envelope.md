@@ -224,6 +224,15 @@ classification asks only the sign of the swept set's signed distance. Its scan o
 certified by `CompoundMotion::speed_bound` (a bound on the pulled-back point's speed), so where
 the distance is positive it steps ahead as far as the bound proves the distance stays positive.
 
+A hobbed gear's test (`thread.rs`, `Thread::reaches`) used to be the least of 96 samples a turn of
+the worm, each dip refined: a dip between two samples could be missed, and a swept point kept. It
+is now proved: carried through the frame the two axes stand still in, a point is clear of the thread
+over a window of `t` where one of the thread's bounding functions stays positive, by its value and
+slope in the middle and a bound on its second derivative; other windows are halved. A point that
+cannot be settled refuses the solid (`Doubts`). On the worm wheel every sampled answer had been
+right (all 11,180 "not reached" ones proved, and the STEP file is unchanged byte for byte); the
+proof costs less than the samples did (4.8 s of CPU for the case against 6.1 s, side by side).
+
 ## Robustness round the public numbers
 
 None of the bench's occt-envelope cases is parameterized, so none has probes or a secret set. The

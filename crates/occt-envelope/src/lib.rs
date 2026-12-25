@@ -112,6 +112,7 @@ pub mod patch;
 pub mod planar;
 pub mod poly;
 pub mod ssi;
+mod thread;
 pub mod trim;
 
 pub use api::{recognize, sweep_solid, sweep_solid_with, Tool};
@@ -344,8 +345,10 @@ pub fn sweep_hob(h: &hob::Hob) -> Result<Shape, EnvelopeError> {
 
 /// [`sweep_hob`] with what the construction measured.
 pub fn sweep_hob_report(h: &hob::Hob) -> Result<(Shape, assemble::Report), EnvelopeError> {
-    let (raw, grids) = hob::raw_shell(h).map_err(EnvelopeError::Unsupported)?;
-    assemble::solid_from_raw(&raw, &grids)
+    let (raw, grids, doubts) = hob::raw_shell(h).map_err(EnvelopeError::Unsupported)?;
+    let built = assemble::solid_from_raw(&raw, &grids)?;
+    doubts.none().map_err(EnvelopeError::Topology)?;
+    Ok(built)
 }
 
 #[cfg(test)]
