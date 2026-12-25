@@ -993,3 +993,18 @@ refused. The fillet and chamfer builders work on such a copy when their input is
   on 213 golden shapes, all ten volume values agree within 5.2e-10, in 0.13 s (OCCT's rule: 0.6 s for the
   volume alone); the surface values on 216 within 1.6e-11. `occt-gprop/tests/full_props.rs`, which also checks
   that 300 × 150 inserted knots cost what the shape costs (4 ms against 2.5 ms; 19 s split at every knot).
+
+- **STEP reader projection, collapsed patch sides, seam re-chaining, and tilted plane-curve fallback**
+  (`occt-shapefix/src/project_curve.rs`, `occt-io/src/step_read.rs`, `occt-topo/src/brep/tool.rs`, `occt-check/src/edge.rs`):
+  - Full port of OCCT 8.0.2 `ShapeConstruct_ProjectCurveOnSurface` (oracle `oracle/shapefix_project.cpp`,
+    732 curves across 11 surface kinds in `goldens/shapefix_project.json`, `occt-shapefix/tests/project.rs`),
+    replacing a shortened chord-length fallback that misprojected trimmed STEP B-spline faces.
+  - `step_read::build_wire_and_pcurves` runs `ShapeFixWire::fix_degenerated()` on non-planar wires so open
+    B-spline patches with collapsed sides get degenerated UV edges, and re-chains periodic non-seam edges when
+    the seam sanity check swaps `pc1`/`pc2` (eliminating 2π UV jumps).
+  - Departure in `occt-topo::brep::tool::curve_on_surface_sl` and `occt-check/src/edge.rs`: where
+    `occt-extrema`'s `ProjLib_ProjectOnPlane` returns `NotImplemented("PerformApprox")` (e.g., a slightly tilted
+    circle on a plane with `KeepParametrization = true`), falls back to an adaptive C1 cubic Hermite 2D B-spline
+    (`project_on_plane_2d`) accurate to `< 1e-8` while keeping `bt::curve_on_plane` 0-ULP identical on OCCT's
+    closed forms. On the 1,385-face `#3DBenchy` STEP file: read time 16.6 s → 1.89 s, volume 336,095 → 15,550.924
+    (vs OCCT 15,550.953, 1.9e-6 relative), and `BRepCheck_Analyzer::is_valid_shape() == Ok(true)`.

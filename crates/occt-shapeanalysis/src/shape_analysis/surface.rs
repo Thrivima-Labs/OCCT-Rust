@@ -43,6 +43,7 @@ fn compute_iso(surf: &HSurface, utype: bool, par: f64) -> Option<HCurve> {
 
 /// `ShapeAnalysis_Surface`: surface analysis, singularity detection, closedness checks,
 /// and 3D-to-UV projection (`ValueOfUV`, `NextValueOfUV`, `UVFromIso`).
+#[derive(Clone)]
 pub struct ShapeAnalysisSurface {
     surf: HSurface,
     ad_sur: GeomAdaptorSurface,
