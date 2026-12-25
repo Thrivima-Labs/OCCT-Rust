@@ -560,6 +560,28 @@ fn si_prefix_to_mm(prefix: Option<&str>) -> f64 {
     }
 }
 
+/// The largest length uncertainty the file assigns (UNCERTAINTY_MEASURE_WITH_UNIT, in mm), or 0.
+fn file_uncertainty_mm(entities: &HashMap<u64, StepEntity>) -> f64 {
+    let mut u = 0.0f64;
+    for ent in entities.values() {
+        let Some(args) = ent.component("UNCERTAINTY_MEASURE_WITH_UNIT") else {
+            continue;
+        };
+        let (Some(val), Some(unit)) = (
+            args.first().and_then(StepVal::as_real),
+            args.get(1).and_then(StepVal::as_ref),
+        ) else {
+            continue;
+        };
+        if let Some(mm) = eval_length_unit_mm(entities, unit, 0) {
+            if (val * mm).is_finite() {
+                u = u.max(val * mm);
+            }
+        }
+    }
+    u
+}
+
 fn eval_length_unit_mm(entities: &HashMap<u64, StepEntity>, id: u64, depth: usize) -> Option<f64> {
     if depth > 8 {
         return None;
@@ -3608,8 +3630,28 @@ pub fn read_step(bytes: &[u8]) -> Result<StepImport> {
         comp.into_shape()
     };
 
-    // Ensure every Explorer-visited face in solids has reasonable tolerances.
-    let _ = Explorer::find(&shape, ShapeEnum::Face);
+    // The file's global uncertainty is the precision its geometry was written to (STEP carries no
+    // tolerance per vertex or edge): vertices and edges start from it, as OCCT's reader does, so
+    // that two curves the writer knew to meet within it are read as meeting.
+    let uncertainty = file_uncertainty_mm(&entities);
+    if uncertainty > precision::confusion() && uncertainty < 1.0 {
+        let mut vx = Explorer::find(&shape, ShapeEnum::Vertex);
+        while vx.more() {
+            let v = Vertex::from_shape_unchecked(vx.current().clone());
+            vx.next();
+            if bt::tolerance_vertex(&v) < uncertainty {
+                let _ = Builder.update_vertex_tol(&v, uncertainty);
+            }
+        }
+        let mut ex = Explorer::find(&shape, ShapeEnum::Edge);
+        while ex.more() {
+            let e = Edge::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            if bt::tolerance_edge(&e) < uncertainty {
+                let _ = Builder.update_edge_tol(&e, uncertainty);
+            }
+        }
+    }
 
     Ok(StepImport {
         shape,

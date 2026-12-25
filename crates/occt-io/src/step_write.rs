@@ -1057,6 +1057,12 @@ impl StepWriter {
         while it.more() {
             let e = Edge::from_shape_unchecked(it.value().clone());
             it.next();
+            // An internal or external edge bounds nothing (a Boolean leaves such edges dangling
+            // inside a face, as OCCT does). A STEP face bound has no such edges: written as
+            // loop edges, each would be used by one face only, and the shell read back open.
+            if matches!(e.orientation(), Orientation::Internal | Orientation::External) {
+                continue;
+            }
             let sense = e.orientation() != Orientation::Reversed;
             let (pc_opt, pf, pl, _) = bt::curve_on_surface(&e, face);
             let (uv_start, uv_end) = if let Some(pc) = pc_opt {
@@ -1277,12 +1283,26 @@ pub fn write_step(shape: &Shape, product_name: &str) -> Result<String> {
     ));
     let pds = w.emit(&format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
 
-    // Units (mm + rad + steradian) and geometric representation context with uncertainty 1e-6.
+    // Units (mm + rad + steradian) and geometric representation context with the shape's
+    // uncertainty: 1e-6, or the largest edge tolerance when that is larger. STEP carries no
+    // tolerance per edge, and a reader needs it to see that curves written as meeting do meet.
+    // (Vertex tolerances are left out: one vertex a Boolean leaves wide would coarsen every
+    // tolerance read back.)
+    let mut uncertainty_mm = 1e-6f64;
+    let mut ex = Explorer::find(shape, ShapeEnum::Edge);
+    while ex.more() {
+        let t = bt::tolerance_edge(&Edge::from_shape_unchecked(ex.current().clone()));
+        if t.is_finite() {
+            uncertainty_mm = uncertainty_mm.max(t);
+        }
+        ex.next();
+    }
     let len_unit = w.emit("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )");
     let ang_unit = w.emit("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )");
     let sol_ang_unit = w.emit("( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() )");
     let uncertainty = w.emit(&format!(
-        "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#{len_unit},'distance_accuracy_value','confusion accuracy')"
+        "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),#{len_unit},'distance_accuracy_value','confusion accuracy')",
+        if uncertainty_mm == 1e-6 { "1.E-6".to_string() } else { fmt_real(uncertainty_mm) }
     ));
     let geom_ctx = w.emit(&format!(
         "( GEOMETRIC_REPRESENTATION_CONTEXT(3) \
