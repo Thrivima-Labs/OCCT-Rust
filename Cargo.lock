@@ -872,6 +872,7 @@ dependencies = [
  "occt-classify",
  "occt-convert",
  "occt-extrema2",
+ "occt-fillet",
  "occt-geom",
  "occt-gp",
  "occt-gprop",

@@ -141,6 +141,14 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   at a seam or a pole are one wall. A ball-end mill slid aslant is now 9 faces with no fitted surface (3 cylinders,
   3 planes, 2 sphere pieces, 1 extrusion; was 12 with 5 B-splines), 14–28 ms CPU a move (was 30–62): the shadow
   measure (~9 ms) and the volume certificate (~8 ms) are most of it.
+- **Seams only where a face spans its period (round 5):** a characteristic curve is cut at a seam of its face
+  only when the face spans the whole period there. On a corner's quarter torus (`v` from −π/2 to 0) a curve ends
+  on the bottom circle a rounding below −π/2, and that was read as crossing the torus's `v` seam, which the face
+  does not span ("crosses a seam no edge lies on"): a bull-nose slid in some directions, and the bull-nose along
+  the looping spline at t = 127/128, were refused. Now its copy of the period is the one nearest the face's
+  middle. `tests/axial_slides.rs` `bull_nose_slid_level_where_a_curve_ends_a_rounding_off_its_face` (closed
+  form, 1e-9). The looping spline now reaches its real limit: the sheet of the inner contact folds where the
+  curve turns tighter than the mill (radius 1.79 < 2).
 - **Cylinders slid along their axes (round 5):** the steady slide refused any face sliding within itself that was not
   flat (a ball-end mill's shank plunged or raised). A face on a cylinder whose axis runs along the slide now sweeps
   its region of the cylinder, built in the face's own parameters (the slide shifts `v` only) as a flat face's region
