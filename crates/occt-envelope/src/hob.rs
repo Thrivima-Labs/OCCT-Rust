@@ -728,7 +728,7 @@ pub fn raw_shell(hob: &Hob) -> Result<(RawShell<'static>, Vec<(usize, usize)>), 
     let (t0, t1) = (hob.t0, hob.t1);
     let inside = move |x: V3| blank_sd(&hc.blank, x).max(-cut_f(&hc, t0, t1, x));
     let grids = sh.grids;
-    Ok((RawShell { patches: sh.patches, glue: sh.glue, inside: Box::new(inside), size, free: sh.free }, grids))
+    Ok((RawShell { patches: sh.patches, glue: sh.glue, inside: Box::new(inside), size, free: sh.free, collapsed: Vec::new() }, grids))
 }
 
 #[cfg(test)]
