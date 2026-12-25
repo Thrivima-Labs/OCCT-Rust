@@ -147,6 +147,11 @@
 //!   - a tube slid across past its bore;
 //!   - an annular sector screwed into itself (faces sliding within themselves become walls);
 //!   - a ball on a leaning stem swung partway (a concave seam beside the outlines).
+//! - Screws carried through the workpiece whose turns overlap (the shadow taller than the lead: a
+//!   thread so fine its grooves meet): the *comb*, one period of the shadow's copies `P + m·lead`
+//!   (a planar Boolean) swept along the screw, its period's two sides joined turn to turn and
+//!   bounding it only over the first and last turns; certified by `vol = (b − a) ∫ r dA` over the
+//!   period (brep-bench's fine thread, 6.5e-9 against its closed form, 4.0 s).
 //! - Screws whose axis passes through the tool (helical coordinates): a ball on the axis, balls
 //!   screwed round helices tighter than themselves, upright or tilted.
 //!

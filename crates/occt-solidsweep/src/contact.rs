@@ -129,6 +129,10 @@ pub(crate) struct ContactCurve {
     pub wrap: V2,
     /// The boundary roots the curve starts and ends on (open curves).
     pub ends: [Option<Root>; 2],
+    /// The frame the curve is a characteristic curve of, when it is not the one it is evaluated
+    /// with: a face that slides within itself at an end instant, whose curve there is the limit
+    /// of its curves from inside, the characteristic curve of the twist's rate.
+    pub own: Option<Frame>,
 }
 
 impl ContactCurve {
@@ -169,7 +173,7 @@ impl ContactCurve {
         let len = norm2(c);
         let m = [-c[1] / len, c[0] / len];
         let p0 = lerp2(a, b, w);
-        solve_along(f, fr, p0, m, 0.5 * len).unwrap_or(p0)
+        solve_along(f, self.own.as_ref().unwrap_or(fr), p0, m, 0.5 * len).unwrap_or(p0)
     }
 
     /// The parameter of the curve's point `uv`, near the parameter `hint`: the inverse of
@@ -873,6 +877,7 @@ fn clip(
             closed: true,
             wrap,
             ends: [None, None],
+            own: None,
         });
         return;
     }
@@ -1095,6 +1100,7 @@ fn clip(
                 closed: false,
                 wrap: [0.0, 0.0],
                 ends,
+                own: None,
             });
         }
     }

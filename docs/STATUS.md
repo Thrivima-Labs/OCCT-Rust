@@ -175,7 +175,14 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     ends along them) are classed by the twist's rate of change. Before, any face sliding within
     itself at any instant was refused.
   - **Paths in pieces.** `RigidMotion::breaks` / `piece` / `steady_on` (occt-motion): a path's joints
-    (B-spline knots below C²) cut it into smooth pieces; a straight stretch is a slide and an arc
+    (B-spline knots below C²), and under the following frame its inflections (zeros of `c′ × c″`, where
+    the frame stops turning and the tool's flat sides lie along the path; a Bézier is a B-spline of
+    one span), cut it into smooth pieces. At such an end a face lying along the path is split by the
+    characteristic curves of the twist's rate, the limit from inside: a D-shaped prism along the S of
+    key-carried-along-a-spline to its inflection, 3e-8 against Green's theorem on its offsets, 0.2 s.
+    The key itself is still refused there: past its outer side its corners dig further out than the
+    side's characteristic line, which sweeps a sheet inside the solid and the two corners' walls cross
+    (the general route does not trim sheets against each other); a straight stretch is a slide and an arc
     followed about its axis a turn, recognised exactly whatever the parameterization. Each piece takes
     its own route, the pieces are fused, and the union is certified. A 4×4×4 box along a line and an
     arc: 384 exactly (8e-10) fixed, 0.36 s; following, the slide and the turn united, 0.9 s. A ball
@@ -187,6 +194,11 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     1.15 s -> 0.62 s at 3 threads (paths certified 634 -> 180 ms; 450 ms on one core);
     square-bar-screwed 550 -> 417 ms, pin-screwed-whole-turn 739 -> 537 ms. Repro statuses and
     volumes unchanged.
+  - **Overlapping turns (F).** A screw through the workpiece whose shadow is taller than the lead
+    is swept as the comb of one period of the shadow's copies (profile.rs comb_solid): exact inside
+    the workpiece, certified by the period's moment. fine-thread-with-sharp-crests: 4.0 s (old
+    runner 5.6 s), 6.5e-9 against the closed form; the volume uses the boundary integrator (gprop
+    took 18 s on the 21 turns of helicoids).
   - **Variable-lead screws (H, partly).** occt-motion `VariableScrew { axis, rise }`: turned `t`
     about the axis and risen by the polynomial `rise(t)` (steady when it is linear). The general
     route sweeps a ball at a growing lead (tube closed form, 1.3e-8). square-thread-at-a-growing-

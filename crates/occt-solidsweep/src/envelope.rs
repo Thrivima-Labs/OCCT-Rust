@@ -618,9 +618,21 @@ pub(crate) struct Split {
 /// within themselves (made of paths of the motion) are refused, or left out when `allow_inert`
 /// (the layered sweep builds them as walls).
 pub(crate) fn split_tool(tl: &Tool, fr: &Frame, allow_inert: bool) -> Result<Split> {
+    split_tool_over(tl, fr, allow_inert, &[])
+}
+
+/// [`split_tool`], face `fi` split by the characteristic curves of `over[fi]` where that is given
+/// (a face sliding within itself at an end instant, split by the curves of the twist's rate).
+pub(crate) fn split_tool_over(
+    tl: &Tool,
+    fr: &Frame,
+    allow_inert: bool,
+    over: &[Option<Frame>],
+) -> Result<Split> {
     let scale = tl.scale;
+    let frame_of = |fi: usize| -> &Frame { over.get(fi).and_then(|o| o.as_ref()).unwrap_or(fr) };
     let inert: Vec<bool> = (0..tl.faces.len())
-        .map(|fi| crate::contact::inert(tl, fr, fi))
+        .map(|fi| crate::contact::inert(tl, frame_of(fi), fi))
         .collect();
     // 1. characteristic curves
     let mut curves = Vec::new();
@@ -633,8 +645,13 @@ pub(crate) fn split_tool(tl: &Tool, fr: &Frame, allow_inert: bool) -> Result<Spl
                 "a face of the tool slides within itself under the motion; such faces are not swept yet".into(),
             ));
         }
-        let roots = boundary_roots(tl, fr, fi);
-        curves.extend(trace_face(tl, fr, fi, &roots));
+        let ff = frame_of(fi);
+        let roots = boundary_roots(tl, ff, fi);
+        let own = over.get(fi).copied().flatten();
+        curves.extend(trace_face(tl, ff, fi, &roots).into_iter().map(|mut c| {
+            c.own = own;
+            c
+        }));
     }
     let pcs: Vec<Piece> = pieces(tl, fr, &curves)?
         .into_iter()
@@ -835,7 +852,7 @@ pub(crate) fn split_tool(tl: &Tool, fr: &Frame, allow_inert: bool) -> Result<Spl
         for p in parts {
             let p =
                 Face::from_shape_unchecked(p.as_shape().oriented(face.as_shape().orientation()));
-            let g = classify(fg, fr, &p)?;
+            let g = classify(fg, frame_of(fi), &p)?;
             let mut ex = Explorer::find(p.as_shape(), ShapeEnum::Edge);
             while ex.more() {
                 let k = sides.find_index(ex.current());

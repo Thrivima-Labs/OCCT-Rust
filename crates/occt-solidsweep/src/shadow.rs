@@ -113,22 +113,6 @@ struct Exact {
 }
 
 impl<'a> Shadow<'a> {
-    /// The range of coordinate `axis` over the shadow's boundary loops.
-    pub fn extent(&self, axis: usize) -> (f64, f64) {
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        for lp in &self.loops {
-            for a in lp {
-                for k in 0..=64 {
-                    let p = self.eval(a.cand, a.s0 + (a.s1 - a.s0) * k as f64 / 64.0);
-                    lo = lo.min(p[axis]);
-                    hi = hi.max(p[axis]);
-                }
-            }
-        }
-        (lo, hi)
-    }
-
     /// The 2D point of tool edge `edge` at its parameter `t`.
     pub fn eval_edge(&self, edge: usize, t: f64) -> V2 {
         self.fr.project(self.tool.edges[edge].point(t), self.sref).0

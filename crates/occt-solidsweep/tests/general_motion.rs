@@ -472,3 +472,131 @@ fn bar_whose_orbits_meet_it_twice_is_refused_at_a_growing_lead() {
         r.map(|s| vol(&s))
     );
 }
+
+/// The S of brep-bench's key-carried-along-a-spline (the Bézier through (0, 0), (10, 0),
+/// (20, 20), (30, 20)), which inflects at t = 1/2.
+fn s_curve() -> HCurve {
+    let poles = [(0.0, 0.0), (10.0, 0.0), (20.0, 20.0), (30.0, 20.0)]
+        .iter()
+        .map(|&(x, y)| Pnt::new(x, y, 0.0))
+        .collect();
+    Arc::new(Curve::Bezier(BezierCurve::new(poles).unwrap()))
+}
+
+/// A D-shaped prism carried along the S with the frame that follows it, up to the inflection:
+/// the cylinder of radius 1.5 about z (z from −1.5 to 2.5) cut flat at y = 0.8, so its flat side
+/// faces the inside of the bend, where the flat side's characteristic line (x = 0) bounds the
+/// sweep, and its round side the outside. At the inflection the frame stops turning and the flat
+/// side lies along the path: its characteristic line there is the limit from inside the range,
+/// that of the twist's rate. The swept plan is bounded by the offset curves at +0.8 and −1.5
+/// (the paths of (0, 0.8) and (0, −1.5)), the D's back half at the start and its front half at
+/// the end; its area, by Green's theorem on those curves, times the height 4 is the volume.
+#[test]
+fn d_prism_carried_along_a_spline_to_its_inflection() {
+    let curve = s_curve();
+    let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+    let m = PathMotion::new(curve.clone(), PathOrientation::Follow { up });
+    let cyl = occt_prim::api::MakeOneAxis::cylinder_axes(
+        occt_gp::Ax2::new(
+            Pnt::new(0.0, 0.0, -1.5),
+            up,
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+        1.5,
+        4.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let half = occt_prim::api::MakeBox::from_corners(
+        &Pnt::new(-3.0, -3.0, -3.0),
+        &Pnt::new(3.0, 0.8, 3.0),
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let mut op = occt_bop::Common::new(cyl, half);
+    op.build();
+    let tool = op.shape().clone();
+    let t = std::time::Instant::now();
+    let s = sweep_solid_general(&tool, &m, 0.0, 0.5).unwrap_or_else(|e| panic!("{e}"));
+    let took = t.elapsed();
+
+    // ½ ∮ (x dy − y dx) along the offset curve at distance d to the left, over [a, b]
+    let offset = |d: f64, a: f64, b: f64| -> f64 {
+        let (n, mut acc) = (400, 0.0);
+        let gl = [
+            (-0.906_179_845_938_664, 0.236_926_885_056_189_1),
+            (-0.538_469_310_105_683, 0.478_628_670_499_366_5),
+            (0.0, 0.568_888_888_888_888_9),
+            (0.538_469_310_105_683, 0.478_628_670_499_366_5),
+            (0.906_179_845_938_664, 0.236_926_885_056_189_1),
+        ];
+        for i in 0..n {
+            let (u, v) = (
+                a + (b - a) * i as f64 / n as f64,
+                a + (b - a) * (i + 1) as f64 / n as f64,
+            );
+            for (x, w) in gl {
+                let t = 0.5 * (u + v) + 0.5 * (v - u) * x;
+                let d2 = curve.d2(t).unwrap();
+                let (c, dc, ddc) = (d2.p, d2.d1, d2.d2);
+                let sp = (dc.x() * dc.x() + dc.y() * dc.y()).sqrt();
+                // the left normal and its derivative
+                let (nx, ny) = (-dc.y() / sp, dc.x() / sp);
+                let dsp = (dc.x() * ddc.x() + dc.y() * ddc.y()) / sp;
+                let dnx = -ddc.y() / sp + dc.y() * dsp / (sp * sp);
+                let dny = ddc.x() / sp - dc.x() * dsp / (sp * sp);
+                let (px, py) = (c.x() + d * nx, c.y() + d * ny);
+                let (dpx, dpy) = (dc.x() + d * dnx, dc.y() + d * dny);
+                acc += w * 0.5 * (v - u) * 0.5 * (px * dpy - py * dpx);
+            }
+        }
+        acc
+    };
+    // ½ ∮ along the D's outline at the frame of t, from angle a to angle b of its arc (counter-
+    // clockwise) and back along its flat side to the start: as a function of the frame
+    let frame = |t: f64| -> ([f64; 2], [f64; 2], [f64; 2]) {
+        let d = curve.d1(t).unwrap();
+        let sp = (d.d1.x() * d.d1.x() + d.d1.y() * d.d1.y()).sqrt();
+        let x = [d.d1.x() / sp, d.d1.y() / sp];
+        ([d.p.x(), d.p.y()], x, [-x[1], x[0]])
+    };
+    let place = |t: f64, q: [f64; 2]| -> [f64; 2] {
+        let (o, x, y) = frame(t);
+        [
+            o[0] + q[0] * x[0] + q[1] * y[0],
+            o[1] + q[0] * x[1] + q[1] * y[1],
+        ]
+    };
+    // a polygon-and-arc boundary piece: ½ ∫ (x dy − y dx) of the arc of radius 1.5 about the
+    // frame's origin from angle a to b, and of a straight segment
+    let arc = |t: f64, a: f64, b: f64| -> f64 {
+        let (o, x, _) = frame(t);
+        let th = x[1].atan2(x[0]);
+        let r = 1.5;
+        // x = o + r(cos φ, sin φ): ½ (x dy − y dx) = ½ (r² + r (o₀ cos φ + o₁ sin φ)) dφ
+        let (pa, pb) = (a + th, b + th);
+        0.5 * (r * r * (pb - pa)
+            + r * (o[0] * (pb.sin() - pa.sin()) - o[1] * (pb.cos() - pa.cos())))
+    };
+    let seg = |p: [f64; 2], q: [f64; 2]| 0.5 * (p[0] * q[1] - p[1] * q[0]);
+    let (yc, xc) = (0.8f64, (1.5f64 * 1.5 - 0.8 * 0.8).sqrt());
+    let phi = yc.atan2(xc); // the corner (xc, 0.8) at angle φ, the other at π − φ
+                            // counter-clockwise: the outer offset forward, the D's front half at the end (from (0, −1.5)
+                            // round to (xc, 0.8), then the flat to (0, 0.8)), the inner offset backward, the back half at
+                            // the start (from (0, 0.8) along the flat to (−xc, 0.8), round to (0, −1.5))
+    let area = offset(-1.5, 0.0, 0.5)
+        + arc(0.5, -PI / 2.0, phi)
+        + seg(place(0.5, [xc, yc]), place(0.5, [0.0, yc]))
+        - offset(yc, 0.0, 0.5)
+        + seg(place(0.0, [0.0, yc]), place(0.0, [-xc, yc]))
+        + arc(0.0, PI - phi, 1.5 * PI);
+    let (v, ve) = (vol(&s), 4.0 * area);
+    eprintln!(
+        "D prism to the inflection: {v} vs {ve} ({:.1e}), {took:.2?}",
+        rel(v, ve)
+    );
+    assert!(rel(v, ve) < 1e-6, "{v} vs {ve}");
+}
