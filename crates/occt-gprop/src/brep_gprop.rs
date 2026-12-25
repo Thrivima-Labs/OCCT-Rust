@@ -446,6 +446,72 @@ fn volume_properties_gk_any(
     Ok((props, err))
 }
 
+/// The volume, centre of mass and matrix of inertia of `s` to the relative accuracy `eps` (not a
+/// port; see `vinert_full`): one Gauss–Kronrod integration per face for all ten values, over the
+/// faces' spans, each value's error measured against its natural scale rather than its own value.
+/// It costs about what the volume alone costs, where [`volume_properties_gk`] with the centre and
+/// inertia flags (as OCCT's `VolumePropertiesGK`) runs most spans to the iteration limit.
+/// Returns the properties and the largest relative error estimate of the volume.
+pub fn volume_properties_full(s: &Shape, eps: f64, skip_shared: bool) -> Result<(GProps, f64)> {
+    let loc = rough_bary_center(s);
+    let l = length_scale(s, loc);
+    let mut props = GProps::new(shape_origin(s));
+    let mut face = GFace::new(true);
+    let mut dom = Domain::default();
+    let mut error = 0.0f64;
+    let mut fwd = MapOfShape::default();
+    let mut rvs = MapOfShape::default();
+    for f in faces_of(s, None) {
+        let ori = f.orientation();
+        let is_fwd = ori == Orientation::Forward;
+        let is_rvs = !is_fwd && ori == Orientation::Reversed;
+        if skip_shared && ((is_fwd && !fwd.add(&f)) || (is_rvs && !rvs.add(&f))) {
+            continue;
+        }
+        if !has_surface(&f) || !(is_fwd || is_rvs) {
+            continue;
+        }
+        face.load_face(&f)?;
+        let (fp, err) = if f.nb_children() == 0 {
+            crate::vinert_full::face_full(&mut face, None, loc, eps, l)?
+        } else {
+            dom.init_face(&f);
+            crate::vinert_full::face_full(&mut face, Some(&mut dom), loc, eps, l)?
+        };
+        error += err;
+        props.add(&fp, 1.0)?;
+    }
+    let vol = props.mass();
+    if vol.abs() > epsilon(1.) {
+        error /= vol.abs();
+    }
+    Ok((props, error))
+}
+
+/// The largest distance from `loc` to a corner of the shape's bounding box: the length the
+/// moments' errors are measured on. The vertices alone will not do: a face bounded by its
+/// surface's own limits has none.
+fn length_scale(s: &Shape, loc: Pnt) -> f64 {
+    let mut bb = occt_bnd::BndBox::new();
+    let l = match occt_bnd::brep_bnd_lib::add(s, &mut bb, false)
+        .ok()
+        .and_then(|_| bb.get().ok())
+    {
+        Some((x0, y0, z0, x1, y1, z1)) => [x0, x1]
+            .iter()
+            .flat_map(|&x| [y0, y1].into_iter().map(move |y| (x, y)))
+            .flat_map(|(x, y)| [z0, z1].into_iter().map(move |z| Pnt::new(x, y, z)))
+            .map(|p| p.distance(&loc))
+            .fold(0.0, f64::max),
+        None => 0.,
+    };
+    if l > 0. && l.is_finite() {
+        l
+    } else {
+        1.
+    }
+}
+
 /// BRepGProp::VolumePropertiesGK(S, Props, Eps, OnlyClosed, IsUseSpan, CGFlag, IFlag, SkipShared)
 #[allow(clippy::too_many_arguments)]
 pub fn volume_properties_gk(
