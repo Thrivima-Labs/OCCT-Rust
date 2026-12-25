@@ -52,10 +52,12 @@ use crate::chfi3d::rolling_ball::{
     apply_closed_chamfer_direct, apply_closed_rolling_ball_direct,
     apply_concave_crease_into_rounds_direct, apply_open_rolling_ball_direct,
     apply_var_rad_planar_direct, apply_var_rad_plane_cyl_direct,
-    apply_var_rad_plane_cyl_open_direct, build_rolling_ball_tool, build_var_rad_planar_tool,
-    project_pnt_on_surface, sample_var_rad_plane_cyl_sections, skin_sections_to_tool_solid,
-    BlendSection, RollingBallSegment,
+    apply_var_rad_plane_cyl_open_direct, build_rolling_ball_tool,
+    build_rolling_ball_tool_to_end_planes, build_var_rad_planar_tool, project_pnt_on_surface,
+    sample_var_rad_plane_cyl_sections, skin_sections_to_tool_solid, BlendSection,
+    ConcaveEndPlane, RollingBallSegment,
 };
+use crate::chfi3d::polyhedron_fillet::merge_coplanar_planar_faces_by;
 use crate::chfi3d::solid_builder::{
     ChamferEdgeSpec, ChamferLaw, FilletEdgeSpec, FilletHistory, RadiusLaw,
 };
@@ -2350,6 +2352,94 @@ fn concave_planar_end_clip_plane(
     //    ChFi3d_Builder::PerformIntersectionAtEnd): the blend stops where it meets that face's
     //    plane, short of the end vertex, so the face's plane bounds it.
     trim.map(|(_, n_end)| (*end_pnt, n_end))
+}
+
+/// A chain's end point and the direction on out of it, along its spine.
+fn chain_end_point_dir(seg: &RollingBallSegment, at_start: bool) -> Option<(Pnt, Vec3)> {
+    let (Some(c), u0, u1) = brep_tool::curve_transformed(&seg.edge).ok()? else {
+        return None;
+    };
+    let t = if at_start != seg.reversed { u0 } else { u1 };
+    let d1 = occt_geom::GeomCurve::d1(c.as_ref(), t).ok()?;
+    let mut tan = d1.d1.normalized().ok()?;
+    if seg.reversed {
+        tan = tan.reversed();
+    }
+    Some((d1.p, if at_start { tan.reversed() } else { tan }))
+}
+
+/// The plane of the face an open concave rolling-ball chain runs into at its start
+/// (`at_start`) or end: the one face of `current_solid` other than the end segment's two faces
+/// that touches the chain's end vertex, when it is planar and faces on along the chain
+/// (`dir_out · n_end > 0.05`). The blend is carried past the vertex and bounded by that plane, as
+/// OCCT intersects a blend with the face at its end (ChFi3d_Builder::PerformIntersectionAtEnd).
+///
+/// `None` when another selected edge ends at that vertex too (the two blends meet there and bound
+/// each other), when more than one other face touches it, or when that face is not a plane.
+fn concave_chain_end_plane(
+    current_solid: &Shape,
+    current_vol: f64,
+    seg: &RollingBallSegment,
+    at_start: bool,
+    all_prepared: &[PreparedSpec],
+    chain_specs: &[usize],
+) -> Option<ConcaveEndPlane> {
+    let (end_pnt, dir_out) = chain_end_point_dir(seg, at_start)?;
+    let tol = 1e-4;
+    let touches = |sh: &Shape| {
+        let mut ex_v = occt_topo::Explorer::find(sh, ShapeEnum::Vertex);
+        while ex_v.more() {
+            if let Ok(v) = occt_topo::topods::vertex(ex_v.current()) {
+                if brep_tool::pnt(&v).distance(&end_pnt) < tol {
+                    return true;
+                }
+            }
+            ex_v.next();
+        }
+        false
+    };
+    for (j, other) in all_prepared.iter().enumerate() {
+        if chain_specs.contains(&j) {
+            continue;
+        }
+        if touches(other.orig_edge.as_shape()) {
+            return None;
+        }
+    }
+    let vol_sign = if current_vol >= 0.0 { 1.0 } else { -1.0 };
+    let mut found: Option<ConcaveEndPlane> = None;
+    let mut ex_f = occt_topo::Explorer::find(current_solid, ShapeEnum::Face);
+    let mut seen: Vec<Shape> = Vec::new();
+    while ex_f.more() {
+        let f_sh = ex_f.current().clone();
+        ex_f.next();
+        if f_sh.is_same(seg.f1.as_shape()) || f_sh.is_same(seg.f2.as_shape()) {
+            continue;
+        }
+        if seen.iter().any(|o| o.is_same(&f_sh)) {
+            continue;
+        }
+        seen.push(f_sh.clone());
+        if !touches(&f_sh) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let face = to_face(&f_sh).ok()?;
+        let (Some(hs), loc) = brep_tool::surface(&face) else { return None };
+        let hs_w = if loc.is_identity() { hs } else { Arc::new(hs.transformed(loc.transformation()).ok()?) };
+        let Surface::Plane(pl) = hs_w.as_ref() else { return None };
+        let s_ori = if f_sh.orientation() == Orientation::Reversed { -1.0 } else { 1.0 };
+        // A left-handed plane (a mirrored face's) faces against its axis.
+        let handed = if pl.position().direct() { 1.0 } else { -1.0 };
+        let n_end = Vec3::from_dir(pl.position().direction()).scaled(handed * s_ori * vol_sign);
+        if dir_out.dot(&n_end) <= 0.05 {
+            return None;
+        }
+        found = Some(ConcaveEndPlane { pt: end_pnt, n_out: n_end });
+    }
+    found
 }
 
 /// A cylindrical wall at a concave blend's end that hollows into the part (a notch's curved wall)
@@ -5788,8 +5878,39 @@ fn run_general_ops(
                     spec_indices,
                     reversed_flags,
                 )?;
-                let (t, blend_faces) =
-                    build_rolling_ball_tool(&mut clf, &segments, *is_closed, *is_convex, *r1, *r2)?;
+                let ends = if !*is_closed && !*is_convex {
+                    let last = segments.len() - 1;
+                    [
+                        concave_chain_end_plane(&current, vol_before, &segments[0], true, &prepared, spec_indices),
+                        concave_chain_end_plane(&current, vol_before, &segments[last], false, &prepared, spec_indices),
+                    ]
+                } else {
+                    [None, None]
+                };
+                let to_planes = if ends.iter().any(Option::is_some) {
+                    build_rolling_ball_tool_to_end_planes(&mut clf, &segments, *r1, *r2, ends).ok()
+                } else {
+                    None
+                };
+                let (t, blend_faces) = if let Some((mut t, mut bfs, extended)) = to_planes {
+                    let span = ends
+                        .iter()
+                        .flatten()
+                        .map(|e| e.pt)
+                        .collect::<Vec<_>>()
+                        .windows(2)
+                        .map(|w| w[0].distance(&w[1]))
+                        .fold(0.0_f64, f64::max)
+                        + 20.0 * r1.max(*r2);
+                    for (k, end) in ends.iter().enumerate() {
+                        if let (true, Some(pl)) = (extended[k], end) {
+                            (t, bfs) = clip_tool_by_halfspace(t, bfs, &pl.pt, &pl.n_out, span)?;
+                        }
+                    }
+                    (t, bfs)
+                } else {
+                    build_rolling_ball_tool(&mut clf, &segments, *is_closed, *is_convex, *r1, *r2)?
+                };
                 let mut blends = Vec::new();
                 for &sp_idx in spec_indices {
                     for bf in &blend_faces {
@@ -5805,6 +5926,8 @@ fn run_general_ops(
             }
         };
 
+        // For a fuse: which face of `current` each face of the result is a piece of.
+        let mut fuse_origin: Option<std::collections::HashMap<usize, usize>> = None;
         let (next_raw, resolved_blends) = if is_convex {
             let bop = Cut::new(current.clone(), tool);
             if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
@@ -5846,6 +5969,21 @@ fn run_general_ops(
             if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
                 return Err(Error::NotDone("boolean fuse failed during fillet/chamfer"));
             }
+            let mut origin = std::collections::HashMap::new();
+            let mut fm = IndexedMapOfShape::new();
+            top_exp::map_shapes(&current, ShapeEnum::Face, &mut fm);
+            for i in 1..=fm.extent() {
+                let f = fm.find_key(i);
+                let m = bop.modified(f);
+                if !m.is_empty() {
+                    for piece in m.iter() {
+                        origin.insert(piece.tshape_addr(), i);
+                    }
+                } else if !bop.is_deleted(f) {
+                    origin.insert(f.tshape_addr(), i);
+                }
+            }
+            fuse_origin = Some(origin);
             for (_, shapes) in &mut gen_tracks {
                 advance_history_shapes(
                     shapes,
@@ -5879,8 +6017,51 @@ fn run_general_ops(
             (bop.shape().clone(), per_spec)
         };
 
-        let next = unwrap_single_solid(next_raw)?;
-        let vol_after = shape_volume(&next);
+        let mut next = unwrap_single_solid(next_raw)?;
+        let mut resolved_blends = resolved_blends;
+        let mut vol_after = shape_volume(&next);
+        if let Some(origin) = &fuse_origin {
+            // The fuse leaves a face the tool's end lies on split along the tool's outline, where
+            // OCCT extends that face (ChFi3d_Builder::PerformIntersectionAtEnd): join the pieces
+            // of each face of `current` with the tool's faces in its plane, never two faces of
+            // `current` with each other.
+            if let Ok((merged, merges)) = merge_coplanar_planar_faces_by(&next, |f: &Face| {
+                origin.get(&f.as_shape().tshape_addr()).copied()
+            }) {
+                if !merges.is_empty() {
+                    let vol_m = shape_volume(&merged);
+                    if vol_m.is_finite() && (vol_m - vol_after).abs() <= 1e-9 * vol_after.abs().max(1.0) {
+                        let remap = |shapes: &mut Vec<Shape>| {
+                            let mut out: Vec<Shape> = Vec::with_capacity(shapes.len());
+                            for sh in shapes.drain(..) {
+                                let to = merges.iter().find(|(olds, _)| {
+                                    olds.iter().any(|o| o.as_shape().is_same(&sh))
+                                });
+                                let new_sh = match to {
+                                    Some((_, nf)) => nf.as_shape().clone(),
+                                    None => sh,
+                                };
+                                if !out.iter().any(|o| o.is_same(&new_sh)) {
+                                    out.push(new_sh);
+                                }
+                            }
+                            *shapes = out;
+                        };
+                        for (_, shapes) in &mut gen_tracks {
+                            remap(shapes);
+                        }
+                        for (_, shapes) in &mut mod_tracks {
+                            remap(shapes);
+                        }
+                        for (_, shapes) in &mut resolved_blends {
+                            remap(shapes);
+                        }
+                        next = merged;
+                        vol_after = vol_m;
+                    }
+                }
+            }
+        }
         if !vol_after.is_finite() || vol_after <= 1e-9 {
             return Err(Error::NotDone("fillet/chamfer produced degenerate solid"));
         }

@@ -2187,6 +2187,16 @@ pub(crate) fn try_build_nonconvex_drafted_polyhedron_all_edges_fillet(
 /// Merge connected components of adjacent coplanar `Plane` faces on a closed solid by dropping
 /// their interior shared seam edges and rebuilding one single `Plane` face per coplanar component.
 fn merge_coplanar_planar_faces(solid: &Shape) -> Result<Shape> {
+    merge_coplanar_planar_faces_by(solid, |_| None).map(|(s, _)| s)
+}
+
+/// [`merge_coplanar_planar_faces`], where `group(face)` restricts which faces may join: faces of
+/// two different `Some` groups never end up in one component (a `None` face joins any). Returns the
+/// solid and, per merged face, the faces it replaces.
+pub(crate) fn merge_coplanar_planar_faces_by(
+    solid: &Shape,
+    group: impl Fn(&Face) -> Option<usize>,
+) -> Result<(Shape, Vec<(Vec<Face>, Face)>)> {
     let mut faces: Vec<Face> = Vec::new();
     let mut ex_f = Explorer::find(solid, ShapeEnum::Face);
     while ex_f.more() {
@@ -2197,8 +2207,9 @@ fn merge_coplanar_planar_faces(solid: &Shape) -> Result<Shape> {
     }
     let nf_all = faces.len();
     if nf_all < 2 {
-        return Ok(solid.clone());
+        return Ok((solid.clone(), Vec::new()));
     }
+    let groups: Vec<Option<usize>> = faces.iter().map(&group).collect();
 
     // Extract outward plane (n_out, d_out, origin) for every planar face.
     let mut plane_info: Vec<Option<(Vec3, f64, Pnt)>> = vec![None; nf_all];
@@ -2210,6 +2221,10 @@ fn merge_coplanar_planar_faces(solid: &Shape) -> Result<Shape> {
                 let mut p_tr = *pln;
                 let _ = occt_geom::GeomSurface::transform(&mut p_tr, tr);
                 let mut n = Vec3::from_dir(p_tr.axis().direction());
+                // A left-handed plane (a mirrored face's) faces against its axis.
+                if !p_tr.position().direct() {
+                    n = n.reversed();
+                }
                 if f.as_shape().orientation() == Orientation::Reversed {
                     n = n.reversed();
                 }
@@ -2241,6 +2256,7 @@ fn merge_coplanar_planar_faces(solid: &Shape) -> Result<Shape> {
         }
         let (n0, d0, _) = plane_info[start].unwrap();
         let mut comp = vec![start];
+        let mut comp_group = groups[start];
         visited[start] = true;
         let mut head = 0usize;
         while head < comp.len() {
@@ -2253,9 +2269,14 @@ fn merge_coplanar_planar_faces(solid: &Shape) -> Result<Shape> {
                         for &v in adj {
                             if !visited[v] {
                                 if let Some((nv, dv, _)) = plane_info[v] {
-                                    if n0.dot(&nv) > 1.0 - 1e-6 && (d0 - dv).abs() < 1e-5 {
+                                    let fits = match (comp_group, groups[v]) {
+                                        (Some(a), Some(b)) => a == b,
+                                        _ => true,
+                                    };
+                                    if fits && n0.dot(&nv) > 1.0 - 1e-6 && (d0 - dv).abs() < 1e-5 {
                                         visited[v] = true;
                                         comp.push(v);
+                                        comp_group = comp_group.or(groups[v]);
                                     }
                                 }
                             }
@@ -2271,11 +2292,12 @@ fn merge_coplanar_planar_faces(solid: &Shape) -> Result<Shape> {
     }
 
     if components.is_empty() {
-        return Ok(solid.clone());
+        return Ok((solid.clone(), Vec::new()));
     }
 
     let mut replaced: HashSet<usize> = HashSet::new();
     let mut merged_faces: Vec<Face> = Vec::new();
+    let mut merges: Vec<(Vec<Face>, Face)> = Vec::new();
     let bb = occt_topo::Builder;
 
     for comp in &components {
@@ -2394,12 +2416,13 @@ fn merge_coplanar_planar_faces(solid: &Shape) -> Result<Shape> {
             nw.set_closed(true);
             bb.add(&nf, &nw)?;
         }
+        merges.push((comp.iter().map(|&fi| faces[fi].clone()).collect(), nf.clone()));
         merged_faces.push(nf);
         replaced.extend(comp_set);
     }
 
     if replaced.is_empty() {
-        return Ok(solid.clone());
+        return Ok((solid.clone(), Vec::new()));
     }
 
     let sh = bb.make_shell();
@@ -2414,7 +2437,7 @@ fn merge_coplanar_planar_faces(solid: &Shape) -> Result<Shape> {
     sh.set_closed(true);
     let sol = bb.make_solid();
     bb.add(&sol, &sh)?;
-    Ok(sol.into_shape())
+    Ok((sol.into_shape(), merges))
 }
 
 // -----------------------------------------------------------------------------------------------
