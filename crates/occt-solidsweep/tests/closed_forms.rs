@@ -825,3 +825,82 @@ fn fine_thread_whose_turns_overlap_leaves_sharp_crests() {
     assert!(closed(&cut));
     assert!(rel(v, ve) < 1e-7);
 }
+
+/// ∫ f over [a, b] by 64 panels of 8-point Gauss–Legendre (f smooth on [a, b]).
+fn gauss(f: &dyn Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    const X: [f64; 4] = [
+        0.183_434_642_495_649_8,
+        0.525_532_409_916_329,
+        0.796_666_477_413_626_7,
+        0.960_289_856_497_536_3,
+    ];
+    const W: [f64; 4] = [
+        0.362_683_783_378_362,
+        0.313_706_645_877_887_3,
+        0.222_381_034_453_374_5,
+        0.101_228_536_290_376_3,
+    ];
+    let n = 64;
+    let h = (b - a) / n as f64;
+    let mut acc = 0.0;
+    for i in 0..n {
+        let c = a + h * (i as f64 + 0.5);
+        for k in 0..4 {
+            acc += W[k] * (f(c - 0.5 * h * X[k]) + f(c + 0.5 * h * X[k]));
+        }
+    }
+    0.5 * h * acc
+}
+
+/// brep-bench's ring-slid-flat-short-of-its-hole: a torus about z (radii 6 and 2) slid along x by
+/// 6, less than its hole's width. The path at height z, offset y meets it in the intervals of the
+/// annulus `ρ_in ≤ ρ ≤ ρ_out` (`ρ = 6 ∓ √(4 − z²)`): two, `±[√(ρ_in² − y²), √(ρ_out² − y²)]`,
+/// across the hole, whose sweeps merge where the gap `2√(ρ_in² − y²)` is at most 6; past it one.
+/// The gap equal to 6 is where the ring's start and end places meet (the lens's tips): no edge's
+/// or characteristic curve's shadow, it is found as a meet curve. The volume is the integral of
+/// the swept length over (y, z), each piece smooth between the kinks at `y² = ρ_in² − 9` and
+/// `y = ρ_in`.
+#[test]
+fn ring_slid_flat_short_of_its_hole_keeps_a_lens() {
+    let (big, small, l) = (6.0f64, 2.0f64, 6.0f64);
+    let ring = MakeOneAxis::torus_axes(
+        Ax2::from_pnt_dir(Pnt::new(0.0, 0.0, 0.0), Dir::DZ),
+        big,
+        small,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let t = std::time::Instant::now();
+    let s = sweep_solid(&ring, &Motion::slide(Vec3::new(l, 0.0, 0.0)), 0.0, 1.0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let took = t.elapsed();
+    // the swept length over y ≥ 0 at height z, integrated piecewise (×2 for y < 0)
+    let at_z = |z: f64| -> f64 {
+        let w = (small * small - z * z).max(0.0).sqrt();
+        let (ri, ro) = (big - w, big + w);
+        let so = |y: f64| (ro * ro - y * y).max(0.0).sqrt();
+        let si = |y: f64| (ri * ri - y * y).max(0.0).sqrt();
+        let merge = (ri * ri - 0.25 * l * l).max(0.0).sqrt();
+        // gap above l: two groups; at most l: one; past the hole: one
+        let two = gauss(&|y| 2.0 * (so(y) - si(y)) + 2.0 * l, 0.0, merge);
+        let one = gauss(&|y| 2.0 * so(y) + l, merge, ri);
+        // past the hole: y = ro sin φ takes the square root's end away
+        let (pa, pb) = ((ri / ro).asin(), PI / 2.0);
+        let out = gauss(&|p| (2.0 * ro * p.cos() + l) * ro * p.cos(), pa, pb);
+        2.0 * (two + one + out)
+    };
+    // z = 2 sin θ takes the square roots at the ends away
+    let ve = gauss(
+        &|th: f64| at_z(small * th.sin()) * small * th.cos(),
+        -PI / 2.0,
+        PI / 2.0,
+    );
+    let v = vol(&s);
+    eprintln!(
+        "ring slid short of its hole: {v} vs {ve} ({:.1e}), {took:.2?}",
+        rel(v, ve)
+    );
+    assert!(closed(&s));
+    assert!(rel(v, ve) < 1e-7, "{v} vs {ve}");
+}
