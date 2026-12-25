@@ -224,6 +224,17 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- bopds: the pave filler checks, as its last step, that each section edge ends where a section can end
+  (`PaveFiller::check_section_ends`, pave_filler_section_ends.rs). A curve where two faces cross runs until it leaves one
+  of them, where a boundary edge of that face crosses the other face, so its end is on a split of that edge, on an edge
+  in the face, or on another section edge. An end that is a loose vertex in both faces although it lies ON one face's
+  boundary in that face's (u, v) means the junction was lost: typically an input edge farther from its face than its
+  tolerance (OCCT's checker: InvalidCurveOnSurface), so the section stops at the boundary curve in (u, v) while the edge's
+  own crossing vertex is elsewhere in space. OCCT builds faces with open section chains and reports success; here the
+  filler adds the error `SectionEndsInsideFaces` and the operation is not done. Loose ends inside both faces (tangent
+  faces leave sections in fragments) are left alone. The builders now also merge the filler's errors and warnings into
+  their report, as OCCT's `GetReport()->Merge` does. tests/section_ends.rs: a drum's sweep 2e-6 degrees off edge-on
+  (OCCT: done, nothing cut), the same prism after `BRepLib::SameParameter` (119.999992985, as OCCT) and the 1e-5 control.
 - intss: `ALineToWLine::MakeWLine` treats a vertex as "here" (`prm_tol = 1e-4 (lpar - fpar)` away in the analytic line's
   parameter) only if it is also close in space: within 1e-4 of the line's chord length, sampled at the WLine's point
   count. OCCT tests the parameter alone; where the parameter turns slowly (a cylinder/sphere section running along the
