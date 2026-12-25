@@ -111,13 +111,20 @@ pub(crate) fn pieces(tl: &Tool, fr: &Frame, curves: &[ContactCurve]) -> Result<V
         let f = &tl.faces[c.face];
         let span = c.span();
         let n = (span as usize).max(1);
-        let [u0, _, v0, _] = f.ub;
-        // which period cell each vertex is in
-        let cell = |uv: V2| -> (i64, i64) {
-            let iu = f.uper.map_or(0, |p| ((uv[0] - u0) / p).floor() as i64);
-            let iv = f.vper.map_or(0, |p| ((uv[1] - v0) / p).floor() as i64);
-            (iu, iv)
+        let [u0, u1, v0, v1] = f.ub;
+        // which period cell each point is in. Only a face that spans a whole period has a seam
+        // inside it to cross; on one that spans less, the curve stays in the copy of the period
+        // nearest the face's middle, whichever side of the range's end its ends round to (a curve
+        // ending on the face's boundary edge lands a rounding off it either way).
+        let index = |x: f64, lo: f64, hi: f64, per: Option<f64>| -> i64 {
+            match per {
+                Some(p) if hi - lo >= p * (1.0 - 1e-12) => ((x - lo) / p).floor() as i64,
+                Some(p) => ((x - 0.5 * (lo + hi)) / p).round() as i64,
+                None => 0,
+            }
         };
+        let cell =
+            |uv: V2| -> (i64, i64) { (index(uv[0], u0, u1, f.uper), index(uv[1], v0, v1, f.vper)) };
         // crossings: parameters where the curve passes from one cell to the next
         let mut cuts: Vec<(f64, (i64, i64))> = Vec::new();
         let mut prev = cell(c.eval(f, fr, 0.0));

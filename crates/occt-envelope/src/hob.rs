@@ -24,11 +24,13 @@
 //! quarters (a disk as a square and four ruled patches, so nothing is singular). The raw
 //! boundary is the blank's closed shell and the tooth spaces' sheets, whose sides outside the
 //! blank are left free (checked to lie outside it); the membership test is exact: in the blank,
-//! and at no `t` inside the thread (`min_t` over the windows where the worm is near the point).
+//! and at no `t` inside the thread, proved over the whole motion ([`crate::thread`]).
 
 use crate::motion::{norm, sub, V3};
 use crate::patch::{Glue, Patch, RawShell, Side};
+use crate::thread::{Reach, Thread};
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// A cylindrical worm's single-start thread with straight flanks in its axial section.
@@ -68,7 +70,6 @@ struct H {
     n: f64,
     l: f64,
     tan: f64,
-    blank: Vec<[f64; 2]>,
 }
 
 fn rz(phi: f64, p: V3) -> V3 {
@@ -125,6 +126,7 @@ impl H {
         self.place(x / self.l, p)
     }
     /// The thread's membership function at a thread-frame point: negative inside.
+    #[cfg(test)]
     fn thread_f(&self, p: V3) -> f64 {
         let (dy, dz) = (p[1] - self.w.axis_y, p[2] - self.w.axis_z);
         let r = dy.hypot(dz);
@@ -162,46 +164,36 @@ pub(crate) fn blank_sd(poly: &[[f64; 2]], x: V3) -> f64 {
     polygon_sd(poly, [x[0].hypot(x[1]), x[2]])
 }
 
-/// The least of the thread's membership function over the motion, at a point of the gear:
-/// over the windows of `t` in which the point, carried into the thread's frame, is within the tip
-/// radius of the worm's axis (outside them it is plainly clear).
-fn cut_f(h: &H, t0: f64, t1: f64, x: V3) -> f64 {
-    let rho = x[0].hypot(x[1]);
-    let (ay, az, rt) = (h.w.axis_y, h.w.axis_z, h.w.r_tip * (1.0 + 1e-9));
-    let dz = x[2] - az;
-    if dz.abs() >= rt || rho <= 0.0 {
-        return f64::INFINITY;
-    }
-    let d = (rt * rt - dz * dz).sqrt();
-    let (lo, hi) = ((ay - d) / rho, (ay + d) / rho);
-    if hi < -1.0 || lo > 1.0 {
-        return f64::INFINITY;
-    }
-    let (a, b) = (lo.clamp(-1.0, 1.0).asin(), hi.clamp(-1.0, 1.0).asin());
-    let phx = x[1].atan2(x[0]);
-    let n = h.n;
-    let mut best = f64::INFINITY;
-    let period = 2.0 * PI * n;
-    for (pa, pb) in [(a, b), (PI - b, PI - a)] {
-        // t = N (φ − φx) + 2πN m
-        let (ta, tb) = (n * (pa - phx), n * (pb - phx));
-        let m0 = ((t0 - tb) / period).floor() as i64;
-        let m1 = ((t1 - ta) / period).ceil() as i64;
-        for m in m0..=m1 {
-            let (lo_t, hi_t) = ((ta + period * m as f64).max(t0), (tb + period * m as f64).min(t1));
-            if hi_t <= lo_t {
-                continue;
+/// The membership test of a blank less all a thread passes through: negative in what is left. A
+/// point that `Thread::reaches` cannot settle is counted in `doubts`, and gives NaN.
+pub(crate) fn cut_membership(blank: Vec<[f64; 2]>, thread: Thread, t0: f64, t1: f64, doubts: Doubts) -> impl Fn(V3) -> f64 + Sync {
+    move |x: V3| {
+        let b = blank_sd(&blank, x);
+        if b >= 0.0 {
+            return b;
+        }
+        match thread.reaches(t0, t1, x) {
+            Reach::Never => b,
+            Reach::At(_, f) => -f,
+            Reach::Unsure => {
+                doubts.0.fetch_add(1, Ordering::Relaxed);
+                f64::NAN
             }
-            let g = |t: f64| {
-                let q = rz(t / n, x);
-                h.thread_f([q[0] + h.l * t, q[1], q[2]])
-            };
-            // the thread passes a point once per turn of the worm: sample a turn finely
-            let steps = ((hi_t - lo_t) / (2.0 * PI / 96.0)).ceil().max(8.0) as usize;
-            best = best.min(crate::planar::min_over_t(&g, lo_t, hi_t, steps));
         }
     }
-    best
+}
+
+/// How many points a membership test could not settle: a solid built on any is refused.
+#[derive(Clone, Default)]
+pub struct Doubts(Arc<AtomicUsize>);
+
+impl Doubts {
+    pub fn none(&self) -> Result<(), String> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => Ok(()),
+            n => Err(format!("{n} points lie too near the thread's path to tell whether it reaches them")),
+        }
+    }
 }
 
 /// A flank carried to its contact, over `(r, θ)`.
@@ -318,12 +310,12 @@ pub(crate) struct Shell {
 }
 
 impl Shell {
-    fn add(&mut self, p: Box<dyn Patch>, grid: (usize, usize)) -> usize {
+    pub(crate) fn add(&mut self, p: Box<dyn Patch>, grid: (usize, usize)) -> usize {
         self.patches.push(p);
         self.grids.push(grid);
         self.patches.len() - 1
     }
-    fn glue(&mut self, pa: usize, a: Side, pb: usize, b: Side, flip: bool) {
+    pub(crate) fn glue(&mut self, pa: usize, a: Side, pb: usize, b: Side, flip: bool) {
         self.glue.push(Glue { pa, a, pb, b, flip });
     }
 }
@@ -436,8 +428,9 @@ fn marked_arcs(mark: &[bool]) -> Vec<(i64, i64)> {
     arcs
 }
 
-/// The raw boundary of a hobbed gear, with its exact membership test, and mesh grids.
-pub fn raw_shell(hob: &Hob) -> Result<(RawShell<'static>, Vec<(usize, usize)>), String> {
+/// The raw boundary of a hobbed gear, with its exact membership test, mesh grids, and the count of
+/// points that test could not settle (to be looked at once the solid is built).
+pub fn raw_shell(hob: &Hob) -> Result<(RawShell<'static>, Vec<(usize, usize)>, Doubts), String> {
     let w = &hob.worm;
     if hob.teeth == 0 {
         return Err("a gear needs teeth".into());
@@ -451,7 +444,7 @@ pub fn raw_shell(hob: &Hob) -> Result<(RawShell<'static>, Vec<(usize, usize)>), 
     if turns < 0.5 || (turns - turns.round()).abs() > 1e-12 * turns.max(1.0) {
         return Err("only whole turns of the gear are hobbed (every tooth space cut alike)".into());
     }
-    let h = Arc::new(H { w: w.clone(), n, l, tan: w.flank_angle.tan(), blank: hob.blank.clone() });
+    let h = Arc::new(H { w: w.clone(), n, l, tan: w.flank_angle.tan() });
     let lead = 2.0 * PI * l.abs();
     for r in [w.r_root, w.r_tip] {
         let hw = h.half(r);
@@ -725,11 +718,23 @@ pub fn raw_shell(hob: &Hob) -> Result<(RawShell<'static>, Vec<(usize, usize)>), 
             sh.free.push((floor, Side::V1));
         }
     }
-    let hc = h.clone();
-    let (t0, t1) = (hob.t0, hob.t1);
-    let inside = move |x: V3| blank_sd(&hc.blank, x).max(-cut_f(&hc, t0, t1, x));
+    let thread = Thread {
+        ay: w.axis_y,
+        az: w.axis_z,
+        n,
+        l,
+        r0: w.r_pitch,
+        kappa: 0.0,
+        below: w.r_pitch - w.r_root,
+        above: w.r_tip - w.r_pitch,
+        half: w.half_width,
+        tan: h.tan,
+        ends: None,
+    };
+    let doubts = Doubts::default();
+    let inside = cut_membership(poly.clone(), thread, hob.t0, hob.t1, doubts.clone());
     let grids = sh.grids;
-    Ok((RawShell { patches: sh.patches, glue: sh.glue, inside: Box::new(inside), size, free: sh.free, collapsed: Vec::new(), work_sd: None, embedded: 0..n_blank }, grids))
+    Ok((RawShell { patches: sh.patches, glue: sh.glue, inside: Box::new(inside), size, free: sh.free, collapsed: Vec::new(), work_sd: None, embedded: 0..n_blank }, grids, doubts))
 }
 
 #[cfg(test)]
@@ -762,7 +767,7 @@ mod tests {
     #[test]
     fn a_flank_point_meets_the_gear_at_its_contact_time() {
         let hob = wheel();
-        let h = H { w: hob.worm.clone(), n: 30.0, l: 1.0, tan: 20f64.to_radians().tan(), blank: hob.blank.clone() };
+        let h = H { w: hob.worm.clone(), n: 30.0, l: 1.0, tan: 20f64.to_radians().tan() };
         for &(s, r, th) in &[(1.0, 10.0, PI), (-1.0, 11.0, PI + 0.2), (1.0, 8.0, PI - 0.3)] {
             let p = h.flank(s, r, th);
             let n = h.flank_normal(s, r, th);
@@ -857,7 +862,7 @@ mod tests {
 
     #[test]
     fn the_wheel_raw_shell_is_glued_where_its_sheets_meet() {
-        let (raw, _) = raw_shell(&wheel()).unwrap();
+        let (raw, _, _) = raw_shell(&wheel()).unwrap();
         for g in &raw.glue {
             for k in 0..=16 {
                 let f = k as f64 / 16.0;

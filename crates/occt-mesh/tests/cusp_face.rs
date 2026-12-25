@@ -274,13 +274,13 @@ fn mesh_face(brep: &'static str) -> (usize, usize, Duration) {
 }
 
 #[test]
-fn cusp_face_lower_meshes_fast_and_matches_occt() {
+fn cusp_face_lower_meshes_fast_and_whole() {
     let (nodes, tris, elapsed) = mesh_face(FACE_LOWER_CUSP);
     assert!(elapsed < TIME_LIMIT, "took {elapsed:?}");
-    // OCCT 8.0.2: 97 nodes, 93 triangles. A full triangulation of a 97-gon has 95; OCCT leaves open the
-    // two slivers at the outer cusps, where the radius 3 arcs touch the radius 9 arc from inside, and
-    // so does the port.
-    assert_eq!((nodes, tris), (97, 93));
+    // OCCT 8.0.2: 97 nodes, 93 triangles. It leaves open the two slivers at the outer cusps, where the
+    // radius 3 arcs touch the radius 9 arc from inside. A full triangulation of a 97-gon has 95, and
+    // that is what covering the face up to its rim gives (docs/STATUS.md, "Triangles that close").
+    assert_eq!((nodes, tris), (97, 95));
 }
 
 #[test]

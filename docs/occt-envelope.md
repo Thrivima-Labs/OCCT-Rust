@@ -45,6 +45,12 @@ pub fn sweep_hob_report(h: &hob::Hob) -> Result<(Shape, assemble::Report), Envel
 pub struct hob::Worm { axis_y, axis_z, lead_per_radian, r_root, r_tip, r_pitch, half_width,
                        flank_angle, x0, x1: f64 }      // axis along x through (0, axis_y, axis_z)
 pub struct hob::Hob { worm: Worm, teeth: usize, blank: Vec<[f64; 2]> /* (ρ, z) polygon */, t0, t1: f64 }
+// the same by a worm on a cone (a spiroid gear), or on a cylinder, the contact charted along the worm
+pub fn sweep_tapered_hob(h: &hob_taper::TaperedHob) -> Result<Shape, EnvelopeError>;
+pub fn sweep_tapered_hob_report(/* same */) -> Result<(Shape, assemble::Report), EnvelopeError>;
+pub struct hob_taper::TaperedWorm { axis_y, axis_z, lead_per_radian, r_pitch /* at x = 0 */, taper_angle,
+                       below, above, half_width, flank_angle, x0, x1: f64 }
+pub struct hob_taper::TaperedHob { worm: TaperedWorm, teeth, blank, t0, t1 }   // From<&hob::Hob>
 
 // the motion: plain numbers, steps applied in order, one parameter t
 CompoundMotion::new().turn(origin: V3, axis: V3, rate: f64)   // turn by rate·t about the line
@@ -180,11 +186,13 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 | ring torus with simple conical points | the raw boundary is built (blown up); the crossed tumbles are still refused at a swallowtail tip beside the conical point whose continuation is not accurate enough |
 | ring torus whose sheets cross at small angles (down to sin ≈ 1e-6) | built when the crossing is certified in space (`near-orthogonal` tumbles) |
 | blank of revolution hobbed by a worm whose flanks' contact stays finite over the blank (worm wheel) | built, matches two kernels to 1e-9 |
-| hob whose flanks' contact runs off to infinity across the blank (helicon) | refused |
+| hob whose flanks' contact runs off to infinity across the blank (helicon), worm on a cone (spiroid) | built (`hob_taper`), the volume within 2e-9 of an integral that uses no envelopes |
+| face gear whose teeth the worm just begins to undercut at a rim of the blank (the public spiroid with a taper of 2.7° to 3.9°; those tried from 1° to 2.6° and from 4° to 5° build) | refused: the flank's cusp leaves a sliver (8e-5 wide at 3°) that the trimming's side steps pass over |
+| hob whose flanks' two contacts meet inside the blank (a face gear far from `teeth · lead = axis_y`) | refused (`Unsupported`) |
 | convex polyhedron, any compound motion (tumbling cube, prisms under crossed axes) | built when every step is vouched for; the tumbling cube passes |
 | convex polyhedron cutting a blank of revolution (`cut_revolved_blank`: bevel and hypoid gears) | built when every step is vouched for; tool parts certified never to reach the blank are not swept; the hypoid passes |
 | a face sliding in its own plane at an instant, on a part that reaches the work (`sweep_polyhedron` of the whole bevel tooth) | refused (`Unsupported`, names the time) |
-| non-convex polyhedra, spiroid gears, tapered threads | refused (`Unsupported`) |
+| non-convex polyhedra, tapered threads swept as solids | refused (`Unsupported`) |
 
 ## Tests
 
@@ -212,7 +220,8 @@ two-kernel consensus to 1e-9 (optimised builds only: about 3 minutes unoptimised
 | swept/tumbling-torus-crossed-reverse | refused (a trimming-curve piece classifies inconsistently) | 1.0 s |
 | swept/tumbling-torus-near-orthogonal, -thick | built (unsettled; agree with leancad to 2e-11 / 5e-11 through STEP) | 1 s |
 | swept/worm-wheel-hobbed-by-its-worm | pass (volume 8.8e-10, area 1.5e-9 from the two-kernel mean, through STEP) | 7 s |
-| swept/helicon-face-gear-hobbed-by-its-worm | refused (flank contact runs off to infinity across the ring) | 0.1 s |
+| swept/helicon-face-gear-hobbed-by-its-worm | built (volume 18610.422485, area 13235.171772; the integral without envelopes gives 18610.422486) | 4.3 s |
+| swept/spiroid-face-gear-hobbed-by-its-worm | built (volume 19123.820577, area 13497.013349; the integral gives 19123.820574) | 4.4 s |
 | swept/plus-cut-wheel (planar, prism Boolean) | pass | 0.6 s (was 9.7 s) |
 | swept/tumbling-cube | pass (volume 2.6e-10, area 6.0e-10 from the two-kernel consensus, through STEP) | 1.2 s |
 | swept/straight-bevel-gear-cut-by-its-pinion | built (unsettled: volume 11803.804464, area 5510.103282; integrating the membership test along lines gives 11803.81) | 0.7 s |
@@ -223,6 +232,15 @@ and the exact solves on soft crossing segments cost about 0.3 to 1 s per tumblin
 classification asks only the sign of the swept set's signed distance. Its scan over `t` is
 certified by `CompoundMotion::speed_bound` (a bound on the pulled-back point's speed), so where
 the distance is positive it steps ahead as far as the bound proves the distance stays positive.
+
+A hobbed gear's test (`thread.rs`, `Thread::reaches`) used to be the least of 96 samples a turn of
+the worm, each dip refined: a dip between two samples could be missed, and a swept point kept. It
+is now proved: carried through the frame the two axes stand still in, a point is clear of the thread
+over a window of `t` where one of the thread's bounding functions stays positive, by its value and
+slope in the middle and a bound on its second derivative; other windows are halved. A point that
+cannot be settled refuses the solid (`Doubts`). On the worm wheel every sampled answer had been
+right (all 11,180 "not reached" ones proved, and the STEP file is unchanged byte for byte); the
+proof costs less than the samples did (4.8 s of CPU for the case against 6.1 s, side by side).
 
 ## Robustness round the public numbers
 
@@ -566,24 +584,28 @@ meshed.
   while the gear turns) and every sheet is closed-form: flank at contact
   `l t* = p_x − n_x (p_y − N l)/n_y`, tip edge between its two contacts, tip torus. Sheets carried
   past the blank end on free sides (`RawShell::free`), checked outside it by bisected chord tests.
-  The helicon's flanks have a curve `n_y = 0` across the ring where the contact runs to infinity.
-  Splitting the flank there is not enough (tried: the strips beside it can be dropped, the sheet
-  leaves through the ring's outer radius): where that curve meets the tip edge, the flank's sheet
-  near one point covers the edge's whole path, so the tip edge's ribbon jumps from `[t_c, ∞)` to
-  `(−∞, t_c]` and has to be glued to the flank blown up at that point, as the canal's conical
-  points are. Round 7 analysis (not built): at that point the contact time's numerator
-  `r (a_y + r cos θ − N l)` does not vanish (for the helicon, `N l = a_y`, it is `r² cos θ`, and
-  `θ ≈ ±77.6°` there), so the contact times meet at no finite point. The edge's contact
-  conditions are linear in `t`: `n·v(t) = α + β t`, the flank's `β ∝ n_y` (the velocity's only
-  `t`-dependent part is `(l t/N) ŷ`). Its `β` changes sign at the curve while `α` keeps its
-  own, so the edge's active set (both conditions) is a bounded interval on one side and a
-  half-line on the other, over a whole range of `θ` and not only near the curve. Charted by
-  `w = 1/t`, the flank's contact curve `w = −β/α` is smooth through the pole. The build this
-  needs: corner pieces over `(θ, w)` with curvilinear sides glued to the flank's tip side
-  parametrised alike, and free sides at `|t| = T` (a placed point is at least `|p_x − l t|`
-  from the gear's axis, so `T = (max |p_x| + ρ_max)/|l|` proves them outside the blank).
-  Spiroid and tapered threads need tapered worms, bevel and hypoid the polyhedral
-  sheets below.
+  The helicon's flanks have a curve `n_y = 0` across the ring where the contact runs to infinity
+  in this chart, and the tip edge's active set turns from a bounded interval into a half-line.
+- Hobbing charted along the worm (`hob_taper`). In the frame the two axes stand still in, the
+  thread's velocity relative to the gear, `V = x̂ × (p − A) − ẑ × p / N`, does not depend on `t`,
+  so a point `(x, r, θ)` about the worm's axis bounds the sweep or not whatever the time, and `t`
+  follows from the thread's phase. At given `(x, r)` every contact is `A cos θ + B sin θ = D`: the
+  tip cone's `g_c = −(κ a + (x + κ r) cos θ) / N`, a flank's `g_f` (module doc), `κ` the taper's
+  tangent, zero for a helicon. Where `n_y = 0` is only `x = ∞`. A tip edge is active where
+  `g_f · g_c ≤ 0`, the arcs of its circle between neighbouring zeros on which the signs differ:
+  always bounded. The chart is cut along `x` where a zero enters or leaves the part of the circle
+  that reaches the blank, and where the arc shrinks to a point (both flanks' zeros pass the tip's
+  at the same `x`, since on the tip's contact their `tan φ` terms add up to `g_c`). Checked
+  against 400 boundary points of each gear found by bisection on the thread's clearance alone, and
+  in the tests against 1,408 slot ends found by a search over `ψ` alone: none off its condition. A
+  wheel round its worm has contacts that turn back along the worm; those stay with `hob`, and `sweep_hob`
+  tries the one and then the other.
+- The integral the two gears are checked by. Round the gear's circle `(ρ, z)` the thread covers the
+  angles `ψ + (x − l θ − ξ) / (l N)` over the world angles `ψ` where it passes, so a slot's width is
+  the difference of a maximum and a minimum in one variable, and the volume
+  `∫ (2π − N w) ρ dρ dz`. No envelope enters.
+  Tapered threads swept as solids are still to come; bevel and hypoid need the polyhedral sheets
+  below.
 - Polyhedral tools (`poly`). Seen from the tool a body point moves at `W = ω_b × p + v_b`; face
   `j` bounds the swept solid where `g_j = W · n_j = 0`, a segment across it (linear in `p`), an
   edge where its faces' `g` differ in sign, a vertex where its faces' do. The events are a

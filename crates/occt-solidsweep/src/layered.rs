@@ -1459,6 +1459,111 @@ pub(crate) fn layered_solid(
     t1: f64,
     window: [f64; 4],
 ) -> Result<Option<Shape>> {
+    let r = layered_solid_traced(tl, fr, t0, t1, window);
+    match &r {
+        Err(e) if !e.to_string().contains(CLOSED_MEET) => {
+            // a build that failed may have missed a meet curve closed inside a cell (which the
+            // tracer, starting from arcs, cannot reach): say so when there is one
+            if closed_meet_inside_a_cell(tl, fr, window, t1 - t0).unwrap_or(false) {
+                return Err(SweepError::Envelope(format!(
+                    "{CLOSED_MEET}, touching no contour or edge (a tool with a cavity slid by less than the cavity's width), which the layered sweep does not take yet"
+                )));
+            }
+            r
+        }
+        _ => r,
+    }
+}
+
+/// The start of the reason a sweep whose start and end places meet along a closed curve is
+/// refused with.
+pub(crate) const CLOSED_MEET: &str = "the tool's start and end places meet along a closed curve";
+
+/// Whether the tool's start and end places meet along a curve that lies inside a cell of the
+/// arrangement, apart from every meet curve the tracer found. Inside a cell the gaps between a
+/// path's crossings with the tool change smoothly; a meet curve is where one of them, less the
+/// motion's length, changes sign. From a grid of paths, each path with a gap is followed in one
+/// direction until the gap's sign changes or the path's crossings change (it reaches an arc of
+/// the cell): a sign change first, crossed by no traced meet curve, is a meet curve the tracer
+/// did not reach. Every path inside a closed meet loop finds it so, whichever way it goes. A loop
+/// smaller than the grid can be missed: the build is refused then too, with its own reason.
+fn closed_meet_inside_a_cell(tl: &Tool, fr: &Frame, window: [f64; 4], len: f64) -> Result<bool> {
+    let sh = crate::shadow::build_arrangement(tl, *fr, window)?;
+    let mut ob = Orbits::new(tl, *fr, sh.sref)?.with_contours(&sh.curves);
+    let meets = find_meets(&sh, &mut ob, len)?;
+    let gaps = |h: &[Hit]| -> Vec<f64> {
+        (1..h.len() / 2)
+            .map(|i| h[2 * i].s - h[2 * i - 1].s - len)
+            .collect()
+    };
+    let tol = 1e-7 * tl.scale;
+    let faces_of = |h: &[Hit]| -> Vec<usize> { h.iter().map(|x| x.face).collect() };
+    let crossed = |a: V2, b: V2| -> bool {
+        meets.iter().any(|m| {
+            m.qs.windows(2).any(|w| {
+                let (r, s2) = (sub2(b, a), sub2(w[1], w[0]));
+                let den = cross2(r, s2);
+                if den == 0.0 {
+                    return false;
+                }
+                let d = sub2(w[0], a);
+                let (t, u) = (cross2(d, s2) / den, cross2(d, r) / den);
+                (-1e-9..=1.0 + 1e-9).contains(&t) && (-1e-9..=1.0 + 1e-9).contains(&u)
+            })
+        })
+    };
+    let n = 24;
+    let (wx, wy) = (window[1] - window[0], window[3] - window[2]);
+    let step = 1.0 / 512.0;
+    for i in 1..n {
+        for j in 1..n {
+            let q = [
+                window[0] + wx * i as f64 / n as f64,
+                window[2] + wy * j as f64 / n as f64,
+            ];
+            let Some(h0) = ob.hits(q)? else { continue };
+            let g0 = gaps(&h0);
+            if g0.iter().all(|g| g.abs() <= tol) || g0.is_empty() {
+                continue;
+            }
+            let f0 = faces_of(&h0);
+            // along +x of the window: the first change of the crossings or of a gap's sign
+            let mut k = 1;
+            loop {
+                let qk = [q[0] + wx * step * k as f64, q[1]];
+                if qk[0] > window[1] {
+                    break;
+                }
+                let Some(hk) = ob.hits(qk)? else { break };
+                if faces_of(&hk) != f0 {
+                    break;
+                }
+                let gk = gaps(&hk);
+                if gk
+                    .iter()
+                    .zip(&g0)
+                    .any(|(a, b)| a.abs() > tol && b.abs() > tol && (a > &0.0) != (b > &0.0))
+                {
+                    if !crossed(q, qk) {
+                        return Ok(true);
+                    }
+                    break;
+                }
+                k += 1;
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// [`layered_solid`] as traced, before a failure is explained.
+fn layered_solid_traced(
+    tl: &Tool,
+    fr: &Frame,
+    t0: f64,
+    t1: f64,
+    window: [f64; 4],
+) -> Result<Option<Shape>> {
     let scale = tl.scale;
     let tol = 1e-7 * scale;
     let sh = crate::shadow::build_arrangement(tl, *fr, window)?;

@@ -32,6 +32,7 @@ use occt_prim::prism::MakePrism;
 use occt_prim::revol::MakeRevol;
 use occt_sewing::Sewing;
 use occt_shapefix::edge::ShapeFixEdge;
+use occt_shapefix::wire::ShapeFixWire;
 use occt_topo::brep::tool as bt;
 use occt_topo::{
     top_exp, Builder, Edge, Explorer, Face, Orientation, Shape, ShapeEnum, Shell, Solid, State,
@@ -88,6 +89,16 @@ fn fix_face_pcurves(face: &Face, tol: f64) {
             let _ = sfe.fix_same_parameter_face(&e, face, tol);
         }
         exp_e.next();
+    }
+    // each edge was projected by itself: on a periodic surface it may lie a period away from its neighbours
+    let mut exp_w = Explorer::find(face.as_shape(), ShapeEnum::Wire);
+    while exp_w.more() {
+        if let Ok(w) = Wire::try_from(exp_w.current().clone()) {
+            let mut sfw = ShapeFixWire::from_wire_face(&w, face, tol);
+            sfw.fix_reorder(false);
+            sfw.fix_shifted();
+        }
+        exp_w.next();
     }
 }
 
