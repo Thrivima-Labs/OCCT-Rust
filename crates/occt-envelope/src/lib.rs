@@ -14,7 +14,9 @@
 //! * [`sweep_prism`] / [`sweep_prism_with`], [`sweep_canal`] / [`sweep_canal_report`] and
 //!   [`sweep_polyhedron`] / [`sweep_polyhedron_report`] ([`poly::Polyhedron`]) take the tool as
 //!   numbers; [`sweep_hob`] / [`sweep_hob_report`] cut a blank of revolution with a worm's
-//!   thread turning in mesh with it ([`hob::Hob`]).
+//!   thread turning in mesh with it ([`hob::Hob`]); [`cut_revolved_blank`] /
+//!   [`cut_revolved_blank_report`] cut one ([`poly::RevolvedBlank`]) with a convex polyhedron
+//!   under any compound motion (bevel and hypoid gears cut by a pinion's tooth).
 //! * The motion is plain data: [`CompoundMotion::new`]`().turn(origin, axis, rate).slide(v)…`,
 //!   applied in order, every step driven by the same `t` (a gear pair is two turns whose rates are
 //!   in the gear ratio). Any rigid motion given as a placement and velocity at `t` fits the same
@@ -83,13 +85,14 @@
 //!   swallowtail tips, and simple conical points: built when every step can be vouched for.
 //! * Blanks of revolution hobbed by a worm ([`hob`]) whose flanks' contact stays finite over the
 //!   blank (worm wheels).
-//! * Convex polyhedra under any compound motion ([`poly`]): the tumbling cube.
+//! * Convex polyhedra under any compound motion ([`poly`]): the tumbling cube; cutting a blank of
+//!   revolution, where the parts of the tool certified never to reach the blank are not swept:
+//!   the straight bevel and hypoid gears.
 //! * Refused: other tool shapes (non-convex polyhedra, tapered worms), a face sliding in its own
-//!   plane at an instant (a bevel pinion's tooth centred on the line of contact, at mid-mesh),
-//!   polyhedral sheets that run along each other (a hypoid tooth sliding along its length: their
-//!   crossings' ends and pieces are not certified), hobs whose flanks' contact runs off to infinity over the
-//!   blank (helicons), small-angle crossings not certified in space, conical points too near an
-//!   end pose or degenerate, and ends of crossings whose continuation is not accurate to 1e-6.
+//!   plane at an instant on a part that is swept (the whole bevel pinion tooth at mid-mesh),
+//!   hobs whose flanks' contact runs off to infinity over the blank (helicons), small-angle
+//!   crossings not certified in space, conical points too near an end pose or degenerate, and
+//!   ends of crossings whose continuation is not placed to 1e-8 of the size.
 //!
 //! Diagnostics: `ENVELOPE_DEBUG=1` prints the trace, trim and fit steps with timings;
 //! `ENVELOPE_CHECK=n` compares every patch's trimmed faces with the oracle on an n×n grid.
@@ -471,6 +474,24 @@ mod tests {
         let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
         let ev = 28.466758493911;
         assert!((v - ev).abs() < 1e-9 * ev, "volume {v} vs {ev} ({rep:?})");
+    }
+
+    /// Past ×1.1075 the tumbling torus refused: ×1.1095 … ×1.13 at a degenerate end whose nodes
+    /// spanned a factor of only 4.4 in distance (the crossing's run starts at a seam; nodes now
+    /// walk on across it into the glued patch), ×1.14 and ×1.15 at a sheet point the sampled
+    /// canal membership test put 7e-10 outside (now a certified walk). Each tube lies on the
+    /// fine scan over ×1.08 … ×1.15 in steps of 0.0025 (docs/occt-envelope.md).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn tubes_to_one_fifteen_build_on_the_scan() {
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.25).turn([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], -1.0);
+        let a = 75f64.to_radians();
+        for (k, ev) in [(1.11, 28.623014696914), (1.13, 29.251967225006), (1.15, 29.887228219041)] {
+            let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.5 * k };
+            let (s, rep) = sweep_canal_report(&tool, &m, -a, a).unwrap_or_else(|e| panic!("tube ×{k}: {e}"));
+            let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+            assert!((v - ev).abs() < 1e-9 * ev, "tube ×{k}: volume {v} vs {ev} ({rep:?})");
+        }
     }
 
     /// The swept area of the rectangle x ∈ [x0, x1], y ∈ [y0, y1] (0 ∈ [y0, y1], x0 > 0) turned
