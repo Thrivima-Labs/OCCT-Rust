@@ -225,6 +225,20 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 
 ## Open follow-ups across crates
 
+- bopds/bop (General Fuse with many overlapping tools), open, write_exact dumps that read back bit for bit in
+  `/data/occt-bench/a3-scratch/open/` (NOTES.txt there gives each one's replay and numbers). Expected: one valid solid.
+  - `cnc/ball-end-surface-raster` chunk 5 (block plus 48 sweep pieces): valid but 10 solids. It is the first wrong
+    chunk; chunks 6, 7 and 11 build on its output (22 solids at a negative volume, 117 solids invalid, then the
+    occt-math panic below).
+  - `cnc/five-axis-dome` chunk 0 is valid, but leaves vertices at 1e-3 to 6.6e-3. Three sources: PerformEF grows a
+    pave vertex towards the touch point of a circle grazing a curved face (OCCT's on-pave rule; along a tangential
+    contact that point is determined only to about the square root of the tolerance, 1e-5 to 7.5e-4 from a vertex
+    already on the face); MakeBlocks `make_edge`; and `attach_existing_pcurve` (9.1e-4). Chunk 1 then fails:
+    24 solids, invalid, a vertex at 12.1. Its single-tool minimum (block plus tool 2) is invalid in OCCT 8.0.2 too.
+  - Both cases are also too slow for the 60 s limit with the current runner, even before these failures
+    (67 and about 50 chunks of 2–20 s each).
+- occt-math: `NewtonMinimum` met a NaN Hessian in raster chunk 11 and panicked indexing the eigenvalues. It now
+  returns `FunctionError` (`tests/newton_non_finite.rs`). Which caller produced the NaN is not traced yet.
 - Performance, all crates: small occt-gp accessors are not inlined across crates without LTO. Benchmark with `cargo run --release --config profile.release.lto="fat" --example bench`, and consider `#[inline]` on gp accessors (side card S1).
 - occt-gp: add unchecked Circ/Elips/Hypr/Parab constructors and an unchecked `Vec2d::angle` (occt-intana needs OCCT's accept-anything behaviour there); `elslib::*_d2/_d3` lack `#[inline]` (occt-geom elementary-surface D2 is 0.74–0.92x without LTO);
   Trsf multiply tuning; NaN-vs-Err cases not in goldens (`Pln(A,B,C,D)` with A=B=C=0, three 2D degenerate inputs);
