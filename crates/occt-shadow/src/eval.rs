@@ -9174,10 +9174,12 @@ fn eval_motion_sweep(
     };
     let angle = |key: &str| param_angle_rad(params, key, vars, &state.angle_vars);
     let motion = param_choice(params, "motion", "slide");
-    // A rigid motion over t ∈ [0, t1] (solidsweep), or a compound one over t ∈ [0, 1] (envelope).
+    // A steady rigid motion over [t0, t1] (solidsweep), a compound one over t ∈ [0, 1]
+    // (envelope), or a path: one piece per edge, the body placed where the last piece left it.
     enum Sweep {
-        Rigid(occt_solidsweep::Motion, f64),
+        Rigid(occt_solidsweep::Motion, f64, f64),
         Compound(occt_envelope::CompoundMotion),
+        Path(Vec<PathPiece>),
     }
     let sweep: Result<Sweep, String> = (|| match motion {
         "slide" => {
@@ -9191,7 +9193,7 @@ fn eval_motion_sweep(
                 d[1] * distance,
                 d[2] * distance,
             ));
-            Ok(Sweep::Rigid(m, 1.0))
+            Ok(Sweep::Rigid(m, 0.0, 1.0))
         }
         "turn" | "screw" => {
             let a = angle("angle")?;
@@ -9210,7 +9212,7 @@ fn eval_motion_sweep(
                 // axis, so the lead per turn about the flipped axis flips too.
                 occt_solidsweep::Motion::screw(axis, if a < 0.0 { -pitch } else { pitch })
             };
-            Ok(Sweep::Rigid(m, a.abs()))
+            Ok(Sweep::Rigid(m, 0.0, a.abs()))
         }
         "two_turns" => {
             let (a1, a2) = (angle("angle")?, angle("angle2")?);
@@ -9224,11 +9226,20 @@ fn eval_motion_sweep(
                     .turn(o2, d2, -a2),
             ))
         }
-        "path" => Err(
-            "motion sweep along a path: this kernel service has no solid sweep along \
-                       a path yet (slide, turn, screw and two turns are available)"
-                .to_string(),
-        ),
+        "path" => {
+            use occt_solidsweep::RigidMotion;
+            let follow = param_choice(params, "orientation", "fixed") == "follow";
+            let pieces = motion_path_pieces(&param_refs(params, "path"), follow, &tool, state)?;
+            // One straight or circular piece is a steady motion: the steady routes, with their
+            // cut inside the bodies a motion carries the body through.
+            if let [only] = pieces.as_slice() {
+                if let Some(f) = only.motion.steady() {
+                    let (a, b) = f.range(only.t0, only.t1);
+                    return Ok(Sweep::Rigid(occt_solidsweep::Motion::from(f.motion), a, b));
+                }
+            }
+            Ok(Sweep::Path(pieces))
+        }
         other => Err(format!("motion sweep: unknown motion `{other}`")),
     })();
     let sweep = match sweep {
@@ -9248,12 +9259,13 @@ fn eval_motion_sweep(
     }
 
     let swept = match &sweep {
-        Sweep::Rigid(m, t1) => {
-            occt_solidsweep::sweep_solid(&tool, m, 0.0, *t1).map_err(|e| e.to_string())
+        Sweep::Rigid(m, t0, t1) => {
+            occt_solidsweep::sweep_solid(&tool, m, *t0, *t1).map_err(|e| e.to_string())
         }
         Sweep::Compound(m) => {
             occt_envelope::sweep_solid(&tool, m, 0.0, 1.0).map_err(|e| e.to_string())
         }
+        Sweep::Path(pieces) => sweep_path_pieces(pieces),
     };
     let swept = match swept {
         Ok(s) => ensure_positive_solid(s),
@@ -9262,9 +9274,18 @@ fn eval_motion_sweep(
             // round the tool…), but a cut or an intersection needs it only inside the bodies it
             // meets: when the motion carries the body wholly through them, the kernel builds that
             // part exactly from the body's shadow.
-            if let (Sweep::Rigid(m, t1), "remove" | "intersect") = (&sweep, op) {
+            if let (Sweep::Rigid(m, t0, t1), "remove" | "intersect") = (&sweep, op) {
                 return motion_sweep_within(
-                    fid, op, &tool, &tool_id, m, *t1, keep_tool, &scope_ids, &why, state,
+                    fid,
+                    op,
+                    &tool,
+                    &tool_id,
+                    m,
+                    (*t0, *t1),
+                    keep_tool,
+                    &scope_ids,
+                    &why,
+                    state,
                 );
             }
             return FeatureOutcome::Err(why);
@@ -9311,9 +9332,225 @@ fn eval_motion_sweep(
     apply_body_op(fid, op, swept, fnames, &scope_ids, state)
 }
 
+/// One edge of a path motion: the body (placed where the pieces before left it) carried along the
+/// edge's curve from `t0` to `t1` of its parameter, starting at `motion.start`.
+struct PathPiece {
+    tool: Shape,
+    motion: occt_solidsweep::PathMotion,
+    t0: f64,
+    t1: f64,
+}
+
+/// One edge of a path in world coordinates: its curve, the parameters it is run from and to, and
+/// the points there.
+type PathSeg = (occt_geom::HCurve, f64, f64, [f64; 3], [f64; 3]);
+
+/// The pieces of a motion along `path_refs` (sketch curves, edges, composite curves). The edges
+/// are chained in the order given, from the end of the first that the second does not share; the
+/// body sits where the path starts, and each piece starts it where the last one left it. With
+/// `follow` the body turns with the tangent in the path's plane, which needs a plane path whose
+/// edges meet tangent (at a corner it would have to turn on the spot).
+fn motion_path_pieces(
+    path_refs: &[&str],
+    follow: bool,
+    tool: &Shape,
+    state: &EvalState,
+) -> Result<Vec<PathPiece>, String> {
+    use occt_solidsweep::{PathMotion, PathOrientation, RigidMotion};
+    if path_refs.is_empty() {
+        return Err("motion sweep: pick the path".to_string());
+    }
+    let edges = resolve_path_edges(path_refs, state).map_err(|e| format!("motion sweep {e}"))?;
+    let pnt3 = |v: &Vertex| {
+        let p = bt::pnt(v);
+        [p.x(), p.y(), p.z()]
+    };
+    let mut segs: Vec<PathSeg> = Vec::new();
+    for e in &edges {
+        if bt::degenerated(e) {
+            continue;
+        }
+        let (c, first, last) =
+            bt::curve_transformed(e).map_err(|err| format!("motion sweep path: {err:?}"))?;
+        let c = c.ok_or("motion sweep path: an edge has no 3D curve")?;
+        let (a, b) = if e.orientation() == Orientation::Reversed {
+            (last, first)
+        } else {
+            (first, last)
+        };
+        let (pa, pb) = (
+            pnt3(&top_exp::first_vertex(e, true)),
+            pnt3(&top_exp::last_vertex(e, true)),
+        );
+        segs.push((c, a, b, pa, pb));
+    }
+    if segs.is_empty() {
+        return Err("motion sweep: the path has no curve".to_string());
+    }
+    let scale = {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for (_, _, _, pa, pb) in &segs {
+            for p in [pa, pb] {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+        }
+        len3(sub3(hi, lo)).max(1.0)
+    };
+    let tol = 1e-6 * scale;
+    // chain in the order given, flipping an edge when it is met from its end
+    if segs.len() > 1 {
+        let joins =
+            |p: [f64; 3], s: &PathSeg| len3(sub3(p, s.3)) <= tol || len3(sub3(p, s.4)) <= tol;
+        if !joins(segs[0].4, &segs[1]) && joins(segs[0].3, &segs[1]) {
+            let s0 = &mut segs[0];
+            *s0 = (s0.0.clone(), s0.2, s0.1, s0.4, s0.3);
+        }
+        for i in 1..segs.len() {
+            let end = segs[i - 1].4;
+            let s = &mut segs[i];
+            if len3(sub3(end, s.3)) <= tol {
+                continue;
+            }
+            if len3(sub3(end, s.4)) <= tol {
+                *s = (s.0.clone(), s.2, s.1, s.4, s.3);
+                continue;
+            }
+            return Err(
+                "motion sweep: the path's curves do not join end to end in the order given"
+                    .to_string(),
+            );
+        }
+    }
+    let up = if follow {
+        Some(path_plane_normal(
+            &segs
+                .iter()
+                .map(|s| (s.0.clone(), s.1, s.2))
+                .collect::<Vec<_>>(),
+            tol,
+        )?)
+    } else {
+        None
+    };
+    let tangent = |c: &occt_geom::HCurve, t: f64, sign: f64| -> Result<[f64; 3], String> {
+        let d = c.d1(t).map_err(|e| format!("motion sweep path: {e:?}"))?.d1;
+        let v = [d.x() * sign, d.y() * sign, d.z() * sign];
+        let n = len3(v);
+        if n <= 1e-12 {
+            return Err("motion sweep path: the path stops (zero tangent) at a joint".to_string());
+        }
+        Ok([v[0] / n, v[1] / n, v[2] / n])
+    };
+    let mut pieces = Vec::with_capacity(segs.len());
+    let mut placed = tool.clone();
+    for (i, (c, a, b, _, _)) in segs.iter().enumerate() {
+        if i > 0 && follow {
+            let (pc, pa, pb, _, _) = &segs[i - 1];
+            let t_in = tangent(pc, *pb, (pb - pa).signum())?;
+            let t_out = tangent(c, *a, (b - a).signum())?;
+            if dot3(t_in, t_out) < 1.0 - 1e-9 {
+                return Err(
+                    "motion sweep: to follow the path its curves must meet tangent; this \
+                            path turns a corner (use orientation fixed there)"
+                        .to_string(),
+                );
+            }
+        }
+        let orientation = match up {
+            Some(n) => PathOrientation::Follow {
+                up: Dir::new(n[0], n[1], n[2]).map_err(|e| format!("motion sweep: {e:?}"))?,
+            },
+            None => PathOrientation::Fixed,
+        };
+        let motion = PathMotion {
+            curve: c.clone(),
+            start: *a,
+            orientation,
+        };
+        let next = placed.moved(&Location::new(&motion.pose(*b).trsf()));
+        pieces.push(PathPiece {
+            tool: placed,
+            motion,
+            t0: a.min(*b),
+            t1: a.max(*b),
+        });
+        placed = next;
+    }
+    Ok(pieces)
+}
+
+/// The normal of the plane the path lies in (any normal of a straight path).
+fn path_plane_normal(segs: &[(occt_geom::HCurve, f64, f64)], tol: f64) -> Result<[f64; 3], String> {
+    let mut pts: Vec<[f64; 3]> = Vec::new();
+    for (c, a, b) in segs {
+        for k in 0..=16 {
+            let t = a + (b - a) * k as f64 / 16.0;
+            let p = c.d0(t).map_err(|e| format!("motion sweep path: {e:?}"))?;
+            pts.push([p.x(), p.y(), p.z()]);
+        }
+    }
+    let p0 = pts[0];
+    let far = pts
+        .iter()
+        .copied()
+        .max_by(|x, y| len3(sub3(*x, p0)).total_cmp(&len3(sub3(*y, p0))))
+        .unwrap_or(p0);
+    let u = sub3(far, p0);
+    let mut best = [0.0; 3];
+    for p in &pts {
+        let c = cross3(u, sub3(*p, p0));
+        if len3(c) > len3(best) {
+            best = c;
+        }
+    }
+    if len3(best) <= tol * len3(u).max(1.0) {
+        // a straight path: any normal; the motion is a slide whatever the frame does
+        let w = if u[0].abs() < 0.9 * len3(u) {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let n = cross3(u, w);
+        let l = len3(n);
+        return Ok([n[0] / l, n[1] / l, n[2] / l]);
+    }
+    let l = len3(best);
+    let n = [best[0] / l, best[1] / l, best[2] / l];
+    if pts.iter().any(|p| dot3(sub3(*p, p0), n).abs() > tol) {
+        return Err("motion sweep: to follow the path it must lie in one plane".to_string());
+    }
+    Ok(n)
+}
+
+/// The solid swept along every piece of a path, joined.
+fn sweep_path_pieces(pieces: &[PathPiece]) -> Result<Shape, String> {
+    let mut solids = Vec::with_capacity(pieces.len());
+    for p in pieces {
+        let s = occt_solidsweep::sweep_solid_general(&p.tool, &p.motion, p.t0, p.t1)
+            .map_err(|e| e.to_string())?;
+        solids.push(ensure_positive_solid(s));
+    }
+    if solids.len() == 1 {
+        return Ok(solids.pop().unwrap());
+    }
+    let f = Fuse::batch(solids);
+    if !f.is_done() || f.has_errors() {
+        return Err("motion sweep: joining the path's pieces failed".to_string());
+    }
+    Ok(ensure_positive_solid(f.shape().clone()))
+}
+
 /// A box around everything `tool` passes through under `m` over [0, t1]: the tool's box carried
 /// along the motion in small steps, padded by the most a point can stray from a chord in a step.
-fn motion_bbox(tool: &Shape, m: &occt_solidsweep::Motion, t1: f64) -> Option<[f64; 6]> {
+fn motion_bbox(
+    tool: &Shape,
+    m: &occt_solidsweep::Motion,
+    (t0, t1): (f64, f64),
+) -> Option<[f64; 6]> {
     let b = shape_bbox(tool)?;
     let corners: Vec<Pnt> = (0..8)
         .map(|i| {
@@ -9328,7 +9565,7 @@ fn motion_bbox(tool: &Shape, m: &occt_solidsweep::Motion, t1: f64) -> Option<[f6
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     for k in 0..=steps {
-        let tr = m.trsf(t1 * k as f64 / steps as f64);
+        let tr = m.trsf(t0 + (t1 - t0) * k as f64 / steps as f64);
         for c in &corners {
             let q = c.transformed(&tr);
             for (j, v) in [q.x(), q.y(), q.z()].into_iter().enumerate() {
@@ -9354,7 +9591,7 @@ fn motion_bbox(tool: &Shape, m: &occt_solidsweep::Motion, t1: f64) -> Option<[f6
                         len3(sub3(v, scale3(d, dot3(v, d))))
                     })
                     .fold(0.0, f64::max);
-                r * (1.0 - (0.5 * t1 / steps as f64).cos()) * 1.01
+                r * (1.0 - (0.5 * (t1 - t0) / steps as f64).cos()) * 1.01
             }
         };
     Some([
@@ -9377,13 +9614,13 @@ fn motion_sweep_within(
     tool: &Shape,
     tool_id: &str,
     m: &occt_solidsweep::Motion,
-    t1: f64,
+    range: (f64, f64),
     keep_tool: bool,
     scope_ids: &[String],
     refused: &str,
     state: &mut EvalState,
 ) -> FeatureOutcome {
-    let reach = motion_bbox(tool, m, t1);
+    let reach = motion_bbox(tool, m, range);
     let targets: Vec<String> = if scope_ids.is_empty() {
         state
             .body_order
@@ -9408,7 +9645,7 @@ fn motion_sweep_within(
         let Some(work) = state.bodies.get(tid).cloned() else {
             continue;
         };
-        let within = match occt_solidsweep::sweep_within(&work, tool, m, 0.0, t1) {
+        let within = match occt_solidsweep::sweep_within(&work, tool, m, range.0, range.1) {
             Ok(s) => ensure_positive_solid(s),
             Err(e) => {
                 return FeatureOutcome::Err(format!(
@@ -9851,6 +10088,150 @@ mod tests {
         let v = body_volume(&w.bodies[0]);
         let want = 12000.0 - (4.0 / 3.0 * PI * 27.0 + PI * 9.0 * 20.0);
         assert!((v - want).abs() < 1e-3, "capsule: {v} vs {want}");
+
+        // What the worker reports for it (the sphere-sweep faces make it a freeform body): the
+        // centre stays the block's, and the inertia about it is the block's less the capsule's
+        // (cylinder m·r²/2 and m(3r² + L²)/12; half balls 2/5·m·r² about their flat faces,
+        // carried out to 10 + 3r/8).
+        let t = Instant::now();
+        let p = crate::worker::body_volume_props(&w.bodies[0].shape).unwrap();
+        let took = t.elapsed();
+        assert!(
+            (p.mass() - want).abs() < 1e-9 * want,
+            "volume {} vs {want}",
+            p.mass()
+        );
+        let c = p.centre_of_mass();
+        assert!(
+            c.distance(&Pnt::new(20.0, 15.0, 5.0)) < 1e-9 * 40.0,
+            "centre {c:?}"
+        );
+        let m = p.matrix_of_inertia().m;
+        let (cyl, balls) = (9.0 * PI * 20.0, 36.0 * PI);
+        let ixx = 1.0e6 - (cyl * 4.5 + 0.4 * balls * 9.0);
+        let iyy_cap = cyl * (27.0 + 400.0) / 12.0
+            + 0.4 * balls * 9.0
+            + balls * (100.0 + 2.0 * 10.0 * 3.0 * 3.0 / 8.0);
+        let want_m = [
+            [ixx, 0.0, 0.0],
+            [0.0, 1.7e6 - iyy_cap, 0.0],
+            [0.0, 0.0, 2.5e6 - iyy_cap],
+        ];
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!(
+                    (m[i][j] - want_m[i][j]).abs() < 1e-9 * 2.5e6,
+                    "inertia [{i}][{j}] {} vs {}",
+                    m[i][j],
+                    want_m[i][j]
+                );
+            }
+        }
+        // OCCT's own Gauss–Kronrod takes about a minute for the centre and inertia of this one
+        assert!(took.as_secs_f64() < 2.0, "mass properties took {took:?}");
+    }
+
+    /// A line 10 long along x from (10, 15) and the quarter circle of radius 10 tangent to it,
+    /// turning left round (20, 25), in the plane z = 5.
+    fn ms_line_arc_path(order: &str) -> (String, Value) {
+        (
+            "sk_path".to_string(),
+            json!({
+                "id": "sk_path", "name": "sk_path", "order": order, "kind": "sketch",
+                "params": {
+                    "plane": {"t": "refs", "v": ["frame:0,0,5;0,0,1;1,0,0"]},
+                    "geometry": {"t": "json", "v": {
+                        "points": [
+                            {"id": "p0", "x": 10.0, "y": 15.0},
+                            {"id": "p1", "x": 20.0, "y": 15.0},
+                            {"id": "c", "x": 20.0, "y": 25.0},
+                            {"id": "p2", "x": 30.0, "y": 25.0}
+                        ],
+                        "entities": [
+                            {"id": "l1", "type": "line", "p1": "p0", "p2": "p1"},
+                            {"id": "a1", "type": "arc", "center": "c", "start": "p1", "end": "p2"}
+                        ]
+                    }}
+                }
+            }),
+        )
+    }
+
+    #[test]
+    fn motion_sweep_carries_a_ball_along_a_line_and_an_arc() {
+        // Fixed: the ball r = 3 centred on the path's start rides the path itself: a tube of
+        // length 10 + 10·π/2 with a half ball at each end, 9π·(10 + 5π) + 36π.
+        // Follow: a ball 5 to the left of the path's start keeps 5 to the left of it, so it rides
+        // a line of 10 and a quarter circle of radius 5: 9π·(10 + 2.5π) + 36π.
+        for (follow, centre, len) in [
+            (false, [10.0, 15.0, 5.0], 10.0 + 5.0 * PI),
+            (true, [10.0, 20.0, 5.0], 10.0 + 2.5 * PI),
+        ] {
+            let mut feats = vec![
+                ms_rect("sk_plate", "A", "plane:top", 0.0, 0.0, 40.0, 40.0),
+                ms_extrude("plate", "B", "region:sk_plate:l1+l2+l3+l4", 10.0),
+            ];
+            feats.extend(ms_ball("C", centre, 3.0));
+            feats.push(ms_line_arc_path("D"));
+            feats.push(ms_sweep(
+                "E",
+                "ball",
+                json!({
+                    "motion": {"t": "choice", "v": "path"},
+                    "path": {"t": "refs", "v": ["sline:sk_path:l1", "sline:sk_path:a1"]},
+                    "orientation": {"t": "choice", "v": if follow { "follow" } else { "fixed" }}
+                }),
+            ));
+            let w = eval_studio_for_worker(&ms_kind(feats));
+            assert!(w.eligible, "{:?}", w.fallback_reason);
+            assert_eq!(
+                w.features_status["ms"]["status"], "ok",
+                "follow {follow}: {:?}",
+                w.features_status["ms"]
+            );
+            assert_eq!(w.bodies.len(), 1);
+            let v = occt_gprop::volume_properties_eps(&w.bodies[0].shape, 1e-10, false, false)
+                .unwrap()
+                .0
+                .mass();
+            let want = 16000.0 - (9.0 * PI * len + 36.0 * PI);
+            assert!(
+                (v - want).abs() < 1e-6 * 16000.0,
+                "follow {follow}: {v} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn motion_sweep_follow_refuses_a_corner() {
+        let mut feats = vec![
+            ms_rect("sk_plate", "A", "plane:top", 0.0, 0.0, 40.0, 40.0),
+            ms_extrude("plate", "B", "region:sk_plate:l1+l2+l3+l4", 10.0),
+        ];
+        feats.extend(ms_ball("C", [10.0, 15.0, 5.0], 3.0));
+        feats.push(ms_rect(
+            "sk_path",
+            "D",
+            "frame:0,0,5;0,0,1;1,0,0",
+            10.0,
+            15.0,
+            30.0,
+            30.0,
+        ));
+        feats.push(ms_sweep(
+            "E",
+            "ball",
+            json!({
+                "motion": {"t": "choice", "v": "path"},
+                "path": {"t": "refs", "v": ["sline:sk_path:l1", "sline:sk_path:l2"]},
+                "orientation": {"t": "choice", "v": "follow"}
+            }),
+        ));
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert!(w.eligible);
+        assert_eq!(w.features_status["ms"]["status"], "error");
+        let msg = w.features_status["ms"]["message"].as_str().unwrap();
+        assert!(msg.contains("corner"), "{msg}");
     }
 
     #[test]
@@ -9928,7 +10309,7 @@ mod tests {
         );
         assert_eq!(w.features_status["ms"]["status"], "error");
         let msg = w.features_status["ms"]["message"].as_str().unwrap();
-        assert!(msg.contains("along a path"), "{msg}");
+        assert!(msg.contains("pick the path"), "{msg}");
         assert_eq!(w.features_status["sk_after"]["status"], "error");
         assert!(w.features_status["sk_after"]["message"]
             .as_str()

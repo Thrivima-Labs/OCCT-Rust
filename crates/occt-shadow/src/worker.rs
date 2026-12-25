@@ -573,14 +573,14 @@ fn compute_bbox(shape: &Shape) -> Option<([f64; 3], [f64; 3])> {
     }
 }
 
-/// A solid's volume integrals, and its volume, as exact as Thrivima's OCCT path takes them
-/// (gc-occt `solid_volume_props`), so a body reads the same volume from either kernel. The
-/// fixed-order Gauss rule is exact on planes, cylinders, cones, spheres and tori and is kept for
-/// bodies made of those alone (it is the cheapest); a body with any other face (a revolved arc, a
-/// swept B-spline: the fixed rule is ~1e-5 off there) takes its integrals adaptively to 1e-9 and
-/// its volume by Gauss–Kronrod split at the knot spans. That rule runs for the volume alone: with
-/// the centre of mass and inertia as well it is orders slower here.
-fn body_volume_props(shape: &Shape) -> Option<(occt_gprop::GProps, f64)> {
+/// A solid's volume, centre of mass and inertia, at least as exact as Thrivima's OCCT path takes
+/// the volume (gc-occt `solid_volume_props`: Gauss–Kronrod to 1e-9 on freeform bodies), so a body
+/// reads the same from either kernel. The fixed-order Gauss rule is exact on planes, cylinders,
+/// cones, spheres and tori and is kept for bodies made of those alone (it is the cheapest); a body
+/// with any other face (a revolved arc, a swept B-spline: the fixed rule is ~1e-5 off there) takes
+/// all ten values to 1e-9 in one Gauss–Kronrod pass (`volume_properties_full`), which costs about
+/// what OCCT's rule takes for the volume alone, and is right where that rule misses a C0 knot.
+pub(crate) fn body_volume_props(shape: &Shape) -> Option<occt_gprop::GProps> {
     const MASS_EPS: f64 = 1e-9;
     let mut freeform = false;
     let mut ex = occt_topo::Explorer::find(shape, ShapeEnum::Face);
@@ -599,25 +599,12 @@ fn body_volume_props(shape: &Shape) -> Option<(occt_gprop::GProps, f64)> {
         };
         ex.next();
     }
-    let fixed = || {
-        let p = volume_properties(shape, false, false).ok()?;
-        let v = p.mass();
-        Some((p, v))
-    };
-    if !freeform {
-        return fixed();
+    if freeform {
+        if let Ok((props, _)) = occt_gprop::volume_properties_full(shape, MASS_EPS, false) {
+            return Some(props);
+        }
     }
-    let Ok((props, _)) =
-        occt_gprop::brep_gprop::volume_properties_eps(shape, MASS_EPS, false, false)
-    else {
-        return fixed();
-    };
-    let volume = occt_gprop::brep_gprop::volume_properties_gk(
-        shape, MASS_EPS, false, true, false, false, false,
-    )
-    .map(|(p, _)| p.mass())
-    .unwrap_or_else(|_| props.mass());
-    Some((props, volume))
+    volume_properties(shape, false, false).ok()
 }
 fn unwrap_surface(mut s: &Surface) -> &Surface {
     while let Surface::RectangularTrimmed(rt) = s {
@@ -1377,7 +1364,8 @@ fn build_body_prepared(
     } else {
         None
     };
-    let mass_json = if let Some((vp, vol)) = vp {
+    let mass_json = if let Some(vp) = vp {
+        let vol = vp.mass();
         let com = vp.centre_of_mass();
         let mut mj = json!({
             "volume": vol,
