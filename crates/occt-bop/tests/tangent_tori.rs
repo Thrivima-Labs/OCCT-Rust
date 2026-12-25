@@ -323,3 +323,65 @@ fn raster_sweeps_sharing_a_ball_cut_at_once() {
     let v = volume(&out);
     assert!((v - 322.937_368).abs() <= 1e-6 * v, "volume {v}");
 }
+
+/// The whole groove, and the plunge beside it at 0.3 rad moved out by 1e-4 (the crescent of
+/// `tangent_tori_groove_in_halves`, away from any seam). FaceFace sampled the tori for IntPolyh
+/// as Adaptor3d_TopolTool does (15 x 15) and not as IntTools_TopolTool, the tool IntTools_FaceFace
+/// gives IntPatch, does (50 x 10): with other start points the walk missed the section's piece
+/// along the floor, and the Common came out empty. OCCT 8.0.2 gives 601.293966 with an invalid
+/// Common. The volume is the same quadrature as for the halves.
+#[test]
+fn tangent_tori_full_groove_off_the_seams() {
+    let (r, c, rr, at) = (8.0, 2.0, 24.97, 0.3);
+    let x0 = rr - 2.0 * (r - c) + 1.0e-4;
+    let blank = MakeOneAxis::cylinder(50.0, 45.0)
+        .solid()
+        .unwrap()
+        .as_shape()
+        .clone();
+    let block = Cut::new(blank, groove(r, c, rr, 41.0)).shape().clone();
+    let tool = plunge(r, c, x0 * f64::cos(at), x0 * f64::sin(at), 41.0);
+    let both = Common::new(block.clone(), tool.clone()).shape().clone();
+    let rest = Cut::new(block.clone(), tool).shape().clone();
+    assert!(is_valid(&both), "Common invalid");
+    assert!(is_valid(&rest), "Cut invalid");
+    let (vb, vc, vr) = (volume(&block), volume(&both), volume(&rest));
+    let common = 601.294_036_321_455_5;
+    assert!(
+        (vc - common).abs() <= 5e-6 * common,
+        "Common {vc}, not {common}"
+    );
+    assert!(
+        (vc + vr - vb).abs() <= 1e-8 * vb,
+        "Common {vc} + Cut {vr} != block {vb}"
+    );
+}
+
+/// A raster plate with a ball's cavity and a groove the previous pass left, and the next sweep
+/// piece of the ball: its start sphere is the cavity's, and its cylinder, tangent to that sphere,
+/// crosses the sliver of the ball that joins two groove pieces some 3e-4 from the cavity's edge.
+/// ALineToWLine put no point between the two vertices of that section (0.03 mm apart, but 2e-4
+/// in the parameter, which turns slowly where the curve runs along the cylinder): the chord's
+/// pcurve left the sliver and the section was dropped, so nothing split the piece's cylinder and
+/// every face of the piece was out. OCCT 8.0.2 does the same (Common 0, Cut leaves the plate);
+/// with a fuzzy value of 1e-3 it gives 30.984221.
+#[test]
+fn raster_sweep_starting_in_its_own_cavity() {
+    let pair = occt_topo::brep_tools::read(include_str!("data/ball_cavity_coincident_pair.brep"))
+        .unwrap()
+        .shape;
+    let mut it = occt_topo::topods::Iterator::new(&pair, true, true);
+    let block = it.value().clone();
+    it.next();
+    let tool = it.value().clone();
+    let both = Common::new(block.clone(), tool.clone()).shape().clone();
+    let rest = Cut::new(block.clone(), tool).shape().clone();
+    assert!(is_valid(&both), "Common invalid");
+    assert!(is_valid(&rest), "Cut invalid");
+    let (vb, vc, vr) = (volume(&block), volume(&both), volume(&rest));
+    assert!((vc - 30.984_221).abs() <= 1e-6 * vc, "Common {vc}");
+    assert!(
+        (vc + vr - vb).abs() <= 1e-8 * vb,
+        "Common {vc} + Cut {vr} != block {vb}"
+    );
+}

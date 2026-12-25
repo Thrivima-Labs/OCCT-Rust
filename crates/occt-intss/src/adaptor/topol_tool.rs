@@ -7,6 +7,7 @@
 //!
 //! The edge-backed subclass (BRepTopAdaptor_TopolTool) is not ported: `edge()` is always `None`, `has_3d()` false.
 
+use super::int_tools_sampling::{self, IntToolsSampling};
 use super::{HCurve2d, HVertex, HVertexHandle, Surface};
 use crate::{Error, Result};
 use occt_brepadaptor::{Curve2dAdaptor, Line2dAdaptor};
@@ -39,6 +40,8 @@ pub struct TopolTool<'a> {
     id_vtx: usize,
     vtx: Vec<HVertexHandle>,
     samples_undefined: bool,
+    /// Set for an IntTools_TopolTool, whose sampling methods override these (see `new_int_tools`).
+    int_tools: Option<IntToolsSampling>,
 }
 
 /// The parameter range of a restriction: [pinf, psup] clipped to +-Precision::Infinite().
@@ -295,15 +298,33 @@ impl<'a> TopolTool<'a> {
             id_vtx: 0,
             vtx: Vec::new(),
             samples_undefined: false,
+            int_tools: None,
         };
         t.initialize(s)?;
         Ok(t)
+    }
+
+    /// IntTools_TopolTool(S), the tool IntTools_FaceFace gives IntPatch. Its ComputeSamplePoints,
+    /// NbSamplesU/V, NbSamples, SamplePoint and SamplePnts override this class's (virtual in OCCT, so
+    /// SamplePnts lays out its grid with IntTools' counts: 50 x 10 on a torus where this class has 15 x 15).
+    pub fn new_int_tools(s: &'a Surface) -> Result<TopolTool<'a>> {
+        let mut t = TopolTool::new(s)?;
+        t.int_tools = Some(IntToolsSampling::reset());
+        Ok(t)
+    }
+
+    /// Whether this is an IntTools_TopolTool.
+    pub fn is_int_tools(&self) -> bool {
+        self.int_tools.is_some()
     }
 
     /// Initialize(S): the natural restrictions, in OCCT's order: V = Vinf (+X), U = Usup (+Y), V = Vsup (-X),
     /// U = Uinf (-Y), each only when that bound is finite, plus the apex line of a cone with two restrictions.
     /// The sample state (myUPars, myNbSamplesV) is kept as OCCT keeps it; myNbSamplesU is reset.
     pub fn initialize(&mut self, s: &'a Surface) -> Result<()> {
+        if self.int_tools.is_some() {
+            self.int_tools = Some(IntToolsSampling::reset());
+        }
         self.nb_samples_u = -1;
         self.uinf = s.first_u_parameter();
         self.vinf = s.first_v_parameter();
@@ -563,6 +584,14 @@ impl<'a> TopolTool<'a> {
     /// ComputeSamplePoints: the sample counts by surface type (B-spline and Bezier refined by Analyse, B-spline
     /// doubled in the longer direction when anisotropic).
     pub fn compute_sample_points(&mut self) -> Result<()> {
+        if self.int_tools.is_some() {
+            // IntTools_TopolTool::ComputeSamplePoints sets its own counts and myNbSamplesU/V.
+            let it = int_tools_sampling::compute(self.s)?;
+            self.nb_samples_u = it.nb_u;
+            self.nb_samples_v = it.nb_v;
+            self.int_tools = Some(it);
+            return Ok(());
+        }
         const MAX_NB_SAMPLE: i32 = 50;
         let s = self.s;
         let (uinf, usup, vinf, vsup) = clamped_bounds(s);
@@ -622,19 +651,37 @@ impl<'a> TopolTool<'a> {
     }
 
     pub fn nb_samples_u(&mut self) -> Result<i32> {
+        if let Some(it) = self.int_tools {
+            if it.nb_u <= 0 {
+                self.compute_sample_points()?;
+            }
+            return Ok(self.int_tools.map_or(0, |it| it.nb_u));
+        }
         if self.nb_samples_u < 0 {
             self.compute_sample_points()?;
         }
         Ok(self.nb_samples_u)
     }
-    /// NbSamplesV (tests myNbSamplesU, as OCCT does).
+    /// NbSamplesV (tests myNbSamplesU, as OCCT does; IntTools tests its own V count).
     pub fn nb_samples_v(&mut self) -> Result<i32> {
+        if let Some(it) = self.int_tools {
+            if it.nb_v <= 0 {
+                self.compute_sample_points()?;
+            }
+            return Ok(self.int_tools.map_or(0, |it| it.nb_v));
+        }
         if self.nb_samples_u < 0 {
             self.compute_sample_points()?;
         }
         Ok(self.nb_samples_v)
     }
     pub fn nb_samples(&mut self) -> Result<i32> {
+        if let Some(it) = self.int_tools {
+            if it.nb_u <= 0 {
+                self.compute_sample_points()?;
+            }
+            return Ok(self.int_tools.map_or(0, |it| it.nb_u * it.nb_v));
+        }
         if self.nb_samples_u < 0 {
             self.compute_sample_points()?;
         }
@@ -658,6 +705,20 @@ impl<'a> TopolTool<'a> {
     /// box with OCCT's index arithmetic (Index from 0, but iu from 2 at Index 1... faithful); with it, the
     /// 1-based grid of UParameters x VParameters.
     pub fn sample_point(&self, i: i32) -> Result<(Pnt2d, Pnt)> {
+        if let (Some(it), None) = (self.int_tools, &self.u_pars) {
+            // IntTools_TopolTool::SamplePoint before SamplePnts: its grid strictly inside the bounds
+            // (computed here when NbSamples was not asked first; OCCT computes it in place).
+            let it = if it.nb_u <= 0 {
+                int_tools_sampling::compute(self.s)?
+            } else {
+                it
+            };
+            let iv = 1 + i / it.nb_u;
+            let iu = 1 + i - (iv - 1) * it.nb_u;
+            let u = it.u0 + iu as f64 * it.du;
+            let v = it.v0 + iv as f64 * it.dv;
+            return Ok((Pnt2d::new(u, v), self.s.value(u, v)?));
+        }
         let (u, v);
         match (&self.u_pars, &self.v_pars) {
             (Some(up), Some(vp)) => {
@@ -688,6 +749,29 @@ impl<'a> TopolTool<'a> {
     /// SamplePnts(Defl, NUmin, NVmin): BSplSamplePnts for a B-spline, otherwise ComputeSamplePoints and a
     /// uniform grid over the clamped bounds.
     pub fn sample_pnts(&mut self, defl: f64, nu_min: i32, nv_min: i32) -> Result<()> {
+        self.adaptor3d_sample_pnts(defl, nu_min, nv_min)?;
+        if self.int_tools.is_some() {
+            // IntTools_TopolTool::SamplePnts: its counts and grid from the parameters just laid out.
+            let (nu, nv) = (self.nb_samples_u, self.nb_samples_v);
+            if let (Some(up), Some(vp)) = (&self.u_pars, &self.v_pars) {
+                if nu >= 1 && nv >= 1 && up.len() >= nu as usize && vp.len() >= nv as usize {
+                    let (u0, v0) = (up[0], vp[0]);
+                    self.int_tools = Some(IntToolsSampling {
+                        nb_u: nu,
+                        nb_v: nv,
+                        u0,
+                        v0,
+                        du: (up[(nu - 1) as usize] - u0) / (nu - 1) as f64,
+                        dv: (vp[(nv - 1) as usize] - v0) / (nv - 1) as f64,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adaptor3d_TopolTool::SamplePnts, which IntTools_TopolTool::SamplePnts calls first.
+    fn adaptor3d_sample_pnts(&mut self, defl: f64, nu_min: i32, nv_min: i32) -> Result<()> {
         let (uinf, usup, vinf, vsup) = clamped_bounds(self.s);
         if self.s.get_type()? == SurfaceType::BSplineSurface {
             return self.bspl_sample_pnts(defl, nu_min, nv_min);
