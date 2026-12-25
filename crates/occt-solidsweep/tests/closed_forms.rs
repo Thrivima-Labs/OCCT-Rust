@@ -974,8 +974,11 @@ fn box_slid_almost_along_a_face() {
 }
 
 /// brep-bench's drum pushed aslant through a plate at a seed's sizes with the lean 5.3e-6° short
-/// of square (reported failing the B-rep check on the trunk; built here). Against the bench's
-/// own expected volume.
+/// of square, the drum built as the bench's runner builds it (its seam where `Ax2::from_pnt_d`
+/// puts it). Each end's shadow is an ellipse 2.3e-7 wide; the profile piece at its top, which
+/// turns from across the drum to along it, was extruded as a plane through its first tangent,
+/// square to the piece, and the slot failed the B-rep check. Against the bench's own expected
+/// volume.
 #[test]
 fn drum_pushed_almost_square_through_a_plate() {
     let (length, width, thickness) = (79.36374079628162f64, 7.771810243815393, 2.439306018086285);
@@ -992,7 +995,7 @@ fn drum_pushed_almost_square_through_a_plate() {
         -back * along.1,
         -2.5 * radius,
     );
-    let drum = MakeOneAxis::cylinder_axes(Ax2::from_pnt_dir(start, Dir::DX), radius, span)
+    let drum = MakeOneAxis::cylinder_axes(Ax2::from_pnt_d(start, occt_gp::D::X), radius, span)
         .solid()
         .unwrap()
         .into_shape();
@@ -1008,5 +1011,5 @@ fn drum_pushed_almost_square_through_a_plate() {
     let cut =
         sweep_cut(&plate, &drum, &Motion::slide(push), 0.0, 1.0).unwrap_or_else(|e| panic!("{e}"));
     assert!(closed(&cut));
-    assert!(rel(vol(&cut), 1078.8509103513293) < 1e-7, "{}", vol(&cut));
+    assert!(rel(vol(&cut), 1078.8509103513293) < 1e-9, "{}", vol(&cut));
 }

@@ -50,6 +50,64 @@ fn set_the_pcurve(e: &Edge, f: &Face, o: Orientation, c: HCurve2d) -> Result<()>
     Ok(())
 }
 
+/// The plane holding `d` that a Bezier or B-spline curve with these poles lies in, when there is
+/// one and the curve runs across `d` without turning back (so the extrusion is a simple strip of
+/// it): every pole within `CONFUSION` of the plane through the first pole, `d`, and the pole
+/// furthest from that line, and the poles' progress along the plane square to `d` never falling
+/// back by more than `CONFUSION`.
+///
+/// The plane is made from the poles, never from a tangent of the curve: a curve that bows out of
+/// its plane by a rounding (the shadow of a drum's end seen almost edge on, the top of an ellipse
+/// 2e-7 wide) can start square to it, and a plane through that tangent stands square to the
+/// curve. Its x direction is the curve's progress across `d`, its normal that × `d`, as OCCT
+/// orients the plane of a line's extrusion by the line's direction. The tilt the `CONFUSION` test
+/// leaves the plane is at most `CONFUSION` over the curve's spread across `d`, so the whole strip
+/// stays within `CONFUSION` of it however small that spread; a spread within `CONFUSION` is no
+/// strip, and stays an extrusion.
+fn spline_extrusion_plane(poles: &[occt_gp::Pnt], d: &Dir) -> Result<Option<Plane>> {
+    let (Some(&p0), Some(&pz)) = (poles.first(), poles.last()) else {
+        return Ok(None);
+    };
+    let dv = Vec3::from_dir(d);
+    let mut best_n = Vec3::default();
+    let mut best_mag = 0.0;
+    for &p in &poles[1..] {
+        let n = Vec3::from_points(&p0, &p).crossed(&dv);
+        let m = n.magnitude();
+        if m > best_mag {
+            best_mag = m;
+            best_n = n;
+        }
+    }
+    if best_mag <= CONFUSION {
+        return Ok(None);
+    }
+    let n_unit = best_n.multiplied(1.0 / best_mag);
+    if !poles.iter().all(|&p| Vec3::from_points(&p0, &p).dot(&n_unit).abs() <= CONFUSION) {
+        return Ok(None);
+    }
+    // across `d` in the plane, the way the curve runs from its first pole to its last
+    let mut w = dv.crossed(&n_unit);
+    if Vec3::from_points(&p0, &pz).dot(&w) < 0.0 {
+        w = w.reversed();
+    }
+    let at = |p: &occt_gp::Pnt| Vec3::from_points(&p0, p).dot(&w);
+    if poles.windows(2).any(|q| at(&q[1]) < at(&q[0]) - CONFUSION) {
+        return Ok(None);
+    }
+    let spread = poles.iter().map(at).fold(f64::NEG_INFINITY, f64::max)
+        - poles.iter().map(at).fold(f64::INFINITY, f64::min);
+    if spread <= CONFUSION {
+        return Ok(None);
+    }
+    let z = w.crossed(&dv);
+    let mut ax3 = Ax3::new(p0, Dir::from_vec(z)?, Dir::from_vec(w)?)?;
+    if d.dot(ax3.y_direction()) < 0. {
+        ax3.y_reverse();
+    }
+    Ok(Some(Plane::from_pln(&Pln::new(ax3))))
+}
+
 /// GeomAdaptor_SurfaceOfLinearExtrusion(HC, D)::GetType, Plane and Cylinder: the canonical surface of the extrusion
 /// of a line (plane), a circle (plane or cylinder) or another conic (plane), when there is one.
 fn canonical_extrusion(hc: &GeomAdaptorCurve, d: &Dir) -> Result<Option<Surface>> {
@@ -76,48 +134,15 @@ fn canonical_extrusion(hc: &GeomAdaptorCurve, d: &Dir) -> Result<Option<Surface>
         CurveType::Parabola => d.is_normal(hc.parabola()?.axis().direction(), ang).then_some(SurfaceType::Plane),
         CurveType::Hyperbola => d.is_normal(hc.hyperbola()?.axis().direction(), ang).then_some(SurfaceType::Plane),
         CurveType::BezierCurve | CurveType::BSplineCurve => {
+            // A departure from OCCT, whose GeomAdaptor_SurfaceOfLinearExtrusion keeps every
+            // Bezier or B-spline extrusion as it is: one whose curve lies in a plane holding `d`
+            // is that plane (faces to fillet, a column cut from a Bezier patch, need it).
             let poles = if hc.get_type() == CurveType::BezierCurve {
                 hc.bezier()?.poles()
             } else {
                 hc.bspline()?.poles()
             };
-            if poles.len() >= 2 {
-                let d_vec = Vec3::from_dir(d);
-                let p0 = poles[0];
-                let mut best_n = Vec3::default();
-                let mut best_mag = 0.0;
-                for &p in &poles[1..] {
-                    let n = Vec3::from_points(&p0, &p).crossed(&d_vec);
-                    let m = n.magnitude();
-                    if m > best_mag {
-                        best_mag = m;
-                        best_n = n;
-                    }
-                }
-                if best_mag > CONFUSION {
-                    let n_unit = best_n.multiplied(1.0 / best_mag);
-                    let coplanar = poles.iter().all(|&p| {
-                        Vec3::from_points(&p0, &p).dot(&n_unit).abs() <= CONFUSION
-                    });
-                    // Only canonize when the curve progresses monotonically across the
-                    // extrusion direction so the face normal never flips sign.
-                    let monotonic = coplanar
-                        && poles.windows(2).all(|w| {
-                            let seg = Vec3::from_points(&w[0], &w[1]);
-                            let c = seg.crossed(&d_vec);
-                            c.dot(&n_unit) >= -CONFUSION
-                        });
-                    if monotonic {
-                        Some(SurfaceType::Plane)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            return Ok(spline_extrusion_plane(poles, d)?.map(Surface::Plane));
         }
         _ => None,
     };

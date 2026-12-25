@@ -486,6 +486,17 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   the volume swept, `v · ∫ n dA` with the vector area ½∮ p × dp, decides instead. Prisms of faces whose middle
   is on them are unchanged (prim_prism goldens bit-identical); `occt-prim/tests/prism.rs`
   `prism_of_a_face_whose_uv_middle_is_off_it`. The revolution sweep keeps OCCT's rule.
+- prim (58f7be5, bench/a4): `canonical_extrusion` makes the extrusion of a Bezier or B-spline curve a plane when
+  the curve lies in a plane holding the direction (every pole within `CONFUSION` of it) and runs across the
+  direction without turning back; OCCT's GeomAdaptor_SurfaceOfLinearExtrusion keeps every such extrusion a
+  SurfaceOfLinearExtrusion. Kept because `fillet/bezier-dome-one-edge` (a column cut from a Bezier patch, its
+  side to fillet) needs the plane: with OCCT's rule it is refused. The plane is built from the poles (through
+  the first, `d` and the pole furthest from that line; x along the curve's progress across `d`, normal that ×
+  `d`), no longer from the curve's tangent at its start: a profile piece of a drum's end shadow seen almost edge
+  on (an ellipse 2.3e-7 wide, `swept/drum-pushed-aslant-through-plate` at seed 15's sizes) starts square to its
+  plane, the plane through that tangent stood square to the piece, and the slot failed the B-rep check. A
+  curve spread across `d` by `CONFUSION` or less stays an extrusion. `occt-prim/tests/prism.rs`
+  `prism_of_a_spline_turning_sharply_at_its_start`; prim_prism goldens unchanged (the same 37 known failures).
 - brepalgoapi (PR #1): `build()` after `new()` does not run the boolean a second time (`Built::holds` in
   `algo.rs`, `boolean_op.rs`, `section.rs`). OCCT reruns it on arguments whose tolerances the first run raised;
   `integration/nist-ctc-05` gets 729 STEP edges instead of 725 and a 1.2e-12 volume difference. No golden covers it.

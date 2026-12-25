@@ -52,3 +52,46 @@ fn prism_of_a_face_whose_uv_middle_is_off_it() {
         .is_valid_shape()
         .unwrap());
 }
+
+/// A Bezier curve 5e-8 wide across its chord, whose tangent at the start runs across the chord
+/// (the top of a sliver of an ellipse, as the shadow of a drum's end seen almost edge on gives),
+/// extruded along a direction its poles are coplanar with to 1e-7: the plane it lies in. Built
+/// through the start's tangent, the plane stood square to the curve and the face's parameter
+/// curves collapsed (its area 0, its wire reversed).
+#[test]
+fn prism_of_a_spline_turning_sharply_at_its_start() {
+    use occt_geom::{BezierCurve, Curve, HCurve};
+    use occt_gp::Pnt;
+    let c: HCurve = std::sync::Arc::new(Curve::Bezier(
+        BezierCurve::new(vec![
+            Pnt::new(0.0, 0.0, 0.0),
+            Pnt::new(5e-8, 0.0, 0.0),
+            Pnt::new(5e-8, 1.0, 0.0),
+        ])
+        .unwrap(),
+    ));
+    let e = occt_brepbuilder::MakeEdge::curve(&c)
+        .unwrap()
+        .edge()
+        .unwrap()
+        .clone();
+    let m = MakePrism::new(e.as_shape(), &Vec3::new(0.0, 0.0, 2.0), false, true).unwrap();
+    let mut ex = occt_topo::top_exp::Explorer::find(&m.shape, occt_topo::ShapeEnum::Face);
+    let f = occt_topo::Face::from_shape_unchecked(ex.current().clone());
+    ex.next();
+    assert!(!ex.more(), "one face");
+    let s = occt_topo::brep::tool::surface(&f).0.unwrap();
+    let occt_geom::Surface::Plane(pl) = &*s else {
+        panic!("{s:?}")
+    };
+    // square to (1, 0, 0), up to the curve's bow of 5e-8
+    let n = *pl.pln().axis().direction();
+    assert!(n.x().abs() > 1.0 - 1e-14 && n.z() == 0.0, "{n:?}");
+    // the curve is 1 + O(1e-15) long: the face is 2 square
+    let (g, _) = occt_gprop::surface_properties_eps(&m.shape, 1e-12, false).unwrap();
+    assert!((g.mass() - 2.0).abs() < 1e-9, "area {}", g.mass());
+    assert!(occt_check::Analyzer::new(&m.shape, true)
+        .unwrap()
+        .is_valid_shape()
+        .unwrap());
+}
