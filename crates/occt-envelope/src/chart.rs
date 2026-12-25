@@ -85,6 +85,9 @@ pub fn cell_for(p: &dyn Patch, crossing: &Traced, tip: Tip, others: &[Tip]) -> R
             (0..2).all(|side| (q[2 * side] - tip.uv[0]).abs() > 1.2 * hu || (q[2 * side + 1] - tip.uv[1]).abs() > 1.2 * hv)
         });
         if !inside || near || !leaves {
+            if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                eprintln!("tip cell on patch {} at {:?} (domain {d:?}) ±{hu:.3e} × ±{hv:.3e}: inside {inside} near {near} leaves {leaves}", tip.patch, tip.uv);
+            }
             hu *= 0.5;
             hv *= 0.5;
             continue;
@@ -95,6 +98,9 @@ pub fn cell_for(p: &dyn Patch, crossing: &Traced, tip: Tip, others: &[Tip]) -> R
                 let v = tip.uv[1] + 3.0 * hv * (j as f64 / 8.0 - 1.0);
                 let Some(n) = p.normal_line(u, v) else { return Err("the sheet has no normal near a swallowtail's tip".into()) };
                 if dot(n, n0).abs() < 25f64.to_radians().cos() {
+                    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                        eprintln!("tip cell on patch {} ±{hu:.3e} × ±{hv:.3e}: the normal turns {:.1}° at ({u}, {v})", tip.patch, dot(n, n0).abs().acos().to_degrees());
+                    }
                     hu *= 0.5;
                     hv *= 0.5;
                     continue 'shrink;
@@ -154,7 +160,11 @@ fn crossing_point(shell: &RawShell, c: &Traced, end: usize, x: f64) -> V3 {
 
 impl Graph {
     /// The chart of the face of `cell` on side `sign` (±1) of its split line.
-    pub fn new(shell: &RawShell, curves: &[Traced], cell: &Cell, sign: f64) -> Result<Graph, String> {
+    /// `face`: points of the face's own loops in the patch's parameters. A face next to a
+    /// swallowtail can be a sliver far narrower than its cell (its crossing hugs the cuspidal
+    /// edge), so a probe placed by the cell's size may miss it: the chart's orientation and side
+    /// are taken from the face itself where it is given.
+    pub fn new(shell: &RawShell, curves: &[Traced], cell: &Cell, sign: f64, face: &[P2]) -> Result<Graph, String> {
         let tip = cell.tip;
         let p = &*shell.patches[tip.patch];
         let size = shell.size;
@@ -194,11 +204,14 @@ impl Graph {
         }
         let mut e2 = unit(cross(n, e1));
         // the chart keeps the face's orientation: at a point of the face next to the split line
-        let inner = {
-            let mut uv = tip.uv;
-            uv[tip.axis] += sign * 0.3 * if tip.axis == 0 { cell.hu } else { cell.hv };
-            uv[1 - tip.axis] += dir * 0.5 * hfree;
-            uv
+        let inner = match face.iter().max_by(|a, b| (a[tip.axis] - at).abs().total_cmp(&(b[tip.axis] - at).abs())) {
+            Some(&uv) if (uv[tip.axis] - at) * sign > 0.0 => uv,
+            _ => {
+                let mut uv = tip.uv;
+                uv[tip.axis] += sign * 0.3 * if tip.axis == 0 { cell.hu } else { cell.hv };
+                uv[1 - tip.axis] += dir * 0.5 * hfree;
+                uv
+            }
         };
         let det_at = |e2: V3, uv: P2| {
             let (pu, pv) = derivs(p, uv[0], uv[1]);
@@ -334,8 +347,10 @@ impl Graph {
             bs: 1.0,
             size,
         };
-        g.wside = match g.to_chart(p.eval(inner[0], inner[1])) {
-            Some(c) if c[1] != 0.0 => c[1].signum(),
+        // the face's side of the crossing: where its loop goes farthest from w = 0
+        let probe = face.iter().filter_map(|uv| g.to_chart(p.eval(uv[0], uv[1]))).map(|c| c[1]).max_by(|a, b| a.abs().total_cmp(&b.abs()));
+        g.wside = match probe.filter(|w| w.abs() > 1e-12 * size).or_else(|| g.to_chart(p.eval(inner[0], inner[1])).map(|c| c[1])) {
+            Some(w) if w != 0.0 => w.signum(),
             _ => return Err("a point next to a tip's split line is not on either side of the crossing".into()),
         };
         // seeds: the face's side of the split line, three cells wide, where the projection keeps

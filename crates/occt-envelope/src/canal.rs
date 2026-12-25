@@ -24,6 +24,11 @@ use crate::poly::pull_velocity;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
+// the cuspidal edges and tips from their own equations: the ground for charts regular across the
+// cusp (used by tests for now)
+#[cfg_attr(not(test), allow(dead_code))]
+mod cusp;
+
 /// A circle spine: centre, unit axis and radius.
 #[derive(Clone, Copy, Debug)]
 pub struct CircleSpine {
@@ -136,10 +141,20 @@ impl Patch for Sheet {
         Some(self.c.frame(u, t).1)
     }
     fn derivs(&self, u: f64, v: f64) -> Option<(V3, V3)> {
-        // x = σ + sign·r·n with n = N/|N|, N = σθ × σt; its derivatives need σ's second ones
         let (t, dtdv) = self.time(v);
-        let m = &self.c.motion;
-        let sp = &self.c.tool.spine;
+        let (xu, xt, _) = sheet_jac(&self.c, self.sign, u, t)?;
+        Some((xu, scale(xt, dtdv)))
+    }
+}
+
+/// An offset sheet's partial derivatives in `(θ, t)` and its unit normal (σ's: an offset keeps
+/// it), in closed form.
+fn sheet_jac(c: &Ctx, sign: f64, u: f64, t: f64) -> Option<(V3, V3, V3)> {
+    {
+        // x = σ + sign·r·n with n = N/|N|, N = σθ × σt; its derivatives need σ's second ones
+        let m = &c.motion;
+        let sp = &c.tool.spine;
+        let k = sign * c.tool.r;
         let c = sp.point(u);
         let (_, st, stt) = m.apply_d2(t, c, false);
         let (sth, stht, _) = m.apply_d2(t, sp.tangent(u), true);
@@ -154,10 +169,9 @@ impl Patch for Sheet {
         let dn = |dnn: V3| scale(sub(dnn, scale(n, dot(n, dnn))), 1.0 / l);
         let n_th = dn(add(cross(sthth, st), cross(sth, stht)));
         let n_t = dn(add(cross(stht, st), cross(sth, stt)));
-        let k = self.sign * self.c.tool.r;
         let xu = add(sth, scale(n_th, k));
         let xt = add(st, scale(n_t, k));
-        Some((xu, scale(xt, dtdv)))
+        Some((xu, xt, n))
     }
 }
 
