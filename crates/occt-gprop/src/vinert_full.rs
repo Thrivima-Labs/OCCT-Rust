@@ -1,5 +1,6 @@
-//! The volume, centre of mass and matrix of inertia of a face's cone in one adaptive
-//! Gauss–Kronrod integration (not a port: a deliberate departure from `BRepGProp_VinertGK`).
+//! The volume, centre of mass and matrix of inertia of a face's cone (or the area, centre and
+//! inertia of the face) in one adaptive Gauss–Kronrod integration (not a port: a deliberate
+//! departure from `BRepGProp_VinertGK` and `BRepGProp_Sinert`).
 //!
 //! `BRepGProp_VinertGK` integrates each of the ten values separately: a full adaptive outer
 //! integral along the face's boundary over a full adaptive inner integral across it, every one
@@ -19,12 +20,23 @@
 //! A value that cancels then converges as soon as it is known to that absolute accuracy, which is
 //! what the body's centre and inertia need.
 //!
-//! Two more departures, both for accuracy and speed:
-//! - The outer integral is also split where the boundary crosses a V knot of the surface. At a C0
-//!   knot the integrand jumps, and OCCT's rule, not knowing where, converges on a wrong value with
-//!   a small error estimate: 1e-3 off on some natural B-spline faces of the gprop goldens, at any
-//!   tolerance.
-//! - Each knot span gets 15 to 21 Kronrod points, not as few as 5 (see `MIN_POINTS`).
+//! More departures, for accuracy and speed:
+//! - The outer integral is also split where the boundary crosses a low-continuity V knot of the
+//!   surface. At a C0 knot the integrand jumps, and OCCT's rule, not knowing where, converges on a
+//!   wrong value with a small error estimate: 1e-3 off on some natural B-spline faces of the gprop
+//!   goldens, at any tolerance.
+//! - The integrals are split only at knots of continuity C2 or less, not at every knot as OCCT
+//!   does; between them the integrand is smooth and the spans follow the tolerance. A fitted
+//!   envelope face with 569 × 277 simple knots of degree 7 took 15 s split at every knot.
+//! - Each piece gets 15 to 21 Kronrod points, not as few as 5 (see `MIN_POINTS`).
+//! - Every face's error may be its share of the body's (`Budget`), however small its own scale:
+//!   a sliver face whose cone is nearly flat otherwise asks for an error below what its integrand
+//!   can show, and runs every span to the iteration limit.
+//! - A B-spline surface is evaluated on its own spans, not through the adaptor's one-span cache,
+//!   which integration nodes across hundreds of knots rebuild at almost every point.
+//!
+//! The same integration gives a shell's surface properties (`Kind::Surface`: the area element
+//! `|N|` in place of the cone's).
 
 use occt_gp::{precision, Mat, Pnt, XYZ};
 use occt_math::integration::{kronrod_points_and_weights, ordered_gauss_points_and_weights};
@@ -39,6 +51,7 @@ use crate::{Error, Result};
 /// are measured on, which needs no accuracy of its own (its integrand has kinks wherever the cone
 /// changes side, and converging it would cost more than all the rest).
 const N: usize = 11;
+
 type V = [f64; N];
 
 /// Kronrod points per span. OCCT takes as few as 5 (a 2-point Gauss rule inside) when a face has
@@ -151,13 +164,17 @@ struct Span {
 }
 
 /// Adaptive integration of every value over `[a, b]`: the span whose worst value is farthest over
-/// the target is halved until every value's rule error is within `tol · scale_k`,
-/// `scale_k = |∫ unsigned mass| · l^POWER[k]`.
+/// the target is halved until every value's rule error is within
+/// `max(tol · |∫ unsigned mass|, floor) · l^POWER[k]`: relative to the span's own scale, but
+/// never finer than `floor`, its share of the body's error budget. Without the floor a face whose
+/// cone is nearly flat (a sliver, a face in line with the reference point) asks for an error far
+/// below what its few-ulp integrand can show, and every span runs to the iteration limit.
 ///
 /// The error the integrand reports (an inner integral's, controlled by its own tolerance) is
 /// added to the result's error but does not drive the splitting: halving the outer spans cannot
 /// reduce it, and letting it count would run every span to the iteration limit (OCCT's
 /// `BRepGProp_VinertGK` keeps it out of the test too).
+#[allow(clippy::too_many_arguments)]
 fn adaptive(
     f: &mut dyn FnMut(f64) -> Result<(V, V)>,
     a: f64,
@@ -166,6 +183,8 @@ fn adaptive(
     tol: f64,
     l: f64,
     max_iter: usize,
+    seed: usize,
+    floor: f64,
 ) -> Result<(V, V)> {
     let mut span = |x0: f64, x1: f64| -> Result<Span> {
         let mut inner: V = [0.0; N];
@@ -197,12 +216,23 @@ fn adaptive(
         }
         (v, e, c)
     };
-    let mut spans = vec![span(a, b)?];
+    let seed = seed.max(1);
+    let mut spans = Vec::with_capacity(seed);
+    for i in 0..seed {
+        let x0 = a + (b - a) * i as f64 / seed as f64;
+        let x1 = if i + 1 == seed {
+            b
+        } else {
+            a + (b - a) * (i + 1) as f64 / seed as f64
+        };
+        spans.push(span(x0, x1)?);
+    }
     for _ in 0..max_iter {
         let (total, errs, _) = sums(&spans);
         let scale = total[N - 1].abs().max(f64::MIN_POSITIVE);
-        let target: V =
-            std::array::from_fn(|k| (tol * scale * l.powi(POWER[k])).max(f64::MIN_POSITIVE));
+        let target: V = std::array::from_fn(|k| {
+            ((tol * scale).max(floor) * l.powi(POWER[k])).max(f64::MIN_POSITIVE)
+        });
         if (0..N - 1).all(|k| errs[k] <= target[k]) {
             break;
         }
@@ -227,12 +257,24 @@ fn adaptive(
     Ok((total, std::array::from_fn(|k| errs[k] + carried[k])))
 }
 
-/// The ten values' integrands at the surface point `(u, v)`, seen from `p0` (by point: the cone
-/// from `p0` over the face), before the outer coefficients 1/3, 1/4, 1/5.
-fn integrands(surf: &GFace, p0: Pnt, u: f64, v: f64) -> Result<V> {
-    let (p, n) = surf.normal(u, v)?;
+/// What a face contributes: the cone from the reference point over it (a solid's volume
+/// properties), or the face itself (a shell's surface properties).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Volume,
+    Surface,
+}
+
+/// The ten values' integrands at the surface point `(u, v)`, seen from `p0`: by volume the cone
+/// from `p0` over the face, before the outer coefficients 1/3, 1/4, 1/5; by surface the area
+/// element `|N|` and its moments.
+fn integrands(kind: Kind, surf: &GFace, p0: Pnt, u: f64, v: f64) -> Result<V> {
+    let (p, n) = surf.normal_spanwise(u, v)?;
     let r = p.xyz() - p0.xyz();
-    let f = r.dot(n.xyz());
+    let f = match kind {
+        Kind::Volume => r.dot(n.xyz()),
+        Kind::Surface => n.magnitude(),
+    };
     let (x, y, z) = (r.x, r.y, r.z);
     Ok([
         f,
@@ -249,17 +291,116 @@ fn integrands(surf: &GFace, p0: Pnt, u: f64, v: f64) -> Result<V> {
     ])
 }
 
-/// The cone from `p0` over the face `surf` (bounded by `dom`, or natural): its mass properties
-/// about `p0` (the centre relative to it, as `GProps` keeps it) and the largest absolute error of
-/// its volume. `l` is the body's length scale.
-pub(crate) fn face_full(
+/// A face's share of the body's error budget (see [`adaptive`]), from [`face_estimate`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Budget {
+    /// The absolute error of the face's unscaled mass integral it may have, whatever its own
+    /// scale.
+    pub floor: f64,
+    /// Its outer pieces, over all its boundary edges.
+    pub pieces: usize,
+    /// `∫|dv/dt| dt` along its boundary: what an inner integral's error is multiplied by.
+    pub v_variation: f64,
+}
+
+/// A rough `∫|integrand|` over the face (its unsigned mass, unscaled), its outer pieces, and
+/// `∫|dv/dt| dt` along its boundary: one 7-point Kronrod rule per piece, nothing adaptive. Only
+/// the scale matters, to share the body's error budget among its faces.
+pub(crate) fn face_estimate(
+    kind: Kind,
+    surf: &mut GFace,
+    mut dom: Option<&mut Domain>,
+    p0: Pnt,
+) -> Result<(f64, Budget)> {
+    let rule = Rule::new(7).ok_or(Error::NotDone("Gauss-Kronrod tables"))?;
+    let (u_min, _, _, _) = surf.bounds();
+    let (mut unsigned, mut budget) = (0.0, Budget::default());
+    let mut more = match &mut dom {
+        None => true,
+        Some(d) => {
+            d.init();
+            d.more()
+        }
+    };
+    while more {
+        match &mut dom {
+            None => surf.load_iso(false, IsoType::IsoU),
+            Some(d) => {
+                let _ = surf.load_edge(&d.value());
+            }
+        }
+        let (t_min, t_max) = (surf.first_parameter(), surf.last_parameter());
+        let t_pieces = surf.t_pieces(t_min, t_max);
+        budget.pieces += t_pieces.len() + surf.v_knot_crossings(t_min, t_max)?.len();
+        let surf_ref: &GFace = surf;
+        let mut outer = |t: f64| -> Result<V> {
+            let (p2d, v2d) = surf_ref.d12d(t)?;
+            let (u_max, coeff) = (p2d.x(), v2d.y().abs());
+            let mut out = [0.0; N];
+            out[1] = coeff;
+            if u_max - u_min < 1e-9 || coeff <= precision::angular() {
+                return Ok(out);
+            }
+            let mut inner = |u: f64| -> Result<V> {
+                let f = integrands(kind, surf_ref, p0, u, p2d.y())?;
+                Ok(std::array::from_fn(|k| if k == 0 { f[N - 1] } else { 0. }))
+            };
+            for (a, b, _) in surf_ref.u_pieces(u_min, u_max)? {
+                out[0] += coeff * rule.apply(&mut inner, a, b)?.0[0].abs();
+            }
+            Ok(out)
+        };
+        for (a, b, _) in t_pieces {
+            let (v, _) = rule.apply(&mut outer, a, b)?;
+            unsigned += v[0].abs();
+            budget.v_variation += v[1].abs();
+        }
+        more = match &mut dom {
+            None => false,
+            Some(d) => {
+                d.next();
+                d.more()
+            }
+        };
+    }
+    Ok((unsigned, budget))
+}
+
+/// Knot spans an adaptive integration starts from over a piece: as many as the piece covers, up
+/// to this, along the boundary (`SEED`) and across the face (`SEED_INNER`, at every node of the
+/// outer rule, so kept low). One Kronrod rule across a long piece of a densely knotted surface
+/// could agree with its Gauss rule by chance; a few starting spans make that unlikely, at a fixed
+/// cost.
+const SEED: usize = 4;
+const SEED_INNER: usize = 2;
+
+/// The mass properties of the face `surf` (bounded by `dom`, or natural) by `kind`, about `p0`
+/// (the centre relative to it, as `GProps` keeps it), and the largest absolute error of the mass.
+/// `l` is the body's length scale.
+///
+/// The integrals are split only where the integrand is not smooth: the knots of continuity C2 or
+/// less of the surface and of the boundary's pcurves, and where the boundary crosses such a V
+/// knot. Elsewhere the spans follow the integrand's smoothness and the tolerance, not the knot
+/// count: a fitted surface with 569 × 277 simple knots of degree 7 took 15 s split at every knot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn face_props(
+    kind: Kind,
     surf: &mut GFace,
     mut dom: Option<&mut Domain>,
     p0: Pnt,
     tol: f64,
     l: f64,
+    budget: &Budget,
 ) -> Result<(GProps, f64)> {
     const MAX_ITER: usize = 1000;
+    // The face's share of the body's error, split over its outer pieces, and the part of it the
+    // inner integrals may spend: an inner error e at every node costs at most e · ∫|dv/dt| dt.
+    let outer_floor = 0.9 * budget.floor / budget.pieces.max(1) as f64;
+    let inner_floor = if budget.v_variation > 0. {
+        0.1 * budget.floor / budget.v_variation
+    } else {
+        0.
+    };
     let t_tol = 1.0e-9;
     let u_tol = 1.0e-9;
     let (u_min, _, _, _) = surf.bounds();
@@ -281,12 +422,15 @@ pub(crate) fn face_full(
             }
         }
         let (t_min, t_max) = (surf.first_parameter(), surf.last_parameter());
-        let mut t_knots = surf.get_t_knots(t_min, t_max);
-        let nb_spans = (t_knots.len() as i32 - 1).max(1);
-        let crossings = surf.v_knot_crossings(t_min, t_max)?;
-        if !crossings.is_empty() {
-            t_knots.extend(crossings);
-            t_knots.sort_by(f64::total_cmp);
+        let mut t_pieces = surf.t_pieces(t_min, t_max);
+        let nb_spans = (t_pieces.len() as i32).max(1);
+        for c in surf.v_knot_crossings(t_min, t_max)? {
+            if let Some(i) = t_pieces.iter().position(|&(a, b, _)| a < c && c < b) {
+                let (a, b, n) = t_pieces[i];
+                let n0 = ((n as f64 * (c - a) / (b - a)).round() as usize).clamp(1, n.max(2) - 1);
+                t_pieces[i] = (a, c, n0);
+                t_pieces.insert(i + 1, (c, b, n.saturating_sub(n0).max(1)));
+            }
         }
         let surf_ref: &GFace = surf;
         let nb_t = (surf_ref.integration_order() / nb_spans + 1).clamp(MIN_POINTS, MAX_POINTS);
@@ -299,19 +443,32 @@ pub(crate) fn face_full(
                 return Ok(([0.0; N], [0.0; N]));
             }
             let vv = p2d.y();
-            let u_knots = surf_ref.get_u_knots(u_min, u_max)?;
-            let nb_u = (surf_ref.u_integration_order() / (u_knots.len() as i32 - 1).max(1) + 1)
+            let u_pieces = surf_ref.u_pieces(u_min, u_max)?;
+            let nb_u = (surf_ref.u_integration_order() / (u_pieces.len() as i32).max(1) + 1)
                 .clamp(MIN_POINTS, MAX_POINTS);
             let u_rule = Rule::new(nb_u).ok_or(Error::NotDone("Gauss-Kronrod tables"))?;
-            let mut inner =
-                |u: f64| -> Result<(V, V)> { Ok((integrands(surf_ref, p0, u, vv)?, [0.0; N])) };
+            let mut inner = |u: f64| -> Result<(V, V)> {
+                Ok((integrands(kind, surf_ref, p0, u, vv)?, [0.0; N]))
+            };
             let mut val = [0.0; N];
             let mut err = [0.0; N];
-            for w in u_knots.windows(2) {
-                if w[1] - w[0] < u_tol {
+            for &(a, b, n) in &u_pieces {
+                if b - a < u_tol {
                     continue;
                 }
-                let (iv, ie) = adaptive(&mut inner, w[0], w[1], &u_rule, 0.1 * tol, l, MAX_ITER)?;
+                let seed = n.min(SEED_INNER);
+                let floor = inner_floor / u_pieces.len() as f64;
+                let (iv, ie) = adaptive(
+                    &mut inner,
+                    a,
+                    b,
+                    &u_rule,
+                    0.1 * tol,
+                    l,
+                    MAX_ITER,
+                    seed,
+                    floor,
+                )?;
                 for k in 0..N {
                     val[k] += iv[k];
                     err[k] += ie[k];
@@ -323,11 +480,22 @@ pub(crate) fn face_full(
             }
             Ok((val, err))
         };
-        for w in t_knots.windows(2) {
-            if w[1] - w[0] < t_tol {
+        for &(a, b, n) in &t_pieces {
+            if b - a < t_tol {
                 continue;
             }
-            let (v, e) = adaptive(&mut outer, w[0], w[1], &t_rule, 0.9 * tol, l, MAX_ITER)?;
+            let seed = n.min(SEED);
+            let (v, e) = adaptive(
+                &mut outer,
+                a,
+                b,
+                &t_rule,
+                0.9 * tol,
+                l,
+                MAX_ITER,
+                seed,
+                outer_floor,
+            )?;
             for k in 0..N {
                 value[k] += v[k];
                 error[k] += e[k];
@@ -341,18 +509,23 @@ pub(crate) fn face_full(
             }
         };
     }
-    let dim = value[0] / 3.;
-    let first = XYZ::new(value[1], value[2], value[3]).multiplied(0.25);
+    // The cone's outer coefficients; a surface has none.
+    let (c_mass, c_first, c_second) = match kind {
+        Kind::Volume => (1. / 3., 0.25, 0.2),
+        Kind::Surface => (1., 1., 1.),
+    };
+    let dim = value[0] * c_mass;
+    let first = XYZ::new(value[1], value[2], value[3]).multiplied(c_first);
     let g = if dim.abs() > f64::MIN_POSITIVE {
         Pnt(first.multiplied(1. / dim))
     } else {
         Pnt::new(0., 0., 0.)
     };
-    let i = |k: usize| value[k] * 0.2;
+    let i = |k: usize| value[k] * c_second;
     let inertia = Mat::from_cols(
         XYZ::new(i(4), i(7), i(8)),
         XYZ::new(i(7), i(5), i(9)),
         XYZ::new(i(8), i(9), i(6)),
     );
-    Ok((GProps::from_parts(g, p0, dim, inertia), error[0] / 3.))
+    Ok((GProps::from_parts(g, p0, dim, inertia), error[0] * c_mass))
 }

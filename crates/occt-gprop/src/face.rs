@@ -4,7 +4,7 @@
 //! oriented surface normal `D1U ^ D1V`.
 
 use occt_geom::geom2d::{Curve2d, GeomCurve2d, HCurve2d, Line2d};
-use occt_geom::{Curve, GeomAdaptorCurve, HSurface, Surface};
+use occt_geom::{Curve, GeomAdaptorCurve, GeomCurve, GeomSurface, HSurface, Surface};
 use occt_gp::{Ax2d, Dir2d, Pnt, Pnt2d, Vec2d, Vec3, XY};
 use occt_math::integration::gauss_points_max;
 use occt_math::poly::epsilon;
@@ -83,6 +83,42 @@ fn l_coeff(eps: f64) -> f64 {
     } else {
         D
     }
+}
+
+/// The knots of continuity C2 or less (multiplicity at least `degree − 2`), or `None` for a
+/// periodic curve, whose knots `get_real_knots` shifts by periods: then every knot counts.
+fn low_continuity(knots: &[f64], mults: &[i32], degree: i32, periodic: bool) -> Option<Vec<f64>> {
+    if periodic {
+        return None;
+    }
+    Some(
+        knots
+            .iter()
+            .zip(mults)
+            .filter(|(_, &m)| m >= degree - 2)
+            .map(|(&k, _)| k)
+            .collect(),
+    )
+}
+
+/// `all` (bounds and the knots between, in order) as pieces broken at the knots in `breaks` (all
+/// of them when `None`), each with the number of spans of `all` it covers.
+fn pieces(all: &[f64], breaks: Option<&[f64]>) -> Vec<(f64, f64, usize)> {
+    let mut out = Vec::new();
+    let Some((&first, rest)) = all.split_first() else {
+        return out;
+    };
+    let (mut a, mut n) = (first, 0);
+    for (i, &k) in rest.iter().enumerate() {
+        n += 1;
+        let last = i + 1 == rest.len();
+        if last || breaks.is_none_or(|b| b.contains(&k)) {
+            out.push((a, k, n));
+            a = k;
+            n = 0;
+        }
+    }
+    out
 }
 
 /// GetRealKnots: the knots strictly inside (theMin + Confusion, theMax - Confusion) framed by theMin and theMax.
@@ -306,6 +342,16 @@ impl GFace {
     #[inline]
     pub fn normal(&self, u: f64, v: f64) -> Result<(Pnt, Vec3)> {
         let (p, d1u, d1v) = self.s().d1(u, v)?;
+        let mut n = d1u.crossed(&d1v);
+        if self.s_reverse {
+            n.reverse();
+        }
+        Ok((p, n))
+    }
+
+    /// [`normal`](Self::normal) with the surface evaluated spanwise (`SurfaceAdaptor::d1_spanwise`).
+    pub fn normal_spanwise(&self, u: f64, v: f64) -> Result<(Pnt, Vec3)> {
+        let (p, d1u, d1v) = self.s().d1_spanwise(u, v)?;
         let mut n = d1u.crossed(&d1v);
         if self.s_reverse {
             n.reverse();
@@ -670,6 +716,50 @@ impl GFace {
         }
     }
 
+    /// The U spans of [`get_u_knots`](Self::get_u_knots) gathered into pieces broken only at the
+    /// knots of continuity C2 or less (not in OCCT; `vinert_full`), each with the number of knot
+    /// spans it covers. The integrands take the surface's first derivatives, so across a knot of
+    /// higher continuity they stay at least C2, smooth enough for the Kronrod error estimate;
+    /// across a C2 knot (a cubic's simple knot) they are only C1 and the estimate can pass a value
+    /// 5e-9 off at 1e-9. Splitting at every knot of a densely knotted surface (hundreds, on a
+    /// fitted envelope) multiplies the work by the knot count whatever the tolerance.
+    pub fn u_pieces(&self, umin: f64, umax: f64) -> Result<Vec<(f64, f64, usize)>> {
+        let all = self.get_u_knots(umin, umax)?;
+        let s = self.s();
+        if s.get_type() == SurfaceType::BSplineSurface {
+            let b = s.bspline().expect("B-spline");
+            let low = low_continuity(
+                b.u_knots(),
+                b.u_multiplicities(),
+                b.u_degree(),
+                b.is_u_periodic(),
+            );
+            return Ok(pieces(&all, low.as_deref()));
+        }
+        if let Surface::LinearExtrusion(e) = &**s.surface() {
+            if let Curve::BSpline(b) = &**e.basis_curve() {
+                let low =
+                    low_continuity(b.knots(), b.multiplicities(), b.degree(), b.is_periodic());
+                return Ok(pieces(&all, low.as_deref()));
+            }
+        }
+        Ok(pieces(&all, None))
+    }
+
+    /// The current curve's spans of [`get_t_knots`](Self::get_t_knots) gathered into pieces broken
+    /// only at the curve's knots of continuity C2 or less, as [`u_pieces`](Self::u_pieces).
+    pub fn t_pieces(&self, tmin: f64, tmax: f64) -> Vec<(f64, f64, usize)> {
+        let all = self.get_t_knots(tmin, tmax);
+        if all.len() > 2 {
+            if let Curve2d::BSpline(b) = &**self.c().curve() {
+                let low =
+                    low_continuity(b.knots(), b.multiplicities(), b.degree(), b.is_periodic());
+                return pieces(&all, low.as_deref());
+            }
+        }
+        pieces(&all, None)
+    }
+
     /// The parameters in `(tmin, tmax)` where the current curve crosses a V knot of the surface
     /// (not in OCCT). The integrand of the outer integral, along the curve, follows V: at a knot
     /// of low continuity it has a kink or a jump (a C0 knot of a B-spline surface makes the
@@ -678,11 +768,23 @@ impl GFace {
     /// count, and those of the basis curve of a surface of revolution (V runs along it).
     pub fn v_knot_crossings(&self, tmin: f64, tmax: f64) -> Result<Vec<f64>> {
         let s = self.s();
+        // Only knots of continuity C2 or less: across the others the integrand is smooth (see
+        // `u_pieces`).
         let knots: Vec<f64> = if s.get_type() == SurfaceType::BSplineSurface {
-            s.bspline().expect("B-spline").v_knots().to_vec()
+            let b = s.bspline().expect("B-spline");
+            low_continuity(
+                b.v_knots(),
+                b.v_multiplicities(),
+                b.v_degree(),
+                b.is_v_periodic(),
+            )
+            .unwrap_or_else(|| b.v_knots().to_vec())
         } else if let Surface::Revolution(r) = &**s.surface() {
             match &**r.basis_curve() {
-                Curve::BSpline(b) => b.knots().to_vec(),
+                Curve::BSpline(b) => {
+                    low_continuity(b.knots(), b.multiplicities(), b.degree(), b.is_periodic())
+                        .unwrap_or_else(|| b.knots().to_vec())
+                }
                 _ => return Ok(Vec::new()),
             }
         } else {

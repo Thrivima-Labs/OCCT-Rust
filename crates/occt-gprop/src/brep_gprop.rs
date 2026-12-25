@@ -453,6 +453,26 @@ fn volume_properties_gk_any(
 /// inertia flags (as OCCT's `VolumePropertiesGK`) runs most spans to the iteration limit.
 /// Returns the properties and the largest relative error estimate of the volume.
 pub fn volume_properties_full(s: &Shape, eps: f64, skip_shared: bool) -> Result<(GProps, f64)> {
+    full_props(crate::vinert_full::Kind::Volume, s, eps, skip_shared)
+}
+
+/// The area, centre and matrix of inertia of the faces of `s` to the relative accuracy `eps`, as
+/// [`volume_properties_full`] does the volume (not a port): one Gauss–Kronrod integration per face
+/// for all ten values, each error measured against its natural scale. [`surface_properties_eps`]
+/// (OCCT's `SurfaceProperties` with Eps) stops each value on an error relative to its own value,
+/// so the first moments and products of inertia, which cancel across a face, run every span to
+/// the iteration limit. Returns the properties and the largest relative error estimate of the
+/// area.
+pub fn surface_properties_full(s: &Shape, eps: f64, skip_shared: bool) -> Result<(GProps, f64)> {
+    full_props(crate::vinert_full::Kind::Surface, s, eps, skip_shared)
+}
+
+fn full_props(
+    kind: crate::vinert_full::Kind,
+    s: &Shape,
+    eps: f64,
+    skip_shared: bool,
+) -> Result<(GProps, f64)> {
     let loc = rough_bary_center(s);
     let l = length_scale(s, loc);
     let mut props = GProps::new(shape_origin(s));
@@ -461,22 +481,51 @@ pub fn volume_properties_full(s: &Shape, eps: f64, skip_shared: bool) -> Result<
     let mut error = 0.0f64;
     let mut fwd = MapOfShape::default();
     let mut rvs = MapOfShape::default();
+    let by_volume = kind == crate::vinert_full::Kind::Volume;
+    let mut faces = Vec::new();
     for f in faces_of(s, None) {
         let ori = f.orientation();
         let is_fwd = ori == Orientation::Forward;
         let is_rvs = !is_fwd && ori == Orientation::Reversed;
-        if skip_shared && ((is_fwd && !fwd.add(&f)) || (is_rvs && !rvs.add(&f))) {
-            continue;
-        }
-        if !has_surface(&f) || !(is_fwd || is_rvs) {
-            continue;
-        }
-        face.load_face(&f)?;
-        let (fp, err) = if f.nb_children() == 0 {
-            crate::vinert_full::face_full(&mut face, None, loc, eps, l)?
+        // As OCCT: a volume skips a face shared in the same orientation, and internal and
+        // external faces; a surface counts every face once whatever its orientation.
+        let shared = if by_volume {
+            (is_fwd && !fwd.add(&f)) || (is_rvs && !rvs.add(&f))
         } else {
-            dom.init_face(&f);
-            crate::vinert_full::face_full(&mut face, Some(&mut dom), loc, eps, l)?
+            !fwd.add(&f)
+        };
+        if skip_shared && shared {
+            continue;
+        }
+        if !has_surface(&f) || (by_volume && !(is_fwd || is_rvs)) {
+            continue;
+        }
+        faces.push(f);
+    }
+    // A rough scale of every face first: each face's error may be its share of the body's,
+    // however small its own scale (see `vinert_full::adaptive`).
+    let mut budgets = Vec::with_capacity(faces.len());
+    let mut unsigned = 0.0;
+    for f in &faces {
+        face.load_face(f)?;
+        let (u, b) = if f.nb_children() == 0 {
+            crate::vinert_full::face_estimate(kind, &mut face, None, loc)?
+        } else {
+            dom.init_face(f);
+            crate::vinert_full::face_estimate(kind, &mut face, Some(&mut dom), loc)?
+        };
+        unsigned += u;
+        budgets.push(b);
+    }
+    let floor = eps * unsigned / faces.len().max(1) as f64;
+    for (f, mut budget) in faces.iter().zip(budgets) {
+        budget.floor = floor;
+        face.load_face(f)?;
+        let (fp, err) = if f.nb_children() == 0 {
+            crate::vinert_full::face_props(kind, &mut face, None, loc, eps, l, &budget)?
+        } else {
+            dom.init_face(f);
+            crate::vinert_full::face_props(kind, &mut face, Some(&mut dom), loc, eps, l, &budget)?
         };
         error += err;
         props.add(&fp, 1.0)?;
