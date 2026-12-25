@@ -5389,13 +5389,10 @@ fn apply_direct_mod_tracks(
     mod_tracks: &mut [(Shape, Vec<Shape>)],
     mod_pairs: &[(Shape, Shape)],
 ) {
+    // A face may have fallen into several.
     let lookup = |s: &Shape| -> Vec<Shape> {
-        for (old_f, new_f) in mod_pairs {
-            if s.is_same(old_f) {
-                return vec![new_f.clone()];
-            }
-        }
-        Vec::new()
+        let of = mod_pairs.iter().filter(|(old_f, _)| s.is_same(old_f));
+        of.map(|(_, new_f)| new_f.clone()).collect()
     };
     for (_, shapes) in gen_tracks {
         advance_history_shapes(shapes, lookup, |_| false);
@@ -5626,7 +5623,7 @@ fn round_corner_networks(
         apply_direct_mod_tracks(gen_tracks, mod_tracks, &out.modified);
         for (&i, blend) in specs.iter().zip(&out.blends) {
             built.push(i);
-            gen_tracks.push((prepared[i].orig_edge.as_shape().clone(), vec![blend.clone()]));
+            gen_tracks.push((prepared[i].orig_edge.as_shape().clone(), blend.clone()));
         }
         for (v, patch) in out.patches {
             let v = match corners_after.find_index(&v) {

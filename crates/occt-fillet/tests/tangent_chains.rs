@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use occt_bop::Common;
+use occt_bop::{Common, Fuse};
 use occt_brepbuilder::{MakeEdge, MakeFace, MakeWire};
 use occt_check::Analyzer;
 use occt_fillet::MakeFillet;
@@ -228,4 +228,79 @@ fn round_along_a_spline_wall() {
 /// As [`round_top`], but not the edge at the low end.
 fn round_sides(part: &Shape, r: f64) -> Shape {
     round_top_where(part, r, |x| x > 1e-6)
+}
+
+/// A half post so near a plate's rounded rim that the ball at its foot goes on to the rim on the way
+/// round and comes back. The plate's top, which the round reaches the end of twice, falls in two.
+#[test]
+fn round_that_goes_on_to_the_next_face_and_back() {
+    let plate = prism(
+        [-10.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [-8.0, 0.0],
+        &[
+            Go::Line([-8.0, -5.0]),
+            Go::Line([2.0, -5.0]),
+            Go::Line([2.0, -2.0]),
+            Go::Arc([0.0, -2.0], [0.0, 0.0]),
+            Go::Line([-8.0, 0.0]),
+        ],
+        [20.0, 0.0, 0.0],
+    );
+    let post = prism(
+        [0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [3.0, -3.9],
+        &[
+            Go::Arc([0.0, -3.9], [0.0, -0.9]),
+            Go::Arc([0.0, -3.9], [-3.0, -3.9]),
+            Go::Line([-3.0, -6.0]),
+            Go::Line([3.0, -6.0]),
+            Go::Line([3.0, -3.9]),
+        ],
+        [0.0, 0.0, 6.0],
+    );
+    let front = prism(
+        [0.0, 0.0, -9.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [-20.0, -3.9],
+        &[
+            Go::Line([20.0, -3.9]),
+            Go::Line([20.0, 9.0]),
+            Go::Line([-20.0, 9.0]),
+            Go::Line([-20.0, -3.9]),
+        ],
+        [0.0, 0.0, 20.0],
+    );
+    let mut both = Fuse::new(plate, post);
+    both.build();
+    assert!(both.is_done());
+    let part = common(both.shape(), &front);
+    let mut m = IndexedMapOfShape::new();
+    top_exp::map_shapes(&part, ShapeEnum::Edge, &mut m);
+    let mut f = MakeFillet::new(part.clone());
+    for i in 1..=m.extent() {
+        let e: Edge = to_edge(m.find_key(i)).unwrap();
+        let (Some(c), a, b) = brep_tool::curve_transformed(&e).unwrap() else {
+            panic!("an edge without a curve")
+        };
+        let m = c.value(0.5 * (a + b)).unwrap();
+        if m.z().abs() < 1e-9 && (m.x().hypot(m.y() + 3.9) - 3.0).abs() < 1e-6 {
+            f.add_radius(1.0, &e);
+        }
+    }
+    f.build();
+    let out = f
+        .shape()
+        .unwrap_or_else(|e| panic!("{e:?} {:?}", f.last_error()))
+        .clone();
+    assert!(Analyzer::new(&out, true).unwrap().is_valid(&out).unwrap());
+    let ((v0, _), (v, _)) = (volume_area(&part), volume_area(&out));
+    // The top in two, and at each of the post's two faces a round on the plate and one on its rim.
+    // The volume by quadrature (`data/post_near_a_rounded_rim_exact.py`).
+    assert_eq!(faces(&out), faces(&part) + 5);
+    assert!((v - v0 - 2.171_832_09).abs() < 1e-7, "{}", v - v0);
 }

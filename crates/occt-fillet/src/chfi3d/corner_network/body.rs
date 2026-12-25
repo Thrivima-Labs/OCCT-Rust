@@ -19,6 +19,7 @@ use occt_topo::{
 use super::canal::Support;
 use super::fit::*;
 use crate::chfi3d::rolling_ball::project_pnt_on_surface;
+use crate::error::Result;
 
 pub(super) struct BodyEdge {
     /// Forward.
@@ -38,6 +39,19 @@ impl BodyEdge {
     }
     pub(super) fn has_face(&self, f: usize) -> bool {
         self.faces.iter().any(|&(g, _)| g == f)
+    }
+    /// About where on it the edge is nearest to `p`.
+    pub(super) fn beside(&self, p: V3) -> Result<f64> {
+        const N: usize = 64;
+        let mut best = (f64::INFINITY, self.range[0]);
+        for i in 0..=N {
+            let t = self.range[0] + (self.range[1] - self.range[0]) * i as f64 / N as f64;
+            let d = dist(from_pnt(&self.curve.d0(t)?), p);
+            if d < best.0 {
+                best = (d, t);
+            }
+        }
+        Ok(best.1)
     }
     /// The unit tangent at an end, pointing into the edge.
     fn leaving(&self, end: usize) -> Option<V3> {

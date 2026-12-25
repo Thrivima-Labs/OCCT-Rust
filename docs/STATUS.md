@@ -686,6 +686,17 @@ One rule, for every builder that grows or shrinks a solid around a hole or a rou
   this such a chain was refused ("rolling-ball curved edge no longer present on solid") or came out invalid. A chain
   along a spline wall is within 1e-6 of quadrature where OCCT 8.0.2, at any `SetParams`, stays 1.1e-3 off
   (4.100579 against 4.099506). tests/tangent_chains.rs, tests/data/tangent_chains{.cpp,_exact.py}.
+  Three more things the network does since:
+  - a round's contact that leaves its face over a smooth edge away from the round's ends goes on to the next face, and
+    back where it comes back (OCCT's walk changes faces there too). The face it left may fall in two. Rounds along one
+    flat face take the network as well when they do this: the tangent-chain tools rolled on along the flat face's plane
+    and gave a valid solid that was wrong (a half post near a plate's rounded rim: 2.173235 where quadrature and
+    OCCT 8.0.2 give 2.171832, and now ours). A round that goes aside is refused rather than sent on to those tools.
+  - a single edge between two curved faces is rounded by the network too, so its surface is within 1e-9 of the ball's
+    envelope and tangent to its faces to 1e-8 rad (the older rolling-ball step left up to 1e-3 rad, and a second round
+    across it then found corners where there are none).
+  - a ball may roll on past the end of a B-spline face by four radii on its end spans' polynomials, as the older step
+    does since the 3DBenchy hull; a face that would itself have to grow past its surface is refused.
 - brepfill (bench/a3): `developable::developable_surface(c1, c2, from, to, tol)` builds the developable surface
   ruled between two curves (each ruling where one plane touches both), which OCCT does not have (its
   `ThruSections` joins equal parameters). The relation is traced by pseudo-arclength continuation and the

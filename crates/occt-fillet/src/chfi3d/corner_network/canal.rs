@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use occt_geom::{
-    BSplineSurface, CylindricalSurface, GeomCurve, GeomSurface, HCurve, HSurface, Surface,
-    ToroidalSurface,
+    BSplineSurface, Curve, CylindricalSurface, GeomAdaptorSurface, GeomCurve, GeomSurface, HCurve,
+    HSurface, Surface, ToroidalSurface,
 };
 use occt_gp::Ax3;
 use occt_topo::Face;
@@ -22,6 +22,23 @@ use crate::error::{Error, Result};
 
 /// How far a round's surface may be off its ball's envelope: aimed at, and refused past.
 const SKIN_TOL: (f64, f64) = (1e-9, 1e-7);
+
+/// The parameters a surface has points for, and enough past its ends to settle on them.
+pub(super) fn natural(surf: &Surface) -> ((f64, f64), (f64, f64)) {
+    let (u0, u1, v0, v1) = surf.bounds();
+    let open = |per: bool, a: f64, b: f64| {
+        if per || (a < -1e6 && b > 1e6) {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            let e = 1e-6 * (b - a);
+            (a - e, b + e)
+        }
+    };
+    (
+        open(surf.is_u_periodic(), u0, u1),
+        open(surf.is_v_periodic(), v0, v1),
+    )
+}
 
 /// A face a round rests on, carried on past its edges as its surface goes on.
 #[derive(Clone)]
@@ -47,18 +64,7 @@ pub(super) struct Offset {
 
 impl Support {
     pub(super) fn new(face: Face, surf: HSurface, sign: f64) -> Support {
-        let (u0, u1, v0, v1) = surf.bounds();
-        let open = |per: bool, a: f64, b: f64| {
-            if per || (a < -1e6 && b > 1e6) {
-                (f64::NEG_INFINITY, f64::INFINITY)
-            } else {
-                // Enough past its end to settle on it.
-                let e = 1e-6 * (b - a);
-                (a - e, b + e)
-            }
-        };
-        let (lu, hu) = open(surf.is_u_periodic(), u0, u1);
-        let (lv, hv) = open(surf.is_v_periodic(), v0, v1);
+        let ((lu, hu), (lv, hv)) = natural(&surf);
         Support {
             face,
             surf,
@@ -68,11 +74,37 @@ impl Support {
         }
     }
 
+    /// Carry a spline that ends on past its ends by `reach` (at most half its range), its end spans'
+    /// polynomials going on. A ball whose contact leans past the wall its round ends on, or a wall
+    /// the face stops at, still finds where it rests; OCCT walks on the extended surface there.
+    pub(super) fn carry_on(&mut self, reach: f64) -> Result<()> {
+        let ends = match self.surf.as_ref() {
+            Surface::BSpline(_) => true,
+            Surface::LinearExtrusion(e) => matches!(e.basis_curve().as_ref(), Curve::BSpline(_)),
+            _ => false,
+        };
+        if !ends {
+            return Ok(());
+        }
+        let ad = GeomAdaptorSurface::new(&self.surf)?;
+        for (k, more) in [ad.u_resolution(reach), ad.v_resolution(reach)]
+            .into_iter()
+            .enumerate()
+        {
+            let more = more.min(0.5 * (self.hi[k] - self.lo[k]));
+            if more.is_finite() {
+                self.lo[k] -= more;
+                self.hi[k] += more;
+            }
+        }
+        Ok(())
+    }
+
     fn inside(&self, u: f64, v: f64) -> bool {
         u >= self.lo[0] && u <= self.hi[0] && v >= self.lo[1] && v <= self.hi[1]
     }
 
-    /// The point and its derivatives; `None` off the surface's own domain.
+    /// The point and its derivatives; `None` off the surface.
     pub(super) fn d1(&self, u: f64, v: f64) -> Option<(V3, V3, V3)> {
         if !self.inside(u, v) {
             return None;
@@ -454,6 +486,16 @@ impl Path {
         Ok(())
     }
 
+    /// Leave of the path what is between `lo` and `hi`, its edge's vertices at `ends`.
+    pub(super) fn keep(&mut self, (lo, hi): (f64, f64), ends: [f64; 2]) -> Result<()> {
+        let (first, last) = (self.at(lo)?, self.at(hi)?);
+        self.st.retain(|s| s.a > lo + 1e-9 && s.a < hi - 1e-9);
+        self.st.insert(0, first);
+        self.st.push(last);
+        self.at_vertex = ends;
+        Ok(())
+    }
+
     /// Contact parameters near the point `e` of the edge (tangent `t`), from the ball in the
     /// corner of the faces' tangent planes there, or from the last ball `prev`.
     fn first_guess(&self, e: V3, t: V3, prev: Option<[f64; 4]>) -> Option<[f64; 4]> {
@@ -478,22 +520,26 @@ impl Path {
     /// Carry the path on until it covers `[a0, a1]`, or as far as its faces let it go.
     pub(super) fn extend(&mut self, a0: f64, a1: f64) {
         let h = 0.5 * self.pace;
-        while self.range().1 < a1 {
+        // Shorter steps where a face's surface ends.
+        let short = 1e-3 * h;
+        let mut step = h;
+        while self.range().1 < a1 && step > short {
             let last = self.st[self.st.len() - 1];
-            match self.walk(&last, h) {
+            match self.walk(&last, step) {
                 Some(s) => self.st.push(s),
-                None => break,
+                None => step *= 0.5,
             }
         }
         let mut front = Vec::new();
         let mut first = self.st[0];
-        while first.a > a0 {
-            match self.walk(&first, -h) {
+        let mut step = h;
+        while first.a > a0 && step > short {
+            match self.walk(&first, -step) {
                 Some(s) => {
                     front.push(s);
                     first = s;
                 }
-                None => break,
+                None => step *= 0.5,
             }
         }
         front.reverse();
