@@ -446,14 +446,26 @@ its triangles instead of its STEP file, 76 of brep-bench's 705 cases failed; fou
   the writer drops only a triangle two of whose corners are written as one point. A departure: OCCT keeps the flat
   triangles, without a normal.
 - **Two faces joining the same two points of their shared rim** (tangent sheets, as in Viviani's cut) put four
-  triangles on one segment: `tidy::part_shared_chords` cuts all but one of them. A departure.
+  triangles on one segment, and so does one face folded at its pole, or a chord along an edge that is one segment:
+  `tidy::part_shared_chords` cuts all but one of them. Two edges between the same two points that are one segment each
+  would be the same segment: `model_healer::part_doubled_edges` cuts all but one. Departures.
+- **A face that does not end on its rim** (an ear left out beside an arc, a face narrower than its parameter tolerance
+  or whose rim crosses itself as chords; OCCT 7.9.3 leaves the same holes, and marks the last kind failed):
+  `rim_cover::cover_rim` compares each face's triangles with its rim, segment by segment, and fills what is missing;
+  where next to nothing usable was made it triangulates the face from the rim alone (ears, holes bridged) and refines
+  that to the surface. A face that already ends on its rim keeps its triangles as they are. A departure.
+- **`ShapeFixWire::fix_shifted` was a shortened version** that wrote the range of a reversed edge back to front and
+  lost one pcurve of a seam. It is now the whole of OCCT's, and the grown Reuleaux and Meissner bodies use it: each of
+  their torus patches had one pcurve a period away from the rest of its wire.
 
-Still open, 15 of the 76 (`int-scratch/meshbad.sh` in the benchmark notes): plane faces whose chords cross because the
-face is narrower than the deflection, or with an ear left out beside an arc (cnc/flat-end-mill-profile,
-swept/key-carried-along-a-spline, cnc/pocket-with-an-island; OCCT 7.9.3 leaves the same holes), a face that fails
-outright (fillet/variable-radius-to-a-point), trimmed tori (offset/reuleaux-tetrahedron-grown, offset/meissner-body-grown),
-fillet/nurbs-cylinder-rim, fillet/drafted-cross-inside-corners-run-into-its-rounds, swept/tumbling-cube, and solids
-thinner than the deflection asked for.
+Still open, 7 of the 76 (`int-scratch/meshbad.sh` in the benchmark notes): fillet/variable-radius-to-a-point (a face of
+the solid in memory has no wire the mesher can use, and its volume is off; its STEP file is right),
+scale/micron-cylinders-crossed (its integrated volume, not its triangles), singular/block-partitioned-by-saddle-and-plane
+(a partition: more than two faces on an edge), tangent/thin-lens (half a micron thick, against the smallest deflection
+of 2e-7), and three that take over a minute at the deflection that would do: tangent/pole-cap-a-ten-thousandth-high (the
+sphere's grid has as many columns beside the pole as on the equator, as in OCCT), sweep/helical-pipe-forty-turns
+(1.25 million triangles: the search for the circles round a new point grows with their number) and
+scale/plate-drilled-with-ten-thousand-holes (the exact area integral, not the mesh).
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
