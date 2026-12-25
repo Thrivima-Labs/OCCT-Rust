@@ -435,12 +435,28 @@ fn loops_box(ctx: &Ctx, f: &DFace, map: &dyn Fn(P2) -> P2) -> [f64; 4] {
     d
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: fit k times tighter on this thread, for convergence studies (how the solid
+    /// moves as the tolerances shrink). A build never depends on anything but its arguments.
+    pub(crate) static FIT_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+}
+
+fn fit_scale() -> f64 {
+    #[cfg(test)]
+    {
+        FIT_SCALE.with(|k| k.get()).max(1.0)
+    }
+    #[cfg(not(test))]
+    {
+        1.0
+    }
+}
+
 fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], boxes: &FaceBoxes, report: &mut Report) -> Result<Shape, EnvelopeError> {
     let shell = ctx.shell;
     let size = shell.size;
-    // ENVELOPE_FIT_SCALE=k fits k times tighter: for convergence studies (how the solid moves
-    // as the tolerances shrink), never needed for a build
-    let scale = std::env::var("ENVELOPE_FIT_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|k| *k >= 1.0).unwrap_or(1.0);
+    let scale = fit_scale();
     let tol = crate::FIT_TOLERANCE * size / scale;
     // trimming curves are placed to EDGE_TOLERANCE: where two sheets cross at a small angle
     // their crossing is only defined that well, and a trim displaced by δ along nearly

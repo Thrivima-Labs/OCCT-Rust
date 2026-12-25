@@ -351,13 +351,25 @@ cusp), and the graph chart's side was set from a probe placed by the cell's size
 the face. The side now comes from the face's own loop. 8 tip faces; surface error 6.2e-10, curve
 1.0e-9, edges 1e-7; volume 16.610999701619 (gprop, eps 1e-9) against 16.61099981025777 through
 STEP in the harness (1.1e-7 apart, within the bound area × curve error ≈ 8e-8 to 1e-7). 30–55 s,
-most of it the graded tip fits. Tightening (`ENVELOPE_FIT_SCALE` = 4, 16) is refused: the graded
+most of it the graded tip fits. Tightening (4× and 16×, the test-only `assemble::FIT_SCALE` in the
+ignored study `forward_crossed_tumble_tightening`) is refused: the graded
 graph-chart fits stall at 1.9e-10 and 4.7e-11 past 5000 × 150 spans. So forward is accurate to
 about 1e-7, not 1e-9; better needs the cusp-regular chart below.
 
 *Reverse.* A crossing next to a tip was traced twice (a continuation came back across the glue
 it left by; tips 6e-7 apart), which kept the tip cell refusing at every size. Duplicates are now
-dropped (`same_curve`). The refusal is now: "a crossing curve on patch 16 ends inside it (curve
+dropped (`ssi::same_curve`), decided from the crossing equations rather than from how near the
+polylines run (two true crossings can run 1e-5 apart, the sides of a sliver): at nodes of one
+trace the parameter the crossing moves fastest along is fixed, the square system is solved from
+both traces, and Kantorovich's bounds (β = ‖J⁻¹‖, L the Jacobian's Lipschitz constant, residual
+r: each solution within 2βr of a root, roots at least 2/(βL) apart) say one root or two. A node
+where they cannot (β²Lr > 1/4) decides nothing. One root is a regular point of the crossing set,
+on one branch, so two traces through it are one branch; a node saying two and none saying one
+makes two curves; anything else is refused. On reverse the double trace runs wholly next to the
+tip (β 1e6 to 2e7 at its inner nodes): it is decided at its glue end (β 8e4, d 4e-11 against
+δ 4e-9 and a uniqueness radius 6e-7). Tests: the double trace on reverse, two crossings 1e-5
+apart kept as two, one traced twice taken as one, and crossings 1e-12 apart (too near tangent)
+refused. The refusal is now: "a crossing curve on patch 16 ends inside it (curve
 22 side 0 at (8.0922, 0.1863))". Curve 22 runs from the tip at (θ 1.8311, t 1.0781) to patch
 16's side; its side-1 end is on the glue at u = 8.13617 and its continuation (curve 24, on
 patches 16–21) was traced from a seed, but the two ends do not meet within trim's tolerance.

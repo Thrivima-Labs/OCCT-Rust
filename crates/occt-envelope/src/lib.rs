@@ -491,6 +491,62 @@ mod tests {
         assert!((v - 16.610999701619).abs() < 1e-5 * v, "volume {v} ({rep:?})");
     }
 
+    /// On the reverse crossed tumble a continuation came back across the glue it had left by and
+    /// traced a crossing next to a swallowtail's tip again (6e-7 from the first at the tip), and
+    /// the two tips so close refused every tip cell. The second trace is dropped, as the same
+    /// root of the crossing equations at the nodes where they are well conditioned, and no two of
+    /// the curves kept are one.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn the_reverse_crossed_tumble_traces_each_crossing_once() {
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let (l, a) = (45f64.to_radians(), 20f64.to_radians());
+        let (q, u) = ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()]);
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, 1.0).simplified();
+        let (t0, t1) = (-100f64.to_radians(), 100f64.to_radians());
+        // the mesh sweep_canal_report takes
+        let nt = ((96.0 * (t1 - t0)) as usize).clamp(64, 1024);
+        let base = |size: f64| (192, nt, ((8.0 + (size / tool.r).max(1.0).sqrt()) as usize).clamp(12, 64));
+        let (raw, grids) = canal::raw_shell(&tool, &m, t0, t1, &base).unwrap();
+        let mesh = patch::mesh(&raw, &grids).unwrap();
+        ssi::DROPPED.with(|n| n.set(0));
+        let curves = ssi::trace_all(&raw, &mesh).unwrap();
+        assert!(ssi::DROPPED.with(|n| n.get()) >= 1);
+        for i in 0..curves.len() {
+            for j in i + 1..curves.len() {
+                assert_eq!(ssi::same_curve(&raw, &curves[i], &curves[j]), Ok(false), "curves {i} and {j}");
+            }
+        }
+    }
+
+    /// The convergence study behind the crossed tumbles' accuracy (docs/occt-envelope.md): the
+    /// forward tumble fitted 1, 4 and 16 times tighter, with its volume and area or the refusal.
+    #[test]
+    #[ignore = "study: cargo test --release -- --ignored --nocapture tightening"]
+    fn forward_crossed_tumble_tightening() {
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let (l, a) = (45f64.to_radians(), 20f64.to_radians());
+        let (q, u) = ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()]);
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, -1.0);
+        for k in [1.0, 4.0, 16.0] {
+            assemble::FIT_SCALE.with(|c| c.set(k));
+            let t0 = std::time::Instant::now();
+            match sweep_canal_report(&tool, &m, -100f64.to_radians(), 100f64.to_radians()) {
+                Ok((s, rep)) => {
+                    let g = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0;
+                    let ar = occt_gprop::brep_gprop::surface_properties_eps(&s, 1e-9, false).unwrap().0.mass();
+                    eprintln!("×{k}: volume {:.12} area {ar:.12} surface {:.1e} curve {:.1e} ({:.1} s)", g.mass(), rep.max_surface_error, rep.max_curve_error, t0.elapsed().as_secs_f64());
+                }
+                Err(e) => eprintln!("×{k}: refused ({e}) ({:.1} s)", t0.elapsed().as_secs_f64()),
+            }
+        }
+        assemble::FIT_SCALE.with(|c| c.set(1.0));
+    }
+
     /// The tumbling torus at tube ×1.105 (r = 0.5525, not a bench number) was refused: a
     /// crossing's degenerate end, continued by interpolating five nodes over the short range
     /// where they are accurate, was uncertain to 2.9e-8. Fitted by least squares to the denser
