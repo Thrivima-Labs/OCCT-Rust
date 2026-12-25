@@ -175,9 +175,12 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     ends along them) are classed by the twist's rate of change. Before, any face sliding within
     itself at any instant was refused.
   - **Paths in pieces.** `RigidMotion::breaks` / `piece` / `steady_on` (occt-motion): a path's joints
-    (B-spline knots below C²), and under the following frame its inflections (zeros of `c′ × c″`, where
-    the frame stops turning and the tool's flat sides lie along the path; a Bézier is a B-spline of
-    one span), cut it into smooth pieces. At such an end a face lying along the path is split by the
+    (B-spline knots below C²; a Bézier is a B-spline of one span) cut it into smooth pieces, and so do
+    its stops (`RigidMotion::stops`: under the following frame the inflections, zeros of `c′ × c″`, where
+    the frame stops turning), but only for a tool with a face the bare slide there keeps within itself
+    (a flat side along the path; `general_cuts` names the cuts): a round mill runs through in one piece,
+    as cutting it there swept it twice and united the halves (bull-nose-carried-along-a-spline 1.8 s →
+    8.7 s CPU in 6625932, back to one piece now). At such an end a face lying along the path is split by the
     characteristic curves of the twist's rate, the limit from inside: a D-shaped prism along the S of
     key-carried-along-a-spline to its inflection, 3e-8 against Green's theorem on its offsets, 0.2 s.
     The key itself is still refused there: past its outer side its corners dig further out than the

@@ -1225,6 +1225,33 @@ fn closed_cut(tl: &Tool, a: &Analysis, ci: usize, dir: V3) -> Result<f64> {
 /// The faces the motion keeps in their own planes from start to end (sliding within themselves
 /// at the start, the middle and the end; every node checks it again): they must be flat and
 /// square to one direction.
+/// The instants of `stops` ([`RigidMotion::stops`]: the motion stops turning there) at which
+/// the sweep of `tl` must be cut: those where a face that does not keep to its own plane
+/// throughout (see [`Ctx`]) slides within itself, as a flat side lying along the path does. Such
+/// a face changes from trailing to leading there, which the general route sweeps only at an end
+/// of its range; a tool with no such face (a mill whose sides are round) is swept through the
+/// stop in one piece.
+pub(crate) fn stops_to_cut(
+    tl: &Tool,
+    m: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+    stops: &[f64],
+) -> Result<Vec<f64>> {
+    if stops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ctx = flat_faces(tl, m, t0, t1)?;
+    let mut out = Vec::new();
+    for &t in stops {
+        let (_, _, fr) = instant(m, t, tl.scale)?;
+        if (0..tl.faces.len()).any(|fi| !ctx.flat[fi] && crate::contact::inert(tl, &fr, fi)) {
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
 fn flat_faces(tl: &Tool, m: &dyn RigidMotion, t0: f64, t1: f64) -> Result<Ctx> {
     let frs: Vec<Frame> = [t0, 0.5 * (t0 + t1), t1]
         .iter()
