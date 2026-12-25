@@ -43,10 +43,10 @@ use occt_sewing::Sewing;
 use occt_topo::brep::tool as brep_tool;
 use occt_topo::top_abs::State;
 use occt_topo::top_exp;
-use occt_topo::topods::{edge as to_edge, face as to_face, shell as to_shell};
+use occt_topo::topods::{edge as to_edge, face as to_face, shell as to_shell, Iterator as TIterator};
 use occt_topo::{
-    Builder as BRepBuilder, Edge, Face, IndexedDataMapOfShapeListOfShape, IndexedMapOfShape,
-    Orientation, Shape, ShapeEnum, Vertex,
+    Builder as BRepBuilder, Edge, Face, IndexedDataMapOfShape, IndexedDataMapOfShapeListOfShape,
+    IndexedMapOfShape, Location, Orientation, Shape, ShapeEnum, Vertex,
 };
 
 use crate::chfi3d::corner_network;
