@@ -75,9 +75,9 @@ struct Ctx {
 static NEXT_CTX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
-    /// The last pose asked for on this thread: (context, t's bits, each step's (sin, cos)). Fits
-    /// evaluate many spine angles at one t.
-    static POSE: std::cell::RefCell<(u64, u64, Vec<(f64, f64)>)> = const { std::cell::RefCell::new((u64::MAX, 0, Vec::new())) };
+    /// The poses asked for on this thread, by t's bits, for one context: a surface fit's rows
+    /// run over the spine angle and each visits the same times (each step's (sin, cos)).
+    static POSES: std::cell::RefCell<(u64, std::collections::HashMap<u64, Vec<(f64, f64)>>)> = std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new()));
 }
 
 impl Ctx {
@@ -89,13 +89,15 @@ impl Ctx {
     fn frame(&self, th: f64, t: f64) -> (V3, V3, V3) {
         let c = self.tool.spine.point(th);
         let tg = self.tool.spine.tangent(th);
-        let (s, st, sth) = POSE.with(|p| {
+        let (s, st, sth) = POSES.with(|p| {
             let mut p = p.borrow_mut();
-            if p.0 != self.id || p.1 != t.to_bits() {
-                *p = (self.id, t.to_bits(), self.motion.turns_at(t));
+            if p.0 != self.id || p.1.len() >= 1 << 14 {
+                p.0 = self.id;
+                p.1.clear();
             }
-            let (s, st) = self.motion.apply_d1_with(t, &p.2, c);
-            (s, st, self.motion.apply_vec_with(&p.2, tg))
+            let sc = p.1.entry(t.to_bits()).or_insert_with(|| self.motion.turns_at(t));
+            let (s, st) = self.motion.apply_d1_with(t, sc, c);
+            (s, st, self.motion.apply_vec_with(sc, tg))
         });
         let e = unit(sth);
         let w = unit(sub(st, scale(e, dot(st, e))));

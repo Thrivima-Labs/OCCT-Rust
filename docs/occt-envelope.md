@@ -292,8 +292,10 @@ edges.)
 tumbling torus in the canal sheets' frames, each evaluation recomputing every step's sine and
 cosine. `CompoundMotion::turns_at(t)` gives each step's `(sin, cos)`, and `apply_d1_with` /
 `apply_vec_with` use them through `rotate_vec_sc`, the arithmetic `rotate_vec` itself ends in:
-the canal keeps the last pose per thread (context id, `t`'s bits), and its outputs are the same
-to the bit (tori half, thin, torus, full; hypoid, cube, worm wheel compared whole). Face boxes are
+the canal keeps the poses per thread by `t`'s bits (one context at a time, cleared at 16384), since
+a surface fit's rows run over the spine angle and each visits the same times: counted on the
+half and full turns, 1.7M and 10.5M frames need 0.65M and 1.9M poses (a one-pose cache missed
+82% and 70%). Its outputs are the same to the bit (tori half, thin, torus, full; hypoid, cube, worm wheel compared whole). Face boxes are
 computed once per face. Not done: the worm wheel's face boxes are dominated by golden-section
 refinements (about 80k, some 4.8M curve points), because near-flat coordinates sampled at
 rounding noise make many samples local extremes. Skipping them needs a proved bound on the
