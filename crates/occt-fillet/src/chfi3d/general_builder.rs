@@ -369,6 +369,30 @@ fn shape_volume(s: &Shape) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// How much larger `after` is than `before`, measured on the faces they do not share.
+fn volume_between(before: &Shape, after: &Shape) -> Result<f64> {
+    let faces = |s: &Shape| {
+        let mut m = IndexedMapOfShape::new();
+        top_exp::map_shapes(s, ShapeEnum::Face, &mut m);
+        m
+    };
+    let (old, new) = (faces(before), faces(after));
+    let of = |a: &IndexedMapOfShape, b: &IndexedMapOfShape| -> Result<f64> {
+        let bb = BRepBuilder;
+        let all = bb.make_compound();
+        for i in 1..=a.extent() {
+            if !b.contains(a.find_key(i)) {
+                bb.add(all.as_shape(), a.find_key(i))?;
+            }
+        }
+        // (from the same origin for both: neither compound is located)
+        occt_gprop::brep_gprop::volume_properties_full(all.as_shape(), 1e-9, false)
+            .map(|v| v.0.mass())
+            .map_err(|_| Error::NotDone("a solid's volume could not be measured"))
+    };
+    Ok(of(&new, &old)? - of(&old, &new)?)
+}
+
 /// Unwrap a single-solid Compound returned by `occt_bop` into its Solid.
 fn unwrap_single_solid(s: Shape) -> Result<Shape> {
     if s.is_null() {
@@ -3700,6 +3724,232 @@ fn without_placements(s: &Shape) -> Result<Unplaced> {
     Unplaced::new(s).map_err(|e| Error::Message(e.to_string()))
 }
 
+/// The solid to work on: its locations baked in, and edges that are not marked as running along their curves on
+/// the faces at the same parameters (a prism's over a B-spline are not) made to. The Booleans do that to their
+/// arguments; a round that needs none keeps the edges beside it as they are.
+fn ready_to_round(s: &Shape) -> Result<(Shape, IndexedDataMapOfShape<Shape>)> {
+    let unmarked = |s: &Shape| -> Result<Vec<Edge>> {
+        let mut m = IndexedMapOfShape::new();
+        top_exp::map_shapes(s, ShapeEnum::Edge, &mut m);
+        let mut out = Vec::new();
+        for i in 1..=m.extent() {
+            let e = to_edge(m.find_key(i))?;
+            let marked = brep_tool::same_range(&e) && brep_tool::same_parameter(&e);
+            if !marked && !brep_tool::degenerated(&e) {
+                out.push(e);
+            }
+        }
+        Ok(out)
+    };
+    let any = !unmarked(s)?.is_empty();
+    let out = rebuilt(s, any)?;
+    if any {
+        let apart = |_| Error::NotDone("the solid's edges do not run along their curves on its faces");
+        for e in unmarked(&out.0)? {
+            occt_brepbuilder2::brep_lib::same_range(&e, 1e-5).map_err(apart)?;
+        }
+        occt_brepbuilder2::brep_lib::same_parameter_shape(&out.0, 1e-5, false).map_err(apart)?;
+    }
+    Ok(out)
+}
+
+/// The solid with new vertices, edges and faces where any of them is placed, or `anyway`.
+fn rebuilt(s: &Shape, anyway: bool) -> Result<(Shape, IndexedDataMapOfShape<Shape>)> {
+    let mut has_loc = anyway || !s.location().is_identity();
+    // A face or an edge may also lie where its own surface or curve is placed: a Boolean's result keeps the place
+    // of a prism's moved cap there.
+    let mut ex = occt_topo::Explorer::find(s, ShapeEnum::Face);
+    while !has_loc && ex.more() {
+        let f = to_face(ex.current())?;
+        has_loc = !f.location().is_identity() || !brep_tool::surface(&f).1.is_identity();
+        ex.next();
+    }
+    let mut ex = occt_topo::Explorer::find(s, ShapeEnum::Edge);
+    while !has_loc && ex.more() {
+        let e = to_edge(ex.current())?;
+        has_loc = !e.location().is_identity() || !brep_tool::curve(&e).1.is_identity();
+        ex.next();
+    }
+    let mut face_map: IndexedDataMapOfShape<Shape> = IndexedDataMapOfShape::new();
+    if !has_loc {
+        return Ok((s.clone(), face_map));
+    }
+
+    let bb = BRepBuilder;
+    let mut vert_map: IndexedDataMapOfShape<Vertex> = IndexedDataMapOfShape::new();
+    let mut edge_map: IndexedDataMapOfShape<Edge> = IndexedDataMapOfShape::new();
+
+    // Helper: key shape with Forward orientation and accumulated location.
+    let key_of = |sh: &Shape, loc: &Location| -> Shape {
+        let mut k = sh.located(loc.clone());
+        k.set_orientation(Orientation::Forward);
+        k
+    };
+
+    let rebuild_vertex = |v_sh: &Shape,
+                          parent_loc: &Location,
+                          vmap: &mut IndexedDataMapOfShape<Vertex>|
+     -> Vertex {
+        let acc = parent_loc.multiplied(v_sh.location());
+        let k = key_of(v_sh, &acc);
+        if let Some(nv) = vmap.seek(&k) {
+            return nv.clone();
+        }
+        let v_at = occt_topo::topods::vertex(&k).unwrap();
+        let p = brep_tool::pnt(&v_at);
+        let tol = brep_tool::tolerance_vertex(&v_at);
+        let nv = bb.make_vertex(&p, tol);
+        vmap.add(&k, nv.clone());
+        nv
+    };
+
+    let rebuild_edge = |e_sh: &Shape,
+                        parent_loc: &Location,
+                        vmap: &mut IndexedDataMapOfShape<Vertex>,
+                        emap: &mut IndexedDataMapOfShape<Edge>|
+     -> Result<Edge> {
+        let acc = parent_loc.multiplied(e_sh.location());
+        let k = key_of(e_sh, &acc);
+        if let Some(ne) = emap.seek(&k) {
+            return Ok(ne.clone());
+        }
+        let e_at = to_edge(&k)?;
+        let tol = brep_tool::tolerance_edge(&e_at);
+        let (c_opt, c_loc, first, last) = brep_tool::curve(&e_at);
+        let new_c = match c_opt {
+            Some(c) => Some(Arc::new(c.transformed(c_loc.transformation())?)),
+            None => None,
+        };
+        let ne = bb.make_edge(new_c, tol);
+        if brep_tool::degenerated(&e_at) {
+            bb.degenerated(&ne, true)?;
+        }
+        let _ = bb.same_parameter(&ne, brep_tool::same_parameter(&e_at));
+        let _ = bb.same_range(&ne, brep_tool::same_range(&e_at));
+
+        let mut it_v = TIterator::new(e_sh, false, false);
+        while it_v.more() {
+            let v_child = it_v.value();
+            let v_ori = v_child.orientation();
+            let nv = rebuild_vertex(v_child, &acc, vmap);
+            let nv_ori = nv.oriented(v_ori);
+            bb.add(&ne, &nv_ori)?;
+            let v_at_in_e = occt_topo::topods::vertex(&v_child.located(acc.multiplied(v_child.location())))?
+                .oriented(v_ori);
+            if let Ok(par) = brep_tool::parameter(&v_at_in_e, &e_at) {
+                let _ = bb.update_vertex_on_edge(&nv_ori, par, &ne, tol);
+            }
+            it_v.next();
+        }
+        if first <= last && first.is_finite() && last.is_finite() {
+            let _ = bb.range(&ne, first, last, false);
+        }
+        emap.add(&k, ne.clone());
+        Ok(ne)
+    };
+
+    let rebuild_face = |f_sh: &Shape,
+                        parent_loc: &Location,
+                        vmap: &mut IndexedDataMapOfShape<Vertex>,
+                        emap: &mut IndexedDataMapOfShape<Edge>,
+                        fmap: &mut IndexedDataMapOfShape<Shape>|
+     -> Result<Face> {
+        let acc = parent_loc.multiplied(f_sh.location());
+        let k = key_of(f_sh, &acc);
+        if let Some(nf_sh) = fmap.seek(&k) {
+            return Ok(to_face(nf_sh)?);
+        }
+        let f_at = to_face(&k)?;
+        let tol = brep_tool::tolerance_face(&f_at);
+        let (s_opt, s_loc) = brep_tool::surface(&f_at);
+        let new_s = match s_opt {
+            Some(s) => Some(Arc::new(s.transformed(s_loc.transformation())?)),
+            None => None,
+        };
+        let nf = bb.make_face(new_s, tol);
+
+        let mut it_w = TIterator::new(f_sh, false, false);
+        while it_w.more() {
+            let w_child = it_w.value();
+            let w_ori = w_child.orientation();
+            let w_acc = acc.multiplied(w_child.location());
+            let nw = bb.make_wire();
+            let mut it_e = TIterator::new(w_child, false, false);
+            while it_e.more() {
+                let e_child = it_e.value();
+                let e_ori = e_child.orientation();
+                let ne = rebuild_edge(e_child, &w_acc, vmap, emap)?;
+
+                // Copy pcurve(s) for this edge on this face (unchanged under rigid surface transform).
+                let e_at_k = key_of(e_child, &w_acc.multiplied(e_child.location()));
+                let e_at = to_edge(&e_at_k)?;
+                let e_tol = brep_tool::tolerance_edge(&e_at);
+                if brep_tool::is_closed_on_face(&e_at, &f_at) {
+                    let ef = e_at.oriented(Orientation::Forward);
+                    let er = e_at.oriented(Orientation::Reversed);
+                    let (c1, _, _, _) = brep_tool::curve_on_surface(&ef, &f_at);
+                    let (c2, _, _, _) = brep_tool::curve_on_surface(&er, &f_at);
+                    if c1.is_some() || c2.is_some() {
+                        let _ = bb.update_edge_pcurves_face(&ne, c1, c2, &nf, e_tol);
+                    }
+                } else {
+                    let (pc, fp, lp, _) = brep_tool::curve_on_surface(&e_at, &f_at);
+                    if let Some(pc) = pc {
+                        let _ = bb.update_edge_pcurve_face(&ne, Some(pc), &nf, e_tol);
+                        if fp <= lp && fp.is_finite() && lp.is_finite() {
+                            let _ = bb.range(&ne, fp, lp, false);
+                        }
+                    }
+                }
+
+                bb.add(&nw, &ne.oriented(e_ori))?;
+                it_e.next();
+            }
+            nw.set_closed(w_child.closed());
+            bb.add(&nf, &nw.oriented(w_ori))?;
+            it_w.next();
+        }
+        fmap.add(&k, nf.as_shape().clone());
+        Ok(nf)
+    };
+
+    let root_loc = s.location().clone();
+    let rebuild_shell = |sh_shape: &Shape,
+                         parent_loc: &Location,
+                         vmap: &mut IndexedDataMapOfShape<Vertex>,
+                         emap: &mut IndexedDataMapOfShape<Edge>,
+                         fmap: &mut IndexedDataMapOfShape<Shape>|
+     -> Result<Shape> {
+        let acc = parent_loc.multiplied(sh_shape.location());
+        let nsh = bb.make_shell();
+        let mut it_f = TIterator::new(sh_shape, false, false);
+        while it_f.more() {
+            let f_child = it_f.value();
+            let f_ori = f_child.orientation();
+            let nf = rebuild_face(f_child, &acc, vmap, emap, fmap)?;
+            bb.add(&nsh, &nf.oriented(f_ori))?;
+            it_f.next();
+        }
+        nsh.set_closed(sh_shape.closed());
+        Ok(nsh.into_shape())
+    };
+
+    if s.shape_type() == ShapeEnum::Solid {
+        let nsol = bb.make_solid();
+        let mut it_sh = TIterator::new(s, false, false);
+        while it_sh.more() {
+            let sh_child = it_sh.value();
+            let sh_ori = sh_child.orientation();
+            let nsh = rebuild_shell(sh_child, &root_loc, &mut vert_map, &mut edge_map, &mut face_map)?;
+            bb.add(&nsol, &nsh.oriented(sh_ori))?;
+            it_sh.next();
+        }
+        Ok((nsol.into_shape().oriented(s.orientation()), face_map))
+    } else {
+        Ok((s.clone(), face_map))
+    }
+}
+
 /// A single oriented segment in a planar tangent chain on common planar face `F_p`.
 #[derive(Clone)]
 enum TangentChainSegKind {
@@ -5175,20 +5425,19 @@ fn apply_direct_mod_tracks(
     gen_tracks: &mut [(Shape, Vec<Shape>)],
     mod_tracks: &mut [(Shape, Vec<Shape>)],
     mod_pairs: &[(Shape, Shape)],
+    gone: Option<&Shape>,
 ) {
+    // A face may have fallen into several.
     let lookup = |s: &Shape| -> Vec<Shape> {
-        for (old_f, new_f) in mod_pairs {
-            if s.is_same(old_f) {
-                return vec![new_f.clone()];
-            }
-        }
-        Vec::new()
+        let of = mod_pairs.iter().filter(|(old_f, _)| s.is_same(old_f));
+        of.map(|(_, new_f)| new_f.clone()).collect()
     };
+    let gone = |s: &Shape| gone.is_some_and(|f| s.is_same(f));
     for (_, shapes) in gen_tracks {
-        advance_history_shapes(shapes, lookup, |_| false);
+        advance_history_shapes(shapes, lookup, gone);
     }
     for (_, shapes) in mod_tracks {
-        advance_history_shapes(shapes, lookup, |_| false);
+        advance_history_shapes(shapes, lookup, gone);
     }
 }
 
@@ -5326,12 +5575,13 @@ fn merge_swallowed_tiny_face_specs(prepared: &mut Vec<PreparedSpec>) {
     }
 }
 
-/// Build the concave constant-radius fillets that meet each other at sharp corners, each connected
-/// group at once (`corner_network`), take them off `prepared` and put their faces on the tracks.
-/// Gives the volume of `current` when it changed.
+/// Build the concave constant-radius fillets that meet each other at sharp corners, and the chains
+/// of edges in line, concave or convex, that go from face to face, each connected group at once
+/// (`corner_network`), take them off `prepared` and put their faces on the tracks. Gives the volume
+/// of `current` when it changed.
 ///
-/// A group between planes that the network turns down goes on to the steps below, whose tool solids
-/// meet along planes there. Between curved faces they do not (their flat ends would stay in the
+/// A chain, or a group between planes, that the network turns down goes on to the steps below, whose
+/// tool solids meet along planes there. Between curved faces they do not (their flat ends would stay in the
 /// result): there the refusal is the answer.
 fn round_corner_networks(
     unwrapped: &Shape,
@@ -5340,17 +5590,20 @@ fn round_corner_networks(
     gen_tracks: &mut Vec<(Shape, Vec<Shape>)>,
     mod_tracks: &mut [(Shape, Vec<Shape>)],
 ) -> Result<Option<f64>> {
-    let radius = |sp: &PreparedSpec| -> Option<f64> {
+    let radius = |sp: &PreparedSpec, convex: bool| -> Option<f64> {
         let OpParams::Fillet { r1, r2, variable: false, .. } = sp.op else { return None };
-        let concave = match sp.geom {
-            PreparedGeom::PlanarPlanar { swallowed_tiny_face, is_convex, .. } => !is_convex && !swallowed_tiny_face,
+        let ours = match sp.geom {
+            PreparedGeom::PlanarPlanar { swallowed_tiny_face, is_convex, .. } => {
+                is_convex == convex && !swallowed_tiny_face
+            }
             PreparedGeom::PlanarCylinderLine { is_convex, .. }
             | PreparedGeom::AxisymmetricCircle { is_convex, .. }
-            | PreparedGeom::RollingBall { is_convex, .. } => !is_convex,
+            | PreparedGeom::RollingBall { is_convex, .. } => is_convex == convex,
         };
-        (concave && r1 == r2).then_some(r1)
+        (ours && r1 == r2).then_some(r1)
     };
-    if prepared.iter().filter(|sp| radius(sp).is_some()).count() < 2 {
+    let count = |convex| prepared.iter().filter(|sp| radius(sp, convex).is_some()).count();
+    if count(false) < 2 && count(true) < 2 {
         return Ok(None);
     }
     // The same edges on `current`, whose locations are baked in.
@@ -5364,18 +5617,25 @@ fn round_corner_networks(
         0 => None,
         i => Some(after.find_key(i).clone()),
     };
-    let (mut wanted, mut which, mut others) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, sp) in prepared.iter().enumerate() {
-        let Some(e) = on_current(&sp.orig_edge) else { return Ok(None) };
-        match radius(sp) {
-            Some(r) => {
-                wanted.push((e, r));
-                which.push(i);
+    let mut networks = Vec::new();
+    for convex in [false, true] {
+        let (mut wanted, mut which, mut others) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, sp) in prepared.iter().enumerate() {
+            let Some(e) = on_current(&sp.orig_edge) else { return Ok(None) };
+            match radius(sp, convex) {
+                Some(r) => {
+                    wanted.push((e, r));
+                    which.push(i);
+                }
+                None => others.push(e),
             }
-            None => others.push(e),
+        }
+        for net in corner_network::networks(current, &wanted, &others, convex)? {
+            let edges: Vec<(Shape, f64)> = net.edges.iter().map(|&k| wanted[k].clone()).collect();
+            let specs: Vec<usize> = net.edges.iter().map(|&k| which[k]).collect();
+            networks.push((net, edges, specs));
         }
     }
-    let networks = corner_network::networks(current, &wanted, &others)?;
     if networks.is_empty() {
         return Ok(None);
     }
@@ -5384,25 +5644,31 @@ fn round_corner_networks(
     top_exp::map_shapes(current, ShapeEnum::Vertex, &mut corners_after);
     let mut vol: Option<f64> = None;
     let mut built: Vec<usize> = Vec::new();
-    for net in networks {
-        let edges: Vec<(Shape, f64)> = net.edges.iter().map(|&k| wanted[k].clone()).collect();
-        let out = match corner_network::round_network(current, &edges) {
+    for (net, edges, specs) in networks {
+        let out = match corner_network::round_network(current, &edges, net.convex) {
             Ok(out) => out,
-            Err(_) if net.planar => continue,
+            Err(_) if net.optional => continue,
             Err(e) => return Err(e),
         };
         let vol_before = vol.unwrap_or_else(|| shape_volume(current));
         let vol_after = shape_volume(&out.solid);
-        if !vol_after.is_finite() || vol_after <= vol_before + 1e-12 {
-            if net.planar {
+        let mut grown = if net.convex { vol_before - vol_after } else { vol_after - vol_before };
+        if grown <= 1e-12 {
+            // On trimmed splines the quick volume may be off by more than a round is worth.
+            if let Ok(more) = volume_between(current, &out.solid) {
+                grown = if net.convex { -more } else { more };
+            }
+        }
+        if !grown.is_finite() || grown <= 1e-12 {
+            if net.optional {
                 continue;
             }
             return Err(Error::NotDone("concave fillet/chamfer did not add material"));
         }
-        apply_direct_mod_tracks(gen_tracks, mod_tracks, &out.modified);
-        for (&k, blend) in net.edges.iter().zip(&out.blends) {
-            built.push(which[k]);
-            gen_tracks.push((prepared[which[k]].orig_edge.as_shape().clone(), vec![blend.clone()]));
+        apply_direct_mod_tracks(gen_tracks, mod_tracks, &out.modified, out.gone.as_ref());
+        for (&i, blend) in specs.iter().zip(&out.blends) {
+            built.push(i);
+            gen_tracks.push((prepared[i].orig_edge.as_shape().clone(), blend.clone()));
         }
         for (v, patch) in out.patches {
             let v = match corners_after.find_index(&v) {
@@ -5485,7 +5751,7 @@ fn run_general_ops(
     }
 
     let unwrapped = unwrap_single_solid(input.clone())?;
-    let mut current = unwrapped.clone();
+    let (mut current, baked_faces) = ready_to_round(&unwrapped)?;
     let mut gen_tracks: Vec<(Shape, Vec<Shape>)> = Vec::new();
     let mut mod_tracks: Vec<(Shape, Vec<Shape>)> = Vec::new();
 
@@ -5495,7 +5761,13 @@ fn run_general_ops(
         for f in [&sp.orig_f1, &sp.orig_f2] {
             if tracked_face_keys.find_index(f.as_shape()) == 0 {
                 tracked_face_keys.add(f.as_shape());
-                mod_tracks.push((f.as_shape().clone(), vec![f.as_shape().clone()]));
+                let mut k = f.as_shape().clone();
+                k.set_orientation(Orientation::Forward);
+                let mapped = baked_faces
+                    .seek(&k)
+                    .cloned()
+                    .unwrap_or_else(|| f.as_shape().clone());
+                mod_tracks.push((f.as_shape().clone(), vec![mapped]));
             }
         }
     }
@@ -5545,7 +5817,7 @@ fn run_general_ops(
                 if !*is_convex && vol_after <= vol_before + 1e-12 {
                     return Err(Error::NotDone("concave rolling-ball fillet/chamfer did not add material"));
                 }
-                apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                 for &sp_idx in spec_indices {
                     gen_tracks.push((prepared[sp_idx].orig_edge.as_shape().clone(), blends.clone()));
                 }
@@ -5584,7 +5856,7 @@ fn run_general_ops(
                         && ((*is_convex && vol_after < vol_before - 1e-12)
                             || (!*is_convex && vol_after > vol_before + 1e-12));
                     if vol_ok {
-                        apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                        apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                         for &sp_idx in spec_indices {
                             gen_tracks.push((
                                 prepared[sp_idx].orig_edge.as_shape().clone(),
@@ -5613,7 +5885,7 @@ fn run_general_ops(
                 {
                     let vol_after = shape_volume(&next);
                     if vol_after.is_finite() && vol_after > vol_before + 1e-12 {
-                        apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                        apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                         gen_tracks.push((sp.orig_edge.as_shape().clone(), blends));
                         current_vol = Some(vol_after);
                         current = next;
@@ -5712,7 +5984,7 @@ fn run_general_ops(
                     if !is_convex && vol_after <= vol_before + 1e-12 {
                         return Err(Error::NotDone("concave variable-radius fillet did not add material"));
                     }
-                    apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                    apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                     gen_tracks.push((sp.orig_edge.as_shape().clone(), blends));
                     current_vol = Some(vol_after);
                     current = next;

@@ -920,6 +920,50 @@ refused. The fillet and chamfer builders work on such a copy when their input is
   of the change off), all seventeen roots at once dV 12674.316647403, dA -3935.309538159 (2.5e-9, 9.7e-11), a small
   bar with a roof 8 degrees from flat, a 60-70-50 degree wedge, a pocket with leaning walls.
   tests/nist_ctc_05.rs, tests/corner_network.rs; quadrature in tests/data/{nist_ctc_05_corners,roof_rounds}_exact.py.
+- fillet (bench/a1): constant-radius rounds along edges in line, concave or convex, whose faces change from edge to
+  edge (a rim whose top and whose walls are each several smooth faces) are built by the same network: one ball goes
+  along them all. Its contacts pass the smooth edges beside the chain at two places; between them the ball rests on
+  the next face at one side only, and that stretch is a round of its own (OCCT splits its `SurfData` there). Convex
+  chains are rounded as the concave ones of the solid turned inside out. A chain round one flat face stays with the
+  exact tangent-chain tools, and one the network refuses goes on to the older tools as before. Curves are fitted by halving only the spans that are off (at most 4 : 1 between neighbours), so a
+  wall that is a C2 spline (its curvature's slope jumps at the knots) is met to 1e-9 with a few short spans. Before
+  this such a chain was refused ("rolling-ball curved edge no longer present on solid") or came out invalid. A chain
+  along a spline wall is within 1e-6 of quadrature where OCCT 8.0.2, at any `SetParams`, stays 1.1e-3 off
+  (4.100579 against 4.099506). tests/tangent_chains.rs, tests/data/tangent_chains{.cpp,_exact.py}.
+  Three more things the network does since:
+  - a round's contact that leaves its face over a smooth edge away from the round's ends goes on to the next face, and
+    back where it comes back (OCCT's walk changes faces there too). The face it left may fall in two. Rounds along one
+    flat face take the network as well when they do this: the tangent-chain tools rolled on along the flat face's plane
+    and gave a valid solid that was wrong (a half post near a plate's rounded rim: 2.173235 where quadrature and
+    OCCT 8.0.2 give 2.171832, and now ours). A round that goes aside is refused rather than sent on to those tools.
+  - a single edge between two curved faces is rounded by the network too, so its surface is within 1e-9 of the ball's
+    envelope and tangent to its faces to 1e-8 rad (the older rolling-ball step left up to 1e-3 rad, and a second round
+    across it then found corners where there are none).
+  - a ball may roll on past the end of a B-spline face by four radii on its end spans' polynomials, as the older step
+    does since the 3DBenchy hull; a face that would itself have to grow past its surface is refused.
+  - corners of convex edges are built here too when one of their faces is curved (between planes the older tools round
+    them exactly). They were refused ("rolling-ball curved edge no longer present on solid", "boolean cut failed").
+  - a round may end in a point, where its two faces and the one it runs out on are tangent: two rounds of a pocket's
+    floor meet in a mitre, and the round up the pocket's corner goes on down the mitre until it is no more. The last
+    ball is found where the two faces share point and normal (their edge is known too badly there), and the round's
+    face closes with a degenerated edge. This was refused ("degenerate rolling-ball arc angle").
+  - the check that a round takes away or adds something measures the changed faces to 1e-9 when the quick volume says
+    it does not: that is off by 1e-4 of the part on trimmed splines, more than a small round is worth.
+  - a ring round one flat face goes to the older exact steps only when its edges are lines and arcs; one with elliptic
+    corners (a leaning post under a plate) is built here. It was refused ("closed rolling-ball loops with > 2 split
+    edges"), as was any ring next to a face whose surface is placed inside the face (a Boolean leaves a prism's moved
+    cap so): such places are now baked in first, like those of the faces themselves. Edges of the solid not marked as
+    running along their curves on the faces at the same parameters are made to first, as a Boolean does.
+  - a ring round a narrow face may swallow it: where the smooth edges at the face's other side are nearer than the
+    ball's contacts would be, the ball is followed on the faces beyond it, all the way round, and the face is no more
+    (a lid's lower edge, the lid hardly standing out over a post with a round under it). Its contacts change faces in
+    turn at either side; a ring that would swallow only part of the face is refused. It was built as if
+    the face went on, valid and wrong (2.1968 less). Against a closed form 1.063352966 (OCCT 8.0.2 1.063270711), on a strip of uneven width against
+    quadrature 1.348992226 (OCCT 1.348658525), within 1e-7. tests/swallowed_face.rs, tests/data/swallowed_face*.
+  Exact: a mitre's crease takes 0.436655316 (quadrature; OCCT 8.0.2 0.43856), a drum over a floor and a ramp with all
+  edges rounded has 3290.513243 (Steiner's formula; OCCT 3290.5156), the ring round a post with elliptic corners adds
+  12.290011494 (Steiner; OCCT 12.290011163), all within 1e-7. tests/fading_rounds.rs,
+  tests/data/fading_rounds{.cpp,_exact.py}.
 - brepfill (bench/a3): `developable::developable_surface(c1, c2, from, to, tol)` builds the developable surface
   ruled between two curves (each ruling where one plane touches both), which OCCT does not have (its
   `ThruSections` joins equal parameters). The relation is traced by pseudo-arclength continuation and the

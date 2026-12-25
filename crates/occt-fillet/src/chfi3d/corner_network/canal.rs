@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use occt_geom::{
-    BSplineSurface, CylindricalSurface, GeomCurve, GeomSurface, HCurve, HSurface, Surface,
+    BSplineSurface, Curve, CylindricalSurface, GeomCurve, GeomSurface, HCurve, HSurface, Surface,
     ToroidalSurface,
 };
 use occt_gp::Ax3;
@@ -22,6 +22,23 @@ use crate::error::{Error, Result};
 
 /// How far a round's surface may be off its ball's envelope: aimed at, and refused past.
 const SKIN_TOL: (f64, f64) = (1e-9, 1e-7);
+
+/// The parameters a surface has points for, and enough past its ends to settle on them.
+pub(super) fn natural(surf: &Surface) -> ((f64, f64), (f64, f64)) {
+    let (u0, u1, v0, v1) = surf.bounds();
+    let open = |per: bool, a: f64, b: f64| {
+        if per || (a < -1e6 && b > 1e6) {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            let e = 1e-6 * (b - a);
+            (a - e, b + e)
+        }
+    };
+    (
+        open(surf.is_u_periodic(), u0, u1),
+        open(surf.is_v_periodic(), v0, v1),
+    )
+}
 
 /// A face a round rests on, carried on past its edges as its surface goes on.
 #[derive(Clone)]
@@ -47,17 +64,7 @@ pub(super) struct Offset {
 
 impl Support {
     pub(super) fn new(face: Face, surf: HSurface, sign: f64) -> Support {
-        let (u0, u1, v0, v1) = surf.bounds();
-        let open = |per: bool, a: f64, b: f64| {
-            if per || (a < -1e6 && b > 1e6) {
-                (f64::NEG_INFINITY, f64::INFINITY)
-            } else {
-                let e = 1e-9 * (b - a);
-                (a - e, b + e)
-            }
-        };
-        let (lu, hu) = open(surf.is_u_periodic(), u0, u1);
-        let (lv, hv) = open(surf.is_v_periodic(), v0, v1);
+        let ((lu, hu), (lv, hv)) = natural(&surf);
         Support {
             face,
             surf,
@@ -67,11 +74,46 @@ impl Support {
         }
     }
 
+    /// Carry a spline that ends on past its ends by `reach` (at most half its range), its end spans'
+    /// polynomials going on. A ball whose contact leans past the wall its round ends on, or a wall
+    /// the face stops at, still finds where it rests; OCCT walks on the extended surface there.
+    pub(super) fn carry_on(&mut self, reach: f64) -> Result<()> {
+        let ends = match self.surf.as_ref() {
+            Surface::BSpline(_) => true,
+            Surface::LinearExtrusion(e) => matches!(e.basis_curve().as_ref(), Curve::BSpline(_)),
+            _ => false,
+        };
+        if !ends {
+            return Ok(());
+        }
+        // How fast it goes at most each way. (A surface's resolution is a bound from its poles: far
+        // too short a way for a rational one.)
+        const N: usize = 8;
+        let mut fast = [0.0_f64; 2];
+        for i in 0..=N * N + 2 * N {
+            let [u, v] = [(0, i % (N + 1)), (1, i / (N + 1))]
+                .map(|(k, j)| self.lo[k] + (self.hi[k] - self.lo[k]) * j as f64 / N as f64);
+            let d = self.surf.d1(u, v)?;
+            fast = [
+                fast[0].max(d.d1u.magnitude()),
+                fast[1].max(d.d1v.magnitude()),
+            ];
+        }
+        for (k, fast) in fast.into_iter().enumerate() {
+            let more = (reach / fast).min(0.5 * (self.hi[k] - self.lo[k]));
+            if more.is_finite() {
+                self.lo[k] -= more;
+                self.hi[k] += more;
+            }
+        }
+        Ok(())
+    }
+
     fn inside(&self, u: f64, v: f64) -> bool {
         u >= self.lo[0] && u <= self.hi[0] && v >= self.lo[1] && v <= self.hi[1]
     }
 
-    /// The point and its derivatives; `None` off the surface's own domain.
+    /// The point and its derivatives; `None` off the surface.
     pub(super) fn d1(&self, u: f64, v: f64) -> Option<(V3, V3, V3)> {
         if !self.inside(u, v) {
             return None;
@@ -237,8 +279,10 @@ impl Path {
     pub(super) fn at(&self, a: f64) -> Result<Station> {
         let lost = || Error::NotDone("a corner's round could not be followed along its faces");
         let k = self.st.partition_point(|s| s.a < a);
+        // From the station on the side of the path's start, as the next one was found: the lengths
+        // found from two stations differ a little where a face is less smooth between them.
         let near = match (k.checked_sub(1), self.st.get(k)) {
-            (Some(i), Some(s)) if a - self.st[i].a <= s.a - a => &self.st[i],
+            (Some(i), Some(s)) if a > 0.0 && s.a > a => &self.st[i],
             (_, Some(s)) => s,
             (Some(i), None) => &self.st[i],
             (None, None) => return Err(lost()),
@@ -246,6 +290,13 @@ impl Path {
         let mut w = a - near.a;
         if w == 0.0 {
             return Ok(*near);
+        }
+        // Where a round fades out there is no finding the ball again.
+        if let Some(s) = self.st.get(k.saturating_sub(1)..).and_then(|s| {
+            let close = |s: &&Station| (s.a - a).abs() <= 1e-13 * (1.0 + a.abs());
+            s.iter().take(2).find(close)
+        }) {
+            return Ok(*s);
         }
         let mut s = self.walk(near, w).ok_or_else(lost)?;
         for _ in 0..8 {
@@ -284,12 +335,84 @@ impl Path {
         (dist(s.c, q) < 1e-6).then_some(s.a)
     }
 
-    /// Follow the ball along the whole of an edge (its curve on `[u0, u1]`).
+    /// The ball where the round fades out next to the point `v`, touching both supports in one point
+    /// with one normal, when the path's tangent there is `t`.
+    ///
+    /// The edge between the supports is known the worse at such an end the less they still cross, and
+    /// with it `v`: the point is found on the supports.
+    fn faded(&self, v: V3, t: V3) -> Option<Station> {
+        let r = self.r;
+        let (p, q) = (self.sup[0].project(v)?, self.sup[1].project(v)?);
+        let n = self.sup[0].normal(p.0, p.1)?;
+        let x = unit(sub(t, mul(n, dot(t, n))))?;
+        let y = cross(n, x);
+        let x = newton(
+            [p.0, p.1, q.0, q.1],
+            1e-9,
+            r,
+            |z| {
+                let a = self.sup[0].offset(z[0], z[1], r)?;
+                let b = self.sup[1].offset(z[2], z[3], r)?;
+                let (d, m) = (sub(a.c, b.c), sub(a.n, b.n));
+                let row = |w: V3, k: f64| {
+                    [
+                        dot(w, a.cu) * (1.0 - k) + dot(w, a.nu) * k,
+                        dot(w, a.cv) * (1.0 - k) + dot(w, a.nv) * k,
+                        -dot(w, b.cu) * (1.0 - k) - dot(w, b.nu) * k,
+                        -dot(w, b.cv) * (1.0 - k) - dot(w, b.nv) * k,
+                    ]
+                };
+                Some((
+                    [dot(d, x), dot(d, y), dot(m, x), dot(m, y)],
+                    [row(x, 0.0), row(y, 0.0), row(x, 1.0), row(y, 1.0)],
+                ))
+            },
+            |dz, j| {
+                let col = |k: usize| j[0][k].hypot(j[1][k]);
+                (0..4).map(|k| dz[k].abs() * col(k)).fold(0.0, f64::max)
+            },
+        )?;
+        let a = self.sup[0].offset(x[0], x[1], r)?;
+        let b = self.sup[1].offset(x[2], x[3], r)?;
+        (dist(a.c, b.c) < 1e-7 && dist(a.p, v) < 1e-4).then_some(())?;
+        let p = mul(add(a.p, b.p), 0.5);
+        Some(Station {
+            a: 0.0,
+            x,
+            c: mul(add(a.c, b.c), 0.5),
+            t: unit(sub(t, mul(a.n, dot(t, a.n))))?,
+            p: [p, p],
+        })
+    }
+
+    /// The last ball `to` of a round that fades out, its arc length from the ball `from`: solved up
+    /// to just before it, where the supports are not yet tangent.
+    fn walk_to(&self, from: &Station, to: &Station) -> Option<Station> {
+        let h = dot(sub(to.c, from.c), from.t);
+        let (mut g, mut len) = (from.x, 0.0);
+        for (x, w) in GAUSS5 {
+            let s = self.station(g, from.c, from.t, x * h)?;
+            g = s.x;
+            let k = dot(s.t, from.t);
+            if k < 0.2 {
+                return None;
+            }
+            len += w * h / k;
+        }
+        Some(Station {
+            a: from.a + len,
+            ..*to
+        })
+    }
+
+    /// Follow the ball along the whole of an edge (its curve on `[u0, u1]`). At the ends where it
+    /// `fades` the round ends in a point.
     pub(super) fn along_edge(
         sup: [Support; 2],
         r: f64,
         curve: &HCurve,
         (u0, u1): (f64, f64),
+        fades: [bool; 2],
     ) -> Result<Path> {
         let lost = || Error::NotDone("a corner's round could not be started on its edge");
         let um = 0.5 * (u0 + u1);
@@ -342,7 +465,9 @@ impl Path {
             return Err(lost());
         }
         // March to both ends, following the foot of the ball's plane on the edge.
-        let h = (len / 16.0).min(pace);
+        // Where the path is at an angle to the edge the ball comes to its end only some way further
+        // on, however short the edge.
+        let h = (len / 16.0).clamp(pace / 16.0, pace);
         let max_steps = 64 + 4 * (len / h).ceil() as usize;
         let mut both: [Vec<Station>; 2] = [Vec::new(), Vec::new()];
         for (side, sgn) in [(0usize, -1.0), (1usize, 1.0)] {
@@ -350,9 +475,35 @@ impl Path {
             let v = from_pnt(&curve.d0(u_end)?);
             let mut cur = first;
             let mut u = um;
+            let mut step = h;
             let mut done = false;
+            let end = if fades[side] {
+                let t = unit(from_vec(&curve.d1(u_end)?.d1)).ok_or_else(lost)?;
+                Some(path.faded(v, t).ok_or_else(lost)?)
+            } else {
+                None
+            };
             for _ in 0..max_steps {
-                let next = path.walk(&cur, sgn * h).ok_or_else(lost)?;
+                if let Some(end) = &end {
+                    let left = sgn * dot(sub(end.c, cur.c), cur.t);
+                    if left < 1.5 * step {
+                        if let Some(end) = path.walk_to(&cur, end) {
+                            both[side].push(end);
+                            cur = end;
+                            done = true;
+                            break;
+                        }
+                        step = 0.5 * left;
+                    }
+                }
+                // A face whose surface ends with it lets the ball go only so far.
+                let Some(next) = path.walk(&cur, sgn * step) else {
+                    step *= 0.5;
+                    if step < 1e-7 * h {
+                        break;
+                    }
+                    continue;
+                };
                 for _ in 0..12 {
                     let d = curve.d1(u)?;
                     let g = dot(sub(from_pnt(&d.p), next.c), next.t);
@@ -373,20 +524,36 @@ impl Path {
                 }
             }
             if !done {
-                return Err(lost());
+                // Short of the edge's end by less than the ball: where it goes over to the next face
+                // has to be found on the way there.
+                if step >= 1e-7 * h || dist(v, cur.c) > 2.0 * r {
+                    return Err(lost());
+                }
+                path.at_vertex[side] = cur.a;
+                continue;
+            }
+            if end.is_some() {
+                path.at_vertex[side] = cur.a;
+                continue;
             }
             let mut s = cur;
             let mut a = cur.a;
             path.st = both[side].clone();
             path.st.push(first);
             path.st.sort_by(|p, q| p.a.total_cmp(&q.a));
-            for _ in 0..30 {
+            // Where the path bends about as sharply as the ball is large, its plane goes past the
+            // vertex faster than the ball moves on.
+            let mut slope = 1.0;
+            for _ in 0..60 {
                 let e = dot(sub(v, s.c), s.t);
                 if e.abs() < 1e-12 * (1.0 + norm(v)) {
                     break;
                 }
-                a += e;
-                s = path.at(a)?;
+                let da = e / slope;
+                let next = path.at(a + da)?;
+                slope = ((e - dot(sub(v, next.c), next.t)) / da).clamp(0.5 * slope, 4.0 * slope);
+                a += da;
+                s = next;
             }
             path.at_vertex[side] = a;
         }
@@ -396,6 +563,58 @@ impl Path {
         back.extend(on);
         path.st = back;
         Ok(path)
+    }
+
+    /// The path from the ball `from` of another path on, arc length 0 there, onwards the way of
+    /// that path (`way` 1) or back (-1). At `side` the ball has come to another support.
+    pub(super) fn from_ball(
+        sup: [Support; 2],
+        r: f64,
+        from: &Station,
+        moves: [bool; 2],
+        way: f64,
+    ) -> Result<Path> {
+        let lost = || Error::NotDone("a round could not be followed on to the next face");
+        let mut path = Path {
+            sup,
+            r,
+            pace: r,
+            dir: 1.0,
+            st: Vec::new(),
+            at_vertex: [0.0; 2],
+        };
+        let mut x = from.x;
+        for side in (0..2).filter(|&s| moves[s]) {
+            (x[2 * side], x[2 * side + 1]) =
+                path.sup[side].project(from.p[side]).ok_or_else(lost)?;
+        }
+        let t = mul(from.t, way);
+        let first = path.station(x, from.c, t, 0.0).ok_or_else(lost)?;
+        if dot(first.t, t) < 0.0 {
+            path.dir = -1.0;
+        }
+        path.st
+            .push(path.station(first.x, from.c, t, 0.0).ok_or_else(lost)?);
+        Ok(path)
+    }
+
+    /// Leave of the path what is between its start and `a`.
+    pub(super) fn cut_to(&mut self, a: f64) -> Result<()> {
+        let last = self.at(a)?;
+        self.st.retain(|s| s.a >= 0.0 && s.a < a - 1e-9);
+        self.st.push(last);
+        self.at_vertex = [0.0, a];
+        Ok(())
+    }
+
+    /// Leave of the path what is between `lo` and `hi`, its edge's vertices at `ends`.
+    pub(super) fn keep(&mut self, (lo, hi): (f64, f64), ends: [f64; 2]) -> Result<()> {
+        let (first, last) = (self.at(lo)?, self.at(hi)?);
+        self.st.retain(|s| s.a > lo + 1e-9 && s.a < hi - 1e-9);
+        self.st.insert(0, first);
+        self.st.push(last);
+        self.at_vertex = ends;
+        Ok(())
     }
 
     /// Contact parameters near the point `e` of the edge (tangent `t`), from the ball in the
@@ -422,27 +641,43 @@ impl Path {
     /// Carry the path on until it covers `[a0, a1]`, or as far as its faces let it go.
     pub(super) fn extend(&mut self, a0: f64, a1: f64) {
         let h = 0.5 * self.pace;
-        while self.range().1 < a1 {
+        // Shorter steps where a face's surface ends.
+        let short = 1e-3 * h;
+        let mut step = h;
+        while self.range().1 < a1 && step > short {
             let last = self.st[self.st.len() - 1];
-            match self.walk(&last, h) {
+            match self.walk(&last, step) {
                 Some(s) => self.st.push(s),
-                None => break,
+                None => step *= 0.5,
             }
         }
         let mut front = Vec::new();
         let mut first = self.st[0];
-        while first.a > a0 {
-            match self.walk(&first, -h) {
+        let mut step = h;
+        while first.a > a0 && step > short {
+            match self.walk(&first, -step) {
                 Some(s) => {
                     front.push(s);
                     first = s;
                 }
-                None => break,
+                None => step *= 0.5,
             }
         }
         front.reverse();
         front.append(&mut self.st);
         self.st = front;
+    }
+
+    /// Carry the path on to `a`, up to the very end of a face's surface.
+    pub(super) fn reach(&mut self, a: f64) -> Result<()> {
+        self.extend(a, a);
+        let (lo, hi) = self.range();
+        if a > hi {
+            self.st.push(self.at(a)?);
+        } else if a < lo {
+            self.st.insert(0, self.at(a)?);
+        }
+        Ok(())
     }
 
     pub(super) fn stations(&self) -> &[Station] {
@@ -760,11 +995,13 @@ fn skin_of(path: &Path) -> Result<RoundSurface> {
     };
     // The ball must not turn back on itself: the envelope folds where its path bends inside the arc.
     for s in path.stations() {
+        // Where it fades out the arc is a point and goes no way.
+        let arc = dist(s.p[0], s.p[1]) > 1e-7;
         for k in 0..=4 {
             let (p, pa, ps) = out
                 .d1(s.a, k as f64 / 4.0)
                 .ok_or(Error::NotDone("a corner's round has no regular surface"))?;
-            if dot(cross(pa, ps), sub(p, s.c)).abs() < 1e-3 * path.r * norm(ps)
+            if arc && dot(cross(pa, ps), sub(p, s.c)).abs() < 1e-3 * path.r * norm(ps)
                 || dot(pa, s.t) < 1e-3
             {
                 return Err(Error::RadiusTooBig(
