@@ -20,7 +20,7 @@ use occt_topo::brep::tool as bt;
 use occt_topo::top_exp::Explorer;
 use occt_topo::{Builder, Edge, Face, Location, Orientation, Shape, ShapeEnum, Wire};
 
-use crate::edge::ShapeFixEdge;
+use crate::edge::{placed_analysis, ShapeFixEdge};
 use crate::intersection_tool::ShapeFixIntersectionTool;
 use crate::root::ShapeFixRoot;
 
@@ -915,12 +915,14 @@ impl ShapeFixWire {
         if is_ready && ShapeFixRoot::need_fix(self.fix_add_pcurve_mode, true) {
             let (surf_opt, loc) = bt::surface(&face);
             if let Some(surf) = surf_opt {
+                // one analysis for the wire: each curve starts in the plane where the one before it ended
+                let mut sas = placed_analysis(&surf, &loc);
                 for i in 1..=nb {
                     let (edge, is_seam) = {
                         let wd = self.wire_data_mut().unwrap();
                         (wd.edge(i), wd.is_seam(i))
                     };
-                    self.fix_edge.fix_add_pcurve(&edge, &surf, &loc, is_seam, self.precision());
+                    self.fix_edge.fix_add_pcurve_sas(&edge, &surf, &loc, is_seam, &mut sas, self.precision());
                     if self.fix_edge.status(Status::Done) {
                         self.status_edge_curves |= encode_status(Status::Done3);
                     }

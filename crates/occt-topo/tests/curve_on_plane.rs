@@ -94,3 +94,35 @@ fn curve_on_plane_matches_occt() {
     eprintln!("curve_on_plane: {compared} values, skipped {skips:?}");
     assert!(compared > 30_000, "only {compared} values compared");
 }
+
+#[test]
+fn tilted_circle_on_plane_pcurve_fallback() {
+    use occt_geom::{Circle, Curve, GeomCurve};
+    use occt_gp::{Ax2, Ax3, Circ, Dir, Pnt};
+
+    // Circle of radius 51.6 tilted slightly (1e-3 rad) from the XY plane: OCCT's
+    // ProjLib_ProjectOnPlane with KeepParametrization=true takes the PerformApprox branch.
+    let plane: HSurface = Arc::new(Surface::Plane(Plane::new(
+        Ax3::new(Pnt::new(0.0, 0.0, 0.0), Dir::DZ, Dir::DX).unwrap(),
+    )));
+    let tilt_n = Dir::new(1e-3, 0.0, 1.0).unwrap();
+    let circ = Circ::new(Ax2::new(Pnt::new(0.0, 0.0, 0.0), tilt_n, Dir::DY).unwrap(), 51.6).unwrap();
+    let c3d: Arc<Curve> = Arc::new(Circle::from_circ(&circ).into());
+    let b = Builder;
+    let e = b.make_edge(Some(c3d.clone()), 1e-3);
+    b.range(&e, 0.2, 1.1, false).unwrap();
+
+    // curve_on_plane keeps the exact OCCT NotImplemented status; curve_on_surface_sl falls back
+    // to our adaptive C1 Hermite cubic projection keeping exact parameterization.
+    let (pc, f, l, stored) = bt::curve_on_surface_sl(&e, Some(&plane), &Location::default());
+    assert!(!stored);
+    assert!((f - 0.2).abs() < 1e-12 && (l - 1.1).abs() < 1e-12);
+    let pc = pc.expect("tilted circle on plane must produce a pcurve");
+    for k in 0..=20 {
+        let t = f + (l - f) * k as f64 / 20.0;
+        let p3 = c3d.d0(t).unwrap();
+        let p2 = pc.d0(t).unwrap();
+        let err = (p2.x() - p3.x()).hypot(p2.y() - p3.y());
+        assert!(err < 1e-7, "t={t}: projected pcurve error {err:.2e}");
+    }
+}

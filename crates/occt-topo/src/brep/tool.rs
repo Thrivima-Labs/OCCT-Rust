@@ -12,9 +12,9 @@ use crate::top_exp::{self, Explorer};
 use crate::top_loc::Location;
 use crate::top_tools::MapOfShape;
 use crate::topods::{Edge, Face, Iterator as TIterator, Shape, Vertex};
-use occt_geom::geom2d::{GeomCurve2d, HCurve2d};
+use occt_geom::geom2d::{BSplineCurve2d, Curve2d, GeomCurve2d, HCurve2d};
 use occt_geom::{GeomCurve, HCurve, HSurface, Surface};
-use occt_gp::{precision, Pnt, Pnt2d};
+use occt_gp::{precision, Ax3, Pnt, Pnt2d, Vec3};
 use std::sync::Arc;
 
 fn tedge<R>(e: &Edge, f: impl FnOnce(&super::TEdge) -> R) -> R {
@@ -136,9 +136,16 @@ pub fn curve_on_surface_sl(e: &Edge, s: Option<&HSurface>, l: &Location) -> (Opt
     });
     match r {
         Some(r) => r,
-        // Curve is not found: try the projection on a plane (unported approximations give None).
+        // Curve is not found: try the projection on a plane (falling back to our C1 cubic
+        // Hermite approximation where occt-extrema returns NotImplemented for PerformApprox).
         None => match curve_on_plane(e, s, l) {
             Ok((pc, f, la)) => (pc, f, la, false),
+            Err(occt_extrema::Error::NotImplemented(_)) => {
+                match curve_on_plane_approx(e, s, l) {
+                    Ok((pc, f, la)) => (pc, f, la, false),
+                    Err(_) => (None, 0.0, 0.0, false),
+                }
+            }
             Err(_) => (None, 0.0, 0.0, false),
         },
     }
@@ -255,11 +262,180 @@ pub fn curve_on_plane(e: &Edge, s: Option<&HSurface>, l: &Location) -> std::resu
     let hc = occt_geom::GeomAdaptorCurve::new(&proj)?;
     let pr = occt_extrema::proj_lib::projected_curve::ProjectedCurve::with_default_tolerance(&hs, &hc)?;
     let mut pc = pr.make_curve()?;
-    if let occt_geom::geom2d::Curve2d::Trimmed(t) = &*pc {
+    if let Curve2d::Trimmed(t) = &*pc {
         pc = t.basis_curve().clone();
     }
     tedge(e, |te| te.plane_cache.insert(key, pc.clone()));
     Ok((Some(pc), first, last))
+}
+
+/// Like [`curve_on_plane`], but falls back to an adaptive C1 cubic Hermite 2D B-spline when
+/// `occt-extrema` returns `NotImplemented` for `PerformApprox` (e.g., a slightly tilted circle
+/// on a planar face with `KeepParametrization = true`).
+fn curve_on_plane_approx(
+    e: &Edge,
+    s: Option<&HSurface>,
+    l: &Location,
+) -> std::result::Result<(Option<HCurve2d>, f64, f64), occt_extrema::Error> {
+    let Some(gp) = plane_of(s) else {
+        return Ok((None, 0.0, 0.0));
+    };
+    let (c3d, cloc, f, la) = curve(e);
+    let Some(mut c3d) = c3d else {
+        return Ok((None, 0.0, 0.0));
+    };
+    let cloc = cloc.predivided(l);
+    let (first, last) = (f, la);
+    let pos = *gp.pln().position();
+    let (mut f, mut la) = (f, la);
+    if !cloc.is_identity() {
+        let t = cloc.transformation();
+        let tc = c3d.transformed(t)?;
+        f = tc.transformed_parameter(f, t);
+        la = tc.transformed_parameter(la, t);
+        c3d = Arc::new(tc);
+    }
+    if !is_valid_trim_range(&c3d, f, la) {
+        return Ok((None, first, last));
+    }
+    let Some(pc) = project_on_plane_2d(&c3d, f, la, &pos)? else {
+        return Ok((None, first, last));
+    };
+    Ok((Some(pc), first, last))
+}
+
+/// Project a 3D curve `c3d` on `[first, last]` orthogonally onto the plane `pos` as a 2D pcurve
+/// keeping `c3d`'s parameterization. Uses OCCT's exact `ProjLib_ProjectOnPlane` closed forms,
+/// falling back to an adaptive C1 cubic Hermite `BSplineCurve2d` where `occt-extrema` does not
+/// implement `PerformApprox` (e.g., a slightly tilted circle or ellipse on a planar face).
+pub fn project_on_plane_2d(
+    c3d: &HCurve,
+    first: f64,
+    last: f64,
+    pos: &Ax3,
+) -> std::result::Result<Option<HCurve2d>, occt_extrema::Error> {
+    let trimmed: HCurve = Arc::new(occt_geom::TrimmedCurve::new(c3d.clone(), first, last, true, false)?.into());
+    match occt_extrema::geom_proj_lib::project_on_plane(&trimmed, pos, pos.direction(), true) {
+        Ok(Some(proj)) => {
+            let gp_h: HSurface = Arc::new(Surface::Plane(occt_geom::Plane::new(*pos)));
+            let hs = occt_geom::GeomAdaptorSurface::new(&gp_h)?;
+            let hc = occt_geom::GeomAdaptorCurve::new(&proj)?;
+            let pr = occt_extrema::proj_lib::projected_curve::ProjectedCurve::with_default_tolerance(&hs, &hc)?;
+            let mut pc = pr.make_curve()?;
+            if let Curve2d::Trimmed(t) = &*pc {
+                pc = t.basis_curve().clone();
+            }
+            Ok(Some(pc))
+        }
+        Ok(None) => Ok(None),
+        Err(occt_extrema::Error::NotImplemented(_)) => {
+            if !first.is_finite() || !last.is_finite() || last <= first {
+                return Ok(None);
+            }
+            Ok(approx_project_on_plane_2d(c3d, first, last, pos))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Adaptive C1 cubic Hermite 2D B-spline projection of `c3d` on `[first, last]` onto `pos`.
+fn approx_project_on_plane_2d(c3d: &HCurve, first: f64, last: f64, pos: &Ax3) -> Option<HCurve2d> {
+    let o = *pos.location();
+    let xd = Vec3::from_dir(pos.x_direction());
+    let yd = Vec3::from_dir(pos.y_direction());
+    let proj_p = |p: &Pnt| -> Pnt2d {
+        let v = Vec3::from_points(&o, p);
+        Pnt2d::new(v.dot(&xd), v.dot(&yd))
+    };
+    let proj_v = |v: &Vec3| -> (f64, f64) { (v.dot(&xd), v.dot(&yd)) };
+
+    #[allow(clippy::too_many_arguments)]
+    fn subdivide(
+        c3d: &HCurve,
+        proj_p: &impl Fn(&Pnt) -> Pnt2d,
+        proj_v: &impl Fn(&Vec3) -> (f64, f64),
+        a: f64,
+        pa: Pnt2d,
+        ta: (f64, f64),
+        b: f64,
+        pb: Pnt2d,
+        tb: (f64, f64),
+        tol2: f64,
+        depth: u32,
+        out: &mut Vec<(f64, Pnt2d, Pnt2d, Pnt2d, Pnt2d)>,
+    ) -> bool {
+        let h = b - a;
+        let q1 = Pnt2d::new(pa.x() + h * ta.0 / 3.0, pa.y() + h * ta.1 / 3.0);
+        let q2 = Pnt2d::new(pb.x() - h * tb.0 / 3.0, pb.y() - h * tb.1 / 3.0);
+        let mut ok = true;
+        if depth < 10 {
+            for &s in &[0.25, 0.5, 0.75] {
+                let Ok(p3) = c3d.d0(a + s * h) else { return false };
+                let pe = proj_p(&p3);
+                let om = 1.0 - s;
+                let b0 = om * om * om;
+                let b1 = 3.0 * om * om * s;
+                let b2 = 3.0 * om * s * s;
+                let b3 = s * s * s;
+                let cx = b0 * pa.x() + b1 * q1.x() + b2 * q2.x() + b3 * pb.x();
+                let cy = b0 * pa.y() + b1 * q1.y() + b2 * q2.y() + b3 * pb.y();
+                let dx = cx - pe.x();
+                let dy = cy - pe.y();
+                if dx * dx + dy * dy > tol2 {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            out.push((b, pa, q1, q2, pb));
+            return true;
+        }
+        let m = 0.5 * (a + b);
+        let Ok(dm) = c3d.d1(m) else { return false };
+        let pm = proj_p(&dm.p);
+        let tm = proj_v(&dm.d1);
+        subdivide(c3d, proj_p, proj_v, a, pa, ta, m, pm, tm, tol2, depth + 1, out)
+            && subdivide(c3d, proj_p, proj_v, m, pm, tm, b, pb, tb, tol2, depth + 1, out)
+    }
+
+    let n0 = if last - first > std::f64::consts::PI { 8 } else { 4 };
+    let tol2 = 1e-8 * 1e-8;
+    let mut segs: Vec<(f64, Pnt2d, Pnt2d, Pnt2d, Pnt2d)> = Vec::new();
+    let mut prev_t = first;
+    let d0 = c3d.d1(prev_t).ok()?;
+    let mut prev_p = proj_p(&d0.p);
+    let mut prev_d = proj_v(&d0.d1);
+    for i in 1..=n0 {
+        let cur_t = if i == n0 { last } else { first + (last - first) * (i as f64) / (n0 as f64) };
+        let dc = c3d.d1(cur_t).ok()?;
+        let cur_p = proj_p(&dc.p);
+        let cur_d = proj_v(&dc.d1);
+        if !subdivide(c3d, &proj_p, &proj_v, prev_t, prev_p, prev_d, cur_t, cur_p, cur_d, tol2, 0, &mut segs) {
+            return None;
+        }
+        prev_t = cur_t;
+        prev_p = cur_p;
+        prev_d = cur_d;
+    }
+    let m = segs.len();
+    let mut knots = Vec::with_capacity(m + 1);
+    let mut mults = Vec::with_capacity(m + 1);
+    let mut poles = Vec::with_capacity(3 * m + 1);
+    knots.push(first);
+    mults.push(4);
+    for (idx, &(t_end, q0, q1, q2, q3)) in segs.iter().enumerate() {
+        if idx == 0 {
+            poles.push(q0);
+        }
+        poles.push(q1);
+        poles.push(q2);
+        poles.push(q3);
+        knots.push(t_end);
+        mults.push(if idx + 1 == m { 4 } else { 3 });
+    }
+    let bsp = BSplineCurve2d::new(poles, knots, mults, 3, false).ok()?;
+    Some(Arc::new(Curve2d::BSpline(bsp)))
 }
 
 /// BRep_Tool::CurveOnSurface(E, C, S, L, First, Last): the first pcurve of the edge with its surface and location.

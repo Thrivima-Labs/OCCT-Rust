@@ -1,58 +1,241 @@
-// Port of OCCT 8.0.2 TKShHealing/ShapeConstruct/ShapeConstruct_ProjectCurveOnSurface.{hxx,cxx} (core subset)
+// Port of OCCT 8.0.2 TKShHealing/ShapeConstruct/ShapeConstruct_ProjectCurveOnSurface.{hxx,cxx}
 // Copyright (c) 1999-2014 OPEN CASCADE SAS
 // Licensed under LGPL-2.1-only WITH OCCT-exception-1.0
 
-//! Private helper implementing the core of `ShapeConstruct_ProjectCurveOnSurface` used by
-//! `ShapeFix_Edge::FixAddPCurve`.
+//! `ShapeConstruct_ProjectCurveOnSurface`: the curve in a surface's parameter plane of a curve that lies on it.
 //!
-//! Uses `occt-projapprox::projected_curve::ProjectedCurve` and `ShapeAnalysisSurface` for analytic
-//! and ProjLib projection, plus `Geom2dApiInterpolate` fallback for sampled UV projection.
+//! The curve is sampled (by its knots, where it has them), the samples are placed on the surface one from the
+//! next, straightened out over seams and singular points, and interpolated at the curve's own parameters. A curve
+//! that is a straight line in the plane, or runs along the surface's border, is recognised first.
 
 use std::sync::Arc;
 
 use occt_approx::interpolate::Geom2dApiInterpolate;
 use occt_brepadaptor::{CurveAdaptor, SurfaceAdaptor};
-use occt_geom::geom2d::{Curve2d, HCurve2d, Line2d};
-use occt_geom::{
-    Curve, GeomAdaptorCurve, GeomCurve, GeomSurface, HCurve, HSurface, Surface, TrimmedCurve,
-};
-use occt_gp::{precision, Dir2d, Pnt2d, Vec2d};
+use occt_geom::geom2d::{BSplineCurve2d, Curve2d, HCurve2d, Line2d};
+use occt_geom::{BSplineCurve, Curve, GeomAdaptorCurve, GeomCurve, GeomSurface, HCurve, HSurface, Surface, TrimmedCurve};
+use occt_gp::{elclib, precision, Ax2d, Dir2d, Lin2d, Pnt, Pnt2d, Vec2d};
+use occt_int2d::{Domain, IntConicConic};
 use occt_projapprox::geom_proj_lib;
 use occt_projapprox::projected_curve::ProjectedCurve;
-use occt_shapeanalysis::shape_analysis::{adjust_by_period, ShapeAnalysisSurface};
+use occt_shapeanalysis::shape_analysis::{adjust_to_period, ShapeAnalysisCurve, ShapeAnalysisSurface};
 use occt_shapeanalysis::shape_extend::{decode_status, encode_status, Status};
 
-/// `ShapeConstruct_ProjectCurveOnSurface` (core subset for `ShapeFix_Edge`).
+/// `THE_NCONTROL`: the least number of samples.
+const NCONTROL: usize = 23;
+/// `gp::Resolution()`.
+const RESOLUTION: f64 = f64::MIN_POSITIVE;
+
+/// `ShapeConstruct_ProjectCurveOnSurface`.
+#[derive(Clone)]
 pub struct ProjectCurveOnSurface {
-    surf: Option<HSurface>,
+    sas: Option<ShapeAnalysisSurface>,
     preci: f64,
     status: i32,
-    build_curve_mode: bool,
-    adjust_over_db_mode: i32,
-}
-
-impl Clone for ProjectCurveOnSurface {
-    fn clone(&self) -> Self {
-        Self {
-            surf: self.surf.clone(),
-            preci: self.preci,
-            status: self.status,
-            build_curve_mode: self.build_curve_mode,
-            adjust_over_db_mode: self.adjust_over_db_mode,
-        }
-    }
+    /// `myAdjustOverDegen`
+    adjust_over_degen: i32,
+    /// `myCache`: the ends of the curve before on this surface, so the next curve starts where that one ended.
+    cache: Vec<(Pnt, Pnt2d)>,
 }
 
 impl Default for ProjectCurveOnSurface {
     fn default() -> Self {
-        Self {
-            surf: None,
-            preci: precision::confusion(),
-            status: encode_status(Status::Ok),
-            build_curve_mode: false,
-            adjust_over_db_mode: 0,
+        Self { sas: None, preci: precision::confusion(), status: encode_status(Status::Ok), adjust_over_degen: 1, cache: Vec::new() }
+    }
+}
+
+/// The samples of a curve: in space, their parameters, in the plane.
+struct Samples {
+    p3: Vec<Pnt>,
+    t: Vec<f64>,
+    p2: Vec<Pnt2d>,
+}
+
+/// What `isAnIsoparametric` finds.
+struct Iso {
+    /// the whole curve runs along a border of the surface
+    along: bool,
+    /// ... with the border's own parameters
+    same_param: bool,
+    type_u: bool,
+    first: Option<Pnt2d>,
+    last: Option<Pnt2d>,
+    curve: Option<HCurve>,
+    t1: f64,
+    t2: f64,
+    params: Vec<f64>,
+}
+
+/// `gp_Pnt2d::Coord(i)` / `SetCoord(i, v)` with 1 for U, 2 for V.
+fn at(p: &Pnt2d, i: usize) -> f64 {
+    if i == 1 { p.x() } else { p.y() }
+}
+fn put(p: &mut Pnt2d, i: usize, v: f64) {
+    if i == 1 { p.set_x(v) } else { p.set_y(v) }
+}
+
+/// `SurfaceProjectorWithCache`: the corners a clamped B-spline surface passes through, with their parameters.
+fn corners(surf: &HSurface) -> Vec<(Pnt, Pnt2d)> {
+    let Surface::BSpline(b) = &**surf else { return Vec::new() };
+    let (ku, kv, mu, mv) = (b.u_knots(), b.v_knots(), b.u_multiplicities(), b.v_multiplicities());
+    let (nu, nv, du, dv) = (b.nb_u_poles(), b.nb_v_poles(), b.u_degree(), b.v_degree());
+    let mut out = Vec::new();
+    for (v_end, iv) in [(false, 0), (true, nv - 1)] {
+        for (u_end, iu) in [(false, 0), (true, nu - 1)] {
+            let (ju, jv) = (if u_end { ku.len() - 1 } else { 0 }, if v_end { kv.len() - 1 } else { 0 });
+            if mu[ju] > du && mv[jv] > dv {
+                if let Ok(p) = b.pole(iu + 1, iv + 1) {
+                    out.push((p, Pnt2d::new(ku[ju], kv[jv])));
+                }
+            }
         }
     }
+    out
+}
+
+/// The surface analysis with the corner table in front of it.
+struct Projector<'a> {
+    sas: &'a mut ShapeAnalysisSurface,
+    corners: Vec<(Pnt, Pnt2d)>,
+}
+
+impl Projector<'_> {
+    fn corner(&self, p: &Pnt, tol2: f64) -> Option<Pnt2d> {
+        self.corners.iter().find(|(c, _)| c.square_distance(p) < tol2).map(|c| c.1)
+    }
+    fn value_of_uv(&mut self, p: &Pnt, tol: f64, tol2: f64) -> Pnt2d {
+        match self.corner(p, tol2) {
+            Some(uv) => self.sas.next_value_of_uv(uv, *p, tol, tol),
+            None => self.sas.value_of_uv(*p, tol),
+        }
+    }
+    fn next_value_of_uv(&mut self, hint: Pnt2d, p: &Pnt, tol: f64, tol2: f64, step: f64) -> Pnt2d {
+        match self.corner(p, tol2) {
+            Some(uv) => self.sas.next_value_of_uv(uv, *p, tol, tol),
+            None => self.sas.next_value_of_uv(hint, *p, tol, step),
+        }
+    }
+}
+
+/// `extractBSplineCurve`
+fn bspline_of(c: &HCurve) -> Option<&BSplineCurve> {
+    match &**c {
+        Curve::BSpline(b) => Some(b),
+        Curve::Trimmed(t) => bspline_of(t.basis_curve()),
+        _ => None,
+    }
+}
+
+/// `adjustSecondToFirstPoint`
+fn adjust_second_to_first(first: &Pnt2d, second: &mut Pnt2d, surf: &HSurface) {
+    if let (true, Ok(p)) = (surf.is_u_periodic(), surf.u_period()) {
+        second.set_x(elclib::in_period(second.x(), first.x() - p / 2.0, first.x() + p / 2.0));
+    }
+    if let (true, Ok(p)) = (surf.is_v_periodic(), surf.v_period()) {
+        second.set_y(elclib::in_period(second.y(), first.y() - p / 2.0, first.y() + p / 2.0));
+    }
+}
+
+/// `fixPeriodicityTroubles`: brings the first two and last two points of a curve onto one turn. True when they
+/// jumped.
+fn fix_periodicity_troubles(p: &mut [Pnt2d; 4], idx: usize, period: f64, saved: Option<(usize, f64)>) -> bool {
+    let pconf = precision::p_confusion();
+    let (mut lo, mut hi) = (0.0, period);
+    let (saved_point, saved_param) = saved.unwrap_or((0, 0.5 * period));
+    if saved.is_some() {
+        while lo > saved_param {
+            lo -= period;
+            hi -= period;
+        }
+        while hi < saved_param {
+            lo += period;
+            hi += period;
+        }
+    }
+    let on_iso = hi - saved_param < pconf || saved_param - lo < pconf;
+    for q in p.iter_mut() {
+        let mut v = at(q, idx);
+        v += adjust_to_period(v, lo, hi);
+        if on_iso {
+            if hi - v < pconf || v - lo < pconf {
+                v = saved_param;
+            }
+        } else {
+            if hi - v < pconf {
+                v = hi;
+            }
+            if v - lo < pconf {
+                v = lo;
+            }
+        }
+        put(q, idx, v);
+    }
+    let (mut jump, mut before, mut sum) = (false, 0.0, 1.0);
+    for i in 0..3 {
+        let d = at(&p[i + 1], idx) - at(&p[i], idx);
+        if d < -pconf {
+            sum *= -1.0;
+        }
+        if d * before < -pconf {
+            jump = true;
+        }
+        before = d;
+    }
+    if !jump {
+        return false;
+    }
+    let s = if sum > 0.0 { 1.0 } else { -1.0 };
+    for i in (1..=saved_point).rev() {
+        if s * at(&p[i], idx) > s * at(&p[i - 1], idx) {
+            let v = at(&p[i - 1], idx) + s * period;
+            put(&mut p[i - 1], idx, v);
+        }
+    }
+    for i in saved_point..3 {
+        if s * at(&p[i], idx) < s * at(&p[i + 1], idx) {
+            let v = at(&p[i + 1], idx) - s * period;
+            put(&mut p[i + 1], idx, v);
+        }
+    }
+    true
+}
+
+/// `isBSplineCurveInvalid`: the curve runs over 1500 times faster in one knot span than in another.
+fn is_unevenly_parameterized(c: &HCurve, first: f64, last: f64) -> bool {
+    let Some(b) = bspline_of(c) else { return false };
+    let Ok(gac) = GeomAdaptorCurve::new(c) else { return false };
+    let knots = b.knots();
+    let mut idx = knots.iter().position(|k| *k > first).unwrap_or(knots.len());
+    let (mut from, mut slowest) = (first, f64::INFINITY);
+    let mut speeds: Vec<f64> = Vec::new();
+    while idx < knots.len() && from < last {
+        let to = last.min(knots[idx]);
+        let mut n = NCONTROL;
+        if idx > 0 {
+            let ratio = (to - from) / (knots[idx] - knots[idx - 1]);
+            if ratio < 1e-2 {
+                n = ((ratio / 1e-2 * n as f64) as usize).max(2);
+            }
+        }
+        let step = (to - from) / (n - 1) as f64;
+        let Ok(mut p) = gac.d0(from) else { return false };
+        let mut length = 0.0;
+        for i in 1..n {
+            let Ok(q) = gac.d0(from + step * i as f64) else { return false };
+            let d = q.distance(&p);
+            length += d;
+            p = q;
+            slowest = slowest.min(d / step);
+        }
+        let speed: f64 = length / (to - from);
+        if speed.abs() > RESOLUTION {
+            speeds.push(speed);
+        }
+        from = to;
+        idx += 1;
+    }
+    let (max, min) = (speeds.iter().copied().fold(0.0, f64::max), speeds.iter().copied().fold(f64::INFINITY, f64::min));
+    !speeds.is_empty() && max / min > 1500.0 && slowest > precision::confusion()
 }
 
 impl ProjectCurveOnSurface {
@@ -60,125 +243,747 @@ impl ProjectCurveOnSurface {
         Self::default()
     }
 
+    /// `Init(Geom_Surface, preci)`: nothing is kept from the surface before.
     pub fn init_surface(&mut self, surf: HSurface, preci: f64) {
-        self.surf = Some(surf);
+        self.sas = Some(ShapeAnalysisSurface::new(surf));
+        self.cache.clear();
         self.preci = preci;
         self.status = encode_status(Status::Ok);
+    }
+
+    /// `Init(ShapeAnalysis_Surface, preci)`: on the surface of the curve before, that curve's ends are kept, and
+    /// this one starts from them. The edges of one wire then follow each other over a seam.
+    pub fn init_analysis(&mut self, sas: &ShapeAnalysisSurface, preci: f64) {
+        if !self.sas.as_ref().is_some_and(|s| Arc::ptr_eq(s.surface(), sas.surface())) {
+            self.sas = Some(sas.clone());
+            self.cache.clear();
+        }
+        self.preci = preci;
+        self.status = encode_status(Status::Ok);
+    }
+
+    /// Forgets the curve before.
+    pub fn forget(&mut self) {
+        self.sas = None;
+        self.cache.clear();
     }
 
     pub fn set_precision(&mut self, preci: f64) {
         self.preci = preci;
     }
 
-    pub fn set_build_curve_mode(&mut self, mode: bool) {
-        self.build_curve_mode = mode;
-    }
-
-    pub fn set_adjust_over_db_mode(&mut self, mode: i32) {
-        self.adjust_over_db_mode = mode;
+    /// `AdjustOverDegenMode()`
+    pub fn set_adjust_over_degen_mode(&mut self, mode: i32) {
+        self.adjust_over_degen = mode;
     }
 
     pub fn status(&self, st: Status) -> bool {
         decode_status(self.status, st)
     }
 
-    /// `ShapeConstruct_ProjectCurveOnSurface::Perform`.
-    pub fn perform(
+    /// `ShapeConstruct_ProjectCurveOnSurface::Perform`. The tolerances are those of the vertices at the ends; below
+    /// zero, Precision::Confusion().
+    pub fn perform(&mut self, c3d: &HCurve, first: f64, last: f64, tol_first: f64, tol_last: f64) -> Option<HCurve2d> {
+        self.status = encode_status(Status::Ok);
+        let Some(mut sas) = self.sas.take() else {
+            self.status |= encode_status(Status::Fail1);
+            return None;
+        };
+        let bounded = matches!(&**c3d, Curve::BSpline(_) | Curve::Bezier(_) | Curve::Trimmed(_));
+        let trimmed = if bounded {
+            Some(c3d.clone())
+        } else {
+            TrimmedCurve::new(c3d.clone(), first, last, true, true).ok().map(|t| Arc::new(Curve::Trimmed(t)))
+        };
+        let c2d = trimmed.and_then(|c| self.project_analytic(&c, sas.surface()));
+        if c2d.is_some() {
+            self.sas = Some(sas);
+            self.status |= encode_status(Status::Done1);
+            return c2d;
+        }
+        if is_unevenly_parameterized(c3d, first, last) {
+            self.sas = Some(sas);
+            let c2d = self.perform_by_proj_lib(c3d, first, last);
+            if c2d.is_some() {
+                return c2d;
+            }
+            sas = self.sas.take()?;
+        }
+        let c2d = self.by_samples(&mut sas, c3d, first, last, tol_first, tol_last);
+        self.sas = Some(sas);
+        self.status |= encode_status(if c2d.is_some() { Status::Done2 } else { Status::Fail1 });
+        c2d
+    }
+
+    fn by_samples(
         &mut self,
+        sas: &mut ShapeAnalysisSurface,
         c3d: &HCurve,
         first: f64,
         last: f64,
-        _tol_first: f64,
-        _tol_last: f64,
+        tol_first: f64,
+        tol_last: f64,
     ) -> Option<HCurve2d> {
-        self.status = encode_status(Status::Ok);
-        let surf = self.surf.clone()?;
+        // generateCurvePoints
+        let mut n = NCONTROL;
+        if let Some(b) = bspline_of(c3d) {
+            let used = b.knots().windows(2).filter(|k| k[1] > first && k[0] < last).count();
+            while n < used * (b.degree() as usize + 1) {
+                n += NCONTROL - 1;
+            }
+        }
+        let step = (last - first) / (n - 1) as f64;
+        let t: Vec<f64> =
+            (0..n).map(|i| if i == 0 { first } else if i == n - 1 { last } else { first + i as f64 * step }).collect();
+        let p3 = t.iter().map(|t| c3d.d0(*t)).collect::<occt_geom::Result<Vec<Pnt>>>().ok()?;
+        let mut s = Samples { p3, t, p2: vec![Pnt2d::new(0.0, 0.0); n] };
+        if let Some(straight) = self.approx_pcurve(sas, c3d, tol_first, tol_last, &mut s) {
+            return Some(straight);
+        }
+        interpolate(&s, self.preci)
+    }
 
-        // 1. Try analytic projection (planes & elementary surfaces via ProjLib).
-        let is_bounded =
-            !precision::is_infinite(c3d.first_parameter()) && !precision::is_infinite(c3d.last_parameter());
-        let c3d_trim: HCurve = if is_bounded {
-            c3d.clone()
-        } else {
-            Arc::new(Curve::Trimmed(
-                TrimmedCurve::new(c3d.clone(), first, last, true, true).ok()?,
-            ))
+    /// `getLine`: the curve is a straight line in the plane, run through evenly. Also tells whether the ends must
+    /// be placed again, and whether the first came from the curve before.
+    fn line(&self, sas: &mut ShapeAnalysisSurface, s: &mut Samples) -> (Option<HCurve2d>, bool, bool) {
+        let n = s.p3.len();
+        let surf = sas.surface().clone();
+        let ends = [0, 1, n - 2, n - 1];
+        let mut uv = [Pnt2d::new(0.0, 0.0); 4];
+        let (mut tol, mut tol2) = (self.preci, self.preci * self.preci);
+        if tol2 > 1.0 {
+            tol = precision::confusion();
+            tol2 = tol * tol;
+        }
+        tol2 = tol2.max(precision::square_confusion());
+        let old_tol2 = tol2;
+        let (mut saved, mut from_cache, mut recompute) = (None::<(usize, Pnt2d)>, false, false);
+        let mut proj = Projector { corners: corners(&surf), sas };
+        let place = |i: usize, tol2: &mut f64, proj: &mut Projector, saved: &mut Option<(usize, Pnt2d)>| {
+            let p = &s.p3[ends[i]];
+            let hit = self.cache.iter().find(|c| c.0.square_distance(p) < *tol2);
+            let q = match hit {
+                Some((_, near)) => {
+                    let q = proj.next_value_of_uv(*near, p, tol, *tol2, tol);
+                    *saved = Some((i, *near));
+                    q
+                }
+                None => proj.value_of_uv(p, tol, *tol2),
+            };
+            *tol2 = tol2.max(proj.sas.gap() * proj.sas.gap());
+            (q, hit.is_some())
         };
-
-        if let Some(c2d) = self.project_analytic(&c3d_trim, &surf) {
-            self.status |= encode_status(Status::Done1);
-            return Some(c2d);
+        for i in [0, 3] {
+            let hit;
+            (uv[i], hit) = place(i, &mut tol2, &mut proj, &mut saved);
+            from_cache |= i == 0 && hit;
         }
-
-        // 2. Try ProjLib_ProjectedCurve directly on the surface.
-        if let Some(c2d) = self.perform_by_proj_lib(c3d, first, last) {
-            return Some(c2d);
-        }
-
-        // 3. Fallback: sample 3D curve, project points to UV using ShapeAnalysisSurface,
-        //    unwrap periodic jumps, and interpolate via Geom2dAPI_Interpolate.
-        let mut sas_mut = ShapeAnalysisSurface::new(surf);
-        let ncontrol = 23usize;
-        let mut pts2d: Vec<Pnt2d> = Vec::with_capacity(ncontrol);
-        let mut params: Vec<f64> = Vec::with_capacity(ncontrol);
-        let (uf, ul, vf, vl) = sas_mut.bounds();
-        let u_per = sas_mut.surface().is_u_periodic();
-        let v_per = sas_mut.surface().is_v_periodic();
-        let u_period = if u_per { ul - uf } else { 0.0 };
-        let v_period = if v_per { vl - vf } else { 0.0 };
-
-        for i in 0..ncontrol {
-            let t = if i == 0 {
-                first
-            } else if i == ncontrol - 1 {
-                last
-            } else {
-                first + (last - first) * (i as f64) / ((ncontrol - 1) as f64)
-            };
-            let p3 = c3d.value(t).ok()?;
-            let mut uv = if i == 0 {
-                sas_mut.value_of_uv(p3, self.preci)
-            } else {
-                sas_mut.next_value_of_uv(pts2d[i - 1], p3, self.preci, self.preci * 100.0)
-            };
-            if i > 0 {
-                let prev = pts2d[i - 1];
-                if u_per && u_period > 0.0 {
-                    uv.set_x(uv.x() + adjust_by_period(uv.x(), prev.x(), u_period));
-                }
-                if v_per && v_period > 0.0 {
-                    uv.set_y(uv.y() + adjust_by_period(uv.y(), prev.y(), v_period));
-                }
+        let (u_per, v_per) = (surf.is_u_periodic(), surf.is_v_periodic());
+        if u_per || v_per {
+            for i in [1, 2] {
+                uv[i] = place(i, &mut tol2, &mut proj, &mut saved).0;
             }
-            pts2d.push(uv);
-            params.push(t);
+            if let (true, Ok(p)) = (u_per, surf.u_period()) {
+                recompute = fix_periodicity_troubles(&mut uv, 1, p, saved.map(|s| (s.0, s.1.x())));
+            }
+            if let (true, Ok(p)) = (v_per, surf.v_period()) {
+                recompute = fix_periodicity_troubles(&mut uv, 2, p, saved.map(|s| (s.0, s.1.y())));
+            }
         }
-
-        // Check if points form a 2D line.
-        if let Some(line) = fit_line_2d(&pts2d, self.preci) {
-            self.status |= encode_status(Status::Done2);
-            return Some(line);
+        if recompute && matches!(&*surf, Surface::Sphere(_)) {
+            return (None, recompute, from_cache);
         }
-
-        if let Ok(mut interp) =
-            Geom2dApiInterpolate::new(&pts2d, false, precision::p_confusion())
-        {
-            if interp.perform().is_ok() && interp.is_done() {
-                if let Ok(bs) = interp.curve() {
-                    self.status |= encode_status(Status::Done2);
-                    return Some(Arc::new(Curve2d::BSpline(bs.clone())));
+        s.p2[0] = uv[0];
+        s.p2[n - 1] = uv[3];
+        let no = (None, recompute, from_cache);
+        let mut tol2 = old_tol2;
+        let (t0, dt) = (s.t[0], s.t[n - 1] - s.t[0]);
+        if dt.abs() < precision::p_confusion() {
+            return no;
+        }
+        let (du, dv) = (uv[3].x() - uv[0].x(), uv[3].y() - uv[0].y());
+        let on_line = |i: usize| (uv[0].x() + du / dt * (s.t[i] - t0), uv[0].y() + dv / dt * (s.t[i] - t0));
+        let mut by_normal = surf.is_cnu(1).unwrap_or(false) && surf.is_cnv(1).unwrap_or(false);
+        if by_normal {
+            for i in 0..n {
+                let (u, v) = on_line(i);
+                let Ok(d) = surf.d1(u, v) else { return no };
+                let normal = d.d1u.crossed(&d.d1v);
+                if normal.square_magnitude() < precision::square_confusion() {
+                    by_normal = false;
+                    break;
+                }
+                // the sample's distance from the normal there
+                let off = occt_gp::Vec3::from_points(&d.p, &s.p3[i]);
+                if off.crossed(&normal).magnitude() / normal.magnitude() > tol {
+                    return no;
                 }
             }
         }
+        if !by_normal {
+            let Ok(p) = surf.d0(uv[0].x(), uv[0].y()) else { return no };
+            let d0 = p.square_distance(&s.p3[0]);
+            tol2 = tol2.max(tol2 * 2.0 * d0);
+            for i in 1..n - 1 {
+                let (u, v) = on_line(i);
+                let Ok(p) = surf.d0(u, v) else { return no };
+                if (d0 - p.square_distance(&s.p3[i])).abs() > tol2 {
+                    return no;
+                }
+            }
+        }
+        let length = (du * du + dv * dv).sqrt();
+        let c = if (length - dt).abs() <= precision::p_confusion() {
+            let (x, y) = (du / length, dv / length);
+            Dir2d::new(x, y)
+                .ok()
+                .map(|d| Curve2d::Line(Line2d::from_pnt_dir(Pnt2d::new(uv[0].x() - t0 * x, uv[0].y() - t0 * y), d)))
+        } else {
+            BSplineCurve2d::new(vec![uv[0], uv[3]], vec![t0, s.t[n - 1]], vec![2, 2], 1, false).ok().map(Curve2d::BSpline)
+        };
+        (c.map(Arc::new), recompute, from_cache)
+    }
 
-        self.status |= encode_status(Status::Fail1);
+    fn fill_cache(&mut self, s: &Samples, backwards: bool) {
+        let n = s.p3.len();
+        let (a, b) = ((s.p3[0], s.p2[0]), (s.p3[n - 1], s.p2[n - 1]));
+        self.cache = if backwards { vec![a, b] } else { vec![b, a] };
+    }
+
+    /// `approxPCurve`: places the samples in the plane. Some where the curve is a straight line there.
+    fn approx_pcurve(
+        &mut self,
+        sas: &mut ShapeAnalysisSurface,
+        c3d: &HCurve,
+        tol_first: f64,
+        tol_last: f64,
+        s: &mut Samples,
+    ) -> Option<HCurve2d> {
+        let (n, preci) = (s.p3.len(), self.preci);
+        // the curve before met this one's end, not its start: go through it from there
+        let backwards = self.cache.first().is_some_and(|c| {
+            c.0.distance(&s.p3[0]) > c.0.distance(&s.p3[n - 1]) && c.0.distance(&s.p3[n - 1]) < precision::confusion()
+        });
+        let (line, recompute, line_from_cache) = self.line(sas, s);
+        if line.is_some() {
+            self.fill_cache(s, backwards);
+            return line;
+        }
+        let surf = sas.surface().clone();
+        let analytic = !matches!(&*surf, Surface::Bezier(_) | Surface::BSpline(_));
+        let is_bspline = matches!(&*surf, Surface::BSpline(_));
+        let is_sphere = matches!(&*surf, Surface::Sphere(_));
+        let (uf, ul, vf, vl) = surf.bounds();
+        let mut iso = self.isoparametric(sas, s);
+        let (mut iso_value, mut par1, mut par2) = (0.0, 0.0, 0.0);
+        if iso.along {
+            let (along, across) = if iso.type_u { (2, 1) } else { (1, 2) };
+            let (mut a, mut b) = (iso.first?, iso.last?);
+            iso_value = at(&a, across);
+            (par1, par2) = (at(&a, along), at(&b, along));
+            let (closed, lo, hi) =
+                if iso.type_u { (sas.is_v_closed(preci), vf, vl) } else { (sas.is_u_closed(preci), uf, ul) };
+            if !iso.same_param && !analytic {
+                let nearer = |t: f64| if (t - lo).abs() < (t - hi).abs() { lo } else { hi };
+                let (t_in, t_out) = (iso.params[1], iso.params[n - 2]);
+                if closed && (par1 == lo || par1 == hi) {
+                    par1 = nearer(t_in);
+                    put(&mut a, along, par1);
+                }
+                if closed && (par2 == lo || par2 == hi) {
+                    par2 = nearer(t_out);
+                    put(&mut b, along, par2);
+                }
+                if !closed && (t_in - par1).abs() > (t_in - par2).abs() && (t_out - par2).abs() > (t_out - par1).abs() {
+                    std::mem::swap(&mut a, &mut b);
+                    iso_value = at(&a, across);
+                    (par1, par2) = (at(&a, along), at(&b, along));
+                }
+            }
+            (iso.first, iso.last) = (Some(a), Some(b));
+        }
+
+        let (up, vp) = (ul - uf, vl - vf);
+        let mut gap = preci;
+        let (mut from_cache, mut saved) = (false, Pnt2d::new(0.0, 0.0));
+        let (mut resolve_u, mut resolve_v) = (false, false);
+        let mut p2d = Pnt2d::new(0.0, 0.0);
+        let mut prev: Option<(Pnt, Pnt2d)> = None;
+        for ii in 0..n {
+            let i = if backwards { n - 1 - ii } else { ii };
+            let p3d = s.p3[i];
+            let (is_first, is_last) = (i == 0, i == n - 1);
+            if iso.along && (iso.same_param || !analytic) {
+                let t = if iso.same_param {
+                    if par2 > par1 { s.t[i] } else { iso.t1 + iso.t2 - s.t[i] }
+                } else if is_first {
+                    par1
+                } else if is_last {
+                    par2
+                } else {
+                    iso.params[i]
+                };
+                p2d = if iso.type_u { Pnt2d::new(iso_value, t) } else { Pnt2d::new(t, iso_value) };
+            } else if let (true, Some(q)) = (is_first, iso.first) {
+                p2d = q;
+            } else if let (true, Some(q)) = (is_last, iso.last) {
+                p2d = q;
+            } else if !iso.along && (is_first || is_last) {
+                if !recompute {
+                    p2d = s.p2[i];
+                    gap = sas.gap();
+                    if is_first {
+                        from_cache = line_from_cache;
+                        saved = p2d;
+                    }
+                    continue;
+                }
+                match self.cache.iter().find(|c| c.0.square_distance(&p3d) < preci * preci) {
+                    Some((_, near)) => {
+                        p2d = sas.next_value_of_uv(*near, p3d, preci, precision::confusion() + gap);
+                        if is_first {
+                            from_cache = true;
+                            saved = *near;
+                        }
+                    }
+                    None => p2d = sas.value_of_uv(p3d, preci),
+                }
+                gap = sas.gap();
+            } else {
+                p2d = sas.next_value_of_uv(p2d, p3d, preci, precision::confusion() + 1000.0 * gap);
+                gap = sas.gap();
+            }
+            s.p2[i] = p2d;
+            if let (true, Some((q3, q2))) = (n > NCONTROL && ii > 1 && ii < n - 1 && is_bspline, prev) {
+                if q3.distance(&p3d) < preci && sas.nb_singularities(preci) > 0 {
+                    resolve_u |= (p2d.x() - q2.x()).abs() > 0.95 * up && !sas.is_u_closed(preci);
+                    resolve_v |= (p2d.y() - q2.y()).abs() > 0.95 * vp && !sas.is_v_closed(preci);
+                }
+            }
+            prev = Some((p3d, p2d));
+            if ii > 0 {
+                // guess the next one straight on
+                let q = s.p2[if backwards { i + 1 } else { i - 1 }];
+                p2d = Pnt2d::new(2.0 * p2d.x() - q.x(), 2.0 * p2d.y() - q.y());
+            }
+        }
+
+        if !iso.same_param {
+            sas.project_degenerated_seq(&s.p3, &mut s.p2, preci, true);
+            sas.project_degenerated_seq(&s.p3, &mut s.p2, preci, false);
+        }
+        // ends in a singular point
+        let tol_of = |t: f64| if t < 0.0 { precision::confusion() } else { t };
+        let (pf, pl) = (s.p3[0], s.p3[n - 1]);
+        let mut i = 1;
+        while let Some((tol, p, on_iso, _, _, _, u_iso)) = sas.singularity(i) {
+            if tol <= precision::confusion() {
+                if pf.distance(&p) <= tol_of(tol_first) {
+                    self.correct_extremity(sas, c3d, s, true, &on_iso, u_iso);
+                }
+                if pl.distance(&p) <= tol_of(tol_last) {
+                    self.correct_extremity(sas, c3d, s, false, &on_iso, u_iso);
+                }
+            }
+            i += 1;
+        }
+
+        let saved = from_cache.then_some(saved);
+        if sas.is_u_closed(preci) || resolve_u {
+            self.straighten(sas, c3d, s, 1, (uf, ul), surf.is_u_periodic(), saved);
+        }
+        if sas.is_v_closed(preci) || resolve_v || is_sphere {
+            self.straighten(sas, c3d, s, 2, (vf, vl), surf.is_v_periodic(), saved);
+        }
+        if sas.is_v_closed(preci) || is_sphere {
+            for i in 1..s.p2.len() {
+                if (s.p2[i].y() - s.p2[i - 1].y()).abs() > vp / 2.0 {
+                    // the one nearest to a bound goes onto it
+                    let mut best = (i - 1, vf, (s.p2[i - 1].y() - vf).abs());
+                    for (k, bound) in [(i - 1, vl), (i, vf), (i, vl)] {
+                        let d = (s.p2[k].y() - bound).abs();
+                        if d < best.2 {
+                            best = (k, bound, d);
+                        }
+                    }
+                    s.p2[best.0].set_y(best.1);
+                }
+            }
+        }
+        if self.adjust_over_degen != -1 {
+            if sas.is_u_closed(preci) {
+                self.over_singularity(sas, s, 1, (uf, ul));
+            } else if sas.is_v_closed(preci) {
+                self.over_singularity(sas, s, 2, (vf, vl));
+            }
+        }
+        self.fill_cache(s, backwards);
         None
+    }
+
+    /// The part of `approxPCurve` for a direction the surface closes in: no two samples further than half a turn
+    /// apart, the first (without a curve before) and the middle of the curve between the bounds.
+    #[allow(clippy::too_many_arguments)]
+    fn straighten(
+        &self,
+        sas: &mut ShapeAnalysisSurface,
+        c3d: &HCurve,
+        s: &mut Samples,
+        k: usize,
+        (lo, hi): (f64, f64),
+        periodic: bool,
+        saved: Option<Pnt2d>,
+    ) {
+        let period = hi - lo;
+        let tol = precision::confusion() * period;
+        let mut x = at(&s.p2[0], k);
+        match saved {
+            None => {
+                while x < lo {
+                    x += period;
+                }
+                while x > hi {
+                    x -= period;
+                }
+            }
+            Some(saved) if periodic => {
+                let (mut a, mut b) = (lo, hi);
+                while a > at(&saved, k) {
+                    a -= period;
+                    b -= period;
+                }
+                while b < at(&saved, k) {
+                    a += period;
+                    b += period;
+                }
+                x += adjust_to_period(x, a, b);
+            }
+            Some(_) => {}
+        }
+        put(&mut s.p2[0], k, x);
+        let (mut min, mut max, mut prev, mut adjust) = (x, x, x, false);
+        let mut i = 1;
+        while i < s.p2.len() {
+            let mut cur = at(&s.p2[i], k);
+            if (cur - prev).abs() > period / 2.0 {
+                self.insert_or_adjust(sas, c3d, s, k, period, tol, &mut adjust, &mut cur, prev, &mut i);
+            }
+            prev = cur;
+            if min > cur {
+                min = cur;
+            } else if max < cur {
+                max = cur;
+            }
+            i += 1;
+        }
+        if saved.is_none() {
+            let mid = 0.5 * (min + max);
+            let shift = if mid > hi {
+                -period
+            } else if mid < lo {
+                period
+            } else {
+                0.0
+            };
+            if shift != 0.0 {
+                for p in &mut s.p2 {
+                    let v = at(p, k) + shift;
+                    put(p, k, v);
+                }
+            }
+        }
+    }
+
+    /// `insertAdditionalPointOrAdjust`: two samples stand more than half a turn apart. Either the second belongs on
+    /// the first's turn, or the curve really goes that far, and a sample between them shows it.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_or_adjust(
+        &self,
+        sas: &mut ShapeAnalysisSurface,
+        c3d: &HCurve,
+        s: &mut Samples,
+        k: usize,
+        period: f64,
+        tol: f64,
+        adjust: &mut bool,
+        cur: &mut f64,
+        prev: f64,
+        i: &mut usize,
+    ) {
+        let half = period / 2.0;
+        let corrected = elclib::in_period(*cur, prev - half, prev + half);
+        if !*adjust {
+            let (mut from, mut to) = (s.t[*i - 1], s.t[*i]);
+            let mut t = (from + to) / 2.0;
+            let mut place = |t: f64| c3d.d0(t).ok().map(|p| (p, sas.value_of_uv(p, self.preci)));
+            let Some(mut mid) = place(t) else {
+                *adjust = true;
+                put(&mut s.p2[*i], k, corrected);
+                *cur = corrected;
+                return;
+            };
+            let x = elclib::in_period(at(&mid.1, k), prev - half, prev + half);
+            let (lo, hi) = (prev.min(corrected), prev.max(corrected));
+            if hi - lo <= tol || (lo <= x && x <= hi) {
+                *adjust = true;
+            } else {
+                let mut found = true;
+                loop {
+                    let x = at(&mid.1, k);
+                    let far_from_prev = (x - prev).abs() >= half - tol;
+                    if !far_from_prev && (*cur - x).abs() < half - tol {
+                        break;
+                    }
+                    if t - from <= precision::p_confusion() || to - t <= precision::p_confusion() {
+                        found = false;
+                        break;
+                    }
+                    if far_from_prev {
+                        to = (from + to) / 2.0;
+                    } else {
+                        from = (from + to) / 2.0;
+                    }
+                    t = (from + to) / 2.0;
+                    let Some(m) = place(t) else {
+                        found = false;
+                        break;
+                    };
+                    mid = m;
+                }
+                if found {
+                    s.p3.insert(*i, mid.0);
+                    s.t.insert(*i, t);
+                    s.p2.insert(*i, mid.1);
+                    *i += 1;
+                } else {
+                    *adjust = true;
+                }
+            }
+        }
+        if *adjust {
+            *cur = corrected;
+            put(&mut s.p2[*i], k, corrected);
+        }
+    }
+
+    /// The `myAdjustOverDegen` part of `approxPCurve`: a curve through a singular point changes turns by half a
+    /// period there; the side that touches a bound goes onto the asked one.
+    fn over_singularity(&mut self, sas: &mut ShapeAnalysisSurface, s: &mut Samples, k: usize, (lo, hi): (f64, f64)) {
+        if sas.nb_singularities(self.preci) <= 0 {
+            return;
+        }
+        let period = hi - lo;
+        let (mut prev, mut on, mut prev_on, mut start) = (0.0, false, false, true);
+        let mut ind = None;
+        for i in 0..s.p2.len() {
+            let x = at(&s.p2[i], k);
+            if sas.is_degenerated_pnt(s.p3[i], precision::confusion()) {
+                continue;
+            }
+            on = ((x - 0.5 * (hi + lo)).abs() - period / 2.0).abs() <= precision::p_confusion();
+            if !start && ((x - prev).abs() - period / 2.0).abs() <= 0.01 * period {
+                ind = Some(i);
+                break;
+            }
+            (start, prev, prev_on) = (false, x, on);
+        }
+        let Some(ind) = ind else { return };
+        let onto = if self.adjust_over_degen != 0 { lo } else { hi };
+        let d = period / 2.0 + precision::p_confusion();
+        let mut bring = |p: &mut Pnt2d| {
+            let mut x = at(p, k);
+            while x < onto - d {
+                x += period;
+            }
+            while x > onto + d {
+                x -= period;
+            }
+            put(p, k, x);
+        };
+        if prev_on {
+            put(&mut s.p2[ind - 1], k, onto);
+            s.p2[..ind - 1].iter_mut().for_each(&mut bring);
+        } else if on {
+            put(&mut s.p2[ind], k, onto);
+            s.p2[ind + 1..].iter_mut().for_each(&mut bring);
+        }
+        self.status |= encode_status(Status::Done4);
+    }
+
+    /// `correctExtremity`: the curve ends in a singular point, where one of the parameters is anything: take the
+    /// one it comes in with.
+    fn correct_extremity(
+        &self,
+        sas: &mut ShapeAnalysisSurface,
+        c3d: &HCurve,
+        s: &mut Samples,
+        is_first: bool,
+        on_iso: &Pnt2d,
+        u_iso: bool,
+    ) {
+        let n = s.p2.len();
+        let k = if u_iso { 2 } else { 1 };
+        let (e, second_at, first_at) = if is_first { (0, 1, 2) } else { (n - 1, n - 2, n - 3) };
+        let end = s.p2[e];
+        let (mut first, mut second) = (s.p2[first_at], s.p2[second_at]);
+        let (finish_t, mut second_t) = (s.t[e], s.t[second_at]);
+        let (singular, finish) = (at(on_iso, 3 - k), at(&end, 3 - k));
+        let there = at(&second, 3 - k);
+        if (singular > finish && there > finish) || (singular < finish && there < finish) {
+            return;
+        }
+        if (at(&end, k) - at(&second, k)).abs() <= 2.0 * (at(&second, k) - at(&first, k)).abs() {
+            return;
+        }
+        let across = |p: &Pnt2d| if u_iso { Pnt2d::new(finish, p.y()) } else { Pnt2d::new(p.x(), finish) };
+        let iso_line = Lin2d::from_ax2d(Ax2d::new(end, if u_iso { Dir2d::DY } else { Dir2d::DX }));
+        let surf = sas.surface().clone();
+        let periodic = if u_iso { surf.is_v_periodic() } else { surf.is_u_periodic() };
+        let mut result = across(&second);
+        while (at(&second, 3 - k) - finish).abs() > 2.0 * precision::p_confusion() {
+            let v = Vec2d::new(second.x() - first.x(), second.y() - first.y());
+            if v.square_magnitude() <= 1e-32 {
+                break;
+            }
+            let Ok(d) = Dir2d::new(v.x(), v.y()) else { break };
+            let whole = Domain::default();
+            let mut cut = IntConicConic::new();
+            let met = cut.perform_lin_lin(&iso_line, &whole, &Lin2d::from_ax2d(Ax2d::new(first, d)), &whole, 1e-10, 1e-10).is_ok()
+                && cut.is_done()
+                && !cut.is_empty().unwrap_or(true);
+            result = match met.then(|| cut.point(1).ok().map(|p| *p.value())).flatten() {
+                Some(p) => p,
+                None => across(&second),
+            };
+            let before = first;
+            first = second;
+            let first_t = second_t;
+            second_t = (first_t + finish_t) / 2.0;
+            if (second_t - first_t).abs() <= 2.0 * precision::p_confusion() {
+                break;
+            }
+            let Ok(p) = c3d.d0(second_t) else { break };
+            second = sas.next_value_of_uv(first, p, self.preci, precision::confusion());
+            if periodic {
+                adjust_second_to_first(&first, &mut second, &surf);
+            }
+            if (at(&second, k) - at(&first, k)).abs() > 2.0 * (at(&first, k) - at(&before, k)).abs() {
+                break;
+            }
+        }
+        s.p2[e] = result;
+    }
+
+    /// `isAnIsoparametric`: whether the curve, or an end of it, lies on a border of the surface.
+    fn isoparametric(&self, sas: &mut ShapeAnalysisSurface, s: &Samples) -> Iso {
+        let prec = precision::confusion();
+        let n = s.p3.len();
+        let mut out = Iso {
+            along: false,
+            same_param: false,
+            type_u: false,
+            first: None,
+            last: None,
+            curve: None,
+            t1: 0.0,
+            t2: 0.0,
+            params: vec![0.0; n],
+        };
+        let surf = sas.surface().clone();
+        let (u1, u2, v1, v2) =
+            if matches!(&*surf, Surface::RectangularTrimmed(_)) { surf.bounds() } else { sas.bounds() };
+        let is_sphere = matches!(&*surf, Surface::Sphere(_));
+        let sac = ShapeAnalysisCurve::new();
+        let range = |c: &HCurve| {
+            let (a, b) = (c.first_parameter(), c.last_parameter());
+            (if precision::is_infinite(a) { -1000.0 } else { a }, if precision::is_infinite(b) { 1000.0 } else { b })
+        };
+        let mut min2 = 4.0 * prec * prec;
+        let mut end_d2 = [min2; 2];
+        // (how the ends lie: 1, 2 on the border's ends, 3 between; their parameters on it)
+        let (mut how, mut par, mut iso_value) = ([0; 2], [0.0; 2], 0.0);
+        for (is_u, value) in [(true, u1), (true, u2), (false, v1), (false, v2)] {
+            if precision::is_infinite(value) {
+                continue;
+            }
+            let Some(c) = (if is_u { sas.u_iso(value) } else { sas.v_iso(value) }) else { continue };
+            let bbox = *match (is_u, value == if is_u { u1 } else { v1 }) {
+                (true, true) => sas.box_uf(),
+                (true, false) => sas.box_ul(),
+                (false, true) => sas.box_vf(),
+                (false, false) => sas.box_vl(),
+            };
+            let (tt1, tt2) = if is_u { (v1, v2) } else { (u1, u2) };
+            let (Ok(e1), Ok(e2), Ok(em)) = (c.d0(tt1), c.d0(tt2), c.d0((tt1 + tt2) / 2.0)) else { continue };
+            if e1.is_equal(&e2, prec) && e1.is_equal(&em, prec) {
+                continue;
+            }
+            let (mut at1, mut at2) = (false, false);
+            let (mut d2, mut tp, mut mp) = ([0.0; 2], [0.0; 2], [0; 2]);
+            for i in 0..2 {
+                let p = &s.p3[if i == 0 { 0 } else { n - 1 }];
+                d2[i] = p.square_distance(&e1);
+                if d2[i] <= prec * prec && !at1 {
+                    (mp[i], tp[i], at1) = (1, tt1, true);
+                    continue;
+                }
+                d2[i] = p.square_distance(&e2);
+                if d2[i] <= prec * prec && !at2 {
+                    (mp[i], tp[i], at2) = (2, tt2, true);
+                    continue;
+                }
+                if (is_sphere && !is_u) || bbox.is_out_pnt(p) {
+                    continue;
+                }
+                let (cf, cl) = range(&c);
+                let (d, _, t) = sac.project_range(&c, p, prec, cf, cl, true);
+                d2[i] = d * d;
+                if d <= prec && t >= cf && t <= cl {
+                    (mp[i], tp[i]) = (3, t);
+                }
+            }
+            if mp[0] > 0 && mp[1] > 0 && (tp[0] - tp[1]).abs() < precision::p_confusion() {
+                continue;
+            }
+            let uv = |t: f64| if is_u { Pnt2d::new(value, t) } else { Pnt2d::new(t, value) };
+            for (i, end) in [&mut out.first, &mut out.last].into_iter().enumerate() {
+                if mp[i] > 0 && (end.is_none() || d2[i] < end_d2[i]) {
+                    *end = Some(uv(tp[i]));
+                    end_d2[i] = d2[i];
+                }
+            }
+            if mp[0] == 0 || mp[1] == 0 || min2 <= d2[0] + d2[1] {
+                continue;
+            }
+            min2 = d2[0] + d2[1];
+            (how, par, iso_value) = (mp, tp, value);
+            (out.type_u, out.curve, out.t1, out.t2) = (is_u, Some(c), tt1, tt2);
+        }
+        let Some(c) = out.curve.clone().filter(|_| how[0] > 0 && how[1] > 0) else { return out };
+        let uv = |t: f64| if out.type_u { Pnt2d::new(iso_value, t) } else { Pnt2d::new(t, iso_value) };
+        (out.first, out.last) = (Some(uv(par[0])), Some(uv(par[1])));
+        if how[0] != 3 && how[1] != 3 {
+            out.same_param = (1..n - 1).all(|i| {
+                let t = if par[1] > par[0] { s.t[i] } else { out.t1 + out.t2 - s.t[i] };
+                c.d0(t).is_ok_and(|p| s.p3[i].is_equal(&p, prec))
+            });
+        }
+        out.along = out.same_param;
+        if !out.along {
+            let (cf, cl) = range(&c);
+            let mut prev = par[0];
+            out.along = (1..n - 1).all(|i| {
+                let (d, _, t) = sac.next_project_range(prev, &c, &s.p3[i], prec, cf, cl, false);
+                (prev, out.params[i]) = (t, t);
+                d <= prec && t >= cf && t <= cl
+            });
+        }
+        out
     }
 
     /// `ShapeConstruct_ProjectCurveOnSurface::PerformByProjLib`.
     pub fn perform_by_proj_lib(&mut self, c3d: &HCurve, first: f64, last: f64) -> Option<HCurve2d> {
-        let surf = self.surf.as_ref()?;
-        let sas = ShapeAnalysisSurface::new(surf.clone());
+        let sas = self.sas.as_ref()?;
         let s_adapt = SurfaceAdaptor::Geom(sas.adaptor3d().clone());
         let Ok(mut gac) = GeomAdaptorCurve::new(c3d) else {
             return None;
@@ -229,28 +1034,36 @@ impl ProjectCurveOnSurface {
     }
 }
 
-fn fit_line_2d(pts: &[Pnt2d], tol: f64) -> Option<HCurve2d> {
-    if pts.len() < 2 {
-        return None;
-    }
-    let p0 = pts[0];
-    let p1 = pts[pts.len() - 1];
-    let dx = p1.x() - p0.x();
-    let dy = p1.y() - p0.y();
-    let len = (dx * dx + dy * dy).sqrt();
-    if len <= precision::confusion() {
-        return None;
-    }
-    let dir = Vec2d::new(dx / len, dy / len);
-    let nx = -dir.y();
-    let ny = dir.x();
-    for p in pts {
-        let d = ((p.x() - p0.x()) * nx + (p.y() - p0.y()) * ny).abs();
-        if d > tol.max(precision::p_confusion()) {
-            return None;
+/// `interpolatePCurve`: through the samples, at their parameters. Samples that fall together in the plane
+/// (`checkPoints2d`) are left out.
+fn interpolate(s: &Samples, preci: f64) -> Option<HCurve2d> {
+    let n = s.p2.len();
+    let mut tol = preci / (100 * n) as f64;
+    let (mut keep, mut last_kept, mut min2) = (vec![true; n], 0, f64::MAX);
+    for i in 1..n {
+        let d2 = s.p2[last_kept].square_distance(&s.p2[i]);
+        if d2 < RESOLUTION {
+            // of two that fall together the last sample stays
+            keep[if i == n - 1 { last_kept } else { i }] = false;
+        } else {
+            min2 = min2.min(d2);
+            last_kept = i;
         }
     }
-    let d2 = Dir2d::new(dir.x(), dir.y()).ok()?;
-    let l = Line2d::new(occt_gp::Ax2d::new(p0, d2));
-    Some(Arc::new(Curve2d::Line(l)))
+    if min2 < f64::MAX {
+        tol = 0.9 * min2.sqrt();
+    }
+    let mut p2 = s.p2.clone();
+    if keep.iter().filter(|k| **k).count() < 2 {
+        // a curve of the least length
+        (keep[0], keep[n - 1]) = (true, true);
+        p2[n - 1] = Pnt2d::new(p2[n - 1].x() + tol, p2[n - 1].y() + tol);
+    }
+    let (points, params): (Vec<Pnt2d>, Vec<f64>) = (0..n).filter(|i| keep[*i]).map(|i| (p2[i], s.t[i])).unzip();
+    let mut through = Geom2dApiInterpolate::with_parameters(&points, &params, false, tol).ok()?;
+    through.perform().ok()?;
+    if !through.is_done() {
+        return None;
+    }
+    Some(Arc::new(Curve2d::BSpline(through.curve().ok()?.clone())))
 }
