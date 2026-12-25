@@ -20,9 +20,14 @@
 
 use crate::motion::{add, cross, dot, norm, scale, sub, unit, CompoundMotion, V3};
 use crate::patch::{Glue, Patch, RawShell, Side};
-use crate::poly::PullBack;
+use crate::poly::pull_velocity;
 use std::f64::consts::PI;
 use std::sync::Arc;
+
+// the cuspidal edges and tips from their own equations: the ground for charts regular across the
+// cusp (used by tests for now)
+#[cfg_attr(not(test), allow(dead_code))]
+mod cusp;
 
 /// A circle spine: centre, unit axis and radius.
 #[derive(Clone, Copy, Debug)]
@@ -68,14 +73,37 @@ struct Ctx {
     motion: CompoundMotion,
     t0: f64,
     t1: f64,
+    /// Which context this is, for the per-thread pose cache.
+    id: u64,
+}
+
+static NEXT_CTX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// The poses asked for on this thread, by t's bits, for one context: a surface fit's rows
+    /// run over the spine angle and each visits the same times (each step's (sin, cos)).
+    static POSES: std::cell::RefCell<(u64, std::collections::HashMap<u64, Vec<(f64, f64)>>)> = std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new()));
 }
 
 impl Ctx {
+    fn new(tool: CanalTool, motion: CompoundMotion, t0: f64, t1: f64) -> Ctx {
+        Ctx { tool, motion, t0, t1, id: NEXT_CTX.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+
     /// σ, σ_θ, σ_t, the unit normal n and the unit in-section velocity direction w.
     fn frame(&self, th: f64, t: f64) -> (V3, V3, V3) {
         let c = self.tool.spine.point(th);
-        let (s, st) = self.motion.apply_d1(t, c);
-        let sth = self.motion.apply_vec(t, self.tool.spine.tangent(th));
+        let tg = self.tool.spine.tangent(th);
+        let (s, st, sth) = POSES.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.0 != self.id || p.1.len() >= 1 << 14 {
+                p.0 = self.id;
+                p.1.clear();
+            }
+            let sc = p.1.entry(t.to_bits()).or_insert_with(|| self.motion.turns_at(t));
+            let (s, st) = self.motion.apply_d1_with(t, sc, c);
+            (s, st, self.motion.apply_vec_with(sc, tg))
+        });
         let e = unit(sth);
         let w = unit(sub(st, scale(e, dot(st, e))));
         let n = unit(cross(sth, st));
@@ -113,10 +141,20 @@ impl Patch for Sheet {
         Some(self.c.frame(u, t).1)
     }
     fn derivs(&self, u: f64, v: f64) -> Option<(V3, V3)> {
-        // x = σ + sign·r·n with n = N/|N|, N = σθ × σt; its derivatives need σ's second ones
         let (t, dtdv) = self.time(v);
-        let m = &self.c.motion;
-        let sp = &self.c.tool.spine;
+        let (xu, xt, _) = sheet_jac(&self.c, self.sign, u, t)?;
+        Some((xu, scale(xt, dtdv)))
+    }
+}
+
+/// An offset sheet's partial derivatives in `(θ, t)` and its unit normal (σ's: an offset keeps
+/// it), in closed form.
+fn sheet_jac(c: &Ctx, sign: f64, u: f64, t: f64) -> Option<(V3, V3, V3)> {
+    {
+        // x = σ + sign·r·n with n = N/|N|, N = σθ × σt; its derivatives need σ's second ones
+        let m = &c.motion;
+        let sp = &c.tool.spine;
+        let k = sign * c.tool.r;
         let c = sp.point(u);
         let (_, st, stt) = m.apply_d2(t, c, false);
         let (sth, stht, _) = m.apply_d2(t, sp.tangent(u), true);
@@ -131,10 +169,9 @@ impl Patch for Sheet {
         let dn = |dnn: V3| scale(sub(dnn, scale(n, dot(n, dnn))), 1.0 / l);
         let n_th = dn(add(cross(sthth, st), cross(sth, stht)));
         let n_t = dn(add(cross(stht, st), cross(sth, stt)));
-        let k = self.sign * self.c.tool.r;
         let xu = add(sth, scale(n_th, k));
         let xt = add(st, scale(n_t, k));
-        Some((xu, scale(xt, dtdv)))
+        Some((xu, xt, n))
     }
 }
 
@@ -163,27 +200,31 @@ impl Patch for Cap {
     }
 }
 
-/// Minimum over t ∈ [t0, t1] of the tool's signed distance at `M(t)⁻¹ x`.
 /// `min_t dist(M(t)⁻¹x, spine) − r` over `[t0, t1]` as far as its sign: a walk in `t` that
 /// steps, at `t`, as far as the value provably stays positive, and returns the first negative
 /// value met (else the least met). Sampling missed narrow dips: next to a crossing's degenerate
 /// end a point is passed by the tube at two nearby times, and a sheet's own point came out
 /// outside the swept set by 7e-10.
 ///
-/// The point seen from the tool, `p(t)`, moves at `|ṗ| ≤ V` with `|p̈| ≤ A` ([`PullBack`]).
-/// The distance to a circle is 1-Lipschitz, so `f` stays positive for `f / V`. Its Hessian has
-/// eigenvalues `0`, `1/ρ` (in the meridian plane, `ρ` the distance) and `(s − R)/(ρ s)` (round
-/// the axis, `s` the distance from it): while `f ≥ 0`, `ρ ≥ r`, and over a step that moves `p`
-/// under `s/2`, `|f''| ≤ V² max(1/r, 2/s) + A`, so `f` stays above its tangent parabola.
-fn swept_sd(c: &Ctx, pull: &PullBack, x: V3) -> f64 {
+/// The point seen from the tool, `p(t) = M(t)⁻¹x`, has `|p̈| ≤ A` over the whole range
+/// ([`CompoundMotion::pull_back_bounds`], certified: no sampling), so over a window `[t, t + W]`
+/// it moves no faster than `V_W = |ṗ(t)| + A W`. The distance to a circle is 1-Lipschitz, so `f`
+/// stays positive for `f / V_W`. Its Hessian has eigenvalues `0`, `1/ρ` (in the meridian plane,
+/// `ρ` the distance) and `(s − R)/(ρ s)` (round the axis, `s` the distance from it): while
+/// `f ≥ 0`, `ρ ≥ r`, and over a step that moves `p` under `s/2`, `|f''| ≤ V_W² max(1/r, 2/s) + A`,
+/// so `f` stays above its tangent parabola. The local speed, not the range's largest, is what
+/// makes the steps long near the tangential minima classification asks about (the tube grazing
+/// a point); the window grows by doubling while the step it proves fills it.
+fn swept_sd(c: &Ctx, x: V3) -> f64 {
     let (t0, t1) = (c.t0, c.t1);
     let sp = &c.tool.spine;
     let a = unit(sp.axis);
-    let (v, acc) = (pull.speed(x), pull.accel(x));
+    let (_, acc, _) = c.motion.pull_back_bounds(x, 0.0, t0.abs().max(t1.abs()));
     let span = t1 - t0;
     let floor = 1e-14 * span.abs();
     let mut best = f64::INFINITY;
     let mut t = t0;
+    let mut win = span / 64.0;
     loop {
         let p = c.motion.inverse(t, x);
         let q = sub(p, sp.centre);
@@ -199,15 +240,34 @@ fn swept_sd(c: &Ctx, pull: &PullBack, x: V3) -> f64 {
         if t >= t1 {
             return best;
         }
-        let mut w = if v > 0.0 { f / v } else { span };
-        if s > 0.0 && rho > 0.0 && v > 0.0 {
+        let vel = pull_velocity(&c.motion, t, p);
+        let v0 = norm(vel);
+        // the Lipschitz step over its own window: (v0 + A w) w = f
+        let wl = 2.0 * f / (v0 + (v0 * v0 + 4.0 * acc * f).sqrt()).max(1e-300);
+        let mut w = wl;
+        if s > 0.0 && rho > 0.0 {
             let near = add(sp.centre, scale(radial, sp.radius / s));
             let grad = scale(sub(p, near), 1.0 / rho);
-            let d = dot(grad, PullBack::velocity(&c.motion, t, p)).min(0.0);
-            let c2 = v * v * (1.0 / c.tool.r).max(2.0 / s) + acc;
-            let wp = 2.0 * f / (-d + (d * d + 2.0 * c2 * f).sqrt());
-            w = w.max(wp.min(0.5 * s / v));
+            let d = dot(grad, vel).min(0.0);
+            // windows doubling from the last step's: the parabola's step within each is proved
+            let mut big = win.max(wl);
+            for _ in 0..4 {
+                let vw = v0 + acc * big;
+                let c2 = vw * vw * (1.0 / c.tool.r).max(2.0 / s) + acc;
+                let wp = 2.0 * f / (-d + (d * d + 2.0 * c2 * f).sqrt()).max(1e-300);
+                let cap = if vw > 0.0 { 0.5 * s / vw } else { f64::INFINITY };
+                let ok = wp.min(cap).min(big);
+                w = w.max(ok);
+                if ok < big {
+                    break;
+                }
+                big *= 2.0;
+            }
         }
+        if w.is_infinite() {
+            w = span;
+        }
+        win = w;
         t = (t + (0.999 * w).max(floor)).min(t1);
     }
 }
@@ -304,7 +364,7 @@ fn singular_points(c: &Ctx) -> Result<Vec<(f64, f64)>, String> {
 /// it has (points where a spine point moves along the spine), each with the half-widths `(hu, hv)` of the parameter cell
 /// blown up round it, or why the sweep is refused.
 pub fn check(tool: &CanalTool, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Vec<Blow>, String> {
-    let c = Ctx { tool: *tool, motion: motion.clone(), t0, t1 };
+    let c = Ctx::new(*tool, motion.clone(), t0, t1);
     let sing = singular_points(&c)?;
     let mut out = Vec::new();
     for &(th, t) in &sing {
@@ -655,7 +715,7 @@ pub fn raw_shell(
     base: &dyn Fn(f64) -> (usize, usize, usize),
 ) -> Result<(RawShell<'static>, Vec<(usize, usize)>), String> {
     let blows = check(tool, motion, t0, t1)?;
-    let c = Arc::new(Ctx { tool: *tool, motion: motion.clone(), t0, t1 });
+    let c = Arc::new(Ctx::new(*tool, motion.clone(), t0, t1));
     // size: the extent of the spine's sweep
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
@@ -671,9 +731,8 @@ pub fn raw_shell(
         }
     }
     let size = norm(sub(hi, lo));
-    let pull = PullBack::new(motion, t0, t1);
     let (patches, glue, grids) = layout(&c, &blows, base(size))?;
-    Ok((RawShell { patches, glue, inside: Box::new(move |x| swept_sd(&c, &pull, x)), size, free: Vec::new(), collapsed: Vec::new(), work_sd: None }, grids))
+    Ok((RawShell { patches, glue, inside: Box::new(move |x| swept_sd(&c, x)), size, free: Vec::new(), collapsed: Vec::new(), work_sd: None, embedded: 0..0 }, grids))
 }
 
 #[cfg(test)]
@@ -724,7 +783,7 @@ mod tests {
     fn sheet_derivatives_match_differences() {
         let tool = CanalTool { spine: CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
         let motion = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn([0.0, 0.5, 0.5], [0.94, 0.24, 0.24], -1.0);
-        let c = Arc::new(Ctx { tool, motion, t0: -1.0, t1: 1.5 });
+        let c = Arc::new(Ctx::new(tool, motion, -1.0, 1.5));
         for sign in [1.0, -1.0] {
             let sh = Sheet { c: c.clone(), sign };
             for (u, v) in [(0.3, 0.2), (2.0, 0.7), (5.0, 0.95)] {

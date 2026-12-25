@@ -33,7 +33,9 @@ pub struct FClass2d {
     v_min: f64,
     v_max: f64,
     my_is_hole: bool,
-    my_f_explorer: RefCell<Option<FaceExplorer>>,
+    /// Made the first time a point needs the exact classifier; boxed, since most faces never
+    /// need it and a context keeps one of these per face (it is most of the size).
+    my_f_explorer: RefCell<Option<Box<FaceExplorer>>>,
 }
 
 impl Default for FClass2d {
@@ -493,7 +495,7 @@ impl FClass2d {
                 };
                 let mut fexp_guard = self.my_f_explorer.borrow_mut();
                 if fexp_guard.is_none() {
-                    *fexp_guard = Some(FaceExplorer::new(face));
+                    *fexp_guard = Some(Box::new(FaceExplorer::new(face)));
                 }
                 let fexp = fexp_guard.as_mut().unwrap();
                 let mut clf = FaceClassifier::new();
@@ -596,7 +598,7 @@ impl FClass2d {
             } else {
                 let mut fexp_guard = self.my_f_explorer.borrow_mut();
                 if fexp_guard.is_none() {
-                    *fexp_guard = Some(FaceExplorer::new(face));
+                    *fexp_guard = Some(Box::new(FaceExplorer::new(face)));
                 }
                 let fexp = fexp_guard.as_mut().unwrap();
                 let mut clf = FaceClassifier::new();

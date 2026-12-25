@@ -717,6 +717,15 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
     let key = |x: f64| (x / cell).floor() as i64;
     let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
     let mut boxes = Vec::with_capacity(ntri);
+    // where the boundary is a workpiece's less a sweep, crossings farther outside the workpiece
+    // than a few triangles bound nothing: their triangles seed nothing (a crossing that runs into
+    // the workpiece is seeded there, where its triangles meet as anywhere else, and marched whole)
+    let far_out = |t: &[usize; 3]| -> bool {
+        let Some(wsd) = &shell.work_sd else { return false };
+        let p = [mesh.pts[t[0]], mesh.pts[t[1]], mesh.pts[t[2]]];
+        let diam = norm(sub(p[1], p[0])).max(norm(sub(p[2], p[1]))).max(norm(sub(p[0], p[2])));
+        p.iter().map(|&x| wsd(x)).fold(f64::INFINITY, f64::min) - diam > 8.0 * mean
+    };
     for (ti, t) in mesh.tris.iter().enumerate() {
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
@@ -727,6 +736,9 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
             }
         }
         boxes.push((lo, hi));
+        if far_out(t) {
+            continue;
+        }
         for x in key(lo[0])..=key(hi[0]) {
             for y in key(lo[1])..=key(hi[1]) {
                 for z in key(lo[2])..=key(hi[2]) {
@@ -738,7 +750,12 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
     // seeds: (pa, pb, q) with pa <= pb
     let mut seeds: Vec<(usize, usize, [f64; 4])> = Vec::new();
     for (&(cx, cy, cz), list) in &grid {
-        for i in 0..list.len() {
+        // the cell's triangles not on the embedded surface first: no pair of two that are
+        // is looked at
+        let mut list = list.clone();
+        list.sort_by_key(|&t| shell.embedded.contains(&mesh.tri_patch[t]));
+        let free_n = list.iter().take_while(|&&t| !shell.embedded.contains(&mesh.tri_patch[t])).count();
+        for i in 0..free_n {
             for j in i + 1..list.len() {
                 let (ta, tb) = (list[i], list[j]);
                 let (la, ha) = boxes[ta];
