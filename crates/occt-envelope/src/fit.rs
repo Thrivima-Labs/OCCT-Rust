@@ -499,6 +499,32 @@ fn refine(knots: &[f64], mut split: Vec<bool>) -> Vec<f64> {
     next
 }
 
+/// Fits `f(u, v)` over the box with breakpoints refined only where the function needs them: they
+/// start as the union of what curve fits along five lines each way need (from eight uniform
+/// spans, refined span by span), and the surface's own failing spans are split from there
+/// ([`fit_surface_graded`]). A uniform grid refined by doubling (as [`fit_surface`]) pays for one
+/// hard place across the whole box, in both directions.
+pub fn fit_surface_local(f: &(dyn Fn(f64, f64) -> [f64; 3] + Sync), (ua, ub): (f64, f64), (va, vb): (f64, f64), tol: f64) -> Result<SurfaceFit, FitError> {
+    let merge = |mut ks: Vec<f64>, a: f64, b: f64| {
+        ks.sort_by(|x, y| x.total_cmp(y));
+        ks.dedup_by(|x, y| (*x - *y).abs() <= 1e-12 * (b - a));
+        ks
+    };
+    let (mut uk, _) = uniform_knots(ua, ub, 8, 1);
+    let (mut vk, _) = uniform_knots(va, vb, 8, 1);
+    for k in 0..5 {
+        let y = va + (vb - va) * k as f64 / 4.0;
+        if let Ok(c) = fit_curve::<3>(&|x| f(x, y), ua, ub, 0.5 * tol, 8) {
+            uk.extend(c.knots);
+        }
+        let x = ua + (ub - ua) * k as f64 / 4.0;
+        if let Ok(c) = fit_curve::<3>(&|y| f(x, y), va, vb, 0.5 * tol, 8) {
+            vk.extend(c.knots);
+        }
+    }
+    fit_surface_graded(f, merge(uk, ua, ub), merge(vk, va, vb), tol)
+}
+
 /// Breakpoints on [a, b] graded towards `at` (one of the ends or a point inside): `base` uniform
 /// spans, and spans halving towards `at` down to `finest` of the range, each within a factor of
 /// two of its neighbours.

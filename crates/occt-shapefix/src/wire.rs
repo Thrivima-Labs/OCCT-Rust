@@ -6,11 +6,12 @@
 
 use std::sync::Arc;
 
-use occt_geom::geom2d::{Curve2d, GeomCurve2d, Line2d};
-use occt_geom::{GeomCurve, GeomSurface};
-use occt_gp::{precision, Ax2d, Dir2d, Pnt, Vec2d, XY};
+use occt_bnd::BndBox2d;
+use occt_geom::geom2d::{Curve2d, GeomCurve2d, HCurve2d, Line2d};
+use occt_geom::{Curve, GeomCurve, GeomSurface, Surface};
+use occt_gp::{precision, Ax2d, Dir2d, Pnt, Pnt2d, Vec2d, XY};
 use occt_shapeanalysis::shape_analysis::{
-    ShapeAnalysisCurve, ShapeAnalysisEdge, ShapeAnalysisSurface, ShapeAnalysisWire,
+    adjust_by_period, adjust_to_period, ShapeAnalysisCurve, ShapeAnalysisEdge, ShapeAnalysisSurface, ShapeAnalysisWire,
     TransferParameters, WireOrder,
 };
 use occt_shapeanalysis::shape_build::{ShapeBuildEdge, ShapeBuildReShape, ShapeBuildVertex};
@@ -1094,66 +1095,249 @@ impl ShapeFixWire {
             return false;
         }
         let face = self.face().clone();
-        let (Some(surf), loc) = bt::surface(&face) else {
+        let Some(surface) = bt::surface_transformed(&face).ok().flatten() else {
             return false;
         };
-        let mut sas = ShapeAnalysisSurface::new(surf.clone());
-        let u_closed = sas.is_u_closed(self.precision());
-        let v_closed = sas.is_v_closed(self.precision());
-        if !u_closed && !v_closed {
-            return false;
+        let mut surf = ShapeAnalysisSurface::new(surface.clone());
+        let prec = self.precision();
+        let uclosed = surf.is_u_closed(prec);
+        let mut vclosed = surf.is_v_closed(prec) || matches!(&*surface, Surface::Sphere(_));
+        let revolution = matches!(&*surface, Surface::Revolution(_));
+        // a base curve that is periodic closes the surface along v whatever its bounds say
+        let mut base_period = None;
+        if let Surface::Revolution(r) = &*surface {
+            let mut base = r.basis_curve().clone();
+            loop {
+                base = match &*base {
+                    Curve::Offset(o) => o.basis_curve().clone(),
+                    Curve::Trimmed(t) => t.basis_curve().clone(),
+                    _ => break,
+                };
+            }
+            if base.is_periodic() {
+                base_period = base.period().ok();
+                vclosed |= base_period.is_some();
+            }
         }
-        let (uf, ul, vf, vl) = surf.bounds();
-        let u_range = (ul - uf).abs();
-        let v_range = (vl - vf).abs();
-        let sae = ShapeAnalysisEdge::new();
-        let nb = self.nb_edges();
-        if nb == 0 {
+        if !uclosed && !vclosed {
             return false;
         }
 
-        let mut fixed = false;
-        for i in 1..=nb {
-            let j = if i == nb { 1 } else { i + 1 };
-            let e1 = self.wire_data().unwrap().edge(i);
-            let e2 = self.wire_data().unwrap().edge(j);
-            let (Some(c1), f1, l1) = sae.pcurve_face(&e1, &face, true) else {
-                continue;
-            };
-            let (Some(c2), f2, l2) = sae.pcurve_face(&e2, &face, true) else {
-                continue;
-            };
-            let (Ok(p1), Ok(p2)) = (c1.value(l1), c2.value(f2)) else {
-                continue;
-            };
-            let mut du = 0.0;
-            let mut dv = 0.0;
-            if u_closed && (p2.x() - p1.x()).abs() > 0.5 * u_range {
-                du = if p2.x() > p1.x() { -u_range } else { u_range };
+        let (suf, sul, svf, svl) = surface.bounds();
+        let (su_mid, sv_mid) = (0.5 * (suf + sul), 0.5 * (svf + svl));
+        let u_range = if uclosed { (sul - suf).abs() } else { f64::MAX };
+        let v_range = base_period.unwrap_or(if vclosed { (svl - svf).abs() } else { f64::MAX });
+        let (u_tol, v_tol) = (0.2 * u_range, 0.2 * v_range);
+
+        let sae = ShapeAnalysisEdge::new();
+        let sbe = ShapeBuildEdge::new();
+        let Some(data) = self.wire_data() else {
+            return false;
+        };
+        let all: Vec<Edge> = (1..=data.nb_edges()).map(|i| data.edge(i)).collect();
+        let edges: Vec<Edge> =
+            all.iter().filter(|e| !bt::degenerated(e) || sae.has_pcurve_face(e, &face)).cloned().collect();
+        let nb = edges.len();
+        let edge = |n: usize| &edges[n - 1];
+        // a pcurve with its ends, in the edge's own sense
+        let pcurve = |e: &Edge| {
+            let (c, a, b) = sae.pcurve_face(e, &face, true);
+            c.map(|c| (c, a, b))
+        };
+        let end = |c: &(HCurve2d, f64, f64), t: f64| c.0.value(t).ok();
+        // (a copy is moved: several edges may refer to one pcurve)
+        let shift = |e: &Edge, c: &HCurve2d, by: Vec2d| -> bool {
+            let mut moved = (**c).clone();
+            if moved.translate(&by).is_err() {
+                return false;
             }
-            if v_closed && (p2.y() - p1.y()).abs() > 0.5 * v_range {
-                dv = if p2.y() > p1.y() { -v_range } else { v_range };
+            sbe.replace_pcurve(e, Arc::new(moved), &face);
+            true
+        };
+
+        let mut done = nb == 0;
+        let (mut degstop, mut stop) = (false, nb);
+        let mut degn2 = 0usize;
+        let mut pdeg = Pnt::new(0.0, 0.0, 0.0);
+        let mut bx = BndBox2d::new();
+        let (mut n2, mut n1) = (0usize, nb);
+        // each edge against the one before it, round the wire once more from the first that may not move
+        while !done {
+            if n2 > 0 {
+                n1 = n2;
             }
-            if du != 0.0 || dv != 0.0 {
-                let mut shifted = (*c2).clone();
-                let _ = shifted.translate(&Vec2d::new(du, dv));
-                let shifted_arc = Arc::new(shifted);
-                let _ = Builder.update_edge_pcurve(
-                    &e2,
-                    Some(shifted_arc),
-                    Some(&surf),
-                    &loc,
-                    0.0,
-                );
-                let _ = Builder.range_on_surface(&e2, Some(&surf), &loc, f2, l2);
-                let _ = f1;
-                fixed = true;
+            n2 = if n2 >= nb { 1 } else { n2 + 1 };
+            if n2 == stop {
+                done = true;
+            }
+            let (e1, e2) = (edge(n1), edge(n2));
+            if bt::degenerated(e1) || bt::degenerated(e2) {
+                if !degstop {
+                    stop = n2;
+                    degstop = true;
+                }
+                continue;
+            }
+            let v = sae.first_vertex(e2);
+            if v.is_null() {
+                continue;
+            }
+            let p = bt::pnt(&v);
+            let (mut c1, mut c2) = (None, None);
+
+            // which direction of the parameters the point spreads over: 1 along u, 2 along v
+            let mut is_deg = match surf.degenerated_values(p, prec.max(bt::tolerance_vertex(&v))) {
+                Some((a, b, _, _)) if (a.x() - b.x()).abs() > (a.y() - b.y()).abs() => 1,
+                Some(_) => 2,
+                None => 0,
+            };
+            if revolution && is_deg == 0 && (!vclosed || !uclosed) {
+                c1 = pcurve(e1);
+                let Some(c) = &c1 else { continue };
+                let (Some(a), Some(b)) = (end(c, c.1), end(c, c.2)) else { continue };
+                let max_tol = self.max_tolerance();
+                let short = surf.is_degenerated_segment(a, b, max_tol, 10.0);
+                let spread = |q1: Pnt2d, q2: Pnt2d| surf.is_degenerated_segment(q1, q2, max_tol, 10.0) && !short;
+                if !vclosed && spread(Pnt2d::new(suf, b.y()), Pnt2d::new(sul, b.y())) {
+                    is_deg = 1;
+                }
+                if is_deg == 0 && !uclosed && spread(Pnt2d::new(b.x(), svf), Pnt2d::new(b.x(), svl)) {
+                    is_deg = 2;
+                }
+            }
+            c1 = c1.or_else(|| pcurve(e1));
+
+            if is_deg != 0 {
+                if !degstop {
+                    stop = n2;
+                    degstop = true;
+                }
+                if degn2 == 0 {
+                    degn2 = n2;
+                    pdeg = p;
+                } else if pdeg.square_distance(&p) < prec * prec {
+                    degn2 = n2;
+                } else {
+                    // from one degenerate point to another: the wire may come back on the wrong side
+                    c2 = pcurve(e2);
+                    let x1 = pcurve(edge(if degn2 > 1 { degn2 - 1 } else { nb }));
+                    let x2 = pcurve(edge(degn2));
+                    let (Some(d1), Some(d2), Some(x1), Some(x2)) = (&c1, &c2, &x1, &x2) else {
+                        self.last_fix_status |= encode_status(Status::Fail1);
+                        continue;
+                    };
+                    let mid = |c: &(HCurve2d, f64, f64)| end(c, 0.5 * (c.1 + c.2));
+                    let (Some(pd1), Some(pd2), Some(pn1), Some(pn2)) =
+                        (end(x1, x1.2), end(x2, x2.1), end(d1, d1.2), end(d2, d2.1))
+                    else {
+                        continue;
+                    };
+                    // along the closed direction, and across it
+                    let along = |q: Pnt2d| if uclosed { q.x() } else { q.y() };
+                    let across = |a: Pnt2d, b: Pnt2d| if uclosed { b.y() - a.y() } else { a.x() - b.x() };
+                    let period = if uclosed { u_range } else { v_range };
+                    let (rot1, rot2) = (across(pn1, pd2), across(pd1, pn2));
+                    let (scld, scln) = (along(pd2) - along(pd1), along(pn2) - along(pn1));
+                    let eps = precision::p_confusion();
+                    if rot1 * rot2 < -eps
+                        && scld * scln < -eps
+                        && scln.abs() > 0.1 * period
+                        && scld.abs() > 0.1 * period
+                        && rot1 * scld > eps
+                        && rot2 * scln > eps
+                    {
+                        let sign = if rot2 > 0.0 { 1.0 } else { -1.0 };
+                        let of = |qs: [Option<Pnt2d>; 4]| qs.into_iter().flatten().map(|q| sign * along(q));
+                        let deep1 = of([end(d2, d2.2), end(x1, x1.1), mid(d2), mid(x1)])
+                            .fold((sign * along(pn2)).min(sign * along(pd1)), f64::min);
+                        let deep2 = of([end(d1, d1.1), end(x2, x2.2), mid(d1), mid(x2)])
+                            .fold((sign * along(pn1)).max(sign * along(pd2)), f64::max);
+                        let dx = adjust_to_period(deep2 - deep1, eps, period + eps);
+                        let by = if scld > 0.0 { -dx } else { dx };
+                        let by = if uclosed { Vec2d::new(by, 0.0) } else { Vec2d::new(0.0, by) };
+                        let mut k = degn2;
+                        loop {
+                            if k > nb {
+                                k = 1;
+                            }
+                            if k == n2 {
+                                break;
+                            }
+                            if let Some(c) = pcurve(edge(k)) {
+                                shift(edge(k), &c.0, by);
+                            }
+                            k += 1;
+                        }
+                        self.last_fix_status |= encode_status(Status::Done1);
+                        continue;
+                    }
+                }
+            }
+
+            c2 = c2.or_else(|| pcurve(e2));
+            let (Some(c1), Some(c2)) = (&c1, &c2) else {
+                self.last_fix_status |= encode_status(Status::Fail1);
+                continue;
+            };
+            let (Some(p2d1), Some(p2d2)) = (end(c1, c1.2), end(c2, c2.1)) else {
+                self.last_fix_status |= encode_status(Status::Fail1);
+                continue;
+            };
+            bx.add_pnt(&p2d1);
+            let (mut du, mut dv) = (0.0, 0.0);
+            if uclosed && is_deg != 1 {
+                let dx = (p2d2.x() - p2d1.x()).abs();
+                if dx > u_range - u_tol {
+                    du = adjust_by_period(p2d2.x(), p2d1.x(), u_range);
+                } else if dx > u_tol && stop == nb {
+                    stop = n2;
+                }
+            }
+            if vclosed && is_deg != 2 {
+                let dy = (p2d2.y() - p2d1.y()).abs();
+                if dy > v_range - v_tol {
+                    dv = adjust_by_period(p2d2.y(), p2d1.y(), v_range);
+                } else if dy > v_tol && stop == nb {
+                    stop = n2;
+                }
+            }
+            if (du != 0.0 || dv != 0.0) && shift(e2, &c2.0, Vec2d::new(du, dv)) {
+                self.last_fix_status |= encode_status(Status::Done1);
             }
         }
-        if fixed {
-            self.last_fix_status |= encode_status(Status::Done1);
+        let Ok((umin, vmin, umax, vmax)) = bx.get() else {
+            return false;
+        };
+        if (umin + umax - suf - sul).abs() < u_range
+            && (vmin + vmax - svf - svl).abs() < v_range
+            && !self.last_fix_status(Status::Done)
+        {
+            return false;
         }
-        fixed
+
+        // the wire as a whole, into the surface's own bounds
+        let mut bx = BndBox2d::new();
+        for e in &edges {
+            let Some(c) = pcurve(e) else { continue };
+            for q in [end(&c, c.1), end(&c, 0.5 * (c.1 + c.2))].into_iter().flatten() {
+                bx.add_pnt(&q);
+            }
+        }
+        let Ok((umin, vmin, umax, vmax)) = bx.get() else {
+            return true;
+        };
+        let du = if uclosed { adjust_by_period(0.5 * (umin + umax), su_mid, u_range) } else { 0.0 };
+        let dv = if vclosed { adjust_by_period(0.5 * (vmin + vmax), sv_mid, v_range) } else { 0.0 };
+        if du == 0.0 && dv == 0.0 {
+            return true;
+        }
+        self.last_fix_status |= encode_status(Status::Done2);
+        for e in &all {
+            if let Some(c) = pcurve(e) {
+                shift(e, &c.0, Vec2d::new(du, dv));
+            }
+        }
+        true
     }
 
     /// `ShapeFix_Wire::FixDegenerated()`.

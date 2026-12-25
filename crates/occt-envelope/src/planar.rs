@@ -369,51 +369,6 @@ pub(crate) fn dips_below_zero(g: &dyn Fn(f64) -> f64, t0: f64, t1: f64, n: usize
     false
 }
 
-pub(crate) fn min_over_t(g: &dyn Fn(f64) -> f64, t0: f64, t1: f64, n: usize) -> f64 {
-    let h = (t1 - t0) / n as f64;
-    let vals: Vec<f64> = (0..=n).map(|k| g(if k == n { t1 } else { t0 + h * k as f64 })).collect();
-    let mut best = vals.iter().cloned().fold(f64::INFINITY, f64::min);
-    // local minima, lowest first
-    let mut mins: Vec<(f64, usize)> = (0..=n)
-        .filter(|&k| (k == 0 || vals[k] <= vals[k - 1]) && (k == n || vals[k] <= vals[k + 1]))
-        .map(|k| (vals[k], k))
-        .collect();
-    mins.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let spread = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - best;
-    for &(v, k) in mins.iter().take(12) {
-        if v > best + 0.05 * spread + 1e-300 && v > 0.0 && best < 0.0 {
-            break;
-        }
-        let mut a = if k == 0 { t0 } else { t0 + h * (k - 1) as f64 };
-        let mut b = if k == n { t1 } else { (t0 + h * (k + 1) as f64).min(t1) };
-        let gr = 0.5 * (5f64.sqrt() - 1.0);
-        let mut c = b - gr * (b - a);
-        let mut d = a + gr * (b - a);
-        let mut gc = g(c);
-        let mut gd = g(d);
-        for _ in 0..80 {
-            if gc < gd {
-                b = d;
-                d = c;
-                gd = gc;
-                c = b - gr * (b - a);
-                gc = g(c);
-            } else {
-                a = c;
-                c = d;
-                gc = gd;
-                d = a + gr * (b - a);
-                gd = g(d);
-            }
-            if (b - a).abs() < 1e-15 * (t1 - t0).abs().max(1.0) {
-                break;
-            }
-        }
-        best = best.min(gc).min(gd).min(g(a)).min(g(b));
-    }
-    best
-}
-
 /// The parameters at which `f` changes sign on a sampled grid, refined by bisection.
 fn sign_changes(f: &dyn Fn(f64) -> f64, t0: f64, t1: f64, n: usize) -> Vec<f64> {
     let h = (t1 - t0) / n as f64;

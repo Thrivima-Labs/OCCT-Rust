@@ -19,7 +19,9 @@ use occt_offset::{JoinType, MakeOffsetShape, MakeThickSolid, OffsetMode};
 use occt_prim::api::{MakeBox, MakeOneAxis};
 use occt_prim::prism::MakePrism;
 use occt_prim::revol::MakeRevol;
-use occt_shapeanalysis::shape_analysis::ShapeAnalysisSurface;
+use occt_geom::geom2d::GeomCurve2d;
+use occt_shapeanalysis::shape_analysis::{ShapeAnalysisEdge, ShapeAnalysisSurface};
+use occt_shapefix::ShapeFixWire;
 use occt_topo::brep::tool as bt;
 use occt_topo::{Edge, Explorer, Face, Shape, ShapeEnum, State};
 
@@ -42,6 +44,34 @@ fn check_va(label: &str, s: &Shape, exp_v: f64, exp_a: f64, tol: f64) {
     );
     assert!(ve < tol, "{label}: volume mismatch {v} vs {exp_v} (rel={ve:.2e})");
     assert!(ae < tol, "{label}: area mismatch {a} vs {exp_a} (rel={ae:.2e})");
+}
+
+/// Every wire closed in its face's parameters too, each edge going on where the last one ended (not a period away).
+fn check_wires_in_parameters(label: &str, s: &Shape) {
+    let sae = ShapeAnalysisEdge::new();
+    let mut f = Explorer::find(s, ShapeEnum::Face);
+    while f.more() {
+        let face = Face::try_from(f.current().clone()).unwrap();
+        f.next();
+        let mut w = Explorer::find(face.as_shape(), ShapeEnum::Wire);
+        while w.more() {
+            let mut data = ShapeFixWire::from_wire_face(&w.current().clone().try_into().unwrap(), &face, 1e-7);
+            w.next();
+            data.fix_reorder(false);
+            let d = data.wire_data().unwrap();
+            let ends: Vec<_> = (1..=d.nb_edges())
+                .map(|i| {
+                    let (c, a, b) = sae.pcurve_face(&d.edge(i), &face, true);
+                    let c = c.expect("a pcurve");
+                    (c.value(a).unwrap(), c.value(b).unwrap())
+                })
+                .collect();
+            for i in 0..ends.len() {
+                let gap = ends[i].1.distance(&ends[(i + 1) % ends.len()].0);
+                assert!(gap < 1e-5, "{label}: a gap of {gap} between two pcurves");
+            }
+        }
+    }
 }
 
 fn unwrap_single_solid(shape: Shape) -> Shape {
@@ -506,6 +536,7 @@ fn test_cluster_e_reuleaux_and_meissner_grown() {
     // 1. reuleaux_tetrahedron_grown (d = 1)
     let r_reul = run_offset(&reul, 1.0, JoinType::Arc);
     check_va("reuleaux_tetrahedron_grown", &r_reul, 787.1391132734597, 436.6043788616119, 1e-4);
+    check_wires_in_parameters("reuleaux_tetrahedron_grown", &r_reul);
 
     // 2. meissner_body_grown (d = 1)
     let make_lemon = |x: Pnt, y: Pnt, z: Pnt| -> Shape {
@@ -569,6 +600,7 @@ fn test_cluster_e_reuleaux_and_meissner_grown() {
     }
     let r_meiss = run_offset(&meiss, 1.0, JoinType::Arc);
     check_va("meissner_body_grown", &r_meiss, 780.2922086739981, 431.6415961902865, 1e-4);
+    check_wires_in_parameters("meissner_body_grown", &r_meiss);
 }
 
 #[test]

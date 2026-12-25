@@ -938,16 +938,13 @@ fn is_shell_closed(sh: &Shape) -> bool {
 
 fn raw_shell_from_faces(faces: &[Face], closed: bool, mesh: &MeshResult) -> RawPolyShape {
     let mut raw_faces = Vec::new();
-    let mut edge_map: HashMap<usize, Vec<(usize, Edge, Vec<i32>)>> = HashMap::new();
+    let mut edge_map: HashMap<(usize, u64), Vec<(usize, Edge, Vec<i32>)>> = HashMap::new();
 
     for (fi, f) in faces.iter().enumerate() {
-        // Find matching face in MeshResult by tshape_id.
-        let Some((mf_idx, (_, Some(tri)))) = mesh
-            .faces
-            .iter()
-            .enumerate()
-            .find(|(_, (mf, _))| mf.tshape_addr() == f.tshape_addr())
-        else {
+        let Some((mf_idx, moved)) = mesh.occurrence_of(f) else {
+            continue;
+        };
+        let Some(tri) = mesh.triangulation_of(mf_idx) else {
             continue;
         };
         let (surf_opt, loc) = tool::surface(f);
@@ -961,9 +958,10 @@ fn raw_shell_from_faces(faces: &[Face], closed: bool, mesh: &MeshResult) -> RawP
             .nodes
             .iter()
             .map(|p| {
+                // (placed already, but for a face shown from another place)
                 let mut q = *p;
-                if !loc.is_identity() {
-                    q.transform(&trsf);
+                if let Some(t) = &moved {
+                    q.transform(t);
                 }
                 q.xyz()
             })
@@ -1019,14 +1017,21 @@ fn raw_shell_from_faces(faces: &[Face], closed: bool, mesh: &MeshResult) -> RawP
             triangles,
         });
 
+        let from = moved.as_ref().map(|_| f.location().multiplied(&mesh.faces[mf_idx].0.location().inverted()));
+        let placed = |e: &Edge| match &from {
+            Some(rel) => e.located(rel.multiplied(e.location())),
+            None => e.clone(),
+        };
         if let Some(ep_list) = mesh.edge_polys_by_face.get(mf_idx) {
             for (edge, polys) in ep_list {
                 for poly in polys {
                     let ids: Vec<i32> = poly.nodes.iter().map(|&n| n as i32).collect();
+                    // by its place too: the two rims of a prism are one edge used twice
+                    let edge = placed(edge);
                     edge_map
-                        .entry(edge.tshape_addr())
+                        .entry((edge.tshape_addr(), edge.location().hash_code()))
                         .or_default()
-                        .push((raw_fi, edge.clone(), ids));
+                        .push((raw_fi, edge, ids));
                 }
             }
         }
@@ -1035,7 +1040,7 @@ fn raw_shell_from_faces(faces: &[Face], closed: bool, mesh: &MeshResult) -> RawP
 
     let mut raw_edges = Vec::new();
     let mut edge_id = 1i32;
-    let mut keys: Vec<usize> = edge_map.keys().copied().collect();
+    let mut keys: Vec<(usize, u64)> = edge_map.keys().copied().collect();
     keys.sort_unstable();
     for k in keys {
         let entries = &edge_map[&k];
