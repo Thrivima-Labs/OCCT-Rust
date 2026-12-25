@@ -74,7 +74,9 @@ enum FaceProjCache {
 
 /// Cached geometric tools and intersection helpers (`IntTools_Context`).
 pub struct Context {
-    fclass2d_map: IndexedDataMapOfShape<FClass2d>,
+    // boxed, as is the adaptor below: a map of many faces then grows by pointers, not by
+    // copying (and doubling) entries of hundreds of bytes
+    fclass2d_map: IndexedDataMapOfShape<Box<FClass2d>>,
     proj_ps_map: IndexedDataMapOfShape<ProjectPointOnSurf>,
     face_proj_map: IndexedDataMapOfShape<FaceProjCache>,
     proj_pc_map: IndexedDataMapOfShape<ProjectPointOnCurve>,
@@ -83,7 +85,7 @@ pub struct Context {
     proj_pt_map: HashMap<usize, ProjectPointOnCurve>,
     proj_s_data_map: IndexedDataMapOfShape<SurfaceRangeLocalizeData>,
     bnd_box_data_map: IndexedDataMapOfShape<BndBox>,
-    surf_adaptor_map: IndexedDataMapOfShape<BRepAdaptorSurface>,
+    surf_adaptor_map: IndexedDataMapOfShape<Box<BRepAdaptorSurface>>,
     my_p_on_s_tolerance: f64,
 }
 
@@ -148,7 +150,7 @@ impl Context {
             ff.set_orientation(Orientation::Forward);
             let tol_f = bt::tolerance_face(&ff);
             let fc = FClass2d::new(&ff, tol_f)?;
-            let idx = self.fclass2d_map.add(ff.as_shape(), fc);
+            let idx = self.fclass2d_map.add(ff.as_shape(), Box::new(fc));
             return Ok(self.fclass2d_map.find_from_index(idx));
         }
         Ok(self.fclass2d_map.find_from_index(idx))
@@ -158,7 +160,7 @@ impl Context {
         let idx = self.surf_adaptor_map.find_index(f.as_shape());
         if idx == 0 {
             let bas = BRepAdaptorSurface::new(f, true)?;
-            let idx = self.surf_adaptor_map.add(f.as_shape(), bas);
+            let idx = self.surf_adaptor_map.add(f.as_shape(), Box::new(bas));
             return Ok(self.surf_adaptor_map.find_from_index(idx));
         }
         Ok(self.surf_adaptor_map.find_from_index(idx))
