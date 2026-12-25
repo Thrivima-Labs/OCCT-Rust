@@ -422,6 +422,19 @@ pub(super) fn put_points_on_line(
                     solpnt.set_arc(on_first, Some(currentarc.clone()), currentparameter, transline, transarc);
 
                     let lin = &mut slin[linenumber - 1];
+                    if currentpointonrst.is_new()
+                        && holds_vertex_of_arc(
+                            lin,
+                            on_first,
+                            &currentarc,
+                            &psurf,
+                            currentpointonrst.tolerance(),
+                        )
+                    {
+                        // the same contact as a vertex of its arc already on the line: see holds_vertex_of_arc
+                        done[i] = 1;
+                        continue;
+                    }
                     for &p in &lparams {
                         solpnt.set_parameter(p);
                         if the_type == IType::Analytic {
@@ -465,6 +478,34 @@ pub(super) fn put_points_on_line(
         }
     }
     Ok(())
+}
+
+/// Whether `lin` already has a vertex at a vertex of `arc` (on the side `on_first`) within `tol` of `p`.
+///
+/// A root found on a restriction and kept as a new point carries the tolerance SearchOnBoundaries gives it,
+/// a thousand times the boundary tolerance: that is all it knows of where the root lies. Where the arc meets
+/// the other surface tangentially at its own vertex, the root lands well inside that tolerance of the vertex
+/// but farther than the vertex's own (3.6e-6 from the corner, on a radius 3, where the end of one ball sweep
+/// touches the next one's cylinder along a generator), and OCCT 8.0.2 puts both on the line. The section
+/// edge then ends in two vertices with a micro edge between them that no shell closes, and the boolean of
+/// consecutive moves loses its joint. Departure: such a root is that vertex's contact and is not put on the
+/// line again.
+fn holds_vertex_of_arc(lin: &Line, on_first: bool, arc: &HCurve2d, p: &Pnt, tol: f64) -> bool {
+    let vertices: Vec<&Point> = match lin {
+        Line::G(g) => (1..=g.nb_vertex()).map(|k| g.vertex(k)).collect(),
+        Line::A(a) => (1..=a.nb_vertex()).map(|k| a.vertex(k)).collect(),
+        _ => return false,
+    };
+    vertices.into_iter().any(|v| {
+        let is_vertex = if on_first {
+            v.is_vertex_on_s1()
+        } else {
+            v.is_vertex_on_s2()
+        };
+        is_vertex
+            && crate::intpatch::point::same_arc(v.arc(on_first), Some(arc))
+            && v.value().distance(p) <= tol
+    })
 }
 
 /// MultiplePoint: the treatment of "multiple" points.
