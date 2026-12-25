@@ -904,3 +904,109 @@ fn ring_slid_flat_short_of_its_hole_keeps_a_lens() {
     assert!(closed(&s));
     assert!(rel(v, ve) < 1e-7, "{v} vs {ve}");
 }
+
+/// brep-bench's box slid any way at sizes from its seeds where the slide's turn is 180° or 270°
+/// up to rounding in the degrees (1e-10 to 1.4e-7 rad off): a face lies almost along the slide,
+/// leading or trailing by `n̂·V̂` from 5e-10 to 1e-7. It was neither inert (that needs `n̂·V̂`
+/// below 1e-10 everywhere) nor classed (that needed it above 1e-6), and refused. The bounds are
+/// now one: such a face leads or trails, and its sliver is built exactly. The box slid by `d` is
+/// the Minkowski sum: its volume plus each face pair's area times `|d|` along its normal.
+#[test]
+fn box_slid_almost_along_a_face() {
+    let cases: [[f64; 6]; 5] = [
+        [
+            24.533422425757788,
+            42.68728459581992,
+            25.279190456430133,
+            7.4921060473871055,
+            135.83619907736238,
+            269.99999189920567,
+        ],
+        [
+            38.436429694149226,
+            8.65490276207915,
+            3.1410397755994897,
+            47.99103166248674,
+            110.31860944130355,
+            179.99999982839287,
+        ],
+        [
+            4.399935969399144,
+            2.756243593288221,
+            11.715112944001476,
+            53.42756089135152,
+            42.14536739878124,
+            269.9999999679691,
+        ],
+        [
+            24.784262801802353,
+            4.254618660410028,
+            37.12579272453007,
+            13.101232106343408,
+            89.18466672515432,
+            269.9999999484557,
+        ],
+        [
+            47.85171659933233,
+            5.587232190474896,
+            11.993179986692839,
+            44.884971955872025,
+            22.016892860917807,
+            270.00000005838723,
+        ],
+    ];
+    for [l, w, h, d, lean, turn] in cases {
+        let (lean, turn) = (lean.to_radians(), turn.to_radians());
+        let v = Vec3::new(
+            d * lean.sin() * turn.cos(),
+            d * lean.sin() * turn.sin(),
+            d * lean.cos(),
+        );
+        let b = MakeBox::from_corners(&Pnt::new(0.0, 0.0, 0.0), &Pnt::new(l, w, h))
+            .solid()
+            .unwrap()
+            .into_shape();
+        let s = sweep_solid(&b, &Motion::slide(v), 0.0, 1.0).unwrap_or_else(|e| panic!("{e}"));
+        let ve = l * w * h + w * h * v.x().abs() + l * h * v.y().abs() + l * w * v.z().abs();
+        assert!(closed(&s));
+        assert!(rel(vol(&s), ve) < 1e-9, "{} vs {ve}", vol(&s));
+    }
+}
+
+/// brep-bench's drum pushed aslant through a plate at a seed's sizes with the lean 5.3e-6° short
+/// of square (reported failing the B-rep check on the trunk; built here). Against the bench's
+/// own expected volume.
+#[test]
+fn drum_pushed_almost_square_through_a_plate() {
+    let (length, width, thickness) = (79.36374079628162f64, 7.771810243815393, 2.439306018086285);
+    let (tilt, radius, lean, span) = (
+        5.650144028388333f64.to_radians(),
+        1.2398485054501571f64,
+        89.99999467900362f64.to_radians(),
+        70.03848957275315,
+    );
+    let along = (lean.cos(), lean.sin() * tilt.sin(), lean.sin() * tilt.cos());
+    let back = (thickness / 2.0 + 2.5 * radius) / along.2;
+    let start = Pnt::new(
+        length / 2.0 - span / 2.0 - back * along.0,
+        -back * along.1,
+        -2.5 * radius,
+    );
+    let drum = MakeOneAxis::cylinder_axes(Ax2::from_pnt_dir(start, Dir::DX), radius, span)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let travel = (thickness + 6.0 * radius) / along.2;
+    let push = Vec3::new(travel * along.0, travel * along.1, travel * along.2);
+    let plate = MakeBox::from_corners(
+        &Pnt::new(0.0, -width / 2.0, 0.0),
+        &Pnt::new(length, width / 2.0, thickness),
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let cut =
+        sweep_cut(&plate, &drum, &Motion::slide(push), 0.0, 1.0).unwrap_or_else(|e| panic!("{e}"));
+    assert!(closed(&cut));
+    assert!(rel(vol(&cut), 1078.8509103513293) < 1e-7, "{}", vol(&cut));
+}
