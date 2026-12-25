@@ -2315,13 +2315,30 @@ fn is_supported_feature_kind(kind: &str) -> bool {
             | "offset_face"
             | "thicken"
             | "motion_sweep"
+            | "ellipsoid"
+            | "transition_loft"
+            | "minkowski_sum"
     )
 }
 
-/// Feature kinds only occt-rs builds (gc-server's `canary::OCCT_RS_ONLY`): OCCT has no such
-/// operation, so a failure is not a reason to fall back to it. The feature reports the kernel's
-/// message and the rebuild stops there, as gc-features stops a Component at an error it can't pass.
-pub const OCCT_RS_ONLY: &[&str] = &["motion_sweep"];
+/// True for a feature only occt-rs builds (gc-features' `regen::needs_occt_rs`, which gc-server
+/// routes by): OCCT has no such operation, so a failure is not a reason to fall back to it. The
+/// feature reports the kernel's message and the rebuild stops there, as gc-features stops a
+/// Component at an error it can't pass. Some kinds are occt-rs only for some values of a
+/// parameter: a fillet whose section is not circular.
+pub fn occt_rs_only(kind: &str, params: &serde_json::Map<String, Value>) -> bool {
+    match kind {
+        "motion_sweep" | "transition_loft" | "minkowski_sum" => true,
+        "fillet" => {
+            param_choice(params, "type", "constant") != "variable"
+                && matches!(
+                    param_choice(params, "section", "circular"),
+                    "conic" | "curvature" | "elliptic" | "bezier"
+                )
+        }
+        _ => false,
+    }
+}
 
 /// Evaluate a single `part_studio` JSON (`tab_kind`) for live serving in `POST /worker/rebuild`.
 ///
@@ -2468,7 +2485,7 @@ fn eval_studio_for_worker_inner(
         }));
         let fms = (ft0.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
 
-        let occt_rs_only = OCCT_RS_ONLY.contains(&fkind);
+        let occt_rs_only = occt_rs_only(fkind, params);
         let failure = match &step_res {
             Ok(FeatureOutcome::Ok) => None,
             Ok(FeatureOutcome::Err(m))
@@ -2762,6 +2779,9 @@ fn eval_feature(
             eval_pattern(fid, fkind, params, vars, state)
         }
         "loft" => eval_loft(fid, params, state),
+        "ellipsoid" => eval_ellipsoid(fid, params, vars, state),
+        "transition_loft" => eval_transition_loft(fid, params, state),
+        "minkowski_sum" => eval_minkowski_sum(fid, params, state),
         "shell" => eval_shell(fid, params, vars, state),
         "offset" => eval_offset(fid, params, vars, state),
         "unify" | "unify_same_domain" => eval_unify(fid, state),
@@ -4402,6 +4422,16 @@ fn eval_fillet(
         None => (radius, None),
     };
     let skip_failing = param_bool(params, "skip_failing", false);
+    // A non-circular cross-section (constant fillets only): `radius` is the setback on the
+    // edge's first face, `setback2` on the other for an elliptic one.
+    let section = if ftype == "variable" {
+        None
+    } else {
+        match fillet_section(params, vars, radius) {
+            Ok(s) => s,
+            Err(e) => return FeatureOutcome::Err(e),
+        }
+    };
 
     let edge_refs = param_refs(params, "edges");
     let by_body: BTreeMap<String, Vec<(Edge, Option<Face>)>> = if edge_refs.is_empty() {
@@ -4442,8 +4472,12 @@ fn eval_fillet(
             .collect();
         let srcs = state.body_face_sources(&bid, false);
         let mut mk = occt_fillet::MakeFillet::new(existing.clone());
-        for (e, _) in &picked {
-            if let Some(r2) = r_end {
+        for (e, face) in &picked {
+            if let Some((sec, d1, d2)) = &section {
+                if let Err(err) = mk.add_section(sec.clone(), *d1, *d2, e, face.as_ref()) {
+                    return FeatureOutcome::Err(format!("fillet section: {err}"));
+                }
+            } else if let Some(r2) = r_end {
                 mk.add_variable(r_start, r2, e);
             } else {
                 mk.add_radius(r_start, e);
@@ -4510,6 +4544,58 @@ fn eval_fillet(
         state.set_body(bid, res_shape, res_names);
     }
     FeatureOutcome::Ok
+}
+
+/// The fillet's cross-section when it is not circular, with its two setbacks:
+/// `section` conic (`rho`), curvature (G2), elliptic (`setback2` on the second face) or
+/// bezier (`poles` "a,b; a,b; …" in contact coordinates, optional `weights` "w, w, …").
+fn fillet_section(
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    d: f64,
+) -> Result<Option<(occt_fillet::BlendSection, f64, f64)>, String> {
+    use occt_fillet::BlendSection;
+    let numbers = |key: &str, text: &str| -> Result<Vec<f64>, String> {
+        text.split([',', ';'])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| {
+                t.parse::<f64>()
+                    .map_err(|_| format!("fillet {key}: `{t}` is not a number"))
+            })
+            .collect()
+    };
+    let sec = match param_choice(params, "section", "circular") {
+        "circular" | "" => return Ok(None),
+        "conic" => {
+            let rho = param_expr(params, "rho", vars).unwrap_or(0.5);
+            (BlendSection::Conic { rho }, d, d)
+        }
+        "curvature" => (BlendSection::Curvature, d, d),
+        "elliptic" => {
+            let d2 = param_expr(params, "setback2", vars)
+                .map_err(|e| format!("fillet second setback: {e}"))?;
+            (BlendSection::Elliptic, d, d2)
+        }
+        "bezier" => {
+            let text = param_text(params, "poles");
+            let flat = numbers("poles", text)?;
+            if flat.len() % 2 != 0 {
+                return Err("fillet poles: give them as pairs a,b; a,b; …".to_string());
+            }
+            let poles = flat.chunks(2).map(|c| (c[0], c[1])).collect();
+            let weights = match param_text(params, "weights").trim() {
+                "" => None,
+                w => Some(numbers("weights", w)?),
+            };
+            (BlendSection::Bezier { poles, weights }, d, d)
+        }
+        other => return Err(format!("unknown fillet section `{other}`")),
+    };
+    sec.0
+        .validate()
+        .map_err(|e| format!("fillet section: {e}"))?;
+    Ok(Some(sec))
 }
 
 fn eval_chamfer(
@@ -6620,6 +6706,182 @@ fn eval_loft(
     }
 
     apply_body_op(fid, op, shape, names, &scope_ids, state)
+}
+
+/// Bodies named in `merge_scope`.
+fn merge_scope_ids(params: &serde_json::Map<String, Value>, state: &EvalState) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for r in param_refs(params, "merge_scope") {
+        for id in state.resolve_body_ids(r) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Ellipsoid: semi-axes `a`, `b`, `c` along the plane's x, y and normal, centred on the plane's
+/// origin or the `center` point (`occt_prim::MakeEllipsoid`, the same exact rational surface
+/// OCCT's general transform of a sphere gives).
+fn eval_ellipsoid(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let mut axes = [0.0; 3];
+    for (k, key) in ["a", "b", "c"].iter().enumerate() {
+        axes[k] = match param_expr(params, key, vars) {
+            Ok(v) if v > 0.0 => v,
+            Ok(v) => {
+                return FeatureOutcome::Err(format!(
+                    "the semi-axes must all be longer than 0 (got {key} = {v})"
+                ))
+            }
+            Err(e) => return FeatureOutcome::Err(format!("ellipsoid {key}: {e}")),
+        };
+    }
+    let plane = param_refs(params, "plane")
+        .first()
+        .copied()
+        .unwrap_or("plane:top");
+    let fr = match state.resolve_plane_frame(plane) {
+        Ok(f) => f,
+        Err(e) => return FeatureOutcome::Err(e),
+    };
+    let o = match param_refs(params, "center").first() {
+        Some(r) => match state.resolve_point(r) {
+            Ok(p) => p,
+            Err(e) => return FeatureOutcome::Err(e),
+        },
+        None => fr.origin,
+    };
+    let dir =
+        |v: [f64; 3]| Dir::new(v[0], v[1], v[2]).map_err(|e| format!("ellipsoid frame: {e:?}"));
+    let shape = (|| -> Result<Shape, String> {
+        let ax2 = occt_gp::Ax2::new(Pnt::new(o[0], o[1], o[2]), dir(fr.n)?, dir(fr.x)?)
+            .map_err(|e| format!("ellipsoid frame: {e:?}"))?;
+        occt_prim::MakeEllipsoid::from_axes(ax2, axes[0], axes[1], axes[2])
+            .and_then(|m| m.shape())
+            .map_err(|e| format!("ellipsoid: {e}"))
+    })();
+    let shape = match shape {
+        Ok(s) => s,
+        Err(e) => return FeatureOutcome::Err(e),
+    };
+    let names = (0..face_count(&shape))
+        .map(|i| format!("{fid}.ellipsoid.{i}"))
+        .collect();
+    let op = param_choice(params, "operation", "new");
+    let scope = merge_scope_ids(params, state);
+    apply_body_op(fid, op, shape, names, &scope, state)
+}
+
+/// Transition loft: the developable solid between two planar convex sections, every point of one
+/// joined to the points of the other sharing a supporting plane with it
+/// (`occt_brepfill::transition_loft::DevelopableLoft`; OCCT has no such operation).
+fn eval_transition_loft(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let prof_refs = param_refs(params, "profiles");
+    if prof_refs.len() != 2 {
+        return FeatureOutcome::Err("transition loft: pick two sections".to_string());
+    }
+    let profiles = match resolve_profiles(&prof_refs, state, &|f| f) {
+        Ok(p) => p,
+        Err(e) => return FeatureOutcome::Err(e),
+    };
+    if profiles.len() != 2 {
+        return FeatureOutcome::Err(format!(
+            "transition loft: the sections make {} profiles, not 2",
+            profiles.len()
+        ));
+    }
+    let mut loft = occt_brepfill::transition_loft::DevelopableLoft::new(true);
+    for prof in &profiles {
+        match occt_brepbuilder::tools::outer_wire(&prof.face) {
+            Ok(w) => loft.add_wire(&w),
+            Err(e) => return FeatureOutcome::Err(format!("transition loft section: {e}")),
+        }
+    }
+    if let Err(e) = loft.build() {
+        return FeatureOutcome::Err(format!("transition loft: {e}"));
+    }
+    let shape = loft.shape().clone();
+    let (first, last) = (loft.first_shape().clone(), loft.last_shape().clone());
+    let names = shape_faces_ordered(&shape)
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            if !first.is_null() && f.as_shape().is_same(&first) {
+                format!("{fid}.start")
+            } else if !last.is_null() && f.as_shape().is_same(&last) {
+                format!("{fid}.end")
+            } else {
+                format!("{fid}.loft.{i}")
+            }
+        })
+        .collect();
+    let op = param_choice(params, "operation", "new");
+    let scope = merge_scope_ids(params, state);
+    apply_body_op(fid, op, ensure_positive_solid(shape), names, &scope, state)
+}
+
+/// Minkowski sum: `body` grown by `with` (every point of one moved by every point of the
+/// other, so a ball centred on the origin rounds the part off by its radius), in place of
+/// `body` (`occt_offset::minkowski_sum`, exact for convex solids of planes, cylinders and
+/// spheres; OCCT has no such operation).
+fn eval_minkowski_sum(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let one = |key: &str| -> Result<String, String> {
+        let ids: Vec<String> = param_refs(params, key)
+            .iter()
+            .flat_map(|r| state.resolve_body_ids(r))
+            .collect();
+        match ids.as_slice() {
+            [id] => Ok(id.clone()),
+            [] => Err(format!(
+                "Minkowski sum: pick the {}",
+                if key == "body" {
+                    "part"
+                } else {
+                    "part to grow it by"
+                }
+            )),
+            _ => Err(format!("Minkowski sum: `{key}` names more than one part")),
+        }
+    };
+    let (body, with) = match (one("body"), one("with")) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return FeatureOutcome::Err(e),
+    };
+    if body == with {
+        return FeatureOutcome::Err("Minkowski sum: pick two different parts".to_string());
+    }
+    let (a, b) = (state.bodies[&body].clone(), state.bodies[&with].clone());
+    let sum = match occt_offset::minkowski_sum(&a, &b) {
+        Ok(s) => ensure_positive_solid(s),
+        Err(e) => return FeatureOutcome::Err(format!("Minkowski sum: {e}")),
+    };
+    if face_count(&sum) == 0 || !shape_is_valid_brep(&sum) {
+        return FeatureOutcome::Err(
+            "Minkowski sum: the kernel's result is not a valid solid".to_string(),
+        );
+    }
+    let names = (0..face_count(&sum))
+        .map(|i| format!("{fid}.minkowski.{i}"))
+        .collect();
+    if !param_bool(params, "keep_with", false) {
+        state.remove_body(&with);
+    }
+    state.set_body(body, sum, names);
+    FeatureOutcome::Ok
 }
 
 // ---------------------------------------------------------------- sketch3d, composite_curve, sweep, pipe
@@ -10129,6 +10391,333 @@ mod tests {
         }
         // OCCT's own Gauss–Kronrod takes about a minute for the centre and inertia of this one
         assert!(took.as_secs_f64() < 2.0, "mass properties took {took:?}");
+    }
+
+    /// Volume, centre and inertia as the worker reports them (one Gauss–Kronrod pass at 1e-9).
+    fn mass_of(b: &WorkerBody) -> occt_gprop::GProps {
+        crate::worker::body_volume_props(&b.shape).unwrap()
+    }
+
+    fn feat(id: &str, order: &str, kind: &str, params: Value) -> (String, Value) {
+        (
+            id.to_string(),
+            json!({"id": id, "name": id, "order": order, "kind": kind, "params": params}),
+        )
+    }
+
+    #[test]
+    fn ellipsoid_on_a_tilted_plane_and_at_a_point() {
+        // 4/3·πabc whatever the plane; its centre where it is put, and the inertia about it
+        // m(b² + c²)/5 along the plane's x.
+        let (a, b, c) = (20.0, 10.0, 5.0);
+        let m = 4.0 / 3.0 * PI * a * b * c;
+        for (plane, centre, at) in [
+            ("plane:top", None, [0.0, 0.0, 0.0]),
+            ("frame:5,-3,7;0,0.6,0.8;1,0,0", None, [5.0, -3.0, 7.0]),
+            ("plane:front", Some("spoint:sk_pt:p"), [4.0, -2.0, 0.0]),
+        ] {
+            let mut feats = vec![feat(
+                "sk_pt",
+                "A",
+                "sketch",
+                json!({
+                    "plane": {"t": "refs", "v": ["plane:top"]},
+                    "geometry": {"t": "json", "v": {"points": [{"id": "p", "x": 4.0, "y": -2.0}], "entities": []}}
+                }),
+            )];
+            let mut params = json!({
+                "plane": {"t": "refs", "v": [plane]},
+                "a": {"t": "expr", "v": "20 mm"},
+                "b": {"t": "expr", "v": "10 mm"},
+                "c": {"t": "expr", "v": "5 mm"},
+                "operation": {"t": "choice", "v": "new"}
+            });
+            if let Some(r) = centre {
+                params["center"] = json!({"t": "refs", "v": [r]});
+            }
+            feats.push(feat("el", "B", "ellipsoid", params));
+            let w = eval_studio_for_worker(&ms_kind(feats));
+            assert!(w.eligible, "{:?}", w.fallback_reason);
+            assert_eq!(
+                w.features_status["el"]["status"], "ok",
+                "{:?}",
+                w.features_status["el"]
+            );
+            assert_eq!(w.bodies.len(), 1);
+            let g = mass_of(&w.bodies[0]);
+            assert!(
+                (g.mass() - m).abs() < 1e-9 * m,
+                "{plane}: {} vs {m}",
+                g.mass()
+            );
+            let cg = g.centre_of_mass();
+            assert!(
+                cg.distance(&Pnt::new(at[0], at[1], at[2])) < 1e-8 * a,
+                "{plane}: centre {cg:?}"
+            );
+            if plane == "plane:top" {
+                let i = g.matrix_of_inertia().m;
+                let want = [
+                    m * (b * b + c * c) / 5.0,
+                    m * (a * a + c * c) / 5.0,
+                    m * (a * a + b * b) / 5.0,
+                ];
+                for k in 0..3 {
+                    assert!(
+                        (i[k][k] - want[k]).abs() < 1e-9 * want[2],
+                        "I{k}{k} {} vs {}",
+                        i[k][k],
+                        want[k]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transition_loft_square_to_round_is_the_hull_of_its_sections() {
+        // A 20 × 20 square at z = 0 and a circle r = 5 over its centre at z = 30: the section at
+        // height t is (1 − t)·square + t·disc, of area (1 − t)²·4s² + 2t(1 − t)·4s·r + t²·πr²,
+        // so V = h(4s² + 4sr + πr²)/3 = 6000 + 250π (s = 10).
+        let feats = vec![
+            ms_rect("sk_sq", "A", "plane:top", 0.0, 0.0, 20.0, 20.0),
+            ms_circle("sk_ci", "B", "frame:0,0,30;0,0,1;1,0,0", 10.0, 10.0, 5.0),
+            feat(
+                "tl",
+                "C",
+                "transition_loft",
+                json!({
+                    "profiles": {"t": "refs", "v": ["region:sk_sq:l1+l2+l3+l4", "region:sk_ci:c1"]},
+                    "operation": {"t": "choice", "v": "new"}
+                }),
+            ),
+        ];
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert!(w.eligible, "{:?}", w.fallback_reason);
+        assert_eq!(
+            w.features_status["tl"]["status"], "ok",
+            "{:?}",
+            w.features_status["tl"]
+        );
+        assert_eq!(w.bodies.len(), 1);
+        let v = mass_of(&w.bodies[0]).mass();
+        let want = 6000.0 + 250.0 * PI;
+        assert!((v - want).abs() < 1e-9 * want, "{v} vs {want}");
+
+        // A concave section is refused with the kernel's reason.
+        let l_shape = feat(
+            "sk_l",
+            "A",
+            "sketch",
+            json!({
+                "plane": {"t": "refs", "v": ["plane:top"]},
+                "geometry": {"t": "json", "v": {
+                    "points": [
+                        {"id": "p0", "x": 0.0, "y": 0.0}, {"id": "p1", "x": 20.0, "y": 0.0},
+                        {"id": "p2", "x": 20.0, "y": 10.0}, {"id": "p3", "x": 10.0, "y": 10.0},
+                        {"id": "p4", "x": 10.0, "y": 20.0}, {"id": "p5", "x": 0.0, "y": 20.0}
+                    ],
+                    "entities": [
+                        {"id": "l1", "type": "line", "p1": "p0", "p2": "p1"},
+                        {"id": "l2", "type": "line", "p1": "p1", "p2": "p2"},
+                        {"id": "l3", "type": "line", "p1": "p2", "p2": "p3"},
+                        {"id": "l4", "type": "line", "p1": "p3", "p2": "p4"},
+                        {"id": "l5", "type": "line", "p1": "p4", "p2": "p5"},
+                        {"id": "l6", "type": "line", "p1": "p5", "p2": "p0"}
+                    ]
+                }}
+            }),
+        );
+        let feats = vec![
+            l_shape,
+            ms_circle("sk_ci", "B", "frame:0,0,30;0,0,1;1,0,0", 10.0, 10.0, 5.0),
+            feat(
+                "tl",
+                "C",
+                "transition_loft",
+                json!({
+                    "profiles": {"t": "refs", "v": ["region:sk_l:l1+l2+l3+l4+l5+l6", "region:sk_ci:c1"]},
+                    "operation": {"t": "choice", "v": "new"}
+                }),
+            ),
+        ];
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert_eq!(w.features_status["tl"]["status"], "error");
+        assert!(
+            w.features_status["tl"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("transition loft: "),
+            "{:?}",
+            w.features_status["tl"]
+        );
+    }
+
+    #[test]
+    fn minkowski_sum_of_a_box_and_a_ball_rounds_it_by_the_radius() {
+        // Steiner: V + S·r + M·r² + 4/3·πr³ with S = 2(ab + bc + ca), M = π(a + b + c).
+        let (a, b, c, r) = (20.0, 10.0, 6.0, 2.0);
+        let mut feats = vec![
+            ms_rect("sk_box", "A", "plane:top", 0.0, 0.0, a, b),
+            ms_extrude("box", "B", "region:sk_box:l1+l2+l3+l4", c),
+        ];
+        feats.extend(ms_ball("C", [0.0, 0.0, 0.0], r));
+        feats.push(feat(
+            "mk",
+            "D",
+            "minkowski_sum",
+            json!({
+                "body": {"t": "refs", "v": ["body:box"]},
+                "with": {"t": "refs", "v": ["body:ball"]}
+            }),
+        ));
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert!(w.eligible, "{:?}", w.fallback_reason);
+        assert_eq!(
+            w.features_status["mk"]["status"], "ok",
+            "{:?}",
+            w.features_status["mk"]
+        );
+        assert_eq!(w.bodies.len(), 1, "the ball is used up");
+        let g = mass_of(&w.bodies[0]);
+        let want = a * b * c
+            + 2.0 * r * (a * b + b * c + c * a)
+            + PI * r * r * (a + b + c)
+            + 4.0 / 3.0 * PI * r.powi(3);
+        assert!(
+            (g.mass() - want).abs() < 1e-9 * want,
+            "{} vs {want}",
+            g.mass()
+        );
+        let cg = g.centre_of_mass();
+        assert!(
+            cg.distance(&Pnt::new(a / 2.0, b / 2.0, c / 2.0)) < 1e-8 * a,
+            "{cg:?}"
+        );
+
+        // A non-convex part (an L-shaped prism) is refused with the kernel's reason.
+        let mut feats = vec![
+            feat(
+                "sk_l",
+                "A",
+                "sketch",
+                json!({
+                    "plane": {"t": "refs", "v": ["plane:top"]},
+                    "geometry": {"t": "json", "v": {
+                        "points": [
+                            {"id": "p0", "x": 0.0, "y": 0.0}, {"id": "p1", "x": 20.0, "y": 0.0},
+                            {"id": "p2", "x": 20.0, "y": 10.0}, {"id": "p3", "x": 10.0, "y": 10.0},
+                            {"id": "p4", "x": 10.0, "y": 20.0}, {"id": "p5", "x": 0.0, "y": 20.0}
+                        ],
+                        "entities": [
+                            {"id": "l1", "type": "line", "p1": "p0", "p2": "p1"},
+                            {"id": "l2", "type": "line", "p1": "p1", "p2": "p2"},
+                            {"id": "l3", "type": "line", "p1": "p2", "p2": "p3"},
+                            {"id": "l4", "type": "line", "p1": "p3", "p2": "p4"},
+                            {"id": "l5", "type": "line", "p1": "p4", "p2": "p5"},
+                            {"id": "l6", "type": "line", "p1": "p5", "p2": "p0"}
+                        ]
+                    }}
+                }),
+            ),
+            ms_extrude("box", "B", "region:sk_l:l1+l2+l3+l4+l5+l6", c),
+        ];
+        feats.extend(ms_ball("C", [0.0, 0.0, 30.0], r));
+        feats.push(feat(
+            "mk",
+            "G",
+            "minkowski_sum",
+            json!({
+                "body": {"t": "refs", "v": ["body:box"]},
+                "with": {"t": "refs", "v": ["body:ball"]},
+                "keep_with": {"t": "bool", "v": true}
+            }),
+        ));
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert_eq!(
+            w.features_status["mk"]["status"], "error",
+            "{:?}",
+            w.features_status["mk"]
+        );
+        let msg = w.features_status["mk"]["message"].as_str().unwrap();
+        assert!(msg.starts_with("Minkowski sum: "), "{msg}");
+    }
+
+    #[test]
+    fn fillet_sections_remove_their_closed_form_area_along_the_edge() {
+        // The top edge of a 20 × 20 × 10 box, 20 long, setback 2. Removed per unit length, the
+        // area between the corner and the section: circular r²(1 − π/4); conic rho 0.5 (a
+        // parabola) d²/6; curvature-continuous (the quartic Bézier) d²/10; elliptic d1·d2(1 − π/4);
+        // a quadratic Bézier with its middle pole on the corner is the parabola again.
+        let d = 2.0;
+        for (section, extra, removed) in [
+            ("circular", json!({}), d * d * (1.0 - PI / 4.0)),
+            (
+                "conic",
+                json!({"rho": {"t": "expr", "v": "0.5"}}),
+                d * d / 6.0,
+            ),
+            ("curvature", json!({}), d * d / 10.0),
+            (
+                "elliptic",
+                json!({"setback2": {"t": "expr", "v": "4 mm"}}),
+                d * 4.0 * (1.0 - PI / 4.0),
+            ),
+            (
+                "bezier",
+                json!({"poles": {"t": "text", "v": "1,0; 0,0; 0,1"}}),
+                d * d / 6.0,
+            ),
+        ] {
+            let mut params = json!({
+                "edges": {"t": "refs", "v": ["edge:box.end|box.side.l2"]},
+                "radius": {"t": "expr", "v": "2 mm"},
+                "section": {"t": "choice", "v": section}
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                params[k] = v.clone();
+            }
+            let feats = vec![
+                ms_rect("sk_box", "A", "plane:top", 0.0, 0.0, 20.0, 20.0),
+                ms_extrude("box", "B", "region:sk_box:l1+l2+l3+l4", 10.0),
+                feat("fil", "C", "fillet", params),
+            ];
+            let w = eval_studio_for_worker(&ms_kind(feats));
+            assert_eq!(
+                w.features_status["fil"]["status"], "ok",
+                "{section}: {:?}",
+                w.features_status["fil"]
+            );
+            let v = mass_of(&w.bodies[0]).mass();
+            let want = 4000.0 - 20.0 * removed;
+            assert!((v - want).abs() < 1e-7 * 4000.0, "{section}: {v} vs {want}");
+        }
+        // A conic rho outside (0, 1) is refused with the kernel's reason.
+        let feats = vec![
+            ms_rect("sk_box", "A", "plane:top", 0.0, 0.0, 20.0, 20.0),
+            ms_extrude("box", "B", "region:sk_box:l1+l2+l3+l4", 10.0),
+            feat(
+                "fil",
+                "C",
+                "fillet",
+                json!({
+                    "edges": {"t": "refs", "v": ["edge:box.end|box.side.l2"]},
+                    "radius": {"t": "expr", "v": "2 mm"},
+                    "section": {"t": "choice", "v": "conic"},
+                    "rho": {"t": "expr", "v": "1.5"}
+                }),
+            ),
+        ];
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert_eq!(w.features_status["fil"]["status"], "error");
+        assert!(
+            w.features_status["fil"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("rho"),
+            "{:?}",
+            w.features_status["fil"]
+        );
     }
 
     /// A line 10 long along x from (10, 15) and the quarter circle of radius 10 tangent to it,
