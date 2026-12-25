@@ -186,3 +186,80 @@ fn shapefix_topo_suite() {
     assert_eq!(seen, 15, "expected 15 topo cases, got {seen}");
     println!("shapefix_topo: {seen}/15 cases exact match");
 }
+
+/// A patch of a torus round its outer equator, where v starts over: each edge gets its pcurve by itself, one of them a
+/// period away from the others, and `fix_shifted` brings it back. Every edge once forward and once reversed: the range
+/// on the surface stays in order either way.
+#[test]
+fn a_wire_across_the_seam_of_a_torus_is_joined() {
+    use occt_brepbuilder::{MakeEdge, MakeVertex, MakeWire};
+    use occt_geom::geom2d::GeomCurve2d;
+    use occt_geom::{Circle, Curve, GeomSurface, Surface, ToroidalSurface};
+    use occt_gp::{Ax2, Ax3, Dir, Pnt};
+    use occt_shapefix::ShapeFixEdge;
+    use occt_topo::{Builder, Orientation};
+    use std::f64::consts::PI;
+    use std::sync::Arc;
+
+    let dir = |x: f64, y: f64, z: f64| Dir::new(x, y, z).unwrap();
+    let origin = Pnt::new(0.0, 0.0, 0.0);
+    let ax = Ax3::new(origin, dir(0.0, 0.0, 1.0), dir(1.0, 0.0, 0.0)).unwrap();
+    let torus = Arc::new(Surface::Torus(ToroidalSurface::new(ax, 10.0, 2.0).unwrap()));
+    let (u0, u1, v) = (2.0f64, 3.0f64, 0.5f64);
+    let at = |u: f64, v: f64| MakeVertex::new(&torus.d0(u, v).unwrap());
+    let corner = [at(u0, -v), at(u1, -v), at(u1, v), at(u0, v)];
+    // the arcs along u at v = -0.5 and 0.5, and the meridians between them
+    let parallel = |v: f64| {
+        let c = Pnt::new(0.0, 0.0, 2.0 * v.sin());
+        let a = Ax2::new(c, dir(0.0, 0.0, 1.0), dir(1.0, 0.0, 0.0)).unwrap();
+        Arc::new(Curve::Circle(Circle::new(a, 10.0 + 2.0 * v.cos()).unwrap()))
+    };
+    let meridian = |u: f64| {
+        let c = Pnt::new(10.0 * u.cos(), 10.0 * u.sin(), 0.0);
+        let a = Ax2::new(c, dir(u.sin(), -u.cos(), 0.0), dir(u.cos(), u.sin(), 0.0)).unwrap();
+        Arc::new(Curve::Circle(Circle::new(a, 2.0).unwrap()))
+    };
+    let edge = |c: &Arc<Curve>, a: usize, b: usize| {
+        MakeEdge::curve_vertices(c, &corner[a], &corner[b]).unwrap().edge().unwrap().clone()
+    };
+    for reversed in [false, true] {
+        let mut edges =
+            [edge(&parallel(-v), 0, 1), edge(&meridian(u1), 1, 2), edge(&parallel(v), 3, 2), edge(&meridian(u0), 0, 3)];
+        edges[2].reverse();
+        edges[3].reverse();
+        if reversed {
+            edges.reverse();
+            edges.iter_mut().for_each(|e| e.reverse());
+        }
+        let wire = MakeWire::from_edges(&edges).unwrap().wire().unwrap().clone();
+        let face = Builder.make_face(Some(torus.clone()), 1e-7);
+        Builder.add(face.as_shape(), wire.as_shape()).unwrap();
+        let gaps = |w: &Wire| {
+            let sae = occt_shapeanalysis::shape_analysis::ShapeAnalysisEdge::new();
+            let mut ends = Vec::new();
+            let mut e = Explorer::find(w.as_shape(), ShapeEnum::Edge);
+            while e.more() {
+                let ed = occt_topo::Edge::try_from(e.current().clone()).unwrap();
+                let (c, a, b) = sae.pcurve_face(&ed, &face, true);
+                assert_eq!(a > b, ed.orientation() == Orientation::Reversed, "the range on the surface is in order");
+                let c = c.unwrap();
+                ends.push((c.value(a).unwrap(), c.value(b).unwrap()));
+                e.next();
+            }
+            // (each end against the nearest start of another edge)
+            let far = |i: usize| {
+                (0..ends.len()).filter(|&j| j != i).map(|j| ends[i].1.distance(&ends[j].0)).fold(f64::MAX, f64::min)
+            };
+            (0..ends.len()).map(far).fold(0.0, f64::max)
+        };
+        let mut sfe = ShapeFixEdge::new();
+        for e in &edges {
+            sfe.fix_add_pcurve_face(e, &face, false, 1e-7);
+        }
+        assert!(gaps(&wire) > 2.0 * PI - 1.1, "the case has lost its point: the pcurves already meet");
+        let mut sfw = ShapeFixWire::from_wire_face(&wire, &face, 1e-7);
+        sfw.fix_reorder(false);
+        assert!(sfw.fix_shifted());
+        assert!(gaps(&wire) < 1e-6, "{}", gaps(&wire));
+    }
+}
