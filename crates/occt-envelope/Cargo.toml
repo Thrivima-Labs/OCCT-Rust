@@ -17,5 +17,6 @@ occt-bop = { path = "../occt-bop" }
 occt-gprop = { path = "../occt-gprop" }
 occt-parallel = { path = "../occt-parallel" }
 occt-motion = { path = "../occt-motion" }
+occt-solidsweep = { path = "../occt-solidsweep" }
 
 [dev-dependencies]
