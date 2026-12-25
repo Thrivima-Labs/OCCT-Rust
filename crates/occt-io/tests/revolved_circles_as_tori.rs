@@ -129,3 +129,41 @@ fn apple_is_the_outer_part_of_a_spindle_torus() {
 fn ring_torus_stays_a_torus() {
     round_trip("ring", &turned(6.0, 2.0, None), "TOROIDAL_SURFACE(");
 }
+
+/// Read back, a degenerate torus is a whole Geom torus: written again, the part the face lies on
+/// and its sense come from the face, so two trips keep it.
+#[test]
+fn spindle_parts_survive_two_trips() {
+    let a_lemon = 4f64.atan2(3.0);
+    let a_apple = 4f64.atan2(-3.0);
+    for (label, s, flag) in [
+        (
+            "lemon",
+            turned(-3.0, 5.0, Some((-a_lemon, a_lemon))),
+            ",.F.);",
+        ),
+        (
+            "apple",
+            turned(3.0, 5.0, Some((-a_apple, a_apple))),
+            ",.T.);",
+        ),
+    ] {
+        let (v, a) = vol_area(&s);
+        let once = read_step(write_step(&s, label).unwrap().as_bytes()).unwrap();
+        let text = write_step(&once.solids[0], label).unwrap();
+        assert!(
+            text.contains("DEGENERATE_TOROIDAL_SURFACE(") && text.contains(flag),
+            "{label}: second trip's torus"
+        );
+        let twice = read_step(text.as_bytes()).unwrap();
+        let (rv, ra) = vol_area(&twice.solids[0]);
+        assert!(
+            (rv / v - 1.0).abs() < 1e-9,
+            "{label}: volume after two trips {rv} against {v}"
+        );
+        assert!(
+            (ra / a - 1.0).abs() < 1e-9,
+            "{label}: area after two trips {ra} against {a}"
+        );
+    }
+}
