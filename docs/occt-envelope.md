@@ -196,7 +196,7 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 
 ## Tests
 
-`cargo test --release -p occt-envelope`: 54 pass, 3 studies ignored (a cylinder under a steady turn through occt-solidsweep; the pulled-back derivatives against differences and their proved bounds; a centred box turned about an outside axis, one
+`cargo test --release -p occt-envelope`: 62 pass, 3 studies ignored (a cylinder under a steady turn through occt-solidsweep; the pulled-back derivatives against differences and their proved bounds; a centred box turned about an outside axis, one
 turn and coaxial turns, and the same overlap through the general planar route, against the closed
 form; the torus tumble at tube ×1.105, and at ×1.11, ×1.13, ×1.15 on
 the fine scan; the bevel and hypoid gears cut from their blanks; the tumbling cube, directly and through
@@ -565,6 +565,30 @@ Tests: the swallowtail's normal form `(u, −4v³ − 2uv, 3v⁴ + uv²)` (edge 
 round-trips and keeps the orientation, and its sheet is fitted on at most 16 × 16 spans to 1e-13.
 A split line along the edge gets no chart. On the forward tumble: under 60000 poles, every face
 meshed.
+
+## Hollow bodies: one shell per boundary part
+
+A full turn can sweep a thick hollow body. The near-orthogonal tumbles (−180° to 180°) do: the
+tube's circle sweeps a closed surface, and thickening it by r gives an outer boundary round a void.
+The trimmed faces then fall into two closed parts that share no edge (6 and 4 faces there). Before
+this they were put into one shell, so the in-memory solid failed the checker with `NotConnected`
+(Shell on Shell, Shell on Solid). It passed the bench only because the STEP reader rebuilds the
+shells.
+
+The assembly now gives each connected part of the faces its own shell, connected through edges that
+are one TShape. With more than one part it assigns their roles from the geometry, never from the
+face counts. Each part's shell is classified against the infinite point and against a point of
+every other part. Because the swept set of a connected tool under a continuous motion is connected,
+exactly one part must hold all the others, and no part may lie inside an inner one (that would be a
+separate solid in a void). The others are voids.
+
+The faces are oriented by one rule for the whole boundary, so either every shell faces the right way
+or every one is reversed. If the outer shell holds the infinite point, all of them are reversed
+together. A mix is refused. As a last certificate, every shell of the result must be connected
+through shared edges (`shells_connected`), and a result that is not is refused. The near-orthogonal
+tumble's volume is unchanged (13.512480204729 by occt-gprop at 1e-9). It is now one solid with an
+outer shell and a void, valid under occt-check as built (test
+`a_hollow_swept_body_is_one_solid_with_a_connected_shell_per_boundary`).
 
 ## Open
 

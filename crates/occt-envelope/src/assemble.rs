@@ -7,6 +7,11 @@
 //! self-crossing) carries two pcurves on that face, the first for its forward use. Edge
 //! tolerances are measured: the largest distance between the edge's 3D curve and its pcurves
 //! mapped through the fitted surfaces.
+//!
+//! Each connected part of the faces (through the edges they share) is its own shell: a closed
+//! motion can sweep a hollow body, an outer boundary round voids. The parts' roles come from
+//! classifying them against one another (`hollow_solid`), and every shell of the result is
+//! certified connected through shared edges before it is returned.
 
 use crate::brep::{bspline_curve, pnt};
 use crate::fit::{fit_curve_capped, fit_curve_metric, fit_surface_graded, fit_surface_local, graded_knots, CurveFit, SurfaceFit};
@@ -22,7 +27,7 @@ use occt_geom::geom2d::{BSplineCurve2d, Curve2d, HCurve2d};
 use occt_geom::{BSplineSurface, HSurface, Surface};
 use occt_gp::Pnt2d;
 use occt_topo::brep::tool as bt;
-use occt_topo::{Builder, Edge, Face, Location, Orientation, Shape, Vertex};
+use occt_topo::{Builder, Edge, Face, Location, Orientation, Shape, Shell, Solid, Vertex};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -809,23 +814,201 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Chart>], boxes: &FaceBoxes, r
     if dbg {
         eprintln!("pcurves set {:.2?}", tb.elapsed());
     }
-    let shell_s = Builder.make_shell();
-    for (face, _, same) in &faces {
-        let f = if *same { face.as_shape().clone() } else { face.as_shape().reversed() };
-        Builder.add(shell_s.as_shape(), &f).map_err(kernel("shell"))?;
+    // one shell per connected part of the faces (through the edges they share): the swept set
+    // of a closed motion can be a thick hollow body, an outer boundary round voids, and each
+    // boundary is its own shell
+    let mut part: Vec<usize> = (0..faces.len()).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    for rec in edges.values() {
+        let (a, b) = (root(&mut part, rec.uses[0].0), root(&mut part, rec.uses[1].0));
+        part[a] = b;
+    }
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    let mut slot: HashMap<usize, usize> = HashMap::new();
+    for fi in 0..faces.len() {
+        let r = root(&mut part, fi);
+        let k = *slot.entry(r).or_insert_with(|| {
+            parts.push(Vec::new());
+            parts.len() - 1
+        });
+        parts[k].push(fi);
     }
     report.faces = faces.len();
-    if !bt::is_closed(shell_s.as_shape()) {
-        return Err(EnvelopeError::Topology("the trimmed faces do not close up".into()));
+    let mut shells: Vec<Shell> = Vec::new();
+    for fs in &parts {
+        let shell_s = Builder.make_shell();
+        for &fi in fs {
+            let (face, _, same) = &faces[fi];
+            let f = if *same { face.as_shape().clone() } else { face.as_shape().reversed() };
+            Builder.add(shell_s.as_shape(), &f).map_err(kernel("shell"))?;
+        }
+        if !bt::is_closed(shell_s.as_shape()) {
+            return Err(EnvelopeError::Topology("the trimmed faces do not close up".into()));
+        }
+        shell_s.set_closed(true);
+        shells.push(shell_s);
     }
-    shell_s.set_closed(true);
-    let mut solid = MakeSolid::from_shells(std::slice::from_ref(&shell_s)).map_err(kernel("solid"))?.solid().clone();
+    if dbg {
+        eprintln!("boundary in {} connected parts of {:?} faces", parts.len(), parts.iter().map(Vec::len).collect::<Vec<_>>());
+    }
+    let solid = if shells.len() == 1 {
+        let mut solid = MakeSolid::from_shells(&shells).map_err(kernel("solid"))?.solid().clone();
+        let _ = orient_closed_solid(&mut solid);
+        solid
+    } else {
+        hollow_solid(&shells, size)?
+    };
     if dbg {
         eprintln!("solid made {:.2?}", tb.elapsed());
     }
-    let _ = orient_closed_solid(&mut solid);
-    if dbg {
-        eprintln!("solid oriented {:.2?}", tb.elapsed());
-    }
+    shells_connected(solid.as_shape())?;
     Ok(solid.as_shape().clone())
+}
+
+/// The solid bounded by several closed shells, each one connected part of the boundary.
+///
+/// The swept set of a connected tool under a continuous motion is connected, so exactly one
+/// shell is outermost and holds every other one inside it, and no shell lies inside another
+/// inner one (that would be a separate solid in a void); the others are voids. The faces are
+/// oriented by one rule for the whole boundary, so either every shell faces the right way (the
+/// outer one away from its inside, the voids into theirs) or every one is reversed; a mix
+/// is refused.
+fn hollow_solid(shells: &[Shell], size: f64) -> Result<Solid, EnvelopeError> {
+    use occt_classify::brep_class3d::SolidClassifier;
+    use occt_topo::top_abs::State;
+    use occt_topo::{Explorer, ShapeEnum};
+    let fail = |e: String| EnvelopeError::Topology(e);
+    let mut cls = Vec::new();
+    // whether the infinite point is inside each shell as oriented
+    let mut inf_in = Vec::new();
+    for sh in shells {
+        let one = MakeSolid::from_shells(std::slice::from_ref(sh)).map_err(kernel("solid"))?.solid().clone();
+        let mut c = SolidClassifier::new(one.as_shape()).map_err(|e| fail(format!("classifier: {e}")))?;
+        c.perform_infinite_point().map_err(|e| fail(format!("classifier: {e}")))?;
+        inf_in.push(match c.state() {
+            State::In => true,
+            State::Out => false,
+            _ => return Err(fail("a part of the swept boundary cannot be classified".into())),
+        });
+        cls.push(c);
+    }
+    // a point of each shell, and whether it lies in the bounded region of each other shell
+    let pts: Vec<occt_gp::Pnt> = shells
+        .iter()
+        .map(|sh| {
+            let ex = Explorer::find(sh.as_shape(), ShapeEnum::Vertex);
+            bt::pnt(&Vertex::from_shape_unchecked(ex.current().clone()))
+        })
+        .collect();
+    let n = shells.len();
+    let mut inside = vec![vec![false; n]; n];
+    for i in 0..n {
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            cls[i].perform(&pts[j], 1e-9 * size).map_err(|e| fail(format!("classifier: {e}")))?;
+            inside[i][j] = match cls[i].state() {
+                State::In => !inf_in[i],
+                State::Out => inf_in[i],
+                _ => return Err(fail("two parts of the swept boundary touch".into())),
+            };
+        }
+    }
+    let outer: Vec<usize> = (0..n).filter(|&i| (0..n).all(|j| j == i || inside[i][j])).collect();
+    let [o] = outer[..] else {
+        return Err(fail(format!("the swept boundary falls into {n} parts and none holds the others: the swept set would not be connected")));
+    };
+    if (0..n).any(|i| i != o && (0..n).any(|j| j != i && inside[i][j])) {
+        return Err(fail("a part of the swept boundary lies inside a void: the swept set would not be connected".into()));
+    }
+    // the outer shell must not hold the infinite point, every void must
+    let flip = inf_in[o];
+    if (0..n).any(|i| i != o && inf_in[i] == flip) {
+        return Err(fail("the parts of the swept boundary face inconsistent ways".into()));
+    }
+    let mut ordered: Vec<Shell> = vec![shells[o].clone()];
+    ordered.extend((0..n).filter(|&i| i != o).map(|i| shells[i].clone()));
+    if flip {
+        for sh in &mut ordered {
+            *sh = sh.reversed();
+        }
+    }
+    Ok(MakeSolid::from_shells(&ordered).map_err(kernel("solid"))?.solid().clone())
+}
+
+/// The certificate that each shell of the result is connected: its faces reach one another
+/// through edges they share as one topological edge (the same TShape), not merely edges that
+/// meet in space.
+fn shells_connected(s: &Shape) -> Result<(), EnvelopeError> {
+    use occt_topo::{Explorer, ShapeEnum};
+    let mut shells = Explorer::find(s, ShapeEnum::Shell);
+    while shells.more() {
+        let sh = shells.current().clone();
+        shells.next();
+        let mut faces = Vec::new();
+        let mut fx = Explorer::find(&sh, ShapeEnum::Face);
+        while fx.more() {
+            faces.push(fx.current().clone());
+            fx.next();
+        }
+        let mut part: Vec<usize> = (0..faces.len()).collect();
+        fn root(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        let mut by_edge: HashMap<usize, usize> = HashMap::new();
+        for (fi, f) in faces.iter().enumerate() {
+            let mut ex = Explorer::find(f, ShapeEnum::Edge);
+            while ex.more() {
+                let id = ex.current().tshape_addr();
+                ex.next();
+                if let Some(&g) = by_edge.get(&id) {
+                    let (a, b) = (root(&mut part, fi), root(&mut part, g));
+                    part[a] = b;
+                } else {
+                    by_edge.insert(id, fi);
+                }
+            }
+        }
+        let r0 = root(&mut part, 0);
+        if (0..faces.len()).any(|i| root(&mut part, i) != r0) {
+            return Err(EnvelopeError::Topology("a shell of the swept solid is not connected".into()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use occt_prim::api::MakeBox;
+    use occt_topo::{Explorer, ShapeEnum};
+
+    /// The certificate refuses a shell whose faces fall into parts that share no edge (two
+    /// boxes' faces in one shell), and passes each box's own shell.
+    #[test]
+    fn a_shell_whose_faces_share_no_edge_with_the_rest_is_refused() {
+        let a = MakeBox::new(1.0, 1.0, 1.0).solid().unwrap().into_shape();
+        let b = MakeBox::from_pnt(&occt_gp::Pnt::new(3.0, 0.0, 0.0), 1.0, 1.0, 1.0).solid().unwrap().into_shape();
+        assert!(shells_connected(&a).is_ok());
+        let sh = Builder.make_shell();
+        for s in [&a, &b] {
+            let mut ex = Explorer::find(s, ShapeEnum::Face);
+            while ex.more() {
+                Builder.add(sh.as_shape(), ex.current()).unwrap();
+                ex.next();
+            }
+        }
+        assert!(shells_connected(sh.as_shape()).is_err());
+    }
 }

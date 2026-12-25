@@ -14,6 +14,7 @@ occt-brepbuilder = { path = "../occt-brepbuilder" }
 occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
 occt-prim = { path = "../occt-prim" }
 occt-bop = { path = "../occt-bop" }
+occt-classify = { path = "../occt-classify" }
 occt-gprop = { path = "../occt-gprop" }
 occt-parallel = { path = "../occt-parallel" }
 occt-motion = { path = "../occt-motion" }
@@ -21,3 +22,4 @@ occt-solidsweep = { path = "../occt-solidsweep" }
 
 [dev-dependencies]
 occt-mesh = { path = "../occt-mesh" }
+occt-check = { path = "../occt-check" }

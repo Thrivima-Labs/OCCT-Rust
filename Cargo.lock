@@ -289,6 +289,8 @@ dependencies = [
  "occt-bop",
  "occt-brepbuilder",
  "occt-brepbuilder2",
+ "occt-check",
+ "occt-classify",
  "occt-geom",
  "occt-gp",
  "occt-gprop",
