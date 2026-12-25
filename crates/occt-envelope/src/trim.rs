@@ -255,11 +255,14 @@ fn sheet_distance(p: &dyn crate::patch::Patch, uv0: P2, y: crate::motion::V3) ->
 /// Trims the whole raw boundary.
 pub fn trim_all(ctx: &Ctx) -> Result<Trimmed, String> {
     let shell = ctx.shell;
-    // the raw boundary must be closed: every side glued exactly once
+    // the raw boundary must be closed: every side glued exactly once, or declared free
     let mut count = std::collections::HashMap::new();
     for gl in &shell.glue {
         *count.entry((gl.pa, gl.a)).or_insert(0) += 1;
         *count.entry((gl.pb, gl.b)).or_insert(0) += 1;
+    }
+    for &(k, sd) in &shell.free {
+        *count.entry((k, sd)).or_insert(0) += 1;
     }
     for k in 0..shell.patches.len() {
         for sd in [Side::U0, Side::U1, Side::V0, Side::V1] {
@@ -394,7 +397,19 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize,
                             }
                         })
                 });
-                if !twin {
+                // or where it runs off a side that is glued to nothing (outside the solid, so
+                // nothing kept reaches it)
+                let at_free = (0..2).any(|side| {
+                    let v = LCurve { g: lc.g, side };
+                    let pk = ctx.patch_of(v);
+                    let uv = ctx.uv(v, s);
+                    let d = ctx.shell.patches[pk].domain();
+                    let n = [(uv[0] - d[0]) / (d[1] - d[0]), (uv[1] - d[2]) / (d[3] - d[2])];
+                    [(Side::U0, n[0]), (Side::U1, 1.0 - n[0]), (Side::V0, n[1]), (Side::V1, 1.0 - n[1])]
+                        .iter()
+                        .any(|&(sd, gap)| gap.abs() <= side_tol && ctx.shell.free.contains(&(pk, sd)))
+                });
+                if !twin && !at_free {
                     return Err(format!("a crossing curve on patch {k} ends inside it (curve {} side {} at {:?})", lc.g, lc.side, ctx.uv(*lc, s)));
                 }
             }

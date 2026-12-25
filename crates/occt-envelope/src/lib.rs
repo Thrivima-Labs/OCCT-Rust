@@ -11,7 +11,8 @@
 //!   reads it as a prism of a polygon or as a ring torus. [`sweep_solid_with`] combines the sweep
 //!   with a workpiece ([`Op::Cut`], [`Op::Common`], [`Op::Fuse`]).
 //! * [`sweep_prism`] / [`sweep_prism_with`] and [`sweep_canal`] / [`sweep_canal_report`] take the
-//!   tool as numbers.
+//!   tool as numbers; [`sweep_hob`] / [`sweep_hob_report`] cut a blank of revolution with a worm's
+//!   thread turning in mesh with it ([`hob::Hob`]).
 //! * The motion is plain data: [`CompoundMotion::new`]`().turn(origin, axis, rate).slide(v)…`,
 //!   applied in order, every step driven by the same `t` (a gear pair is two turns whose rates are
 //!   in the gear ratio). Any rigid motion given as a placement and velocity at `t` fits the same
@@ -86,6 +87,7 @@ pub mod brep;
 pub mod canal;
 pub mod chart;
 pub mod fit;
+pub mod hob;
 pub mod motion;
 pub mod patch;
 pub mod planar;
@@ -238,6 +240,19 @@ pub fn sweep_canal_report(
         (nth, nt, ((8.0 + ratio.sqrt()) as usize).clamp(12, 64))
     };
     let (raw, grids) = canal::raw_shell(tool, motion, t0, t1, &base).map_err(EnvelopeError::Unsupported)?;
+    assemble::solid_from_raw(&raw, &grids)
+}
+
+/// A blank of revolution about z less everything a cylindrical worm's thread passes through as
+/// the worm turns `t` about its axis (along x) and the blank `t / teeth` about z, over whole
+/// turns of the blank: a worm wheel or face gear cut by its worm as a hob cuts (see [`hob`]).
+pub fn sweep_hob(h: &hob::Hob) -> Result<Shape, EnvelopeError> {
+    sweep_hob_report(h).map(|x| x.0)
+}
+
+/// [`sweep_hob`] with what the construction measured.
+pub fn sweep_hob_report(h: &hob::Hob) -> Result<(Shape, assemble::Report), EnvelopeError> {
+    let (raw, grids) = hob::raw_shell(h).map_err(EnvelopeError::Unsupported)?;
     assemble::solid_from_raw(&raw, &grids)
 }
 
