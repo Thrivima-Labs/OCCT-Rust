@@ -29,6 +29,7 @@ pub mod model_post_processor;
 pub mod model_pre_processor;
 pub mod range_splitter;
 pub mod shape_tool;
+pub mod tidy;
 pub mod vertex_tool;
 
 pub use circle_tool::{Circle, CircleInspector, CircleTool};

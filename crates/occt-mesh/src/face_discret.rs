@@ -635,6 +635,8 @@ impl FaceMesher {
             }
         }
 
+        crate::tidy::merge_flat_triangles(&nodes, &mut triangles);
+
         face.triangulation = Some(Triangulation {
             nodes,
             uv_nodes,
@@ -656,6 +658,7 @@ pub fn discretize_faces(model: &mut ModelData, params: &Parameters) -> bool {
         let indices = &mut edges[pc.edge_idx].pcurves[pc.pcurve_idx].indices;
         indices[..pc.nodes.len()].copy_from_slice(&pc.nodes);
     }
+    crate::tidy::part_shared_chords(model);
     true
 }
 
