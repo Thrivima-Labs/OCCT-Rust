@@ -48,6 +48,7 @@ use occt_topo::{
     IndexedMapOfShape, Location, Orientation, Shape, ShapeEnum, Vertex,
 };
 
+use crate::chfi3d::corner_network;
 use crate::chfi3d::rolling_ball::{
     apply_closed_chamfer_direct, apply_closed_rolling_ball_direct,
     apply_concave_crease_into_rounds_direct, apply_open_rolling_ball_direct,
@@ -5538,6 +5539,102 @@ fn merge_swallowed_tiny_face_specs(prepared: &mut Vec<PreparedSpec>) {
     }
 }
 
+/// Build the concave constant-radius fillets that meet each other at sharp corners, each connected
+/// group at once (`corner_network`), take them off `prepared` and put their faces on the tracks.
+/// Gives the volume of `current` when it changed.
+///
+/// A group between planes that the network turns down goes on to the steps below, whose tool solids
+/// meet along planes there. Between curved faces they do not (their flat ends would stay in the
+/// result): there the refusal is the answer.
+fn round_corner_networks(
+    unwrapped: &Shape,
+    current: &mut Shape,
+    prepared: &mut Vec<PreparedSpec>,
+    gen_tracks: &mut Vec<(Shape, Vec<Shape>)>,
+    mod_tracks: &mut [(Shape, Vec<Shape>)],
+) -> Result<Option<f64>> {
+    let radius = |sp: &PreparedSpec| -> Option<f64> {
+        let OpParams::Fillet { r1, r2, variable: false, .. } = sp.op else { return None };
+        let concave = match sp.geom {
+            PreparedGeom::PlanarPlanar { swallowed_tiny_face, is_convex, .. } => !is_convex && !swallowed_tiny_face,
+            PreparedGeom::PlanarCylinderLine { is_convex, .. }
+            | PreparedGeom::AxisymmetricCircle { is_convex, .. }
+            | PreparedGeom::RollingBall { is_convex, .. } => !is_convex,
+        };
+        (concave && r1 == r2).then_some(r1)
+    };
+    if prepared.iter().filter(|sp| radius(sp).is_some()).count() < 2 {
+        return Ok(None);
+    }
+    // The same edges on `current`, whose locations are baked in.
+    let (mut before, mut after) = (IndexedMapOfShape::new(), IndexedMapOfShape::new());
+    top_exp::map_shapes(unwrapped, ShapeEnum::Edge, &mut before);
+    top_exp::map_shapes(current, ShapeEnum::Edge, &mut after);
+    if before.extent() != after.extent() {
+        return Ok(None);
+    }
+    let on_current = |e: &Edge| match before.find_index(e.as_shape()) {
+        0 => None,
+        i => Some(after.find_key(i).clone()),
+    };
+    let (mut wanted, mut which, mut others) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, sp) in prepared.iter().enumerate() {
+        let Some(e) = on_current(&sp.orig_edge) else { return Ok(None) };
+        match radius(sp) {
+            Some(r) => {
+                wanted.push((e, r));
+                which.push(i);
+            }
+            None => others.push(e),
+        }
+    }
+    let networks = corner_network::networks(current, &wanted, &others)?;
+    if networks.is_empty() {
+        return Ok(None);
+    }
+    let (mut corners_before, mut corners_after) = (IndexedMapOfShape::new(), IndexedMapOfShape::new());
+    top_exp::map_shapes(unwrapped, ShapeEnum::Vertex, &mut corners_before);
+    top_exp::map_shapes(current, ShapeEnum::Vertex, &mut corners_after);
+    let mut vol: Option<f64> = None;
+    let mut built: Vec<usize> = Vec::new();
+    for net in networks {
+        let edges: Vec<(Shape, f64)> = net.edges.iter().map(|&k| wanted[k].clone()).collect();
+        let out = match corner_network::round_network(current, &edges) {
+            Ok(out) => out,
+            Err(_) if net.planar => continue,
+            Err(e) => return Err(e),
+        };
+        let vol_before = vol.unwrap_or_else(|| shape_volume(current));
+        let vol_after = shape_volume(&out.solid);
+        if !vol_after.is_finite() || vol_after <= vol_before + 1e-12 {
+            if net.planar {
+                continue;
+            }
+            return Err(Error::NotDone("concave fillet/chamfer did not add material"));
+        }
+        apply_direct_mod_tracks(gen_tracks, mod_tracks, &out.modified);
+        for (&k, blend) in net.edges.iter().zip(&out.blends) {
+            built.push(which[k]);
+            gen_tracks.push((prepared[which[k]].orig_edge.as_shape().clone(), vec![blend.clone()]));
+        }
+        for (v, patch) in out.patches {
+            let v = match corners_after.find_index(&v) {
+                0 => v,
+                i => corners_before.find_key(i).clone(),
+            };
+            gen_tracks.push((v, vec![patch]));
+        }
+        vol = Some(vol_after);
+        *current = out.solid;
+    }
+    let mut i = 0;
+    prepared.retain(|_| {
+        i += 1;
+        !built.contains(&(i - 1))
+    });
+    Ok(vol)
+}
+
 /// Core sequential analytical & rolling-ball solid fillet/chamfer engine.
 fn run_general_ops(
     input: &Shape,
@@ -5600,8 +5697,6 @@ fn run_general_ops(
         }
     }
 
-    let steps = plan_execution_steps(&prepared);
-
     let unwrapped = unwrap_single_solid(input.clone())?;
     let (mut current, baked_faces) = bake_non_identity_locations(&unwrapped)?;
     let mut gen_tracks: Vec<(Shape, Vec<Shape>)> = Vec::new();
@@ -5626,7 +5721,9 @@ fn run_general_ops(
 
     // The volume of `current`, when a step has just measured it as its result: the next step starts from the
     // same solid, so it takes the number instead of integrating the volume again.
-    let mut current_vol: Option<f64> = None;
+    let mut current_vol: Option<f64> =
+        round_corner_networks(&unwrapped, &mut current, &mut prepared, &mut gen_tracks, &mut mod_tracks)?;
+    let steps = plan_execution_steps(&prepared);
     for step in &steps {
         let vol_before = match current_vol.take() {
             Some(v) => v,

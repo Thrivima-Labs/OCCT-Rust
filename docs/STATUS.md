@@ -566,6 +566,31 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   bore down its whole length, a distance-angle bevel onto a ball's pole) by removing that face from the
   meridian; OCCT's ChFi3d refuses or fails such chamfers. Its distance-angle bevels are exact cones, where
   OCCT's `AddDA` fits a B-spline.
+- fillet (bench/n5): concave constant-radius rounds that meet at sharp corners are built together as one network
+  (`chfi3d/corner_network`): two rounds crossing over a convex edge that stays sharp (OCCT's
+  `ChFi3d_Builder::PerformTwoCornerbyInter`), three around one ball (`PerformThreeCorner`), rounds ending on a third
+  face (`PerformIntersectionAtEnd`) and edges in line, with a seam of the shared face ending at the corner or not. The
+  faces around are retrimmed along the contact and crossing curves; no Boolean takes part, since two such rounds touch
+  their common face, and so each other, where their crossing starts (fused tools left their flat ends and an overrun
+  there: the six top roots of NIST CTC-05 came out 2.9 mm³ and 59 mm² wrong, and valid). Differences from OCCT:
+  - a round is the cylinder or torus it is, or else a cubic skin through exact arcs of its ball, halved until it is
+    within 1e-9 of the ball's envelope at every mid-span (refused past 1e-7); OCCT approximates to its own tolerance.
+  - the crossing is solved on the two balls' contacts with the faces, not on the approximated surfaces. At its start
+    the surfaces are tangent, so an error e of a surface moves their crossing at the arc parameter t by about e/t.
+  - where one round's far contact is reached first, that round's far face is carried on past the sharp edge and bounds
+    the other round up to that edge, as in OCCT.
+  - results are checked and refused rather than returned: curves against their surfaces (1e-6), the loops of every
+    changed face against crossing each other, turning over or swallowing a hole, the rounds against every other face of
+    the solid whose box they meet (by intersection). Also refused, each with its reason: rounds crossing at less than
+    0.01 rad, a round that ends where the face there does not cut across it, faces that end (a B-spline's bounds)
+    before the corner is closed. A corner between planes that is refused goes on to the older mitred tools.
+  - not built: different radii at a corner, a rounded convex edge at it, a sharp concave edge at it, more than three
+    edges besides a seam of the shared face. Between planes the older tools go on taking these; where one of the
+    rounds rests on a curved face they are refused.
+  Exact references, not OCCT's: NIST CTC-05's six top roots dV 2281.662309685, dA -688.680018401 (1.4e-8 and 5.7e-10
+  of the change off), all seventeen roots at once dV 12674.316647403, dA -3935.309538159 (2.5e-9, 9.7e-11), a small
+  bar with a roof 8 degrees from flat, a 60-70-50 degree wedge, a pocket with leaning walls.
+  tests/nist_ctc_05.rs, tests/corner_network.rs; quadrature in tests/data/{nist_ctc_05_corners,roof_rounds}_exact.py.
 - brepfill (bench/a3): `developable::developable_surface(c1, c2, from, to, tol)` builds the developable surface
   ruled between two curves (each ruling where one plane touches both), which OCCT does not have (its
   `ThruSections` joins equal parameters). The relation is traced by pseudo-arclength continuation and the
