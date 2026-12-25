@@ -187,6 +187,13 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     1.15 s -> 0.62 s at 3 threads (paths certified 634 -> 180 ms; 450 ms on one core);
     square-bar-screwed 550 -> 417 ms, pin-screwed-whole-turn 739 -> 537 ms. Repro statuses and
     volumes unchanged.
+  - **Variable-lead screws (H, partly).** occt-motion `VariableScrew { axis, rise }`: turned `t`
+    about the axis and risen by the polynomial `rise(t)` (steady when it is linear). The general
+    route sweeps a ball at a growing lead (tube closed form, 1.3e-8). square-thread-at-a-growing-
+    lead is not swept yet: the whole bar is refused (circles about the axis meet it twice, and the
+    containment check catches the double count the volume integral cannot), and the bar trimmed to
+    the cylinder of radius 6 has a face sliding within itself that winds round the cylinder, which
+    the general route does not build yet (it builds only flat such faces).
   - **Tools built any way (a1's prism box).** A box from a sketch and an extrude (MakePrism) turned
     about an axis through its middle was refused: two bottom edges whose shadows coincide run
     opposite ways, and the layered route matched them at proportional parameters as if they ran

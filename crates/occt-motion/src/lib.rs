@@ -13,6 +13,8 @@
 //!   the rate and the time offset at which it runs).
 //! - [`Composed`] runs several steady steps at once, each at its own rate (a ball turned about an
 //!   axis while its axis slides, a planet carrier).
+//! - [`VariableScrew`] turns the body about an axis while it rises by any polynomial of the turn
+//!   (a screw whose lead grows along the thread).
 //! - [`PathMotion`] carries the body along a curve, either without turning it
 //!   ([`PathOrientation::Fixed`]) or turning with the curve ([`PathOrientation::Follow`]: the
 //!   body's x axis is the curve's tangent and its z axis is as near a given "up" as the tangent
@@ -200,6 +202,14 @@ pub struct Twist {
 }
 
 impl Twist {
+    /// The velocity's part along `axis` of points on it (a screw's rise per unit `t`).
+    pub fn v_along(&self, axis: &Ax1) -> f64 {
+        dot(
+            self.velocity(of_pnt(axis.location())),
+            of_dir(axis.direction()),
+        )
+    }
+
     /// Velocity of the carried world point `y`.
     #[inline]
     pub fn velocity(&self, y: V3) -> V3 {
@@ -580,6 +590,116 @@ impl RigidMotion for Composed {
             }
         }
         Some(total)
+    }
+}
+
+/// A screw whose rise is any polynomial of the turn: at `t` the body is turned `t` radians about
+/// `axis` (right-handed) and then moved `rise(t) = Σ rise[i]·tⁱ` along it. `rise = [0, k]` is the
+/// steady screw of lead `2πk`; a quadratic term makes the lead grow steadily along the thread
+/// (a variable-pitch screw), the lead at `t` being `2π·rise′(t)`.
+#[derive(Clone, Debug)]
+pub struct VariableScrew {
+    pub axis: Ax1,
+    pub rise: Vec<f64>,
+}
+
+impl VariableScrew {
+    /// The screw about `axis` whose rise is `rise[0] + rise[1]·t + rise[2]·t² + …`.
+    pub fn new(axis: Ax1, rise: Vec<f64>) -> VariableScrew {
+        VariableScrew { axis, rise }
+    }
+
+    /// The `d`-th derivative of the rise at `t`: `Σ_{i≥d} rise[i]·i!/(i−d)!·t^{i−d}`, by Horner.
+    fn rise_d(&self, t: f64, d: usize) -> f64 {
+        let mut v = 0.0;
+        for i in (d..self.rise.len()).rev() {
+            let f: f64 = (i + 1 - d..=i).map(|j| j as f64).product();
+            v = v * t + f * self.rise[i];
+        }
+        v
+    }
+
+    fn degree(&self) -> usize {
+        self.rise.iter().rposition(|c| *c != 0.0).unwrap_or(0)
+    }
+}
+
+impl RigidMotion for VariableScrew {
+    fn pose(&self, t: f64) -> Pose {
+        let a = of_dir(self.axis.direction());
+        let rot = Pose::rotation(of_pnt(self.axis.location()), a, t);
+        Pose::translation(mul(a, self.rise_d(t, 0))).then_after(&rot)
+    }
+
+    fn twist(&self, t: f64) -> Twist {
+        axial_twist(&self.axis, self.rise_d(t, 1))
+    }
+
+    fn twist_d1(&self, t: f64) -> Twist {
+        Twist {
+            w: [0.0; 3],
+            v: mul(of_dir(self.axis.direction()), self.rise_d(t, 2)),
+        }
+    }
+
+    fn steady(&self) -> Option<SteadyForm> {
+        if self.degree() > 1 {
+            return None;
+        }
+        let k = self.rise.get(1).copied().unwrap_or(0.0);
+        // a constant rise is a placement of the body before a steady motion, which `steady`
+        // cannot express; `steady_on` can
+        if self.rise.first().copied().unwrap_or(0.0) != 0.0 {
+            return None;
+        }
+        let axis = self.axis;
+        Some(SteadyForm {
+            motion: if k == 0.0 {
+                Steady::Turn { axis }
+            } else {
+                Steady::Screw {
+                    axis,
+                    lead: 2.0 * PI * k,
+                }
+            },
+            rate: 1.0,
+            offset: 0.0,
+        })
+    }
+
+    fn steady_on(&self, t0: f64, t1: f64) -> Option<SteadyPiece> {
+        if self.degree() > 1 {
+            return None;
+        }
+        let k = self.rise.get(1).copied().unwrap_or(0.0);
+        let axis = self.axis;
+        let a = of_dir(axis.direction());
+        Some(SteadyPiece {
+            motion: if k == 0.0 {
+                Steady::Turn { axis }
+            } else {
+                Steady::Screw {
+                    axis,
+                    lead: 2.0 * PI * k,
+                }
+            },
+            a: t0.min(t1),
+            b: t0.max(t1),
+            base: Pose::translation(mul(a, self.rise.first().copied().unwrap_or(0.0))),
+        })
+    }
+
+    fn speed_bound(&self, y: V3, t0: f64, t1: f64) -> Option<f64> {
+        // |ω × (y − o) + rise′ a| ≤ dist(y, axis) + max |rise′|; rise′ is bounded on [t0, t1] by
+        // the sum of its terms' bounds
+        let (o, a) = (of_pnt(self.axis.location()), of_dir(self.axis.direction()));
+        let dist = norm(cross(sub(y, o), a));
+        let m = t0.abs().max(t1.abs());
+        let mut bound = 0.0;
+        for (i, c) in self.rise.iter().enumerate().skip(1) {
+            bound += i as f64 * c.abs() * m.powi(i as i32 - 1);
+        }
+        Some(dist + bound)
     }
 }
 
@@ -1275,5 +1395,41 @@ mod tests {
             m.steady_on(0.0, 0.4).is_some(),
             "the first part runs one way"
         );
+    }
+
+    #[test]
+    fn a_screw_whose_lead_grows_has_the_twist_of_its_poses() {
+        let axis = Ax1::new(Pnt::new(1.0, -2.0, 0.5), Dir::new(0.0, 0.6, 0.8).unwrap());
+        let tp = 2.0 * PI;
+        let m = VariableScrew::new(axis, vec![0.25, 6.0 / tp, 0.3 / (tp * tp)]);
+        check_twist(&m, &[-1.3, 0.0, 2.0, 7.5]);
+        // the lead at t is 2π rise′(t): 6 at the start, growing by 0.6 a turn
+        assert!((tp * m.twist(0.0).v_along(&axis) - 6.0).abs() < 1e-12);
+        assert!((tp * m.twist(tp).v_along(&axis) - 6.6).abs() < 1e-12);
+        assert!(m.steady().is_none() && m.steady_on(0.0, 1.0).is_none());
+        // the speed bound holds along the range
+        let y = [3.0, 1.0, -2.0];
+        let b = m.speed_bound(y, -1.0, 8.0).unwrap();
+        for k in 0..=90 {
+            let t = -1.0 + 9.0 * k as f64 / 90.0;
+            assert!(norm(m.point_d1(y, t)) <= b);
+        }
+    }
+
+    #[test]
+    fn a_screw_whose_rise_is_linear_is_steady() {
+        let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+        let m = VariableScrew::new(axis, vec![0.0, 2.0]);
+        let f = m.steady().expect("steady");
+        assert!(matches!(f.motion, Steady::Screw { lead, .. } if (lead - 4.0 * PI).abs() < 1e-12));
+        // a constant rise places the body before the screw
+        let m = VariableScrew::new(axis, vec![3.0, 2.0]);
+        assert!(m.steady().is_none());
+        let p = m.steady_on(0.5, 1.5).expect("steady on a range");
+        let x = [1.0, 2.0, 3.0];
+        for t in [0.5, 1.0, 1.5] {
+            let q = p.motion.pose_at(t).then_after(&p.base).apply(x);
+            assert!(close(q, m.pose(t).apply(x), 1e-12));
+        }
     }
 }
