@@ -473,6 +473,75 @@ mod tests {
         assert!((v - ev).abs() < 1e-9 * ev, "volume {v} vs {ev} ({rep:?})");
     }
 
+    /// The swept area of the rectangle x ∈ [x0, x1], y ∈ [y0, y1] (0 ∈ [y0, y1], x0 > 0) turned
+    /// by θ ∈ (0, π) about the origin. A circle of radius r meets it in one arc, or past x1 and
+    /// short of the nearer far corner (radius R_s, |y| = y_s) in two, round the far corners, a gap
+    /// 2·acos(x1/r) apart (less than θ here). The turn spreads them by θ into one arc, so the
+    /// area is A + θ(R² − x0²)/2 plus the gaps, ∫ 2r·acos(x1/r) dr from x1 to R_s, which is
+    /// R_s² atan(y_s/x1) − x1·y_s.
+    fn turned_rectangle_area(x0: f64, x1: f64, y0: f64, y1: f64, th: f64) -> f64 {
+        let big = x1 * x1 + y0.abs().max(y1.abs()).powi(2);
+        let ys = y0.abs().min(y1.abs());
+        let gap = (x1 * x1 + ys * ys) * (ys / x1).atan() - x1 * ys;
+        (x1 - x0) * (y1 - y0) + 0.5 * th * (big - x0 * x0) + gap
+    }
+
+    /// A box centred on the x axis turned about z (a1's Thrivima repro): its far corners
+    /// (22, ±2) run on one circle, their paths overlapping along a stretch, which the trimming
+    /// refused ("two candidate curves run over each other in part"). Under a steady turn the
+    /// paths and envelopes are now circles by angle (exact arcs), and the overlap is cut at the
+    /// curves' ends with the repeated stretch dropped. Coaxial turns simplify to the same turn.
+    #[test]
+    fn a_centred_box_turned_about_an_axis_outside_it() {
+        let tool = occt_prim::api::MakeBox::from_corners(&occt_gp::Pnt::new(18.0, -2.0, -5.0), &occt_gp::Pnt::new(22.0, 2.0, 10.0))
+            .solid()
+            .unwrap()
+            .as_shape()
+            .clone();
+        let z = [0.0, 0.0, 1.0];
+        let deg = PI / 180.0;
+        let expect = 15.0 * (16.0 + 41.0 * PI + 488.0 * (2.0f64 / 22.0).atan() - 44.0);
+        assert!((15.0 * turned_rectangle_area(18.0, 22.0, -2.0, 2.0, 0.5 * PI) - expect).abs() < 1e-9 * expect);
+        for m in [
+            CompoundMotion::new().turn([0.0; 3], z, 90.0 * deg),
+            CompoundMotion::new().turn([0.0; 3], z, 120.0 * deg).turn([0.0; 3], z, -30.0 * deg),
+        ] {
+            let s = sweep_solid(&tool, &m, 0.0, 1.0).unwrap();
+            let v = volume_properties(&s, false, false).unwrap().mass();
+            assert!((v - expect).abs() < 1e-9 * expect, "{v} vs {expect} ({:?})", m.steps);
+        }
+        // off the axis of symmetry: the corners' paths are distinct circles
+        let tool = occt_prim::api::MakeBox::from_corners(&occt_gp::Pnt::new(18.0, -1.0, -5.0), &occt_gp::Pnt::new(22.0, 3.0, 10.0))
+            .solid()
+            .unwrap()
+            .as_shape()
+            .clone();
+        let s = sweep_solid(&tool, &CompoundMotion::new().turn([0.0; 3], z, 90.0 * deg), 0.0, 1.0).unwrap();
+        let v = volume_properties(&s, false, false).unwrap().mass();
+        let e = 15.0 * turned_rectangle_area(18.0, 22.0, -1.0, 3.0, 0.5 * PI);
+        assert!((v - e).abs() < 1e-9 * e, "{v} vs {e}");
+    }
+
+    /// The same overlap through the general planar route (coaxial turns kept as two steps, so the
+    /// corners' paths are curves in t): each path is cut where the other's ends lie on it.
+    #[test]
+    fn corner_paths_overlapping_along_a_stretch_under_unsimplified_turns() {
+        let z = [0.0, 0.0, 1.0];
+        let deg = PI / 180.0;
+        for (y0, k) in [(-2.0, 1.0), (-2.0, 0.5), (-1.5, 1.0)] {
+            let th = 90.0 * deg * k;
+            let m = planar::Motion2 {
+                motion: CompoundMotion::new().turn([0.0; 3], z, th + 0.5).turn([0.0; 3], z, -0.5),
+                frame: z_frame(),
+            };
+            let profile = [[18.0, y0], [22.0, y0], [22.0, y0 + 4.0], [18.0, y0 + 4.0]];
+            let b = planar::swept_region(&m, &profile, 0.0, 1.0, None).unwrap();
+            let a: f64 = b.loops.iter().map(|l| b.loop_area(l)).sum();
+            let e = turned_rectangle_area(18.0, 22.0, y0, y0 + 4.0, th);
+            assert!((a - e).abs() < 1e-9 * e, "y0 {y0} θ {th}: {a} vs {e}");
+        }
+    }
+
     #[test]
     fn quarter_turn_prism_volume() {
         let tool = PrismTool { frame: z_frame(), profile: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], z0: -1.0, z1: 2.0 };
