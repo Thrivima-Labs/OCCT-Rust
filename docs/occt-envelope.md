@@ -51,6 +51,10 @@ pub fn sweep_tapered_hob_report(/* same */) -> Result<(Shape, assemble::Report),
 pub struct hob_taper::TaperedWorm { axis_y, axis_z, lead_per_radian, r_pitch /* at x = 0 */, taper_angle,
                        below, above, half_width, flank_angle, x0, x1: f64 }
 pub struct hob_taper::TaperedHob { worm: TaperedWorm, teeth, blank, t0, t1 }   // From<&hob::Hob>
+// the solid the worm's thread itself passes through, cut off at x0 and x1, seen from the gear
+pub fn sweep_thread(s: &thread_sweep::ThreadSweep) -> Result<Shape, EnvelopeError>;
+pub fn sweep_thread_report(/* same */) -> Result<(Shape, assemble::Report), EnvelopeError>;
+pub struct thread_sweep::ThreadSweep { worm: TaperedWorm, teeth: usize, t0, t1: f64 }
 
 // the motion: plain numbers, steps applied in order, one parameter t
 CompoundMotion::new().turn(origin: V3, axis: V3, rate: f64)   // turn by rate·t about the line
@@ -192,7 +196,10 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 | convex polyhedron, any compound motion (tumbling cube, prisms under crossed axes) | built when every step is vouched for; the tumbling cube passes |
 | convex polyhedron cutting a blank of revolution (`cut_revolved_blank`: bevel and hypoid gears) | built when every step is vouched for; tool parts certified never to reach the blank are not swept; the hypoid passes |
 | a face sliding in its own plane at an instant, on a part that reaches the work (`sweep_polyhedron` of the whole bevel tooth) | refused (`Unsupported`, names the time) |
-| non-convex polyhedra, tapered threads swept as solids | refused (`Unsupported`) |
+| a worm's thread, straight or tapered, with its ends, swept as a solid in mesh (`sweep_thread`) | built where every crossing's end can be placed; the public case's volume within 5e-9 of an integral that uses no envelopes |
+| the same where two contacts with the gear meet on the thread (tried: `teeth` 24 or 40 for `axis_y = 30`, `axis_y = 28`, a left-hand lead) | refused (`Unsupported`) |
+| the same where a crossing's end is not certain to 1e-8 of the size (tried: x to 38 or 45 for 30..40, 1.3 turns, 0.2 to 1.2 turns, a taper of −3° with a pitch radius of 10) | refused, names the place |
+| non-convex polyhedra | refused (`Unsupported`) |
 
 ## Tests
 
@@ -200,7 +207,7 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 turn and coaxial turns, and the same overlap through the general planar route, against the closed
 form; the torus tumble at tube ×1.105, and at ×1.11, ×1.13, ×1.15 on
 the fine scan; the bevel and hypoid gears cut from their blanks; the tumbling cube, directly and through
-`sweep_solid` from a box; a cube slid aslant in closed form; the bevel tooth's refusal; worm wheel against the two-kernel mean, coaxial turns, near-orthogonal and the tube ×1.1 tumbles included) — known volumes for prisms turned about a corner and
+`sweep_solid` from a box; a cube slid aslant in closed form; the bevel tooth's refusal; worm wheel against the two-kernel mean, coaxial turns, near-orthogonal and the tube ×1.1 tumbles included; the ranges of `bounds.rs` against points, and what they prove about 300 random worms against dense samples; a thread's sweep: its raw boundary closed, its contact conditions at boundary points found by bisection, a node left out noticed, volumes) — known volumes for prisms turned about a corner and
 about an outside axis, a plate cut by a turning bar (compound of two solids), a torus slid along its
 axis (volume and area to 1e-8, also through `sweep_solid` from an `occt-prim` torus), the motion's
 second derivative, the sheets' closed-form derivatives, the conical-point layout of the crossed tumble
@@ -222,6 +229,7 @@ two-kernel consensus to 1e-9 (optimised builds only: about 3 minutes unoptimised
 | swept/worm-wheel-hobbed-by-its-worm | pass (volume 8.8e-10, area 1.5e-9 from the two-kernel mean, through STEP) | 7 s |
 | swept/helicon-face-gear-hobbed-by-its-worm | built (volume 18610.422485, area 13235.171772; the integral without envelopes gives 18610.422486) | 4.3 s |
 | swept/spiroid-face-gear-hobbed-by-its-worm | built (volume 19123.820577, area 13497.013349; the integral gives 19123.820574) | 4.4 s |
+| swept/tapered-thread-turned-once-in-mesh | built (volume 4167.161063, area 3530.255920 through STEP; the integral gives 4167.161042) | 4.1 s |
 | swept/plus-cut-wheel (planar, prism Boolean) | pass | 0.6 s (was 9.7 s) |
 | swept/tumbling-cube | pass (volume 2.6e-10, area 6.0e-10 from the two-kernel consensus, through STEP) | 1.2 s |
 | swept/straight-bevel-gear-cut-by-its-pinion | built (unsettled: volume 11803.804464, area 5510.103282; integrating the membership test along lines gives 11803.81) | 0.7 s |
@@ -628,8 +636,38 @@ outer shell and a void, valid under occt-check as built (test
   angles `ψ + (x − l θ − ξ) / (l N)` over the world angles `ψ` where it passes, so a slot's width is
   the difference of a maximum and a minimum in one variable, and the volume
   `∫ (2π − N w) ρ dρ dz`. No envelope enters.
-  Tapered threads swept as solids are still to come; bevel and hypoid need the polyhedral sheets
-  below.
+  Bevel and hypoid need the polyhedral sheets below.
+- What the two charts along the worm rest on is proved, not sampled (`bounds.rs`): that a flank's
+  two contacts exist and stay apart all over the stretch (ranges of `A² + B² − D²`, the pieces
+  halved until each tells), and in what order the ends of a tip edge's arcs come. These pass each
+  other only at zeros of closed-form functions of `x`; a stretch has none where the function's
+  range leaves out zero, one where its slope's range does and its ends' signs differ, and is halved
+  otherwise. A double zero settles nothing and refuses the gear.
+- A thread swept as a solid (`thread_sweep`). The tool is a box in the coordinates it is made in,
+  so its raw boundary is a graph: nodes where a contact passes a corner, or an edge at a pose, and
+  the corners at the two poses; arcs between them, each between exactly two sheets; and the
+  sheets' pieces are the loops the arcs close into, cut by chords into Coons patches (module doc).
+  The nodes are zeros of closed-form functions of one variable, and the same bounds prove that
+  none is missing. Still sampled: that a Coons patch keeps its orientation (17 × 17 points), and
+  that a chord stays inside its polygon (64 points).
+- The integral a swept thread is checked by. At `(ρ, z)` the thread is on the gear's circle where
+  `ψ` and `t` put it there, and covers the angles `ψ − t / N`. Each connected stretch of such
+  `(ψ, t)` covers one interval, from the least to the greatest; the volume is
+  `∫ ρ |their union| dρ dz`. It has square-root ends wherever another edge of the thread begins to
+  bound a stretch, so it is split at those `z` and `ρ`, found by bisection. For a thread that hardly
+  turns the volume is known (1347.644713498) and the integral gives it to 7.5e-9; before it was split
+  at every such place it was off by 7e-7, more than the kernel it was to check. For the public case it
+  gives 4167.161042, the kernel 4167.161064 (5.1e-9 apart); the others tried agree as well (cut off at
+  x = 36: 7.4e-9, a taper of 8° with a pitch radius of 4: 5.0e-9, no taper: 1e-10).
+- Of 30 threads drawn at random round the public numbers (taper 1° to 8°, flanks 12° to 26°, 0.3 to 1.6
+  turns) 22 build, their volumes and areas within the noise of a count over 60,000 lines (some 2e-3).
+  The other 8 are refused where sheets cross: the end of a crossing on a glue (4), too small an angle
+  between two sheets (2), a trimming curve that does not classify alike along its length (2).
+- The area of the public thread, 3530.255920, has only a coarse check without envelopes: counting where
+  a million lines spread evenly over space cross the boundary, by the membership test alone (Crofton),
+  gives 3510.8 and 3520.0 with steps of 0.1 and 0.05 along the lines, 3529.2 ± 0.9 taken on to none
+  (3e-4 apart). To all its digits it agrees with the one other kernel that publishes it (leancad,
+  3530.255919).
 - Polyhedral tools (`poly`). Seen from the tool a body point moves at `W = ω_b × p + v_b`; face
   `j` bounds the swept solid where `g_j = W · n_j = 0`, a segment across it (linear in `p`), an
   edge where its faces' `g` differ in sign, a vertex where its faces' do. The events are a

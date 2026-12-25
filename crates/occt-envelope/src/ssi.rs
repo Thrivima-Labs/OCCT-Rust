@@ -1533,24 +1533,40 @@ fn glue_end(pair: &Pair, pts: &[[f64; 4]], end: &[f64; 4]) -> Result<(usize, Vec
     // coordinate on its bound and keep the most certain end
     let mut best: Option<(f64, (usize, Vec<([f64; 4], bool)>))> = None;
     let mut why = String::from("a crossing ends on a glue but on no side");
+    let mut tries: Vec<Degenerate> = Vec::new();
     for c in 0..4 {
         for bound in [lo[c], hi[c]] {
             if ((end[c] - bound) / s[c]).abs() > 1e-9 {
                 continue;
             }
             let sgn = if bound == lo[c] { 1.0 } else { -1.0 };
-            match degenerate_end(pair, pts, Degenerate::Glue { c, bound, sgn }) {
+            tries.push(Degenerate::Glue { c, bound, sgn });
+        }
+    }
+    // where no end is certain enough from the nodes within a twentieth of the patch, the
+    // accurate ones may span too short a range to continue from (the sheets touch closely far
+    // out): then from farther out, as far as an end comes out certain
+    for top in [NEAR, 2.0 * NEAR, 4.0 * NEAR, 8.0 * NEAR] {
+        for &kind in &tries {
+            match degenerate_end(pair, pts, kind, top) {
                 Ok((unc, r)) => {
                     if best.as_ref().is_none_or(|b| unc < b.0) {
                         best = Some((unc, r));
                     }
                 }
-                Err(e) => why = e,
+                Err(e) if top == NEAR => why = e,
+                Err(_) => {}
             }
+        }
+        if best.is_some() {
+            break;
         }
     }
     best.map(|b| b.1).ok_or(why)
 }
+
+/// How far from a degenerate end (of the patch's domain) the nodes it is continued from begin.
+const NEAR: f64 = 0.05;
 
 /// How accurately (in space, of the size) a solution next to a degenerate end must be known to
 /// be a node of the continuation to the end.
@@ -1588,7 +1604,7 @@ fn fold_end(pair: &Pair, pts: &[[f64; 4]], snap: &[f64; 4]) -> Result<(usize, Ve
         if diag_gap <= glue_gap * 1.001 + 1e-14 {
             let c = if d[0].abs() >= d[1].abs() { 0 } else { 1 };
             let sgn = if d[c] >= 0.0 { 1.0 } else { -1.0 };
-            return degenerate_end(pair, pts, Degenerate::Diagonal { c, sgn }).map(|x| x.1);
+            return degenerate_end(pair, pts, Degenerate::Diagonal { c, sgn }, NEAR).map(|x| x.1);
         }
     }
     let (keep, mut tail) = glue_end(pair, pts, snap)?;
@@ -1628,7 +1644,7 @@ enum Degenerate {
 /// nearest solutions; two orders of that polynomial must agree on the end to 1e-7. Returns how
 /// many of the marched points to keep and the points that replace the rest, each flagged true
 /// if it comes from the polynomial (and is not to be refined).
-fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f64, (usize, Vec<([f64; 4], bool)>)), String> {
+fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate, top: f64) -> Result<(f64, (usize, Vec<([f64; 4], bool)>)), String> {
     let s = pair.scales();
     let rho = |q: &[f64; 4]| match kind {
         Degenerate::Glue { c, bound, .. } => ((q[c] - bound) / s[c]).abs(),
@@ -1691,7 +1707,7 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     // nodes close together: the continuation is fitted to all of them in the least-squares
     // sense, which averages their noise where the accurate range is short
     const RATIO: f64 = 0.9;
-    let r_top = (0.45 * reach).min(0.05);
+    let r_top = (0.45 * reach).min(top);
     let seed_at = |r: f64| *pts.iter().min_by(|a, b| (rho(a) - r).abs().total_cmp(&(rho(b) - r).abs())).unwrap();
     // solve from the top down while accurate: nodes r_top / 2^k
     let mut nodes: Vec<(f64, [f64; 4])> = Vec::new();
@@ -1707,11 +1723,11 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     // or a glue near the end), while the nodes go on across the seam: the farther nodes are the
     // more accurate, and a fit over a short range amplifies the nearer ones' noise
     let mut up: Vec<(f64, [f64; 4], f64)> = Vec::new();
-    if r_top < 0.05 {
+    if r_top < NEAR {
         let mut prev: Vec<[f64; 4]> = Vec::new();
         let mut r = r_top / RATIO;
         let mut seed = seed_at(r_top);
-        while r <= 0.05 {
+        while r <= NEAR {
             let Some(q) = solve(r, seed) else { break };
             // the same branch: within a step of where the last two nodes point
             if let [.., p2, p1] = prev.as_slice() {
