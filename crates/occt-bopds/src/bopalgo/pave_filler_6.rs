@@ -16,7 +16,7 @@ use occt_gp::{precision, Pnt, Vec3};
 use occt_inttools::tools::Tools as IntTools;
 use occt_inttools::{Context, Curve3d, FaceFace};
 use occt_topo::brep::tool as bt;
-use occt_topo::Builder;
+use occt_topo::{Builder, Explorer};
 use occt_topo::{Face, ShapeEnum};
 
 use crate::bopalgo::pave_filler::{GlueEnum, PaveFiller};
@@ -1768,6 +1768,58 @@ impl PaveFiller {
         }
     }
 
+    /// Whether a curve that lies in both faces up to its end `m` runs out there on the edge of one of them.
+    ///
+    /// `is_valid_point_for_faces` places the point in each face's parameter plane. Where the curve comes to the
+    /// edge at a shallow angle (the faces near tangent to each other), the point lies on the edge to within its
+    /// tolerance and still beside its curve in the plane, and is called outside. Without a vertex at the end the
+    /// curve has no block, and all of it was dropped, without a word (in OCCT as well).
+    #[allow(clippy::too_many_arguments)]
+    fn runs_out_on_a_rim(
+        &mut self,
+        ic: &Curve3d,
+        pb: &PaveBlockHandle,
+        ts: [f64; 2],
+        m: usize,
+        f1: &Face,
+        f2: &Face,
+        tol: f64,
+    ) -> bool {
+        // the stretch that needs the end: to the pave next to it, or the other end
+        let block = pb.borrow();
+        let others = block.ext_paves().iter().map(|p| p.parameter()).filter(|t| *t != ts[m]);
+        let next = others.min_by(|a, b| (a - ts[m]).abs().total_cmp(&(b - ts[m]).abs())).unwrap_or(ts[1 - m]);
+        let (a, b) = (next.min(ts[m]), next.max(ts[m]));
+        if !self.context.is_valid_block_for_faces(a, b, ic, f1, f2, tol).unwrap_or(false) {
+            return false;
+        }
+        let Some(p) = ic.curve().and_then(|c| c.d0(ts[m]).ok()) else { return false };
+        [f1, f2].into_iter().all(|f| {
+            self.context.is_valid_point_for_face(&p, f, tol).unwrap_or(false) || self.is_on_rim(&p, f, tol)
+        })
+    }
+
+    /// Whether a point lies on an edge of the face, to within the edge's tolerance and the point's own.
+    fn is_on_rim(&mut self, p: &Pnt, f: &Face, tol: f64) -> bool {
+        let mut ex = Explorer::find(f.as_shape(), ShapeEnum::Edge);
+        while ex.more() {
+            let e = occt_topo::Edge::try_from(ex.current().clone());
+            ex.next();
+            let Ok(e) = e else { continue };
+            if bt::degenerated(&e) {
+                continue;
+            }
+            let near = |q: Pnt| q.distance(p) <= tol + bt::tolerance_edge(&e);
+            let at = self.context.project_point_on_edge(p, &e).ok().flatten();
+            if let (Some(t), Ok((Some(c), _, _))) = (at, bt::curve_transformed(&e)) {
+                if c.d0(t).is_ok_and(near) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn put_bound_pave_on_curve(
         &mut self,
         f1: &Face,
@@ -1801,7 +1853,8 @@ impl PaveFiller {
             let valid = self
                 .context
                 .is_valid_point_for_faces(&ps[m], f1, f2, tol_r3d)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || self.runs_out_on_a_rim(&ic, &pb, ts, m, f1, f2, tol_r3d);
             if !valid {
                 continue;
             }
