@@ -428,6 +428,48 @@ So `θ = atan2(B, A) ± acos(D / hypot(A, B))`, and `n_y = 0` is `x = ∞`. n5 w
 (`hob_taper.rs`) for `κ = 0` too. The tip edge's active set at the pole is a half-line on one
 side, not the interval between contacts (above).
 
+## Fit size and the triangles (round 9)
+
+*Fits refined where they are needed.* Every face away from a tip was fitted on a uniform grid
+refined by doubling (`fit::fit_surface`): one hard place, such as the side of a sheet cell next to
+a conical point's blown-up wedges, cost spans across the whole face in both directions. The
+forward crossed tumble's STEP file was 31 MB for 68 faces (313077 poles), and the benchmark's
+measurer took 31 s of CPU over it (its limit is 30 s). Faces are now fitted by
+`fit::fit_surface_local`: breakpoints start as the union of what curve fits along five lines each
+way need, and the surface's own failing spans are split from there (`fit_surface_graded`). Same
+tolerance, same checks. Forward, spans per face (u × v), before → after:
+
+| face | patch | before | after |
+|---|---|---|---|
+| 22 | 9 (sheet cell) | 328 × 336 | 92 × 101 |
+| 3 | 3 (sheet cell) | 196 × 336 | 49 × 84 |
+| 1 | 1 | 136 × 40 | 72 × 20 |
+| 23 | 10 | 146 × 32 | 83 × 16 |
+| 51 | 26 | 94 × 52 | 56 × 26 |
+| 38, 57, 12, 5 | tip charts | 98 × 152, 84 × 152, 70 × 76, 61 × 76 | unchanged |
+
+Total 313077 → 100473 poles; STEP 30.9 → 10.1 MB; the measurer 30.8 → 14.6 s CPU; volume
+16.61099981025777 → 16.610999810120692 (1.4e-10 apart, within the fit tolerance); build 31 → 21 s
+wall. The crate's tests run in 56 s instead of 244 s. What is left is the tip charts (four faces,
+about 52000 poles): the graded graph-chart fits need 152 spans across the chart next to the tip,
+which is the cusp-aligned chart's job (below, under Crossed tumbles).
+
+*The triangles do not close (not the solid's fault, mostly).* Run without a STEP path, the harness
+grades a runner's STL, joining vertices on equal single-precision coordinates. Forward's STL has
+6 unmatched edges: two triangular holes, each exactly one tip face (faces 7 and 14, the slivers
+1.1e-6 across their charts). occt-mesh gives them no triangulation: their three vertices are nearly
+collinear, so the nodes of their boundary span 1.3e-14 across in the chart's w, the range splitter
+measures 1.4e-14 across in space, under `Precision::PConfusion`, and refuses the face
+(`STATUS_FAILURE`). Meshed alone they fail the same way. (The faces are kept outside the tree,
+a5-scratch/fwd/face7.step and face14.step.) A second cause shows on the tumbling cube (194
+unmatched edges, though it passes by its STEP file): occt-io's `write_stl_binary` drops every
+triangle with `|cross| ≤ 1e-12`, also when its three vertices are distinct, which opens the mesh
+along zero-area slivers the mesher made. Keeping them (vertices distinct, normal from the cross
+product) closes the cube's STL but for one folded sliver face (2 edges used twice each way).
+Of the 88 swept cases that pass, 37 have open STLs this way, envelope or not (box-slid-any-way
+among them, STL volume 1002.7 against 812.0), so this is the mesher and the writer, not the
+envelope.
+
 ## Open
 
 - The crossed tumbles: see the section above. Their degenerate ends are now placed, with nodes and uncertainty measured in

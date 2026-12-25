@@ -9,7 +9,7 @@
 //! mapped through the fitted surfaces.
 
 use crate::brep::{bspline_curve, pnt};
-use crate::fit::{fit_curve_capped, fit_curve_metric, fit_surface, fit_surface_graded, graded_knots, CurveFit, SurfaceFit};
+use crate::fit::{fit_curve_capped, fit_curve_metric, fit_surface_graded, fit_surface_local, graded_knots, CurveFit, SurfaceFit};
 use crate::motion::{norm, sub, V3};
 use crate::patch::RawShell;
 use crate::ssi::{trace_all, Traced};
@@ -501,8 +501,14 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], boxes: &FaceBoxes, r
                 }
                 fit
             } else {
-                fit_surface(&ev, (d[0], d[1]), (d[2], d[3]), tol, (8, 8)).map_err(approx)?
+                // breakpoints where the face needs them: a uniform grid refined by doubling paid
+                // for one hard place (next to a conical point, say) across the whole face, and the
+                // forward crossed tumble's STEP file was 31 MB for 68 faces
+                fit_surface_local(&ev, (d[0], d[1]), (d[2], d[3]), tol).map_err(approx)?
             };
+            if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                eprintln!("face {fi} on patch {k}{}: {} x {} spans", if charts[fi].is_some() { " (tip chart)" } else { "" }, fit.uknots.len() - 1, fit.vknots.len() - 1);
+            }
             report.max_surface_error = report.max_surface_error.max(fit.error);
             fits[fi] = Some(fit);
         }

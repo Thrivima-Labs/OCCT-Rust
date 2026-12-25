@@ -489,6 +489,20 @@ mod tests {
         assert!(rep.max_surface_error <= 1e-9 && rep.max_curve_error <= 1e-8, "{rep:?}");
         let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-6, false, false).unwrap().0.mass();
         assert!((v - 16.610999701619).abs() < 1e-5 * v, "volume {v} ({rep:?})");
+        // its faces' poles: 313077 when every face but those at the tips was fitted on a uniform
+        // grid refined by doubling (a 31 MB STEP file the benchmark's measurer took 31 s over)
+        let mut poles = 0;
+        let mut ex = occt_topo::top_exp::Explorer::find(&s, occt_topo::ShapeEnum::Face);
+        while ex.more() {
+            let f = occt_topo::Face::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            if let (Some(sf), _) = occt_topo::brep::tool::surface(&f) {
+                if let occt_geom::Surface::BSpline(b) = &*sf {
+                    poles += b.nb_u_poles() * b.nb_v_poles();
+                }
+            }
+        }
+        assert!(poles < 110_000, "{poles} poles");
     }
 
     /// On the reverse crossed tumble a continuation came back across the glue it had left by and
