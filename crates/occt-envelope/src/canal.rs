@@ -145,6 +145,9 @@ impl Patch for Sheet {
         let (xu, xt, _) = sheet_jac(&self.c, self.sign, u, t)?;
         Some((xu, scale(xt, dtdv)))
     }
+    fn cusp(&self, u: f64, v: f64) -> Option<f64> {
+        cusp::cusp_fn(&self.c, self.sign, u, self.time(v).0)
+    }
 }
 
 /// An offset sheet's partial derivatives in `(θ, t)` and its unit normal (σ's: an offset keeps
@@ -435,6 +438,9 @@ impl Patch for Sub {
     fn derivs(&self, u: f64, v: f64) -> Option<(V3, V3)> {
         self.inner.derivs(u, v)
     }
+    fn cusp(&self, u: f64, v: f64) -> Option<f64> {
+        self.inner.cusp(u, v)
+    }
 }
 
 /// One of the four wedges a sheet's cell round a conical point is cut into, the point blown up
@@ -521,6 +527,16 @@ impl Patch for Wedge {
     }
     fn normal_line(&self, s: f64, rho: f64) -> Option<V3> {
         Some(self.point(s, rho).1)
+    }
+    /// The sheet's own cusp function at the point the wedge maps to: off the conical point the
+    /// wedge is a regular reparametrisation of the sheet, so their cuspidal edges coincide.
+    fn cusp(&self, s: f64, rho: f64) -> Option<f64> {
+        if rho <= 0.0 {
+            return None;
+        }
+        let d = self.dir(s);
+        let (t_c, dtdv) = self.sheet.time(self.blow_v());
+        cusp::cusp_fn(&self.sheet.c, self.sheet.sign, self.blow.u + rho * d[0], t_c + rho * d[1] * dtdv)
     }
 }
 

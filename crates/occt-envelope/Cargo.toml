@@ -20,3 +20,4 @@ occt-motion = { path = "../occt-motion" }
 occt-solidsweep = { path = "../occt-solidsweep" }
 
 [dev-dependencies]
+occt-mesh = { path = "../occt-mesh" }

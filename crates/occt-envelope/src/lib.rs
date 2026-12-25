@@ -475,6 +475,11 @@ mod tests {
     /// set its graph chart's side was placed by the cell's size and missed it, and the chart took
     /// the far side of the crossing (1678 of 1681 grid points unevaluable). The side now comes
     /// from the face's own loop. It builds, every surface and curve fitted to its tolerance.
+    ///
+    /// Its tips' faces had graph charts graded towards the tip (up to 98 × 152 spans each, 52000
+    /// poles for four), and two were slivers between the crossing and a split line nearly along
+    /// it, which the mesher refused. Split across the crossing and fitted over cusp-aligned
+    /// charts, each tip face takes 8 × 8 spans and every face meshes.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
     fn the_forward_crossed_tumble_builds() {
@@ -502,7 +507,16 @@ mod tests {
                 }
             }
         }
-        assert!(poles < 110_000, "{poles} poles");
+        assert!(poles < 60_000, "{poles} poles");
+        let mesh = occt_mesh::IncrementalMesh::new(&s, 5e-3, false, 0.2);
+        let mut ex = occt_topo::top_exp::Explorer::find(&s, occt_topo::ShapeEnum::Face);
+        let mut k = 0;
+        while ex.more() {
+            let f = occt_topo::Face::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            assert!(mesh.result().triangulation_for_face(&f).is_some(), "face {k} has no triangulation");
+            k += 1;
+        }
     }
 
     /// On the reverse crossed tumble a continuation came back across the glue it had left by and

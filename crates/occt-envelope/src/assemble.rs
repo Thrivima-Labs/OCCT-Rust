@@ -14,7 +14,7 @@ use crate::motion::{norm, sub, V3};
 use crate::patch::RawShell;
 use crate::ssi::{trace_all, Traced};
 use crate::trim::{trim_all, Ctx, DEdge, DFace, LCurve, Trimmed, P2};
-use crate::chart::{cell_for, Cell, Graph, Tip};
+use crate::chart::{cell_for, Cell, Graph, Shear, Tip};
 use crate::EnvelopeError;
 use occt_brepbuilder::{MakeEdge, MakeSolid};
 use occt_brepbuilder2::brep_lib::orient_closed_solid;
@@ -100,7 +100,16 @@ fn split_lines(shell: &RawShell, curves: &[Traced]) -> (Vec<(usize, usize, f64)>
             let (a, b) = (nz(q, 0), nz(q, 1));
             (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6
         });
-        for axis in 0..2 {
+        // at a tip, the line most across the crossing first: one nearly along it leaves a sliver
+        // between them (a face 1e-6 across, which meshers refuse), and the cuspidal edge, tangent
+        // to the crossing at the tip, must cross the line for the tip's faces to have
+        // cusp-aligned charts (crate::chart::Shear)
+        let extent = |axis: usize, side: usize| {
+            let xs = c.q.iter().map(|q| nz(q, side)[axis]);
+            xs.clone().fold(f64::NEG_INFINITY, f64::max) - xs.fold(f64::INFINITY, f64::min)
+        };
+        let order = if tip.is_some() && extent(1, 0).min(extent(1, 1)) > extent(0, 0).min(extent(0, 1)) { [1, 0] } else { [0, 1] };
+        for axis in order {
             let r = |side: usize| {
                 let xs = c.q.iter().map(|q| nz(q, side)[axis]);
                 (xs.clone().fold(f64::INFINITY, f64::min), xs.fold(f64::NEG_INFINITY, f64::max))
@@ -136,7 +145,7 @@ fn split_lines(shell: &RawShell, curves: &[Traced]) -> (Vec<(usize, usize, f64)>
                 }
                 break;
             }
-            if axis == 1 && std::env::var("ENVELOPE_DEBUG").is_ok() {
+            if axis == order[1] && std::env::var("ENVELOPE_DEBUG").is_ok() {
                 eprintln!("no splitting line for self-crossing on patch {} from {:?} to {:?} (tip {:?})", c.pa, c.q[0], c.q.last().unwrap(), tip.is_some());
             }
         }
@@ -144,10 +153,17 @@ fn split_lines(shell: &RawShell, curves: &[Traced]) -> (Vec<(usize, usize, f64)>
     (out, tips)
 }
 
-/// The graph charts of the faces at the tips: the two faces of each tip's cell that have the tip
-/// for a corner, one on each side of its split line.
-fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell], boxes: &FaceBoxes) -> Result<Vec<Option<Graph>>, EnvelopeError> {
-    let mut charts: Vec<Option<Graph>> = (0..tr.faces.len()).map(|_| None).collect();
+/// A tip face's chart: cusp-aligned where the sheet's cusp function is known in closed form
+/// ([`crate::patch::Patch::cusp`]), else a graph over the tip's tangent plane.
+pub(crate) enum Chart {
+    Graph(Box<Graph>),
+    Shear(Shear),
+}
+
+/// The charts of the faces at the tips: the two faces of each tip's cell that have the tip for a
+/// corner, one on each side of its split line.
+fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell], boxes: &FaceBoxes) -> Result<Vec<Option<Chart>>, EnvelopeError> {
+    let mut charts: Vec<Option<Chart>> = (0..tr.faces.len()).map(|_| None).collect();
     for cell in cells {
         let tip = cell.tip;
         let d = ctx.shell.patches[tip.patch].domain();
@@ -182,7 +198,15 @@ fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell], boxes: &FaceBoxes) -> Res
             let mid = 0.5 * (b[2 * tip.axis] + b[2 * tip.axis + 1]);
             let sign = if mid > tip.uv[tip.axis] { 1.0 } else { -1.0 };
             let face: Vec<P2> = std::iter::once(&f.outer).chain(f.holes.iter()).flatten().flat_map(|e| (0..=16).map(move |j| ctx.edge_uv(e, j as f64 / 16.0))).collect();
-            charts[fi] = Some(Graph::new(ctx.shell, ctx.curves, cell, sign, &face).map_err(EnvelopeError::Topology)?);
+            charts[fi] = Some(match Shear::new(ctx.shell, cell, &face) {
+                Ok(sh) => Chart::Shear(sh),
+                Err(e) => {
+                    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                        eprintln!("tip face {fi}: no cusp-aligned chart ({e}); a graph chart");
+                    }
+                    Chart::Graph(Box::new(Graph::new(ctx.shell, ctx.curves, cell, sign, &face).map_err(EnvelopeError::Topology)?))
+                }
+            });
             found += 1;
         }
         if found != 2 {
@@ -453,7 +477,7 @@ fn fit_scale() -> f64 {
     }
 }
 
-fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], boxes: &FaceBoxes, report: &mut Report) -> Result<Shape, EnvelopeError> {
+fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Chart>], boxes: &FaceBoxes, report: &mut Report) -> Result<Shape, EnvelopeError> {
     let shell = ctx.shell;
     let size = shell.size;
     let scale = fit_scale();
@@ -471,7 +495,22 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], boxes: &FaceBoxes, r
             let p = &*shell.patches[k];
             let d = boxes.face(ctx, fi, f);
             let ev = |u: f64, v: f64| p.eval(u, v);
-            let fit = if let Some(g) = &charts[fi] {
+            let fit = if let Some(Chart::Shear(sh)) = &charts[fi] {
+                // a face at a swallowtail's tip, over its cusp-aligned chart: analytic there, so
+                // the same local fit as any face (no grading towards the tip)
+                let map = |uv: P2| sh.from_uv(p, uv).unwrap_or([f64::NAN; 2]);
+                let b = loops_box(ctx, f, &map);
+                if !b.iter().all(|x| x.is_finite()) || !sh.box_is_regular(p, b) {
+                    return Err(EnvelopeError::Topology(format!("a face at a swallowtail's tip leaves its cusp-aligned chart ({b:?})")));
+                }
+                let sev = |a: f64, w: f64| sh.eval(p, a, w).unwrap_or([f64::NAN; 3]);
+                let tf = std::time::Instant::now();
+                let fit = fit_surface_local(&sev, (b[0], b[1]), (b[2], b[3]), tol).map_err(|e| EnvelopeError::Approximation(format!("a face at a swallowtail's tip: {}", e.0)))?;
+                if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                    eprintln!("tip face {fi}: cusp-aligned box {b:?}, {}x{} spans, error {:.2e}, {:.2?}", fit.uknots.len() - 1, fit.vknots.len() - 1, fit.error, tf.elapsed());
+                }
+                fit
+            } else if let Some(Chart::Graph(g)) = &charts[fi] {
                 // a face at a swallowtail's tip, over its graph chart; the tip is (0, 0)
                 let map = |uv: P2| g.to_chart(p.eval(uv[0], uv[1])).unwrap_or([f64::NAN; 2]);
                 let b = loops_box(ctx, f, &map);
@@ -649,7 +688,16 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], boxes: &FaceBoxes, r
                     slot.insert(EdgeRec { edge, c3, pcs, uses: Vec::new() });
                 }
                 let rec = edges.get_mut(&key).unwrap();
-                let pc = if let Some(g) = &charts[fi] {
+                let pc = if let Some(Chart::Shear(sh)) = &charts[fi] {
+                    let p = &*shell.patches[df.patch];
+                    let lc = LCurve { g: e.g, side: e.side };
+                    let at = |w: f64| -> [f64; 2] { sh.from_uv(p, ctx.uv(lc, lo + (hi - lo) * w)).unwrap_or([f64::NAN; 2]) };
+                    let metric = |x: &[f64; 2], y: &[f64; 2]| {
+                        let (a, b) = (sh.eval(p, x[0], x[1]), sh.eval(p, y[0], y[1]));
+                        a.zip(b).map_or(f64::INFINITY, |(a, b)| norm(sub(a, b)))
+                    };
+                    fit_escalating_metric(&at, etol, &metric).map_err(approx)?
+                } else if let Some(Chart::Graph(g)) = &charts[fi] {
                     // the edge seen through the face's chart
                     let p = &*shell.patches[df.patch];
                     let lc = LCurve { g: e.g, side: e.side };
