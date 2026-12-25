@@ -471,6 +471,23 @@ thinner than the deflection asked for.
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- intss (IntPatch_ImpImpIntersection, PutPointsOnLine): a root found on a restriction and kept as a new point
+  is not put on a line that already holds a vertex of the same arc within the root's own tolerance (the one
+  SearchOnBoundaries gives new points, min(1000 TolArc, 0.005)). Where an arc meets the other surface
+  tangentially at its own vertex, the root finder places the root only to about the square root of the
+  precision, well inside that tolerance of the vertex but farther than the vertex's own; OCCT puts both on the
+  line. Two consecutive ball-end mill moves of a raster pass meet like this: each ball cylinder touches the
+  other at the corners of the joint, the root on a side generator lands 3.6e-6 from the corner, the section
+  ellipse came out in four pieces (two 1.2e-6 long), the micro edges left free edges in BuilderSolid, the
+  common of the two moves came out empty and the cut of the plate by both at once removed 92 where the cuts
+  one at a time (and Monte Carlo) give 126 (OCCT the same). Now the ellipse ends at the corners
+  (`occt-inttools/tests/ff_tangent_corner.rs`) and the two moves keep vol(A) + vol(B) = vol(A | B) +
+  vol(A & B) and vol(A - B) = vol(A) - vol(A & B), all valid (`occt-bop/tests/ball_joint_sweeps.rs`). The
+  goldens where OCCT's lines hold such duplicates (23 of 3901 ImpImp cases, 5 of 576 IntPatch GeomGeom
+  ones) are checked for differing only there. A first attempt that merged the root with the vertex in
+  SearchOnBoundaries itself, whenever |F| stays within tolerance between them, collapsed real section arcs
+  where an arc runs along a circle of tangency (a sphere and a cylinder of one radius); this rule leaves
+  the restriction points as they are.
 - intana (IntAna_QuadQuadGeo, cylinder/sphere): the geometric case, where the sphere is centred on the cylinder's
   axis, takes a centre within the tolerance of the axis (the IntPatch tangential tolerance, the faces' own) as on
   it, and the circles are centred on the axis itself. Radii within that tolerance of each other give the one
