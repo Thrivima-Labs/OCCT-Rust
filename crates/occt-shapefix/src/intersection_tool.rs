@@ -82,7 +82,7 @@ fn get_point_on_edge(
     param: f64,
 ) -> Option<Pnt> {
     if bt::same_parameter(edge) {
-        if let (Some(c3d), _, _, _) = bt::curve(edge) {
+        if let Ok((Some(c3d), _, _)) = bt::curve_transformed(edge) {
             return c3d.value(param).ok();
         }
     }
@@ -379,7 +379,7 @@ impl ShapeFixIntersectionTool {
         a_tmp_key: bool,
     ) -> bool {
         let sae = ShapeAnalysisEdge::new();
-        let (Some(surf), _) = bt::surface(face) else {
+        let Ok(Some(surf)) = bt::surface_transformed(face) else {
             return false;
         };
         let sas = ShapeAnalysisSurface::new(surf);
@@ -445,7 +445,7 @@ impl ShapeFixIntersectionTool {
         let sae = ShapeAnalysisEdge::new();
         let mut boxes = HashMap::new();
         create_boxes_2d(sewd, face, &mut boxes);
-        let (Some(surf), _) = bt::surface(face) else {
+        let Ok(Some(surf)) = bt::surface_transformed(face) else {
             return (false, nb_split, nb_cut, nb_removed);
         };
         let sas = ShapeAnalysisSurface::new(surf);
@@ -706,7 +706,7 @@ impl ShapeFixIntersectionTool {
             })
             .collect();
 
-        let (Some(surf), _) = bt::surface(face) else {
+        let Ok(Some(surf)) = bt::surface_transformed(face) else {
             return false;
         };
         let sas = ShapeAnalysisSurface::new(surf);

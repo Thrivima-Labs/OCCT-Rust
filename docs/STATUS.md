@@ -342,7 +342,7 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 - occt-feat: PerformFromEnd, the gluing GlobalPerform (unreachable in 8.0.2), LocOpe_Revol's angledec and the other features (MakeDPrism, LinearForm, RevolutionForm, RibSlot, Gluer, SplitShape) not ported. MakeDPrism needs LocOpe_DPrism, which builds its draft with BRepFill_Evolved / OffsetWire (MAT, bisectors: not ported); LinearForm and RevolutionForm are BRepFeat_RibSlot (about 2,700 lines) plus LocOpe_Gluer, BRepAlgoAPI_Section and BRepExtrema_ExtCF; the 2e-7 vs 1e-7 Boolean tolerance follow-up shows in 20 of the 30 prism shapes and most revol shapes. MakePipe's up-to forms fail as in OCCT (GeomConvert refuses an unbounded line; PipeLine along an arc is null in OCCT and in the port).
 - occt-offset: ~~upstream panic caught in `occt-classify` (`brep_class3d.rs:1449-1450`)~~ (**fixed in `0d41be6`**; follow-up: add `SolidClassifier::load` and call it in `occt-bop/src/bopalgo/builder_solid.rs:343`); `DraftAngle`/`MakeDraft`/`MiddlePath`/`MakePipe` deferred; `MakeWireOffset` covers closed planar Line/Circle contours (spline/open awaits `BRepFill_OffsetWire`); `box_10x20x30 +2.0 arc` matches `26/48/24` and `1.28e-14` Hausdorff but `occt-check` flags `valid = false` on trimmed pole wire; 2 minor error quirks (`cyl -12`, `box_top_open -6`). The shape recognizers of `curved_offsets.rs` (spheroids, slant-cut cylinders, ...) are shortcuts, not OCCT ports; the spheroid one now reads the ellipse through the Geom_TrimmedCurve a faithful BRepSweep_Rotation puts under the surface of revolution (it declined every revolved spheroid after the MakeRevol port).
 - occt-hlr: `HLRTopoBRep`, exact curved-surface hiding / `HLRBRep_CInter` / `InterCSurf`, iso-line generation, `MoveOrInsertPoint` surface re-projection on coarse meshes, dual-polygon seam export in `oracle/hlr_poly.cpp`, and `prism oblique` exact hiding deferred; 13/35 poly bucket counts exact (box 5/5, prism 5/5).
-- occt-shapeupgrade: Bezier conversion classes, `FixSmallCurves`/`FixSmallBezierCurves`, `RemoveLocations`, `ShellSewing` deferred; `UnifySameDomain` `f_mod` counts slightly below OCCT in `safe_input_mode`; non-cylindrical periodic unification deferred; `divide_angle` keeps original cap circle edges on cyl/cone (exact F and area); `tilted_plate` and `offset_step` goldens ready to add to tests.
+- occt-shapeupgrade: Bezier conversion classes, `FixSmallCurves`/`FixSmallBezierCurves`, `RemoveLocations`, `ShellSewing` deferred; `UnifySameDomain` `f_mod` counts slightly below OCCT in `safe_input_mode`; a full ring of a cone, torus or sphere in pieces stays in pieces (its new seam is not made); `divide_angle` keeps original cap circle edges on cyl/cone (exact F and area); `tilted_plate` and `offset_step` goldens ready to add to tests.
 - occt-fillet: the general builder still integrates the whole solid after each step (half of integration/nist-ctc-02 before 5f6c9b2, a third after). Keeping each face's volume term across steps would cut that, but a term depends on the reference point (the solid's rough barycentre), and terms about one fixed point differ from it by up to 1e-7 relative: exact reuse needs Gauss to return each face's vector area as well, so the terms can be moved to the new point. `MakeFillet2d` and general freeform multi-stripe `TopOpeBRepDS` reconstruction deferred; extend `solid_builder.rs` to non-axis-aligned prisms, multi-edge var-radius chains, arbitrary `Law_Function`, and asymmetric 3-edge box chamfers; replace sampled sphere-arc cubic Hermite pcurves with exact analytic projection; extend `occt-blend::chfikpart::fcts::proj_pc` to `Circle`/`Ellipse`.
 - LAYERING CLEANUP (one dedicated agent, when no one depends on the crates in flight): move GCPnts, AdvApprox/PLib Jacobi, LocateExtPC, GlobOptMin and the other private copies listed above to their proper lower crates.
 
@@ -465,8 +465,54 @@ sphere's grid has as many columns beside the pole as on the equator, as in OCCT)
 (1.25 million triangles: the search for the circles round a new point grows with their number) and
 scale/plate-drilled-with-ten-thousand-holes (the exact area integral, not the mesh).
 
+## Parts that stand somewhere else
+
+A shape is moved by a `Location` on it; its geometry stays where it was made, and every reader has to apply the
+placement. `occt-shadow/tests/moved_shapes.rs` runs each operation on a part at rest and on the same part turned and
+shifted and holds the two results to be one. Of 58 operations 13 differed (a moved part refused, or a wrong result),
+of the round-edge blends added later another one; none differ now. Two kinds of fault, all porting mistakes:
+
+- **Geometry read without its placement.** `brep::tool::curve(e)` and `tool::surface(f)` return the geometry *and* a
+  location (`BRep_Tool::Curve(E, L, f, l)`); `curve_transformed` and `surface_transformed` are OCCT's other form, with
+  the location applied. Callers that dropped the location now use the second: occt-brepfill (location and section
+  laws, placement of sections, sweep, corners, compatible wires, pipe), occt-inttools, occt-offset (engine, faces to
+  draft, analysis, 2D offsets), occt-shapefix, occt-shapeanalysis, occt-shapeupgrade and the cone seam of occt-mesh.
+  `BOPTools`' test for one curve under two edges takes the placements into account too.
+- **Tables keyed by the body alone.** The top of an extrusion is its bottom moved: one body, two faces, two edges.
+  A table keyed by the body's address takes one for the other; OCCT's `IsSame` maps do not. Now keyed by body and
+  placement: the fillets' and chamfers' history (`Generated(top edge)` gave the bottom edge's face), lofts, pipes and
+  sweeps, and the polyhedral hidden-line algorithm (it dropped the top face of an extrusion).
+
+And three things found with them:
+
+- **A smooth loft's edges kept the tolerance they were made with.** OCCT ends `BRepOffsetAPI_ThruSections` with
+  `BRepLib::SameParameter` and `UpdateTolerances`; the port ran the first on copies it then dropped. It now works on
+  the loft itself, and an error there is an error of the loft.
+- **The ball at a corner of a rounded offset lacked its degenerated edge at the pole** in two of the builders, on
+  purpose: the wire did not close in the parameter plane, and nine of brep-bench's offsets failed BRepCheck in memory
+  (they read back valid).
+- **`UnifySameDomain` lost or moved material**, see below.
+
+New: `occt_brepbuilder2::modifier::Unplaced`, a copy of a shape with every placement worked into its geometry, with
+the way from the old shapes to the new. All curves and point records are kept; a mirrored or scaled placement is
+refused. The fillet and chamfer builders work on such a copy when their input is placed.
+
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- shapeupgrade (`UnifySameDomain`): what is merged must cover what was there. The merged edge is one curve through
+  the whole chain, checked against every piece of it and against each face to within the edge's tolerance; every
+  merged face must have the area of the faces it replaces and enclose nothing between itself and them
+  (`union_edge::same_cover`, measured at 1e-8), and so must the shape as a whole. A merge that fails is taken back,
+  with the vertices it removed, and the rest is merged again; at worst the shape comes back as it was. OCCT returns
+  what it has: a cone slid into itself and fused (339.47) came back as 264.54 here. Curves of the merged
+  face are brought onto one turn of a periodic surface, holes included, on a surface of the face's own, and the wire
+  fixer's `FixShifted` is off when the faces' edges are merged: it moves each wire into the surface's own range by
+  itself, and so a hole away from the edge round it. A ring merged from pieces of a cone, a torus or a sphere all the
+  way round would need a new seam; it stays in pieces (`occt-shapeupgrade/tests/union_edges.rs`).
+- offset (`MakeOffsetShape`, `MakeThickSolid`): when the offset of a placed part is refused, it is tried once more in
+  the part's own axes and the result moved back, with its history (`own_frame`). Some of the exact builders know
+  only faces square to the axes; what is possible for a part at rest is now possible for it anywhere. OCCT has no
+  such builders.
 - bopds (PaveFiller MakeBlocks): a section pave block whose ends lie on an existing ON/IN edge (its vertices, or on
   it within tolerance) is taken for that edge when `IsExistingPaveBlock`'s middle-point test rejects it but the edge,
   end to end, lies on both faces' surfaces and the strip between the section line and the edge (points a quarter,

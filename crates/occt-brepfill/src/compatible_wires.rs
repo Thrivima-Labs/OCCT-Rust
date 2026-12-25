@@ -28,15 +28,15 @@ use occt_topo::topods::{Builder, Edge, Iterator as TIterator, Shape, Vertex, Wir
 
 use crate::brep_fill::{compute_acr, insert_acr};
 use crate::enums::ThruSectionErrorStatus;
-use crate::helpers::{brep_lprop_continuity, tshape_key};
+use crate::helpers::{brep_lprop_continuity, shape_key, ShapeKey};
 use crate::{Error, Result};
 
 fn add_new_edge(
     the_edge: &Shape,
-    edge_new_edges: &HashMap<usize, Vec<Shape>>,
+    edge_new_edges: &HashMap<ShapeKey, Vec<Shape>>,
     out: &mut Vec<Shape>,
 ) {
-    if let Some(new_edges) = edge_new_edges.get(&tshape_key(the_edge)) {
+    if let Some(new_edges) = edge_new_edges.get(&shape_key(the_edge)) {
         for e in new_edges {
             add_new_edge(e, edge_new_edges, out);
         }
@@ -82,7 +82,7 @@ fn plane_of_wire(w: &Wire) -> Result<Option<Pln>> {
             it.next();
         }
         if nb_edges == 1 {
-            let (co, _lo, _f, _l) = tool::curve(&first_edge);
+            let (co, _f, _l) = tool::curve_transformed(&first_edge)?;
             if let Some(c) = co {
                 let adc = GeomAdaptorCurve::new(&c)?;
                 match adc.get_type() {
@@ -206,7 +206,7 @@ fn trim_edge_compat(
 ) -> Result<Vec<Edge>> {
     let mut s = Vec::new();
     let ndec = cut_values.len();
-    let (c_opt, _loc, first, last) = tool::curve(current_edge);
+    let (c_opt, first, last) = tool::curve_transformed(current_edge)?;
     let c = c_opt.ok_or(Error::NullObject("CompatibleWires TrimEdge: null curve"))?;
     let (vf, vl) = top_exp::vertices(current_edge, false);
     let current_orient = current_edge.orientation();
@@ -258,7 +258,7 @@ fn trim_edge_compat(
     Ok(s)
 }
 
-fn search_root(v: &Vertex, map: &HashMap<usize, (Vertex, Vec<Vertex>)>) -> Option<Vertex> {
+fn search_root(v: &Vertex, map: &HashMap<ShapeKey, (Vertex, Vec<Vertex>)>) -> Option<Vertex> {
     for (root, list) in map.values() {
         if list.iter().any(|vc| vc.is_same(v)) {
             return Some(root.clone());
@@ -327,9 +327,9 @@ fn edge_intersect_on_wire(
     p1: &Pnt,
     p2: &Pnt,
     percent: f64,
-    map: &HashMap<usize, (Vertex, Vec<Vertex>)>,
+    map: &HashMap<ShapeKey, (Vertex, Vec<Vertex>)>,
     w: &Wire,
-    edge_new_edges: Option<&mut HashMap<usize, Vec<Shape>>>,
+    edge_new_edges: Option<&mut HashMap<ShapeKey, Vec<Shape>>>,
 ) -> Result<(bool, Vertex, Wire)> {
     let dir = Dir::from_xyz(Vec3::from_points(p1, p2).xyz())?;
     let droite = Lin::new(Ax1::new(*p1, dir));
@@ -397,7 +397,7 @@ fn edge_intersect_on_wire(
                     }
                     if let Some(ref mut map_ne) = edge_new_edges {
                         map_ne.insert(
-                            tshape_key(e.as_shape()),
+                            shape_key(e.as_shape()),
                             se.iter().map(|ed| ed.as_shape().clone()).collect(),
                         );
                     }
@@ -460,7 +460,7 @@ fn build_connected_edges(a_wire: &Wire, start_edge: &Edge, start_vertex: &Vertex
 /// Port of `BRepFill_CompatibleWires`.
 pub struct CompatibleWires {
     my_work: Vec<Wire>,
-    my_map: HashMap<usize, (Shape, Vec<Shape>)>,
+    my_map: HashMap<ShapeKey, (Shape, Vec<Shape>)>,
     my_d1: bool,
     my_d2: bool,
     my_percent: f64,
@@ -526,7 +526,7 @@ impl CompatibleWires {
 
     pub fn generated_shapes(&self, sub_section: &Edge) -> &[Shape] {
         self.my_map
-            .get(&tshape_key(sub_section.as_shape()))
+            .get(&shape_key(sub_section.as_shape()))
             .map(|(_, list)| list.as_slice())
             .unwrap_or(&[])
     }
@@ -570,7 +570,7 @@ impl CompatibleWires {
             let mut exp = WireExplorer::new(w)?;
             while exp.more() {
                 let e = exp.current().as_shape().clone();
-                self.my_map.insert(tshape_key(&e), (e.clone(), vec![e]));
+                self.my_map.insert(shape_key(&e), (e.clone(), vec![e]));
                 exp.next()?;
             }
         }
@@ -636,7 +636,7 @@ impl CompatibleWires {
 
     fn same_number_by_polar_method(&mut self, with_rotation: bool) -> Result<()> {
         let nb_sects = self.my_work.len();
-        let mut edge_new_edges: HashMap<usize, Vec<Shape>> = HashMap::new();
+        let mut edge_new_edges: HashMap<ShapeKey, Vec<Shape>> = HashMap::new();
 
         let mut all_closed = true;
         for w in &self.my_work {
@@ -714,7 +714,7 @@ impl CompatibleWires {
             axe[nb_sects - 1] = axe[ifin];
         }
 
-        let mut r_map: HashMap<usize, (Vertex, Vec<Vertex>)> = HashMap::new();
+        let mut r_map: HashMap<ShapeKey, (Vertex, Vec<Vertex>)> = HashMap::new();
         for i in ((ideb + 1)..=ifin).rev() {
             let seq_v = seq_of_vertices(&self.my_work[i])?;
             if seq_v.len() > nb_max_v {
@@ -722,7 +722,7 @@ impl CompatibleWires {
                 return Ok(());
             }
             for vi in seq_v {
-                let vk = tshape_key(vi.as_shape());
+                let vk = shape_key(vi.as_shape());
                 r_map.insert(vk, (vi.clone(), Vec::new()));
                 let pi = tool::pnt(&vi);
                 let pnew = transform_pnt_plane(
@@ -754,9 +754,9 @@ impl CompatibleWires {
 
         let seq_first = seq_of_vertices(&self.my_work[ideb])?;
         let size_map = seq_first.len();
-        let mut map_vlv: HashMap<usize, (Vertex, Vec<Vertex>)> = HashMap::new();
+        let mut map_vlv: HashMap<ShapeKey, (Vertex, Vec<Vertex>)> = HashMap::new();
         for vi in &seq_first {
-            let vk = tshape_key(vi.as_shape());
+            let vk = shape_key(vi.as_shape());
             let mut chain = vec![vi.clone()];
             let mut v0 = vi.clone();
             while let Some(v1) = search_root(&v0, &r_map) {
@@ -779,7 +779,7 @@ impl CompatibleWires {
                 let mut intersect = true;
                 let mut v_root = Vertex::default();
                 if let Some(vr) = search_root(&vi, &map_vlv) {
-                    let vk_r = tshape_key(vr.as_shape());
+                    let vk_r = shape_key(vr.as_shape());
                     let list = &map_vlv[&vk_r].1;
                     intersect = search_vertex(list, &self.my_work[i + 1])?.is_none();
                     v_root = vr;
@@ -808,7 +808,7 @@ impl CompatibleWires {
                             &self.my_work[i + 1],
                             ene,
                         )?;
-                        let vr_k = tshape_key(v_root.as_shape());
+                        let vr_k = shape_key(v_root.as_shape());
                         if let Some((_, list)) = map_vlv.get_mut(&vr_k) {
                             list.push(vsol);
                         }
@@ -832,8 +832,8 @@ impl CompatibleWires {
             let c_cur = BRepAdaptorCurve::new(&e_cur)?;
             let mut pps = c_cur.d0(0.1 * (u1 + 9.0 * u2))?;
 
-            let l_f = &map_vlv.get(&tshape_key(vf.as_shape())).ok_or(Error::Failure("MapVLV missing VF"))?.1;
-            let l_l = &map_vlv.get(&tshape_key(vl.as_shape())).ok_or(Error::Failure("MapVLV missing VL"))?.1;
+            let l_f = &map_vlv.get(&shape_key(vf.as_shape())).ok_or(Error::Failure("MapVLV missing VF"))?.1;
+            let l_l = &map_vlv.get(&shape_key(vl.as_shape())).ok_or(Error::Failure("MapVLV missing VL"))?.1;
             let step = i - ideb;
             if step >= l_f.len() || step >= l_l.len() {
                 self.my_status = ThruSectionErrorStatus::Failed;
@@ -937,7 +937,7 @@ impl CompatibleWires {
         }
 
         // Update my_map recursively
-        let keys: Vec<usize> = self.my_map.keys().copied().collect();
+        let keys: Vec<ShapeKey> = self.my_map.keys().copied().collect();
         for k in keys {
             let orig = self.my_map[&k].0.clone();
             let mut list_new = Vec::new();
