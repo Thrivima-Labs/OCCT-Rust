@@ -305,6 +305,18 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 
 ## Open follow-ups across crates
 
+- occt-solidsweep, a groove that crosses itself and folds (`swept/bull-nose-along-a-looping-spline`, a convex
+  bull-nose translated along a looping Bezier): plan, not started. (1) Passing a point twice: `sweep(K, ∪ Iᵢ) =
+  ∪ sweep(K, Iᵢ)` exactly, so cut the motion into intervals none of which passes a point twice (cut between the two
+  times of each self-crossing of the groove), sweep and certify each by its own flux, unite them through BOP, and
+  certify the union too (`vol(A) + vol(B) = vol(A ∪ B) + vol(A ∩ B)` and an independent total), since BOP can lose
+  volume at tangent joints. (2) The fold: where the curve's radius ρ(t) is below the tool's radius r(z) at some
+  height (1.79 against 2 here), the inner contact's sheet reverses between the two cusp times of the inner offset
+  (a swallowtail). Per height slice, for a disc of radius r on an arc of radius ρ < r, every point of the reversed
+  inner offset lies inside the disc at either end of the stretch (`|q(t) − p(a)|² = ρ² + (r−ρ)² + 2ρ(r−ρ)cos Δ ≤
+  r²`), so over such a stretch the sweep is the outer sheet closed by the tool's two end places, the end places
+  trimmed against each other; the stretch of heights that fold changes with t, which is what makes this a
+  construction of its own. Until then it is refused (the sheet's normal turns over).
 - Performance, all crates: small occt-gp accessors are not inlined across crates without LTO. Benchmark with `cargo run --release --config profile.release.lto="fat" --example bench`, and consider `#[inline]` on gp accessors (side card S1).
 - occt-gp: add unchecked Circ/Elips/Hypr/Parab constructors and an unchecked `Vec2d::angle` (occt-intana needs OCCT's accept-anything behaviour there); `elslib::*_d2/_d3` lack `#[inline]` (occt-geom elementary-surface D2 is 0.74–0.92x without LTO);
   Trsf multiply tuning; NaN-vs-Err cases not in goldens (`Pln(A,B,C,D)` with A=B=C=0, three 2D degenerate inputs);
