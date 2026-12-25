@@ -1,6 +1,6 @@
 //! Characteristic curves and walls in closed form, where the face's surface and the motion give
 //! them: a slide over a sphere touches it along the great circle square to the slide, over a
-//! cylinder along two of its generators; a circle square to a slide sweeps a circular cylinder,
+//! cylinder or a cone along generators; a circle square to a slide sweeps a circular cylinder,
 //! any other circle its extrusion, a segment a parallelogram of a plane.
 //!
 //! The surface is recognised from its own data (its type, centre, radius) and the curve derived
@@ -60,6 +60,17 @@ pub(crate) fn exact_piece(
         Elem::Cyl(c) => {
             generator_piece(d, c.position(), c.radius(), 0.0, at, sa, sb, samples, scale)
         }
+        Elem::Cone(c) => generator_piece(
+            d,
+            c.position(),
+            c.ref_radius(),
+            c.semi_angle(),
+            at,
+            sa,
+            sb,
+            samples,
+            scale,
+        ),
         _ => None,
     }
 }

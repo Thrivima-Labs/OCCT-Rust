@@ -157,3 +157,75 @@ fn ball_end_mill_slid_aslant() {
         assert!(!t.contains_key("BSplineSurface"), "{d:?}: {t:?}");
     }
 }
+
+/// A frustum and a pointed cone slid square to their axis (the projection a trapezoid or a
+/// triangle: two generator planes), steeper than their half-angle (no generator touched: the
+/// projection is the large end's ellipse) and exactly along a generator (the limit between: that
+/// generator runs along the slide and sweeps nothing). All exact, no fitted surface.
+#[test]
+fn cones_slid_square_steep_and_along_a_generator() {
+    let h = 7.0f64;
+    for (big, small) in [(2.5f64, 1.0f64), (2.5, 0.0)] {
+        let c = MakeOneAxis::cone_axes(
+            Ax2::from_pnt_dir(Pnt::new(1.0, 2.0, 3.0), Dir::new(0.0, 0.0, 1.0).unwrap()),
+            big,
+            small,
+            h,
+        )
+        .unwrap()
+        .solid()
+        .unwrap()
+        .into_shape();
+        let v0 = PI * h / 3.0 * (big * big + big * small + small * small);
+        let g = big - small;
+        let cases: Vec<([f64; 3], f64)> = vec![
+            ([10.0, 0.0, 0.0], (big + small) * h),
+            ([3.0, -4.0, 0.0], (big + small) * h),
+            ([1.0, 0.0, -10.0], PI * big * big * 10.0 / 101f64.sqrt()),
+            ([1.0, 0.0, 5.0], PI * big * big * 5.0 / 26f64.sqrt()),
+            ([-g, 0.0, h], PI * big * big * h / (g * g + h * h).sqrt()),
+            (
+                [0.0, 2.0 * g, -2.0 * h],
+                PI * big * big * h / (g * g + h * h).sqrt(),
+            ),
+        ];
+        for (d, projected) in cases {
+            let s = sweep_solid(&c, &Motion::slide(Vec3::new(d[0], d[1], d[2])), 0.0, 1.0)
+                .unwrap_or_else(|e| panic!("{big} {small} {d:?}: {e}"));
+            let ve = convex_slid(v0, projected, d);
+            assert!(
+                rel(vol(&s), ve) < 1e-10,
+                "{big} {small} {d:?}: {} vs {ve}",
+                vol(&s)
+            );
+            let t = face_types(&s);
+            assert!(!t.contains_key("BSplineSurface"), "{d:?}: {t:?}");
+        }
+    }
+}
+
+/// A ball slid a thousandth, and a hundred-thousandth, of a unit: still the capsule. Slid less
+/// than the tolerance its faces are sewn with, it is refused (the walls would close up), never
+/// built from walls thinner than that.
+#[test]
+fn ball_slid_a_little_and_too_little() {
+    let r = 2.5;
+    let ball = MakeOneAxis::sphere_center(Pnt::new(1.0, 2.0, 3.0), r)
+        .solid()
+        .unwrap()
+        .into_shape();
+    for l in [1e-3, 1e-5] {
+        let s = sweep_solid(&ball, &Motion::slide(Vec3::new(l, 0.0, 0.0)), 0.0, 1.0)
+            .unwrap_or_else(|e| panic!("{l}: {e}"));
+        let ve = 4.0 / 3.0 * PI * r * r * r + PI * r * r * l;
+        assert!(rel(vol(&s), ve) < 1e-11, "{l}: {} vs {ve}", vol(&s));
+    }
+    for l in [5e-7, 1e-9] {
+        match sweep_solid(&ball, &Motion::slide(Vec3::new(l, 0.0, -l)), 0.0, 1.0) {
+            Err(occt_solidsweep::SweepError::BadMotion(m)) => {
+                assert!(m.contains("within the tolerance"), "{m}")
+            }
+            other => panic!("{l}: {:?}", other.map(|s| vol(&s))),
+        }
+    }
+}

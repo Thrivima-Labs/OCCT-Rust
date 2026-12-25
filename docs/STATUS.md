@@ -129,6 +129,12 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   plane; a circle slid neither square to its plane nor in it sweeps its exact extrusion (an elliptic cylinder, no
   elementary type for it). A leaning cylinder and a ball-end mill slid aslant, level and rising: no fitted surface left,
   volume to 1e-12 against the convex closed form (the fitted walls were 1e-9 off); the mill's moves 10–25 ms.
+- **Elementary walls (round 5, a: cone; limits):** a slide over a cone touches it along the generators where
+  `cos α (r(u)·d) = sin α (a·d)`, solved from the cone's own frame; none when the slide is steeper than the half-angle,
+  one along the slide (sweeping nothing) at the limit. Frustums and pointed cones slid square, steep and along a
+  generator: exact, to 1e-10 against the convex closed form. A slide shorter than the tolerance faces are sewn with
+  (1e-6 of the tool's size) is refused with that reason (it was refused before too, by a construction failure or the
+  certificate); a ball slid 1e-5 is still the capsule.
 - **Cylinders slid along their axes (round 5):** the steady slide refused any face sliding within itself that was not
   flat (a ball-end mill's shank plunged or raised). A face on a cylinder whose axis runs along the slide now sweeps
   its region of the cylinder, built in the face's own parameters (the slide shifts `v` only) as a flat face's region
