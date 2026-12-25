@@ -497,6 +497,63 @@ fn contour_cusp(sh: &Shadow, c: usize, lo: f64, hi: f64) -> Option<f64> {
     Some(0.5 * (a + b))
 }
 
+/// Where an edge touches the motion's orbit through it at isolated points: there its shadow
+/// stops and turns back on itself (a cusp), so the two sides of the point are separate
+/// candidates. A circle lying in a plane that holds the velocity along a diameter (the round end
+/// of a pin lying along a radius of a turn) folds there onto itself: split at the cusps, its two
+/// halves coincide point for point and become one candidate, instead of crossing each other
+/// numerically all along their common shadow.
+///
+/// `f(t) = |e' × V| / (|e'| |V|)` is zero exactly there, with a corner (both components of the
+/// cross product pass through zero), so golden-section search finds it to rounding; only minima
+/// that are zero to 1e-9 and stand out of a sampled bracket where `f` rises both ways count, so an
+/// edge running along the motion throughout (`f ≡ 0`) splits nowhere.
+fn tangent_to_the_motion(e: &crate::tool::EdgeGeom, fr: &Frame) -> Vec<f64> {
+    let f = |t: f64| -> f64 {
+        let (p, d) = e.d1(t);
+        let v = fr.velocity(p);
+        let den = norm(d) * norm(v);
+        if den.is_finite() && den > 0.0 {
+            norm(cross(d, v)) / den
+        } else {
+            f64::NAN
+        }
+    };
+    let n = 64usize;
+    let ts: Vec<f64> = (0..=n)
+        .map(|k| e.t0 + (e.t1 - e.t0) * k as f64 / n as f64)
+        .collect();
+    let fs: Vec<f64> = ts.iter().map(|&t| f(t)).collect();
+    let mut out = Vec::new();
+    for k in 1..n {
+        let (a, b, c) = (fs[k - 1], fs[k], fs[k + 1]);
+        if !(a.is_finite() && b.is_finite() && c.is_finite()) || !(b <= a && b < c) {
+            continue;
+        }
+        if a.min(c) < 1e-3 {
+            continue;
+        }
+        let g = 0.5 * (5f64.sqrt() - 1.0);
+        let (mut lo, mut hi) = (ts[k - 1], ts[k + 1]);
+        for _ in 0..200 {
+            let (x, y) = (hi - g * (hi - lo), lo + g * (hi - lo));
+            if f(x) < f(y) {
+                hi = y;
+            } else {
+                lo = x;
+            }
+            if hi - lo <= 1e-15 * (e.t1 - e.t0).abs().max(1.0) {
+                break;
+            }
+        }
+        let t = 0.5 * (lo + hi);
+        if f(t) <= 1e-9 {
+            out.push(t);
+        }
+    }
+    out
+}
+
 /// Whether candidates `ca` and `cb` run along one another through their common point at `s`, `t`:
 /// a little way along `ca` either side, the point lies on `cb` too.
 fn overlapping(
@@ -684,6 +741,71 @@ fn build<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4], full: bool) -> Result<
         }
         let mut ts = vec![e.t0, e.t1];
         ts.extend(edge_splits[ei].iter().copied());
+        // a cusp found where the edge is already split (a characteristic curve ends there) is
+        // that split: the search for the cusp is only as exact as the root of a double zero
+        let near = 1e-6 * (e.t1 - e.t0).abs();
+        // (the full arrangement of the layered route settles shadows running along one another
+        // itself, by dropping their crossings)
+        let found = if full {
+            Vec::new()
+        } else {
+            tangent_to_the_motion(e, &fr)
+        };
+        let cusps: Vec<f64> = found
+            .iter()
+            .copied()
+            .filter(|c| ts.iter().all(|t| (t - c).abs() > near))
+            .collect();
+        if !found.is_empty() {
+            // the stretches between cusps fold onto one another: split each at the points where
+            // the others' ends fall, so that they coincide piece for piece
+            let mut base = ts.clone();
+            base.extend(cusps.iter().copied());
+            base.sort_by(|a, b| a.total_cmp(b));
+            let q = |t: f64| fr.project(e.point(t), sref).0;
+            let tol = 1e-9 * tool.scale;
+            let mut more = Vec::new();
+            // (a cusp is its own image)
+            for &ts_ in ts.iter() {
+                if found.iter().any(|c| (c - ts_).abs() <= near) {
+                    continue;
+                }
+                let target = q(ts_);
+                for w in base.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    if ts_ >= a && ts_ <= b {
+                        continue;
+                    }
+                    let m = 32;
+                    let (mut best, mut bt) = (f64::INFINITY, a);
+                    for k in 0..=m {
+                        let t = a + (b - a) * k as f64 / m as f64;
+                        let d = dist2(q(t), target);
+                        if d < best {
+                            (best, bt) = (d, t);
+                        }
+                    }
+                    let h = (b - a) / m as f64;
+                    let (mut lo, mut hi) = ((bt - h).max(a), (bt + h).min(b));
+                    let g = 0.5 * (5f64.sqrt() - 1.0);
+                    for _ in 0..200 {
+                        let (x, y) = (hi - g * (hi - lo), lo + g * (hi - lo));
+                        if dist2(q(x), target) < dist2(q(y), target) {
+                            hi = y;
+                        } else {
+                            lo = x;
+                        }
+                    }
+                    let t = 0.5 * (lo + hi);
+                    let span = 1e-9 * (b - a);
+                    if dist2(q(t), target) <= tol && t > a + span && t < b - span {
+                        more.push(t);
+                    }
+                }
+            }
+            ts.extend(cusps);
+            ts.extend(more);
+        }
         ts.sort_by(|a, b| a.total_cmp(b));
         ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12 * (e.t1 - e.t0).abs().max(1.0));
         for w in ts.windows(2) {
