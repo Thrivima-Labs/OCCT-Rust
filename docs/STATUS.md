@@ -339,6 +339,67 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 - geom: release-build crashes in BSpline Segment with a wide tolerance, IncreaseDegree on unclamped curves, Geom2d
   SetNotPeriodic (full list in occt-geom.md).
 
+## Holes narrower than the tolerance
+
+One rule, for every builder that grows or shrinks a solid around a hole or a round (occt-offset,
+`make_offset.rs`: `hole_after_growth`, `round_after`, `closing_change`):
+
+- **The modelling tolerance** here is `max(tol, 1e-6)`: the sewing tolerance these builders use,
+  and the least uncertainty a STEP file of the result declares (`step_write`: 1e-6, or the
+  largest edge tolerance). A circle narrower than the file's uncertainty may be merged by any
+  reader into a point, another circle or nothing, so such a hole or neck must not leave the kernel
+  as an edge of its own.
+- **A hole grown to within the tolerance of its axis is closed.** Grown by `g` a hole of radius `r`
+  keeps a wall of radius `r - g`; where `r - g <= max(tol, 1e-6)` there is no wall, and each mouth
+  is taken at radius `g`, so that the tube over the rim is a horn torus that comes onto the axis
+  exactly (its pole a true singularity, not a circle of radius 1e-8 sewn shut). The solid gains
+  `pi rho² L` of wall and `pi g rho (2g + rho - pi g/2)` (first order 1.35 g² rho) at each mouth,
+  rho = r - g. Where that is more than **1e-7 of the volume** (taken as the solid before growing,
+  which the result contains) the offset is **refused**, never returned. In brep-bench's ranges it
+  is below 1e-8 (the 13 wrong instances below: within 7.1e-10 in volume, 8.5e-9 in area). A wall
+  wider than the tolerance is kept exactly, and the sewing tolerance is held under a quarter of
+  the narrowest wall kept.
+- **A round left narrower than the tolerance is sharp** (`round_after`): a box shrunk to within
+  1e-6 of its fillet radius, or a bored block's rounds shrunk likewise, has sharp edges with its
+  faces exactly where they are. This moves the volume by (1 - pi/4) r² and the area by
+  (2 - pi/2) r per length of edge.
+- **Tori are written as tori** (`step_write::revolution_as_torus`): a circle turned about an axis in
+  its plane is `TOROIDAL_SURFACE`, or `DEGENERATE_TOROIDAL_SURFACE` where the tube reaches the axis,
+  with the part the face lies on (outer, or the inner lemon) and the face's sense taken against the
+  torus's own normal (toward the tube's centre on the inner part). A tube within 1e-12 of its axis
+  is written as a horn torus. Readers then know where the surface meets its axis; written as a
+  general SURFACE_OF_REVOLUTION, the brep-bench reader took its pole at the far crossing of a
+  spindle's profile and counted the inner lemon in the area (+3e-6 to +1.1e-4 at growth/radius
+  1 + 1e-3 to 1 + 1e-2). Our reader takes the degenerate torus as Geom_ToroidalSurface, as OCCT does.
+- The 13 wrong instances of brep-bench `offset/plate-drilled-off-center-grown` (10 of 80) and
+  `offset/blind-bored-block-grown` (3 of 80) at the trunk, by reader:
+  - growth/radius - 1 from -2e-8 to -4e-8 (wall 1.5e-8 to 3e-8, under the old 2e-6 cut, so no
+    wall, the band ending at a circle that sewing at 1e-6 shrank to a point off its axis): OCCT
+    7.9.3 read volume and area right; the harness's reader integrated to that point as a pole
+    and missed 2.5e-3 of volume (plate 7/3, 42/7, 99/1, 99/7, blind 1/13).
+  - -4e-8 to -7e-8 (wall 1.2e-7 to 2.1e-7, kept as a band edge only): OCCT read the volume right
+    but left 2 free edges (BRepCheck: self-intersecting wire); the harness said the faces do not
+    close (plate 1/15, 13/5, 13/13, 13/15, 42/11).
+  - +8.3e-4, +5.1e-3, +7.8e-3 (spindle tori, not below any tolerance): every solid and both
+    readers' volumes right; the harness's area +3e-6 to +1.1e-4 from the far pole (plate 1/7,
+    blind 1/3, 99/12). A different cause, fixed by writing the degenerate torus.
+  After: all 160 instances pass; growth/radius - 1 = +-10^k, k from -12 to -1, centred and off
+  the centre, plates and bores (168 files), all within 7.3e-9 of the closed forms by both the
+  harness's reader and OCCT 7.9.3, closed and valid in OCCT; before, 24 of 168 were wrong.
+  `occt-io/tests/offset_hair_holes_step.rs` (through STEP and back, the file's circles against
+  its uncertainty, and brep-bench's reader with `BREP_BENCH_MASS` set),
+  `occt-io/tests/revolved_circles_as_tori.rs`.
+- The same band elsewhere, run through the harness at +-10^k: shell/tray-with-a-rounded-floor
+  (thickness to its round), offset/rounded-block-shrunk (shrink to the round),
+  offset/blind-bored-block-shrunk (shrink to the fillet: a 1.5e-7 round left open by the
+  trunk, now sharp; depth to the shrink), offset/drilled-plate-with-posts-grown (growth to the
+  radius), the bore's level and cusp boundaries, shell/sphere-open-at-a-cut (its sealed neck and
+  equator), thicken/spherical-cap-outward (hemisphere), shell/prolate-spheroid-past-its-tip,
+  edit/bearing-bore-moved-through-rim: all pass.
+- The eighth-of-a-ball corners of the grown drilled plate, bored block and countersunk plate
+  keep their degenerated pole edge; dropping it left each such face's wire open in UV, and
+  every one of those solids failed BRepCheck in memory (they read back valid).
+
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
 - bopds (PaveFiller MakeBlocks): a section pave block whose ends lie on an existing ON/IN edge (its vertices, or on
