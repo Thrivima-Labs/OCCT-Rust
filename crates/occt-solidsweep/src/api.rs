@@ -45,6 +45,16 @@ fn shadow_box(fr: &Frame, sref: f64, pts: &[V3], margin: f64) -> [f64; 4] {
 /// its volume certifies it: refused when some path of the motion meets the tool twice or the
 /// envelope folds through itself.
 pub fn sweep_solid(tool: &Shape, motion: &Motion, t0: f64, t1: f64) -> Result<Shape> {
+    crate::timing::start();
+    let s = solid(tool, motion, t0, t1)?;
+    crate::timing::mark("swept solid");
+    crate::valid::check(&s, "the swept solid")?;
+    crate::timing::mark("checked");
+    Ok(s)
+}
+
+/// [`sweep_solid`] before the gate.
+fn solid(tool: &Shape, motion: &Motion, t0: f64, t1: f64) -> Result<Shape> {
     check_range(t0, t1)?;
     let tool = &crate::tool::healed(tool)?;
     let fr = motion.frame()?;
@@ -143,9 +153,11 @@ fn partial(
         };
         crate::layered::layered_solid(tl, &lfr, t0, t1, lwin)
     };
-    match crate::envelope::envelope_solid(tl, motion, fr, t0, t1, (t1 - t0) * measure, tool_volume)
-        .map(|s| (s, false))
-    {
+    crate::timing::mark("shadow and profile");
+    let r =
+        crate::envelope::envelope_solid(tl, motion, fr, t0, t1, (t1 - t0) * measure, tool_volume);
+    crate::timing::mark("envelope route");
+    match r.map(|s| (s, false)) {
         // The single-interval route refused: if some path meets the tool more than once, the
         // layered route builds the sweep; otherwise the refusal stands.
         Err(SweepError::Envelope(why)) => match layered() {
@@ -195,9 +207,14 @@ pub fn sweep_cut(
     t0: f64,
     t1: f64,
 ) -> Result<Shape> {
+    crate::timing::start();
     let (swept, layered) = within(workpiece, tool, motion, t0, t1)?;
+    crate::timing::mark("swept solid");
+    crate::valid::check(&swept, "the swept solid")?;
+    crate::timing::mark("swept solid checked");
     let mut op = occt_bop::Cut::new(workpiece.clone(), swept.clone());
     op.build();
+    crate::timing::mark("cut");
     if !op.is_done() {
         return Err(SweepError::Construction(
             "the Boolean cut of the swept solid failed".into(),
@@ -206,6 +223,7 @@ pub fn sweep_cut(
     let out = op.shape().clone();
     if layered {
         cut_misses_nothing(workpiece, tool, motion, t0, t1, &out)?;
+        crate::timing::mark("cut checked");
     }
     if !loops_close(&out) {
         return Err(SweepError::Construction(
@@ -214,6 +232,8 @@ pub fn sweep_cut(
                 .into(),
         ));
     }
+    crate::valid::check(&out, "the workpiece less the sweep")?;
+    crate::timing::mark("cut result checked");
     Ok(out)
 }
 
@@ -274,7 +294,12 @@ pub fn sweep_within(
     t0: f64,
     t1: f64,
 ) -> Result<Shape> {
-    within(workpiece, tool, motion, t0, t1).map(|r| r.0)
+    crate::timing::start();
+    let s = within(workpiece, tool, motion, t0, t1)?.0;
+    crate::timing::mark("swept solid");
+    crate::valid::check(&s, "the swept solid")?;
+    crate::timing::mark("checked");
+    Ok(s)
 }
 
 /// [`sweep_within`], with whether the layered route built it.
@@ -292,7 +317,9 @@ fn within(
     if let (Motion::Turn { .. }, true) = (motion, t1 - t0 >= 2.0 * PI - 1e-12) {
         return whole_turn(&tl, &fr).map(|s| (s, false));
     }
-    match through(workpiece, &tl, &fr, t0, t1).map(|s| (s, false)) {
+    let r = through(workpiece, &tl, &fr, t0, t1);
+    crate::timing::mark("through route");
+    match r.map(|s| (s, false)) {
         Err(SweepError::NotThrough(why)) => {
             partial(tool, &tl, motion, &fr, t0, t1).map_err(|e| match e {
                 SweepError::Envelope(env) => SweepError::Envelope(format!("{why}; and {env}")),
@@ -608,6 +635,7 @@ pub fn sweep_solid_general(
         let (a, b) = f.range(t0, t1);
         return sweep_solid(tool, &Motion::from(f.motion), a, b);
     }
+    crate::timing::start();
     let tool = &crate::tool::healed(tool)?;
     let tl = Tool::new(tool)?;
     let tool_volume = occt_gprop::volume_properties_eps(tool, 1e-10, false, false)
@@ -615,7 +643,10 @@ pub fn sweep_solid_general(
         .0
         .mass()
         .abs();
-    crate::general::general_solid(&tl, motion, t0, t1, tool_volume)
+    let s = crate::general::general_solid(&tl, motion, t0, t1, tool_volume)?;
+    crate::valid::check(&s, "the swept solid")?;
+    crate::timing::mark("checked");
+    Ok(s)
 }
 
 /// `workpiece` with everything `tool` passes through under any rigid motion removed: the steady
@@ -647,5 +678,6 @@ pub fn sweep_cut_general(
             "the Boolean cut of the swept solid left a face whose boundary does not close".into(),
         ));
     }
+    crate::valid::check(&out, "the workpiece less the sweep")?;
     Ok(out)
 }

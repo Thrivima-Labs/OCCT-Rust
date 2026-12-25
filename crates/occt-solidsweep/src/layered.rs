@@ -1204,6 +1204,7 @@ pub(crate) fn layered_solid(
     let sref = sh.sref;
     let mut ob = Orbits::new(tl, *fr, sref)?.with_contours(&sh.curves);
     let len = t1 - t0;
+    crate::timing::mark("layered: arrangement");
     // 1. the orbit test and the plan, arc by arc
     let mut plans = Vec::with_capacity(sh.all_arcs.len());
     let mut multi = false;
@@ -1218,6 +1219,7 @@ pub(crate) fn layered_solid(
     let curves = &sh.curves;
     let split = split_tool(tl, fr, true)?;
     let mut max_tol = split.max_tol;
+    crate::timing::mark("layered: plans");
     // 2. cast curves, as edges on their faces
     let mut casts: Vec<Vec<(Edge, bool)>> = vec![Vec::new(); tl.faces.len()];
     let bld = Builder;
@@ -1261,6 +1263,7 @@ pub(crate) fn layered_solid(
         casts[c.face].push((e, c.start));
         let _ = &ft.taus;
     }
+    crate::timing::mark("layered: casts");
     // 3. sheets: pieces split along the casts, kept where a probe finds a group end
     let speed_tol = 1e-6 * scale;
     let mut faces: Vec<Shape> = Vec::new();
@@ -1375,6 +1378,7 @@ pub(crate) fn layered_solid(
             }
         }
     }
+    crate::timing::mark("layered: sheets");
     // 4. walls
     for p in &plans {
         for w in &p.walls {
@@ -1413,8 +1417,10 @@ pub(crate) fn layered_solid(
             faces.len()
         );
     }
+    crate::timing::mark("layered: walls");
     // 5. sew and certify
     let solid = sew_solid(&faces, max_tol, scale)?;
+    crate::timing::mark("layered: sewn");
     let v = occt_gprop::volume_properties_eps(&solid, 1e-9, false, false)
         .map_err(cons("volume"))?
         .0
@@ -1431,7 +1437,9 @@ pub(crate) fn layered_solid(
             "the layered sweep does not bound the volume its sheets sweep (it has {v:.9}, its sheets {expect:.9})"
         )));
     }
+    crate::timing::mark("layered: volume certified");
     certify_paths(&solid, &mut ob, fr, sref, t0, t1, &sh)?;
+    crate::timing::mark("layered: paths certified");
     Ok(Some(solid))
 }
 

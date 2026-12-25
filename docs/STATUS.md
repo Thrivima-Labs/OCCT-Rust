@@ -131,6 +131,17 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   and bull-nose-along-a-looping-spline (a flat end sliding in itself, and a fold) are refused with
   reasons. Also fixed in the tracer: two polylines whose starts meet across a seam are now joined, so a
   curve no longer runs past the seam and back.
+- **Round 5:**
+  - **Inert faces.** Flat faces that the motion keeps in their own planes (group A of the bench
+    repros: box slid along its face, swung bars and mills, v-bit, t-slot) sweep their in-plane regions
+    exactly. Before, they were refused as faces sliding within themselves.
+  - **Whole screw turns.** A screw past one branch of axial angles is swept in helical coordinates,
+    where its turns unite. Before, a pin taller than the lead screwed a whole turn came back counting
+    its overlap twice (BRepCheck caught it, the certificates did not). Closed form 3.2e-9.
+  - **The gate.** Every result now passes occt-check (closure, orientation, BRepCheck) before it is
+    returned, at 1–5% of a call. A failure is refused, never returned.
+  - **Speed.** Wall pcurves are refined on their own error only. The path certificate skips faces made
+    of paths and pieces outside a face's box. square-bar-screwed-partway went from 5.9 s to 0.5 s.
 
 ## Open follow-ups across crates
 

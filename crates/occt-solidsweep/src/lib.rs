@@ -101,7 +101,20 @@
 //! are singular on the axis) is swept in `q = R(−s)(x, y)`, `s = z/k` about the axis: an exact
 //! slide in `s` with Jacobian `|k|` and nothing singular on the axis, which is the orbit `q = 0`.
 //! Paths are helices, met with the faces as degree-9 B-spline interpolants in quarter turns. A
-//! turn has no such chart and is still refused when its axis runs through the tool.
+//! turn has no such chart and is still refused when its axis runs through the tool. A screw that
+//! sweeps more than one branch of axial angles (its range plus the tool's angular extent reaches
+//! a whole turn) is swept in this chart too, where its turns are the layers of one path and
+//! unite; in axial coordinates they would overlap unseen. A turn past a whole turn of its own
+//! extent is refused.
+//!
+//! **The gate.** Every result is checked before it is returned (`valid`): a solid, every shell
+//! closed, and the B-rep check of `occt-check` (`BRepCheck_Analyzer` with geometric controls:
+//! vertices, edges, wires, faces, shells with their orientation, solids). The certificates
+//! measure the solid; a solid whose parts overlap one another measures right too, the overlap
+//! counted twice, and only the check sees it. Where the port does not follow OCCT's geometric
+//! controls (a free-form pcurve's self-intersection) the check runs without them. A failure is
+//! a refusal. It costs 1–5% of a call (0.8–8 ms on the a2 repros).
+//! `OCCT_SWEEP_TIMING=1` prints the time of each stage.
 //!
 //! Faces whose boundary runs into a pole along one meridian and out along another with no
 //! degenerate edge (the corner balls `MakeOffsetShape` makes) get one first (`tool::healed`).
@@ -134,6 +147,8 @@
 //! - General motions the general route does not sweep yet (see below).
 //! - Cuts whose Boolean leaves a face that does not close, or keeps a point the tool passes
 //!   through.
+//! - Any result that fails the gate (for example a Boolean cut whose shell no orientation of
+//!   its faces agrees with).
 //!
 //! ## General motions (`general`)
 //!
@@ -249,8 +264,10 @@ mod orbits;
 mod profile;
 mod shadow;
 mod sheetcurve;
+mod timing;
 mod tool;
 mod v3;
+mod valid;
 
 pub use api::{sweep_cut, sweep_cut_general, sweep_solid, sweep_solid_general, sweep_within};
 pub use error::{Result, SweepError};

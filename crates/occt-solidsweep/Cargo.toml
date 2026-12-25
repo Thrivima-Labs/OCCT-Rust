@@ -24,7 +24,7 @@ occt-convert = { path = "../occt-convert" }
 occt-brepadaptor = { path = "../occt-brepadaptor" }
 occt-extrema2 = { path = "../occt-extrema2" }
 occt-motion = { path = "../occt-motion" }
+occt-check = { path = "../occt-check" }
 
 [dev-dependencies]
 occt-offset = { path = "../occt-offset" }
-occt-check = { path = "../occt-check" }
