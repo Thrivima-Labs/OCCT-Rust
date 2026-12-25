@@ -296,3 +296,120 @@ fn box_along_a_line_and_an_arc() {
     );
     assert!(rel(v, ve) < 1e-7);
 }
+
+/// The bull-nose mill of brep-bench's bull-nose-along-line-arc-line (radius 2, its bottom corner
+/// rounded to 0.5, from z = −1.5 to 5), upright at the origin.
+fn bull_nose() -> Shape {
+    use occt_brepbuilder::{MakeEdge, MakeFace, MakeWire};
+    use occt_geom::{Circle, HSurface, Plane, Surface};
+    use occt_gp::{Ax2, Ax3, D};
+    let (radius, round, bottom, top) = (2.0, 0.5, -1.5, 5.0);
+    let flat = radius - round;
+    let p = [
+        Pnt::new(0.0, 0.0, bottom),
+        Pnt::new(flat, 0.0, bottom),
+        Pnt::new(radius, 0.0, bottom + round),
+        Pnt::new(radius, 0.0, top),
+        Pnt::new(0.0, 0.0, top),
+    ];
+    let circ: HCurve = Arc::new(Curve::Circle(
+        Circle::new(
+            Ax2::from_pnt_d_d(Pnt::new(flat, 0.0, bottom + round), D::NY, D::X),
+            round,
+        )
+        .unwrap(),
+    ));
+    let e = [
+        MakeEdge::from_points(&p[0], &p[1])
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone(),
+        MakeEdge::curve_points_params(&circ, &p[1], &p[2], 1.5 * PI, 2.0 * PI)
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone(),
+        MakeEdge::from_points(&p[2], &p[3])
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone(),
+        MakeEdge::from_points(&p[3], &p[4])
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone(),
+        MakeEdge::from_points(&p[4], &p[0])
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone(),
+    ];
+    let wire = MakeWire::from_edges(&e).unwrap().wire().unwrap().clone();
+    let pl: HSurface = Arc::new(Surface::Plane(Plane::new(Ax3::from_pnt_d_d(
+        Pnt::new(0.0, 0.0, 0.0),
+        D::NY,
+        D::X,
+    ))));
+    let half = MakeFace::surface_wire(&pl, &wire, true)
+        .unwrap()
+        .face_result()
+        .unwrap()
+        .clone();
+    occt_prim::revol::MakeRevol::new(half.as_shape(), &Ax1::from_d(D::Z), 2.0 * PI, true)
+        .unwrap()
+        .shape()
+        .clone()
+}
+
+/// brep-bench's bull-nose-along-line-arc-line as one path: a line to (20, 0), a quarter circle
+/// about (20, 10) to (30, 10) and a line to (30, 30), as one B-spline with the frame following
+/// (so the arc is a turn). The three steady pieces meet tangent, their caps at the joints are
+/// dropped and the rest sewn (no Boolean between them); the block less the sweep against the
+/// case's closed form.
+#[test]
+fn bull_nose_along_a_line_an_arc_and_a_line() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let poles = [
+        (0.0, 0.0),
+        (10.0, 0.0),
+        (20.0, 0.0),
+        (30.0, 0.0),
+        (30.0, 10.0),
+        (30.0, 20.0),
+        (30.0, 30.0),
+    ]
+    .iter()
+    .map(|&(x, y)| Pnt::new(x, y, 0.0))
+    .collect();
+    let c = occt_geom::BSplineCurve::new_rational(
+        poles,
+        vec![1.0, 1.0, 1.0, h, 1.0, 1.0, 1.0],
+        vec![0.0, 1.0, 2.0, 3.0],
+        vec![3, 2, 2, 3],
+        2,
+        false,
+        true,
+    )
+    .unwrap();
+    let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+    let m = PathMotion::new(Arc::new(Curve::BSpline(c)), PathOrientation::Follow { up });
+    let block = occt_prim::api::MakeBox::from_corners(
+        &Pnt::new(-10.0, -10.0, -10.0),
+        &Pnt::new(40.0, 40.0, 0.0),
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let t = std::time::Instant::now();
+    let cut = occt_solidsweep::sweep_cut_general(&block, &bull_nose(), &m, 0.0, 3.0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (v, ve) = (vol(&cut), 24653.516723445);
+    eprintln!(
+        "bull-nose along a line, an arc and a line: {:?}, volume {v} vs {ve} ({:.2e})",
+        t.elapsed(),
+        rel(v, ve)
+    );
+    assert!(rel(v, ve) < 1e-9);
+}
