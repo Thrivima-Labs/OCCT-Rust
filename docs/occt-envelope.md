@@ -213,8 +213,9 @@ it now fits polynomials in the distance to the end by least squares to nodes thr
 dense, each weighted by its accuracy in space, and compares degrees 4 and 3. Both build now,
 and a fine scan of the torus tumble over tube ×1.08 … ×1.1075 in steps of 0.0025 (volumes by
 `volume_properties_eps` 1e-9) has volume third differences constant at 6.4e-8 to 1e-9 and area
-third differences at −1.0e-7 to 4e-9: no step in the curve where the trimming changes. Tube
-×1.1035 and beyond (×1.11 included) still refuse, the end uncertain to 1.1e-8 against 1e-8:
+third differences at −1.0e-7 to 4e-9: no step in the curve where the trimming changes. Past it
+the margin is thin: ×1.108, ×1.109 and ×1.115 build, ×1.1095, ×1.11, ×1.12 and ×1.13 refuse,
+the end uncertain to 1.0–1.1e-8 against 1e-8:
 there the accurate nodes span only a factor 4.4 in distance, their error growing as 1/r². A
 blown-up system for the end, `(F(m + r e) − F(m − r e)) / r = 0` in a chart across the glue,
 would grow only as 1/r. `a_tube_past_the_bench_builds_on_its_smooth_curve` locks in ×1.105.
