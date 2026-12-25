@@ -116,6 +116,11 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   with the cores (ring pushed in past its fold took 2.5 s CPU at 16 threads against 0.8 s at one).
   Meet curves that close on themselves are refused (a hollow ball or closed hollow box slid by less than its
   cavity's width); open tools meet along curves that end on contours or edges.
+- **Faces almost along the motion (round 5):** a face was inert when `|n̂·V̂| ≤ 1e-10` at every sample but classed
+  leading or trailing only when some `|n̂·V|` exceeded 1e-6 (absolute): between the two it was refused (brep-bench's
+  box slid any way at a turn 1e-10 to 1.4e-7 rad off 180° or 270°, 5 of 80 seeded sizes). One bound now: past it the
+  face leads or trails and its sliver is built exactly (the five: the Minkowski volume to rounding); within it the
+  face moves off itself by at most 1e-10 of the slide.
 - **Kept curved faces in the general route (round 5):** a cylinder about the line a screw turns about and slides
   along (any rise: the growing lead) or a surface of revolution about the line of a pure turn, recognised exactly
   from the surface and `RigidMotion::fixed_axis` (new in occt-motion: VariableScrew, steady turns and screws), sweeps
