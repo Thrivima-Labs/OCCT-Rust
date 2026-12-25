@@ -1421,10 +1421,7 @@ pub(crate) fn layered_solid(
     // 5. sew and certify
     let solid = sew_solid(&faces, max_tol, scale)?;
     crate::timing::mark("layered: sewn");
-    let v = occt_gprop::volume_properties_eps(&solid, 1e-9, false, false)
-        .map_err(cons("volume"))?
-        .0
-        .mass();
+    let v = crate::volume::volume(&solid, fr, 1e-9)?;
     let expect = flux;
     if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
         eprintln!(

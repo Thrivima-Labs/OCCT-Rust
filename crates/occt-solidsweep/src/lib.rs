@@ -119,6 +119,13 @@
 //! whose shadow ends in slivers 5e-8 wide, failed the gate without it). It costs 1–5% of a call (0.8–8 ms on the a2 repros).
 //! `OCCT_SWEEP_TIMING=1` prints the time of each stage.
 //!
+//! **The volume certificate's integral** (`volume`). On a face made of the motion's paths (an orbit
+//! sheet, a wall, a face the motion keeps in itself) the velocity is tangent, so the flux of `x/3`
+//! through it equals that of `x/3 − τV` for any `τ`, which with `V·∇τ = 1` is a curl: Stokes turns
+//! the face into a line integral round its boundary (taken on the face, through its pcurves), by
+//! adaptive Gauss–Kronrod. The other faces go to gprop at 1e-9. On the routes' solids it agrees with
+//! gprop to 1e-15–1e-12 (1e-10 on a screw) and takes 11–31 ms where gprop took 180–540 ms.
+//!
 //! An envelope whose coarse volume (Gauss–Kronrod to 1e-4, a few milliseconds) is already ten
 //! times its error estimate off the certificate's value is refused without the fine integral
 //! (hundreds of milliseconds): the screen can only refuse a route early, never pass a solid.
@@ -163,8 +170,14 @@
 //! motion of the shared [`RigidMotion`] trait (crate `occt-motion`: [`Composed`] steady steps,
 //! [`PathMotion`] along a curve with a fixed or curve-following orientation, and [`Motion`]
 //! itself).
-//! A motion whose `steady()` form exists goes to the steady routes above. Any other motion goes to
-//! the general route:
+//! A motion that is steady over the range (`steady_on`: its `steady()` form, or a path's straight
+//! stretch or arc, followed about its axis, run once whatever the curve's parameterization) goes to
+//! the steady routes above. A motion with breaks (`breaks`: a path of a line and an arc as one
+//! B-spline, its speed or curvature jumping at the joint) is swept piece by piece, each smooth
+//! piece by its own route, the pieces united by a Boolean fuse and the union certified against
+//! `vol(tool) + Σ (vol(piece) − vol(tool))` to `1e-6` (reached only when no point is passed
+//! through in two pieces); should that fail, the whole range goes to the general route. Any other
+//! motion goes to the general route:
 //!
 //! 1. At each instant the body twist `(ω, v)` is that of a screw. The characteristic curves of that
 //!    screw are traced exactly, as above, at that instant. They are joined into chains across the
@@ -184,7 +197,10 @@
 //!    midpoint rows. Intervals are bisected and samples doubled until every sheet is within
 //!    `1e-7 × size`.
 //! 4. The caps (the tool's trailing part at `t0` and its leading part at `t1`) and the sheets are
-//!    sewn. The result is returned only when all of these hold:
+//!    sewn, with the planar regions swept by flat faces the motion keeps in their own planes
+//!    throughout (bounded by the edges the caps and sheets leave free in those planes; the flux
+//!    then uses a potential square to them). A face lying along the motion at an end only is
+//!    classed as it is just inside the range. The result is returned only when all of these hold:
 //!    - the volume equals `vol(tool) + ∫ F dt` to `1e-6`, where `F` is the flux of the sheets'
 //!      sections, by Gauss–Legendre and Simpson;
 //!    - no sheet turns over: the sheet's normal against the envelope normal keeps its sign;
@@ -198,6 +214,10 @@
 //! |---|---:|---:|
 //! | ball turned half a turn while slid (tube round a trochoid) | 4.3e-9 | 5.2e-10 |
 //! | ball carried along a cubic Bézier, frame following it (tube) | 3.7e-8 | 1.7e-8 |
+//! | box carried round a quarter circle without turning | 2.5e-10 | |
+//! | cylinder carried round it (a characteristic line on its seam at the end) | 1.2e-8 | |
+//! | ball along a line and an arc (one B-spline), fixed / following | 2.3e-8 / 1.1e-8 | |
+//! | box along the line and the arc, fixed (in pieces: slide, general) | 8e-10 | |
 //!
 //! A ball whose path comes back over itself is refused, as it must be. Times: 0.6–1.3 s for these;
 //! on brep-bench, ball-turned-while-slid takes 0.9–1.4 s and the bull-nose mill along a spline (cut)
@@ -205,8 +225,8 @@
 //!
 //! Refused by the general route for now (each with its reason):
 //! - characteristic curves crossing inside a face (saddles: the ring standing across a spline);
-//! - faces sliding within themselves at some instant (the flat end of an upright mill carried along a
-//!   curve);
+//! - faces sliding within themselves at some instant other than an end, unless they do so
+//!   throughout in planes square to one direction;
 //! - envelopes that fold back through themselves (a path bending tighter than the tool), detected
 //!   and not trimmed;
 //! - changes of arrangement during the motion.
@@ -276,6 +296,7 @@ mod tolerance;
 mod tool;
 mod v3;
 mod valid;
+mod volume;
 
 pub use api::{sweep_cut, sweep_cut_general, sweep_solid, sweep_solid_general, sweep_within};
 pub use error::{Result, SweepError};

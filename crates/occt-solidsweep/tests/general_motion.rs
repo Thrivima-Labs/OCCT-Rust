@@ -133,3 +133,166 @@ fn ball_whose_path_comes_back_over_itself_is_refused() {
         Err(e) => eprintln!("refused: {e}"),
     }
 }
+
+fn block(a: f64) -> Shape {
+    occt_prim::api::MakeBox::from_corners(&Pnt::new(-a, -a, -a), &Pnt::new(a, a, a))
+        .solid()
+        .unwrap()
+        .into_shape()
+}
+
+/// The quarter circle of radius 5 about (0, 5) from (0, 0), running along +x, to (5, 5).
+fn quarter_circle() -> HCurve {
+    let circ = occt_geom::Circle::new(
+        occt_gp::Ax2::new(
+            Pnt::new(0.0, 5.0, 0.0),
+            Dir::new(0.0, 0.0, 1.0).unwrap(),
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+        5.0,
+    )
+    .unwrap();
+    let tc =
+        occt_geom::TrimmedCurve::new(Arc::new(Curve::Circle(circ)), -PI / 2.0, 0.0, true, true)
+            .unwrap();
+    Arc::new(Curve::Trimmed(tc))
+}
+
+/// A 4 × 4 × 4 box carried round a quarter circle without turning: its top and bottom slide in
+/// their own planes throughout, and its sides lie along the path where it starts (two of them)
+/// and where it ends (the other two). Each plane region it sweeps has the area of the square
+/// plus the width it shows the path, `∫ 4 (|cos θ| + |sin θ|) 5 dθ = 40`.
+#[test]
+fn box_carried_round_an_arc_without_turning() {
+    let m = PathMotion::new(quarter_circle(), PathOrientation::Fixed);
+    let s = sweep_solid_general(&block(2.0), &m, -PI / 2.0, 0.0).unwrap_or_else(|e| panic!("{e}"));
+    let (v, ve) = (vol(&s), 4.0 * (16.0 + 40.0));
+    eprintln!("box round an arc: volume {v} vs {ve} ({:.2e})", rel(v, ve));
+    assert!(rel(v, ve) < 1e-7);
+}
+
+/// An upright cylinder (radius 1, height 4) carried round the same arc: its discs slide in
+/// their planes, and at the end one of its two characteristic lines lies on its seam.
+#[test]
+fn cylinder_carried_round_an_arc_without_turning() {
+    let cyl = MakeOneAxis::cylinder_axes(
+        occt_gp::Ax2::new(
+            Pnt::new(0.0, 0.0, -2.0),
+            Dir::new(0.0, 0.0, 1.0).unwrap(),
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+        1.0,
+        4.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let m = PathMotion::new(quarter_circle(), PathOrientation::Fixed);
+    let s = sweep_solid_general(&cyl, &m, -PI / 2.0, 0.0).unwrap_or_else(|e| panic!("{e}"));
+    // the disc's area and its width 2 along the arc's length
+    let (v, ve) = (vol(&s), 4.0 * (PI + 2.0 * 5.0 * PI / 2.0));
+    eprintln!(
+        "cylinder round an arc: volume {v} vs {ve} ({:.2e})",
+        rel(v, ve)
+    );
+    assert!(rel(v, ve) < 1e-7);
+}
+
+/// A line 10 long along x and the quarter circle of radius 5 turning left from its end, as one
+/// rational quadratic B-spline whose speed jumps at the joint (t = 1).
+fn line_and_arc() -> HCurve {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let poles = vec![
+        Pnt::new(0.0, 0.0, 0.0),
+        Pnt::new(5.0, 0.0, 0.0),
+        Pnt::new(10.0, 0.0, 0.0),
+        Pnt::new(15.0, 0.0, 0.0),
+        Pnt::new(15.0, 5.0, 0.0),
+    ];
+    let c = occt_geom::BSplineCurve::new_rational(
+        poles,
+        vec![1.0, 1.0, 1.0, h, 1.0],
+        vec![0.0, 1.0, 2.0],
+        vec![3, 2, 3],
+        2,
+        false,
+        true,
+    )
+    .unwrap();
+    Arc::new(Curve::BSpline(c))
+}
+
+/// A ball of radius 2 carried along the line and the arc, either way: the tube round the path
+/// with a half ball at each end. The path's speed jumps at the joint, where the motion is cut.
+#[test]
+fn ball_along_a_line_and_an_arc() {
+    let ball = MakeOneAxis::sphere_center(Pnt::new(0.0, 0.0, 0.0), 2.0)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let ve = 4.0 * PI * (10.0 + 2.5 * PI) + 32.0 * PI / 3.0;
+    let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+    for o in [PathOrientation::Fixed, PathOrientation::Follow { up }] {
+        let m = PathMotion::new(line_and_arc(), o);
+        let t = std::time::Instant::now();
+        let s = sweep_solid_general(&ball, &m, 0.0, 2.0).unwrap_or_else(|e| panic!("{o:?}: {e}"));
+        let v = vol(&s);
+        eprintln!(
+            "ball along a line and an arc, {o:?}: {:?}, volume {v} vs {ve} ({:.2e})",
+            t.elapsed(),
+            rel(v, ve)
+        );
+        assert!(rel(v, ve) < 1e-7);
+    }
+}
+
+/// The 4 × 4 × 4 box along the line and the arc. Not turning, its plane regions are the square,
+/// the line's 4 × 10 and the arc's 40. Following the path, it slides and then turns about the
+/// arc's centre: what the slide and the turn sweep on their own, less the box where they meet.
+#[test]
+fn box_along_a_line_and_an_arc() {
+    let m = PathMotion::new(line_and_arc(), PathOrientation::Fixed);
+    let s = sweep_solid_general(&block(2.0), &m, 0.0, 2.0).unwrap_or_else(|e| panic!("{e}"));
+    let (v, ve) = (vol(&s), 4.0 * (16.0 + 40.0 + 40.0));
+    eprintln!(
+        "box along a line and an arc, fixed: volume {v} vs {ve} ({:.2e})",
+        rel(v, ve)
+    );
+    assert!(rel(v, ve) < 1e-7);
+
+    let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+    let m = PathMotion::new(line_and_arc(), PathOrientation::Follow { up });
+    let s = sweep_solid_general(&block(2.0), &m, 0.0, 2.0).unwrap_or_else(|e| panic!("{e}"));
+    let slid = occt_solidsweep::sweep_solid(
+        &block(2.0),
+        &occt_solidsweep::Motion::slide(Vec3::new(1.0, 0.0, 0.0)),
+        0.0,
+        10.0,
+    )
+    .unwrap();
+    let at_joint = occt_prim::api::MakeBox::from_corners(
+        &Pnt::new(8.0, -2.0, -2.0),
+        &Pnt::new(12.0, 2.0, 2.0),
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let turned = occt_solidsweep::sweep_solid(
+        &at_joint,
+        &occt_solidsweep::Motion::turn(Ax1::new(
+            Pnt::new(10.0, 5.0, 0.0),
+            Dir::new(0.0, 0.0, 1.0).unwrap(),
+        )),
+        0.0,
+        PI / 2.0,
+    )
+    .unwrap();
+    let (v, ve) = (vol(&s), vol(&slid) + vol(&turned) - 64.0);
+    eprintln!(
+        "box along a line and an arc, following: volume {v} vs {ve} ({:.2e})",
+        rel(v, ve)
+    );
+    assert!(rel(v, ve) < 1e-7);
+}

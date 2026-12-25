@@ -25,6 +25,7 @@ occt-brepadaptor = { path = "../occt-brepadaptor" }
 occt-extrema2 = { path = "../occt-extrema2" }
 occt-motion = { path = "../occt-motion" }
 occt-check = { path = "../occt-check" }
+occt-shapeanalysis = { path = "../occt-shapeanalysis" }
 
 [dev-dependencies]
 occt-io = { path = "../occt-io" }
