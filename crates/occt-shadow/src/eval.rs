@@ -8753,6 +8753,7 @@ fn eval_shell(
         }
     }
 
+    let shell_rule2 = param_i64(params, "shell_rule", 1) >= 2;
     // The corner join (gc-features: sharp unless `join` is arc). The repairs keep it: a wall
     // rounded where sharp was asked for is a different part.
     let join = match param_choice(params, "join", "intersection") {
@@ -8774,7 +8775,9 @@ fn eval_shell(
             .map(|v| v.mass());
         let srcs = state.body_face_sources(&bid, false);
         let mut chosen: Option<Shape> = None;
-        if closing_faces.is_empty() {
+        // `shell_rule` 2 (gc-features): no faces removed is a closed hollow. Shells saved before
+        // it take the thick-solid attempts below, as they always did.
+        if closing_faces.is_empty() && shell_rule2 {
             // No opening: the part less its inner offset (or its outer offset less the part), one
             // solid with a closed cavity. OCCT's thick solid gives back the offset body alone.
             let mut ts = MakeThickSolid::new();
@@ -9813,11 +9816,26 @@ fn eval_motion_sweep(
             let (o2, d2) = motion_axis(params, "axis2", false, state)?;
             // Seen from the workpiece, which turns by a2·t about the second axis, the body turns
             // by a1·t about the first and then back by a2·t about the second.
-            Ok(Sweep::Compound(
-                occt_envelope::CompoundMotion::new()
-                    .turn(o1, d1, a1)
-                    .turn(o2, d2, -a2),
-            ))
+            let m = occt_envelope::CompoundMotion::new()
+                .turn(o1, d1, a1)
+                .turn(o2, d2, -a2);
+            // Turns about one line (or ones that cancel to a slide or a screw) are a steady motion:
+            // the steady routes then, as a plain turn takes, with their cut inside the bodies the
+            // motion carries the body through.
+            use occt_solidsweep::RigidMotion;
+            let cancel =
+                || Err("motion sweep: the two turns cancel: the body does not move".to_string());
+            if m.simplified().steps.is_empty() {
+                return cancel();
+            }
+            if let Some(f) = m.steady() {
+                let (a, b) = f.range(0.0, 1.0);
+                if b - a <= 1e-12 {
+                    return cancel();
+                }
+                return Ok(Sweep::Rigid(occt_solidsweep::Motion::from(f.motion), a, b));
+            }
+            Ok(Sweep::Compound(m))
         }
         "path" => {
             use occt_solidsweep::RigidMotion;
@@ -11320,7 +11338,8 @@ mod tests {
                     "faces": {"t": "refs", "v": faces},
                     "thickness": {"t": "expr", "v": "2 mm"},
                     "outward": {"t": "bool", "v": outward},
-                    "join": {"t": "choice", "v": join}
+                    "join": {"t": "choice", "v": join},
+                    "shell_rule": {"t": "json", "v": 2}
                 }),
             ));
             let w = eval_studio_for_worker(&ms_kind(f));
@@ -11413,7 +11432,8 @@ mod tests {
             json!({
                 "faces": {"t": "refs", "v": []},
                 "thickness": {"t": "expr", "v": "6 mm"},
-                "join": {"t": "choice", "v": "intersection"}
+                "join": {"t": "choice", "v": "intersection"},
+                "shell_rule": {"t": "json", "v": 2}
             }),
         ));
         let w = eval_studio_for_worker(&ms_kind(f));
@@ -11426,6 +11446,24 @@ mod tests {
             "{:?}",
             w.fallback_reason
         );
+        // A shell saved before `shell_rule` with no faces removed is not a closed hollow: the
+        // service builds what OCCT's thick solid gave it: the block's inner offset alone,
+        // 36 × 16 × 6.
+        let mut f = box_40_20_10();
+        f.push(feat(
+            "sh",
+            "C",
+            "shell",
+            json!({
+                "faces": {"t": "refs", "v": []},
+                "thickness": {"t": "expr", "v": "2 mm"}
+            }),
+        ));
+        let w = eval_studio_for_worker(&ms_kind(f));
+        assert!(w.eligible, "{:?}", w.fallback_reason);
+        assert_eq!(w.features_status["sh"]["status"], "ok");
+        let v = part_volume(&w, "box");
+        assert!((v - 3456.0).abs() < 1e-6 * 3456.0, "legacy shell: {v}");
         let mut f = box_40_20_10();
         f.push(feat(
             "th",
@@ -11650,6 +11688,83 @@ mod tests {
         assert_eq!(w.features_status["ms"]["status"], "error");
         let msg = w.features_status["ms"]["message"].as_str().unwrap();
         assert!(msg.contains("corner"), "{msg}");
+    }
+
+    #[test]
+    fn two_turns_about_one_line_are_one_turn() {
+        // A 4 × 4 box at (18…22, −2…2) turned 120° about z and back 30° about z: a 90° turn, two of
+        // whose corners circle at the same radius (the envelope's planar trimming cannot split
+        // those arcs; the steady route can). In the block x, y ∈ [8, 30] the box sweeps the
+        // annulus 18 < r < √488 where x, y ≥ 8, times 4.
+        let feats = vec![
+            ms_rect("sk_plate", "A", "plane:top", 8.0, 8.0, 30.0, 30.0),
+            ms_extrude("plate", "B", "region:sk_plate:l1+l2+l3+l4", 4.0),
+            ms_rect(
+                "sk_box",
+                "C",
+                "frame:0,0,-5;0,0,1;1,0,0",
+                18.0,
+                -2.0,
+                22.0,
+                2.0,
+            ),
+            ms_extrude("box", "D", "region:sk_box:l1+l2+l3+l4", 15.0),
+            ms_sweep(
+                "E",
+                "box",
+                json!({
+                    "motion": {"t": "choice", "v": "two_turns"},
+                    "axis": {"t": "refs", "v": ["axis:z"]},
+                    "angle": {"t": "expr", "v": "120 deg"},
+                    "axis2": {"t": "refs", "v": ["axis:z"]},
+                    "angle2": {"t": "expr", "v": "30 deg"}
+                }),
+            ),
+        ];
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert!(w.eligible, "{:?}", w.fallback_reason);
+        assert_eq!(
+            w.features_status["ms"]["status"], "ok",
+            "{:?}",
+            w.features_status["ms"]
+        );
+        let f = |r: f64| r * r / 2.0 * (8.0 / r).asin() + 4.0 * (r * r - 64.0).sqrt();
+        let (r0, r1) = (18.0f64, 488.0f64.sqrt());
+        let area = PI / 4.0 * (r1 * r1 - r0 * r0) - 2.0 * (f(r1) - f(r0));
+        let want = 484.0 * 4.0 - area * 4.0;
+        let plate = w.bodies.iter().find(|b| b.id == "plate").expect("plate");
+        let v = mass_of(plate).mass();
+        assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
+        // Turns that cancel move nothing: refused with the reason, not swept as a point motion.
+        let feats = vec![
+            ms_rect("sk_plate", "A", "plane:top", 8.0, 8.0, 30.0, 30.0),
+            ms_extrude("plate", "B", "region:sk_plate:l1+l2+l3+l4", 4.0),
+            ms_rect(
+                "sk_box",
+                "C",
+                "frame:0,0,-5;0,0,1;1,0,0",
+                18.0,
+                -2.0,
+                22.0,
+                2.0,
+            ),
+            ms_extrude("box", "D", "region:sk_box:l1+l2+l3+l4", 15.0),
+            ms_sweep(
+                "E",
+                "box",
+                json!({
+                    "motion": {"t": "choice", "v": "two_turns"},
+                    "axis": {"t": "refs", "v": ["axis:z"]},
+                    "angle": {"t": "expr", "v": "30 deg"},
+                    "axis2": {"t": "refs", "v": ["axis:z"]},
+                    "angle2": {"t": "expr", "v": "30 deg"}
+                }),
+            ),
+        ];
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert_eq!(w.features_status["ms"]["status"], "error");
+        let msg = w.features_status["ms"]["message"].as_str().unwrap();
+        assert!(msg.contains("cancel"), "{msg}");
     }
 
     #[test]
