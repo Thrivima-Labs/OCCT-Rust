@@ -307,6 +307,31 @@ mod tests {
         assert!((ar - ea).abs() < 1e-9 * ea, "area {ar} vs {ea} ({rep:?})");
     }
 
+    /// Two turns about nearly perpendicular axes at nearly equal rates over a whole turn: the
+    /// sweep nearly closes on itself, and its sheets from the first and the last poses cross at
+    /// sin ≈ 1e-3 along curves 0.7 long. The crossings are certified in space and classified with
+    /// a normal step short of the other sheet. No closed form exists; the reference is brep-bench
+    /// `swept/tumbling-torus-near-orthogonal`, where leancad and this crate (through STEP) agree to
+    /// 2e-11: 13.5124802045 / 168.9055193511.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "minutes unoptimised (1 s optimised): cargo test --release")]
+    fn torus_tumbled_about_near_perpendicular_axes() {
+        let (l, a) = (1f64.to_radians(), 89f64.to_radians());
+        let tool = canal::CanalTool {
+            spine: canal::CircleSpine { centre: [2.02, 0.0, 1.0], axis: [0.0, 0.0, 1.0], radius: 1.0 },
+            r: 0.08,
+        };
+        let m = CompoundMotion::new()
+            .turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.01)
+            .turn([0.0, 0.0, 0.0], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()], -1.0);
+        let (s, rep) = sweep_canal_report(&tool, &m, -PI, PI).unwrap();
+        let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+        let ar = occt_gprop::brep_gprop::surface_properties_eps(&s, 1e-9, false).unwrap().0.mass();
+        let (ev, ea) = (13.5124802045, 168.9055193511);
+        assert!((v - ev).abs() < 1e-9 * ev, "volume {v} vs {ev} ({rep:?})");
+        assert!((ar - ea).abs() < 1e-9 * ea, "area {ar} vs {ea} ({rep:?})");
+    }
+
     /// Regressions found by sweeping the tumbling tori round their public numbers: a short piece
     /// between two near cuts (the half-turn's range ×1.07) once folded into one vertex, and a
     /// classification sample next to a degenerate end (the tumbling torus's tube ×0.9) once

@@ -8,7 +8,10 @@
 //! parameters of the pair until it closes or leaves a patch, where its end is solved exactly on
 //! the patch's side. Seeds near a traced curve are spent. A seed that converges onto a glue
 //! (both parameter points the same point of the raw boundary) is no crossing. Two patches that
-//! meet tangentially along a curve cannot be traced with certainty and are refused.
+//! meet at a small angle are traced like any others, but an error ε in either moves their
+//! crossing by about ε / sin of the angle: there every node is solved down to the evaluation
+//! noise and its place in space certified to 2e-9 of the size from the measured sensitivity, or
+//! the crossing is refused (two patches tangent along a curve cannot be certified).
 
 use crate::motion::{add, cross, dot, norm, scale, sub, unit, V3};
 use crate::patch::{derivs, Glue, Mesh, RawShell, Side};
@@ -572,22 +575,32 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
         if same_point(shell, &shell.glue, pa, [q[0], q[1]], pb, [q[2], q[3]], 1e-6) {
             continue;
         }
-        let x = pair.fa(&q);
         if spent.contains(&(pa, pb, pkey(pa, pb, &q))) {
             continue;
         }
-        let Some((_, _, sin)) = pair.tangent(&q) else { continue };
-        if sin < 2e-3 {
-            // near a fold's end (where the crossing's two pre-images meet) the curve is traced
-            // from its transversal part; anywhere else two sheets graze and nothing is certain
-            if fold_gap(shell, pa, &q[..2], pb, &q[2..]).0 < 0.05 {
-                continue;
-            }
-            return Err(format!(
-                "patches {pa} and {pb} meet at a grazing angle (sin {sin:.1e}) near ({:.4}, {:.4}, {:.4})",
-                x[0], x[1], x[2]
-            ));
+        let Some((tq, _, sin)) = pair.tangent(&q) else { continue };
+        // near a fold's end (where the crossing's two pre-images meet and the sheets turn
+        // tangent) the curve is traced from its transversal part; next to a glue, where the
+        // patches join tangentially, Newton also lands on the glue's own trivial solutions
+        if sin < FOLD_SIN && fold_gap(shell, pa, &q[..2], pb, &q[2..]).0 < 0.05 {
+            continue;
         }
+        // anywhere else a small angle is traced like any other, from a start solved down to
+        // the evaluation noise; the march certifies every node's place in space
+        let q = if sin < FOLD_SIN {
+            let q = pair.newton(q, Some((tq, q)), 1e-14 * size).unwrap_or(q);
+            let eta = 8.0 * f64::EPSILON * size;
+            if pair.space_sensitivity(&q, tq) * (norm(pair.residual(&q)) + eta) > NODE_ACCURACY * size {
+                let x = pair.fa(&q);
+                return Err(format!(
+                    "patches {pa} and {pb} meet at too small an angle (sin {sin:.1e}) to place their crossing to {NODE_ACCURACY:.0e} of the size near ({:.4}, {:.4}, {:.4})",
+                    x[0], x[1], x[2]
+                ));
+            }
+            q
+        } else {
+            q
+        };
         if std::env::var("ENVELOPE_DEBUG").is_ok() {
             eprintln!("seed {pa} {pb} {q0:?} -> {q:?} sin {sin:.3e}");
         }
@@ -665,8 +678,9 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
                         continue;
                     }
                     let Some((_, _, sin)) = pair.tangent(&q2) else { continue };
-                    if sin < 2e-3 {
-                        return Err(format!("a crossing goes on across a glue at a grazing angle (sin {sin:.1e})"));
+                    // a fold's end on the glue: nothing goes on
+                    if sin < FOLD_SIN && fold_gap(shell, na, &q2[..2], nb, &q2[2..]).0 < 0.05 {
+                        continue;
                     }
                     let c = march(&pair, q2, mean)?;
                     if c.length() > 1e-9 {
@@ -816,7 +830,7 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
                 for k in 0..4 {
                     pred[k] += tq[k] * dl * s[k];
                 }
-                if let Some(nq) = pair.newton(pred, Some((tq, pred)), tol) {
+                if let Some(mut nq) = pair.newton(pred, Some((tq, pred)), tol) {
                     if let Some((ntq, nt3, sin)) = pair.tangent(&nq) {
                         // accepted on the curve's course in the parameters, which stays smooth
                         // where its course in space turns back
@@ -824,12 +838,21 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
                         let d4 = (0..4).map(|k| ((nq[k] - cur[k]) / s[k]).powi(2)).sum::<f64>().sqrt();
                         let jump = norm(sub(pair.fa(&nq), pair.fa(&cur)));
                         if turn < 0.15 && d4 < 2.0 * dl && d4 > 0.2 * dl {
-                            if sin < 2e-3 && fold_gap(pair.shell, pair.pa, &nq[..2], pair.pb, &nq[2..]).0 >= 0.05 {
-                                let x = pair.fa(&nq);
-                                return Err(format!(
-                                    "patches {} and {} turn grazing (sin {sin:.1e}) along their crossing near ({:.4}, {:.4}, {:.4})",
-                                    pair.pa, pair.pb, x[0], x[1], x[2]
-                                ));
+                            if sin < FOLD_SIN && fold_gap(pair.shell, pair.pa, &nq[..2], pair.pb, &nq[2..]).0 >= 0.05 {
+                                // two sheets at a small angle: an error in either moves their
+                                // crossing by about its size over the angle's sine, so the node is
+                                // solved down to the evaluation noise and its place certified in
+                                // space, or the crossing is refused
+                                nq = pair.newton(nq, Some((tq, pred)), 1e-14 * size).unwrap_or(nq);
+                                let eta = 8.0 * f64::EPSILON * size;
+                                let unc = pair.space_sensitivity(&nq, tq) * (norm(pair.residual(&nq)) + eta);
+                                if unc > NODE_ACCURACY * size {
+                                    let x = pair.fa(&nq);
+                                    return Err(format!(
+                                        "patches {} and {} meet at too small an angle (sin {sin:.1e}) to place their crossing to {NODE_ACCURACY:.0e} of the size near ({:.4}, {:.4}, {:.4})",
+                                        pair.pa, pair.pb, x[0], x[1], x[2]
+                                    ));
+                                }
                             }
                             let ntq = if (0..4).map(|k| ntq[k] * tq[k]).sum::<f64>() < 0.0 { ntq.map(|x| -x) } else { ntq };
                             let nt3 = if dot(nt3, t3) < 0.0 { scale(nt3, -1.0) } else { nt3 };
@@ -877,7 +900,7 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
             // the crossing ends (a swallowtail's tip, or where an end pose's rim turns into the
             // envelope's crease); march in on shrinking steps and end on their common point
             if let Some((_, _, sin)) = pair.tangent(&nq) {
-                if sin < 2e-3 {
+                if sin < FOLD_SIN {
                     let (gap, snap) = fold_gap(pair.shell, pair.pa, &nq[..2], pair.pb, &nq[2..]);
                     if std::env::var("ENVELOPE_DEBUG").is_ok() {
                         eprintln!("fold {}-{}: gap {gap:.3e} sin {sin:.3e} q {nq:?}", pair.pa, pair.pb);
@@ -1043,6 +1066,10 @@ fn glue_end(pair: &Pair, pts: &[[f64; 4]], end: &[f64; 4]) -> Result<(usize, Vec
 /// How accurately (in space, of the size) a solution next to a degenerate end must be known to
 /// be a node of the continuation to the end.
 const NODE_ACCURACY: f64 = 2e-9;
+
+/// Below this sine of their angle, two sheets whose crossing's pre-images are close are taken
+/// to be next to a fold's end.
+const FOLD_SIN: f64 = 2e-3;
 /// How far apart (in space, of the size) two orders of the continuation may put a degenerate
 /// end: within the edges' tolerance (the last few hundredths of the curve are continued, and
 /// their distance from the faces is measured as edge tolerance).
