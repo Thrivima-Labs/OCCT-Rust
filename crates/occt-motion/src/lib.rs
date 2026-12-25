@@ -18,6 +18,14 @@
 //!   body's x axis is the curve's tangent and its z axis is as near a given "up" as the tangent
 //!   allows). The body is drawn in the frame at the curve's start.
 //!
+//! - [`RigidMotion::breaks`] names the instants where a motion is not smooth (a path's joints:
+//!   knots where its B-spline is less than C²), [`RigidMotion::piece`] gives the motion between
+//!   two of them with its ends evaluated from inside, and [`RigidMotion::steady_on`] says when a
+//!   range's poses are those of a steady motion run once ([`SteadyPiece`]): a path's straight
+//!   stretch is a slide, its arc with the frame following about the arc's axis a turn, recognised
+//!   exactly (the distance from the line or circle is a polynomial on each span, zero at `2p + 1`
+//!   points) whatever the parameterization.
+//!
 //! Composition order: [`Composed`] applies its steps in order, the first step innermost, so
 //! `pose(t) = M_n(r_n t) ∘ … ∘ M_1(r_1 t)`.
 //!
@@ -79,6 +87,11 @@ pub struct Pose {
 }
 
 impl Pose {
+    /// The placement that moves nothing.
+    pub fn identity() -> Pose {
+        Pose::translation([0.0; 3])
+    }
+
     /// The identity.
     pub const IDENTITY: Pose = Pose {
         r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -292,6 +305,17 @@ impl SteadyForm {
     }
 }
 
+/// How the poses of a range of a motion are those of a steady motion: `pose(t) =
+/// motion.pose_at(s(t)) ∘ base` with `s(t)` running once (monotonically) over `[a, b]`, `a < b`.
+/// The tool placed by `base` and swept by `motion` over `[a, b]` sweeps what the range does.
+#[derive(Clone, Copy, Debug)]
+pub struct SteadyPiece {
+    pub motion: Steady,
+    pub a: f64,
+    pub b: f64,
+    pub base: Pose,
+}
+
 /// A rigid motion driven by one parameter: the body point `x` is at `pose(t)·x` in the world.
 pub trait RigidMotion {
     /// The placement at `t`.
@@ -322,6 +346,39 @@ pub trait RigidMotion {
     /// constant are: a slide, a turn about one axis, a screw.
     fn steady(&self) -> Option<SteadyForm> {
         None
+    }
+
+    /// The instants inside `(t0, t1)`, in order, where the motion is not smooth: its twist or the
+    /// twist's rate jumps (the joints of a path made of a line and an arc). A sweep runs each
+    /// smooth piece on its own ([`RigidMotion::piece`]). The default: none.
+    fn breaks(&self, t0: f64, t1: f64) -> Vec<f64> {
+        let _ = (t0, t1);
+        Vec::new()
+    }
+
+    /// The motion over `[a, b]` alone, a smooth piece between breaks: the same poses, its twist
+    /// and its rates at `a` and `b` taken from inside the piece. `None` (the default) when the
+    /// motion has no breaks to cut at.
+    fn piece(&self, a: f64, b: f64) -> Option<Box<dyn RigidMotion + '_>> {
+        let _ = (a, b);
+        None
+    }
+
+    /// The poses over `[t0, t1]` are exactly those of a steady motion over a range, each reached
+    /// once (see [`SteadyPiece`]): a path's straight stretch, or its arc with the frame turning
+    /// about the arc's axis, whatever the curve's parameterization. A sweep depends only on the
+    /// poses passed through, so the steady routes serve. The default comes from
+    /// [`RigidMotion::steady`].
+    fn steady_on(&self, t0: f64, t1: f64) -> Option<SteadyPiece> {
+        self.steady().map(|f| {
+            let (a, b) = f.range(t0, t1);
+            SteadyPiece {
+                motion: f.motion,
+                a,
+                b,
+                base: Pose::identity(),
+            }
+        })
     }
 
     /// Velocity at `t` of the carried world point `y`.
@@ -688,6 +745,238 @@ impl RigidMotion for PathMotion {
             _ => None,
         }
     }
+
+    fn breaks(&self, t0: f64, t1: f64) -> Vec<f64> {
+        let Some(b) = self.bspline() else {
+            return Vec::new();
+        };
+        // a knot where the curve is less than C²: its tangent, or its curvature (which turns a
+        // following frame), may jump there
+        let p = b.degree();
+        b.knots()
+            .iter()
+            .zip(b.multiplicities())
+            .filter(|(k, m)| **k > t0 && **k < t1 && p - **m < 2)
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
+    fn piece(&self, a: f64, b: f64) -> Option<Box<dyn RigidMotion + '_>> {
+        let mut seg = self.bspline()?.clone();
+        seg.segment(a, b, 0.0).ok()?;
+        Some(Box::new(PathPiece {
+            inner: PathMotion {
+                curve: std::sync::Arc::new(Curve::BSpline(seg)),
+                start: a,
+                orientation: self.orientation,
+            },
+            base: self.pose(a),
+        }))
+    }
+
+    fn steady_on(&self, t0: f64, t1: f64) -> Option<SteadyPiece> {
+        if let Some(f) = self.steady() {
+            let (a, b) = f.range(t0, t1);
+            return Some(SteadyPiece {
+                motion: f.motion,
+                a,
+                b,
+                base: Pose::identity(),
+            });
+        }
+        self.steady_stretch(t0, t1, Pose::identity())
+    }
+}
+
+impl PathMotion {
+    /// The curve as a B-spline in its own parameter, if it is one (or a trim of one that keeps its
+    /// parameter).
+    fn bspline(&self) -> Option<&occt_geom::BSplineCurve> {
+        let mut c: &Curve = &self.curve;
+        loop {
+            match c {
+                Curve::Trimmed(tc) => {
+                    let b: &Curve = tc.basis_curve();
+                    let t = 0.5 * (self.curve.first_parameter() + self.curve.last_parameter());
+                    let same = match (self.curve.d0(t), b.d0(t)) {
+                        (Ok(p), Ok(q)) => {
+                            p.distance(&q)
+                                <= 1e-12 * (1.0 + of_pnt(&p).iter().map(|v| v.abs()).sum::<f64>())
+                        }
+                        _ => false,
+                    };
+                    if !same {
+                        return None;
+                    }
+                    c = b;
+                }
+                Curve::BSpline(b) => return Some(b),
+                _ => return None,
+            }
+        }
+    }
+
+    /// The range `[t0, t1]` as a steady motion when the curve is straight there (any frame: a
+    /// slide), or a circular arc whose axis is the following frame's `up` (a turn), with the
+    /// curve running once along it. `pre` is the pose the motion's own poses are composed with.
+    ///
+    /// Exact up to rounding: on each span the curve is rational of degree `p`, so its distance
+    /// from a line (`|(P − w c₀) × d|`, degree `p`) or a circle (`|P − w C|² − r² w²` and
+    /// `(P − w C)·n`, degree `2p`) is a polynomial over the span, which vanishes if it does at
+    /// `2p + 1` points; the curve runs once along the line (round the arc) when its poles do,
+    /// as a B-spline crosses a plane no more often than its control polygon does.
+    fn steady_stretch(&self, t0: f64, t1: f64, pre: Pose) -> Option<SteadyPiece> {
+        let mut seg = self.bspline()?.clone();
+        if t0 > seg.first_parameter() || t1 < seg.last_parameter() {
+            seg.segment(t0, t1, 0.0).ok()?;
+        }
+        let poles: Vec<V3> = seg.poles().iter().map(of_pnt).collect();
+        let p = seg.degree() as usize;
+        let at = |t: f64| self.curve.d0(t).ok().map(|q| of_pnt(&q));
+        let (c0, c1) = (at(t0)?, at(t1)?);
+        let mut size = norm(sub(c1, c0));
+        for q in &poles {
+            size = size.max(norm(sub(*q, c0)));
+        }
+        if size <= 0.0 || !size.is_finite() {
+            return None;
+        }
+        let tol = 1e-12 * size;
+        // 2p + 1 points over every span
+        let knots = seg.knots().to_vec();
+        let mut samples: Vec<V3> = Vec::new();
+        for w in knots.windows(2) {
+            for k in 0..=2 * p {
+                samples.push(at(w[0] + (w[1] - w[0]) * k as f64 / (2 * p) as f64)?);
+            }
+        }
+        // pose(t) = S(s(t)) ∘ pose(t0) ∘ pre
+        let base = self.pose(t0).then_after(&pre);
+        let chord = sub(c1, c0);
+        if norm(chord) > tol {
+            let d = mul(chord, 1.0 / norm(chord));
+            if samples.iter().all(|q| norm(cross(sub(*q, c0), d)) <= tol) {
+                // straight: once along it when the poles' projections run one way
+                let proj: Vec<f64> = poles.iter().map(|q| dot(sub(*q, c0), d)).collect();
+                if proj.windows(2).all(|w| w[1] >= w[0]) && proj[proj.len() - 1] > proj[0] {
+                    return Some(SteadyPiece {
+                        motion: Steady::Slide {
+                            direction: Vec3::new(d[0], d[1], d[2]),
+                        },
+                        a: 0.0,
+                        b: dot(chord, d),
+                        base,
+                    });
+                }
+                return None;
+            }
+        }
+        // a circle through the start, the middle and the end, turning about the frame's up
+        let PathOrientation::Follow { up } = self.orientation else {
+            return None;
+        };
+        let cm = at(0.5 * (t0 + t1))?;
+        let (u, v) = (sub(cm, c0), sub(c1, c0));
+        let nrm = cross(u, v);
+        let nn = norm(nrm);
+        if nn <= tol * size {
+            return None;
+        }
+        let n = mul(nrm, 1.0 / nn);
+        if (dot(n, of_dir(&up)).abs() - 1.0).abs() > 1e-12 {
+            return None;
+        }
+        // circumcentre: c0 + (|u|² v × n... ) by the standard formula
+        let uu = dot(u, u);
+        let vv = dot(v, v);
+        let ctr = add(
+            c0,
+            mul(
+                add(mul(cross(v, nrm), uu), mul(cross(nrm, u), vv)),
+                1.0 / (2.0 * nn * nn),
+            ),
+        );
+        let r = norm(sub(c0, ctr));
+        if samples
+            .iter()
+            .any(|q| (norm(sub(*q, ctr)) - r).abs() > tol || dot(sub(*q, ctr), n).abs() > tol)
+        {
+            return None;
+        }
+        // the poles' angles about the axis (n, the sense from the start to the middle) run one
+        // way, less than a half turn: then so does the curve
+        let e1 = mul(sub(c0, ctr), 1.0 / r);
+        let e2 = cross(n, e1);
+        let ang = |q: V3| {
+            let x = sub(q, ctr);
+            dot(x, e2).atan2(dot(x, e1))
+        };
+        let angles: Vec<f64> = poles.iter().map(|q| ang(*q)).collect();
+        let total = ang(c1).rem_euclid(2.0 * PI);
+        if !(angles.windows(2).all(|w| w[1] >= w[0]) && angles[0].abs() <= 1e-12 && total < PI) {
+            // longer arcs: halve
+            if t1 - t0 <= 1e-9 * (1.0 + t0.abs()) {
+                return None;
+            }
+            let tm = 0.5 * (t0 + t1);
+            let a = self.steady_stretch(t0, tm, pre)?;
+            let b = self.steady_stretch(tm, t1, pre)?;
+            let same_axis = |x: &Steady, y: &Steady| match (x, y) {
+                (Steady::Turn { axis: p }, Steady::Turn { axis: q }) => {
+                    let (dp, dq) = (of_dir(p.direction()), of_dir(q.direction()));
+                    norm(sub(dp, dq)) <= 1e-12
+                        && norm(sub(of_pnt(p.location()), of_pnt(q.location()))) <= tol
+                }
+                _ => false,
+            };
+            if !same_axis(&a.motion, &b.motion) {
+                return None;
+            }
+            return Some(SteadyPiece {
+                motion: a.motion,
+                a: 0.0,
+                b: a.b + b.b,
+                base,
+            });
+        }
+        if total <= 0.0 {
+            return None;
+        }
+        Some(SteadyPiece {
+            motion: Steady::Turn {
+                axis: Ax1::new(
+                    Pnt::new(ctr[0], ctr[1], ctr[2]),
+                    Dir::new(n[0], n[1], n[2]).ok()?,
+                ),
+            },
+            a: 0.0,
+            b: total,
+            base,
+        })
+    }
+}
+
+/// A smooth piece of a [`PathMotion`]: the curve cut to the piece (so its ends are evaluated from
+/// inside), the poses composed with the whole motion's pose at the piece's start.
+struct PathPiece {
+    inner: PathMotion,
+    base: Pose,
+}
+
+impl RigidMotion for PathPiece {
+    fn pose(&self, t: f64) -> Pose {
+        self.inner.pose(t).then_after(&self.base)
+    }
+    fn twist(&self, t: f64) -> Twist {
+        // composing with a fixed placement on the right leaves the spatial twist as it is
+        self.inner.twist(t)
+    }
+    fn twist_d1(&self, t: f64) -> Twist {
+        self.inner.twist_d1(t)
+    }
+    fn steady_on(&self, t0: f64, t1: f64) -> Option<SteadyPiece> {
+        self.inner.steady_stretch(t0, t1, self.base)
+    }
 }
 
 #[cfg(test)]
@@ -851,5 +1140,140 @@ mod tests {
             [5.0, 6.0, 7.0],
             1e-13
         ));
+    }
+
+    /// A line 10 long along x and the quarter circle of radius 5 turning left from its end, as
+    /// one rational quadratic B-spline (a C¹-less joint at t = 1, the arc's speed not the line's).
+    fn line_and_arc() -> HCurve {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let poles = vec![
+            Pnt::new(0.0, 0.0, 0.0),
+            Pnt::new(5.0, 0.0, 0.0),
+            Pnt::new(10.0, 0.0, 0.0),
+            Pnt::new(15.0, 0.0, 0.0),
+            Pnt::new(15.0, 5.0, 0.0),
+        ];
+        let c = occt_geom::BSplineCurve::new_rational(
+            poles,
+            vec![1.0, 1.0, 1.0, h, 1.0],
+            vec![0.0, 1.0, 2.0],
+            vec![3, 2, 3],
+            2,
+            false,
+            true,
+        )
+        .unwrap();
+        Arc::new(Curve::BSpline(c))
+    }
+
+    fn same_pose(a: &Pose, b: &Pose, tol: f64) -> bool {
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+        .iter()
+        .all(|x| close(a.apply(*x), b.apply(*x), tol))
+    }
+
+    #[test]
+    fn a_path_breaks_at_its_joints_and_its_pieces_keep_its_poses() {
+        let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+        for o in [PathOrientation::Fixed, PathOrientation::Follow { up }] {
+            let m = PathMotion::new(line_and_arc(), o);
+            assert_eq!(m.breaks(0.0, 2.0), vec![1.0]);
+            assert!(m.breaks(0.0, 1.0).is_empty() && m.breaks(1.2, 2.0).is_empty());
+            let (pa, pb) = (m.piece(0.0, 1.0).unwrap(), m.piece(1.0, 2.0).unwrap());
+            for k in 0..=10 {
+                let t = k as f64 / 10.0;
+                assert!(same_pose(&pa.pose(t), &m.pose(t), 1e-12), "{o:?} {t}");
+                assert!(
+                    same_pose(&pb.pose(1.0 + t), &m.pose(1.0 + t), 1e-12),
+                    "{o:?} {t}"
+                );
+            }
+            // at the joint each piece moves as it does inside: the line at 10 per unit, the arc
+            // at 5√2 (and turning, for a following frame)
+            let (va, vb) = (pa.twist(1.0), pb.twist(1.0));
+            let y = m.pose(1.0).apply([0.0; 3]);
+            assert!(close(va.velocity(y), [10.0, 0.0, 0.0], 1e-12));
+            let s = 5.0 * 2f64.sqrt();
+            assert!(
+                close(vb.velocity(y), [s, 0.0, 0.0], 1e-9),
+                "{:?}",
+                vb.velocity(y)
+            );
+            match o {
+                PathOrientation::Fixed => assert!(norm(vb.w) == 0.0),
+                PathOrientation::Follow { .. } => {
+                    assert!(close(vb.w, [0.0, 0.0, s / 5.0], 1e-9), "{:?}", vb.w)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_straight_stretch_is_a_slide_and_an_arc_followed_is_a_turn() {
+        let up = Dir::new(0.0, 0.0, 1.0).unwrap();
+        for o in [PathOrientation::Fixed, PathOrientation::Follow { up }] {
+            let m = PathMotion::new(line_and_arc(), o);
+            let line = m.piece(0.0, 1.0).unwrap().steady_on(0.0, 1.0).unwrap();
+            assert!(matches!(line.motion, Steady::Slide { .. }));
+            assert!((line.a, line.b) == (0.0, 10.0));
+            for k in 0..=8 {
+                let t = k as f64 / 8.0;
+                let s = m.pose(t).apply([0.0; 3])[0];
+                let p = line.motion.pose_at(s).then_after(&line.base);
+                assert!(same_pose(&p, &m.pose(t), 1e-12), "{o:?} {t}");
+            }
+            let arc = m.piece(1.0, 2.0).unwrap().steady_on(1.0, 2.0);
+            match o {
+                // a body carried round an arc without turning has no constant twist
+                PathOrientation::Fixed => assert!(arc.is_none()),
+                PathOrientation::Follow { .. } => {
+                    let arc = arc.unwrap();
+                    let Steady::Turn { axis } = arc.motion else {
+                        panic!("{:?}", arc.motion)
+                    };
+                    assert!(close(of_pnt(axis.location()), [10.0, 5.0, 0.0], 1e-12));
+                    assert!(close(of_dir(axis.direction()), [0.0, 0.0, 1.0], 1e-12));
+                    assert!(arc.a == 0.0 && (arc.b - PI / 2.0).abs() <= 1e-12);
+                    for k in 0..=8 {
+                        let t = 1.0 + k as f64 / 8.0;
+                        let c = m.pose(t).apply([0.0; 3]);
+                        let th = (c[0] - 10.0).atan2(5.0 - c[1]);
+                        let p = arc.motion.pose_at(th).then_after(&arc.base);
+                        assert!(same_pose(&p, &m.pose(t), 1e-12), "{t}");
+                    }
+                }
+            }
+            // the whole path is neither
+            assert!(m.steady_on(0.0, 2.0).is_none());
+        }
+    }
+
+    #[test]
+    fn a_straight_path_that_runs_back_is_not_a_slide() {
+        // poles along x out to 10 and back to 6: the curve turns back, so its poses are not
+        // those of a slide run once
+        let c = occt_geom::BSplineCurve::new(
+            vec![
+                Pnt::new(0.0, 0.0, 0.0),
+                Pnt::new(10.0, 0.0, 0.0),
+                Pnt::new(6.0, 0.0, 0.0),
+            ],
+            vec![0.0, 1.0],
+            vec![3, 3],
+            2,
+            false,
+        )
+        .unwrap();
+        let m = PathMotion::new(Arc::new(Curve::BSpline(c)), PathOrientation::Fixed);
+        assert!(m.steady_on(0.0, 1.0).is_none());
+        assert!(
+            m.steady_on(0.0, 0.4).is_some(),
+            "the first part runs one way"
+        );
     }
 }

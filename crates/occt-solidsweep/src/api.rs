@@ -629,13 +629,20 @@ fn loops_close(shape: &Shape) -> bool {
 
 /// The solid `tool` fills under any rigid motion from `t0` to `t1` (see `occt_motion`).
 ///
-/// A motion that is steady ([`RigidMotion::steady`]: a slide, a turn or a screw, at some rate
-/// and offset) takes the steady routes of [`sweep_solid`]. Any other is swept by the general
-/// route: the envelope of the characteristic curves of every instant, fitted within `1e-7` of the
-/// tool's size and certified by its volume against `vol(tool) + ∫ F dt` (the flux of the leading
-/// side). It is refused when some point is passed through twice or the envelope folds, when the
-/// characteristic curves change their arrangement during the motion, or when a face slides
-/// within itself at some instant.
+/// A motion that is steady over the range ([`RigidMotion::steady_on`]: a slide, a turn or a
+/// screw, at some rate and offset, or a path's straight stretch or arc run once) takes the steady
+/// routes of [`sweep_solid`]. Any other is swept by the general route: the envelope of the
+/// characteristic curves of every instant, fitted within `1e-7` of the tool's size and certified
+/// by its volume against `vol(tool) + ∫ F dt` (the flux of the leading side). It is refused when
+/// some point is passed through twice or the envelope folds, when the characteristic curves
+/// change their arrangement during the motion, or when a face slides within itself at some
+/// instant other than an end (faces kept in their own planes throughout sweep planar regions).
+///
+/// A motion with breaks ([`RigidMotion::breaks`]: a path of a line and an arc) is swept piece by
+/// piece, each smooth piece by its own route, and the pieces are united. The union is certified
+/// against the same flux: `vol(tool) + Σ (vol(piece) − vol(tool))`, which it reaches only when no
+/// point is passed through in two pieces. Should that fail, the whole range is tried on the
+/// general route.
 pub fn sweep_solid_general(
     tool: &Shape,
     motion: &dyn RigidMotion,
@@ -643,9 +650,24 @@ pub fn sweep_solid_general(
     t1: f64,
 ) -> Result<Shape> {
     check_range(t0, t1)?;
-    if let Some(f) = motion.steady() {
-        let (a, b) = f.range(t0, t1);
-        return sweep_solid(tool, &Motion::from(f.motion), a, b);
+    let breaks = motion.breaks(t0, t1);
+    if breaks.is_empty() {
+        return smooth_sweep(tool, motion, t0, t1);
+    }
+    match pieces_sweep(tool, motion, t0, t1, &breaks) {
+        Ok(s) => Ok(s),
+        Err(e) => smooth_sweep(tool, motion, t0, t1).map_err(|_| e),
+    }
+}
+
+/// One smooth range: steady when it is, otherwise the general route.
+fn smooth_sweep(tool: &Shape, motion: &dyn RigidMotion, t0: f64, t1: f64) -> Result<Shape> {
+    if let Some(sp) = motion.steady_on(t0, t1) {
+        if sp.base == occt_motion::Pose::identity() {
+            return sweep_solid(tool, &Motion::from(sp.motion), sp.a, sp.b);
+        }
+        let placed = tool.moved(&occt_topo::Location::new(&sp.base.trsf()));
+        return sweep_solid(&placed, &Motion::from(sp.motion), sp.a, sp.b);
     }
     crate::timing::start();
     let tool = &crate::tool::healed(tool)?;
@@ -661,6 +683,72 @@ pub fn sweep_solid_general(
     crate::valid::check(&s, "the swept solid")?;
     crate::timing::mark("checked");
     Ok(s)
+}
+
+/// The pieces between `breaks`, each swept on its own, united and certified (see
+/// [`sweep_solid_general`]).
+fn pieces_sweep(
+    tool: &Shape,
+    motion: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+    breaks: &[f64],
+) -> Result<Shape> {
+    let tool_volume = occt_gprop::volume_properties_eps(tool, 1e-10, false, false)
+        .map_err(|e| SweepError::BadTool(format!("volume: {e}")))?
+        .0
+        .mass()
+        .abs();
+    let mut knots = vec![t0];
+    knots.extend_from_slice(breaks);
+    knots.push(t1);
+    let mut united: Option<Shape> = None;
+    let mut expect = tool_volume;
+    for w in knots.windows(2) {
+        let piece = motion.piece(w[0], w[1]).ok_or_else(|| {
+            SweepError::BadMotion("the motion has breaks but gives no pieces between them".into())
+        })?;
+        let s = smooth_sweep(tool, piece.as_ref(), w[0], w[1])?;
+        let v = occt_gprop::volume_properties_eps(&s, 1e-9, false, false)
+            .map_err(cons("volume"))?
+            .0
+            .mass()
+            .abs();
+        expect += v - tool_volume;
+        united = Some(match united {
+            None => s,
+            Some(u) => {
+                let mut op = occt_bop::Fuse::new(u, s);
+                op.build();
+                if !op.is_done() {
+                    return Err(SweepError::Construction(
+                        "the union of the motion's pieces failed".into(),
+                    ));
+                }
+                op.shape().clone()
+            }
+        });
+    }
+    let out = united.ok_or_else(|| SweepError::Construction("no pieces".into()))?;
+    let v = occt_gprop::volume_properties_eps(&out, 1e-9, false, false)
+        .map_err(cons("volume"))?
+        .0
+        .mass();
+    if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
+        eprintln!(
+            "pieces: {} united, volume {v} expected {expect} ({:.2e})",
+            knots.len() - 1,
+            (v - expect).abs() / expect
+        );
+    }
+    if v.is_nan() || (v - expect).abs() > 1e-6 * expect {
+        return Err(SweepError::Envelope(format!(
+            "the motion's pieces do not unite into what it sweeps (the union has {v:.9}, the motion sweeps {expect:.9}): some point is passed through in two pieces"
+        )));
+    }
+    crate::tolerance::honest(&out)?;
+    crate::valid::check(&out, "the swept solid")?;
+    Ok(out)
 }
 
 /// `workpiece` with everything `tool` passes through under any rigid motion removed: the steady
