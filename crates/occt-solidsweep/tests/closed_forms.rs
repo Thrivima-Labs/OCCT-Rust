@@ -723,3 +723,52 @@ fn gauss_legendre_10() -> ([f64; 10], [f64; 10]) {
     }
     (xs, ws)
 }
+
+/// A pin standing parallel to a screw's axis, taller than the lead, screwed a whole turn: the
+/// turns of its sweep overlap, and the solid is their union (each orbit meets the pin in one
+/// interval, but the motion carries the pin back over itself). The union's cross-sections are
+/// the annulus where every turn covers it, and at the ends the annular sector the pin has
+/// covered so far: at radius r the pin spans `2α(r)` of angle, so a level the pin has covered
+/// for an angle θ is covered over `min(2π, θ + 2α)`.
+#[test]
+fn pin_taller_than_the_lead_screwed_a_whole_turn_is_the_union_of_its_turns() {
+    let (big, r, h, lead) = (10.0, 2.0, 20.0, 4.0);
+    let pin =
+        MakeOneAxis::cylinder_axes(Ax2::from_pnt_dir(Pnt::new(big, 0.0, -5.0), Dir::DZ), r, h)
+            .solid()
+            .unwrap()
+            .into_shape();
+    let axis = Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::DZ);
+    let t = std::time::Instant::now();
+    let s = sweep_solid(&pin, &Motion::screw(axis, lead), 0.0, 2.0 * PI).unwrap();
+    eprintln!("pin screwed a whole turn in {:?}", t.elapsed());
+    // ∫₀^{2π} min(2π, θ + a) dθ = 2π² + 2πa − a²/2, over the radii by r = big − r cos u
+    let (x, w) = gauss_legendre_10();
+    let n = 64;
+    let mut ends = 0.0;
+    for i in 0..n {
+        for k in 0..10 {
+            let u = PI * (i as f64 + 0.5 + 0.5 * x[k]) / n as f64;
+            let rr = big - r * u.cos();
+            let a = 2.0
+                * ((rr * rr + big * big - r * r) / (2.0 * big * rr))
+                    .clamp(-1.0, 1.0)
+                    .acos();
+            let g = 2.0 * PI * PI + 2.0 * PI * a - 0.5 * a * a;
+            ends += 0.5 * w[k] * PI / n as f64 * g * rr * r * u.sin();
+        }
+    }
+    let full = PI * ((big + r).powi(2) - (big - r).powi(2)) * (h - lead);
+    let ve = full + lead / PI * ends;
+    let v = vol(&s);
+    eprintln!(
+        "pin screwed a whole turn: volume {v} vs {ve} ({:.2e})",
+        rel(v, ve)
+    );
+    assert!(rel(v, ve) < 1e-8);
+    assert!(closed(&s));
+    assert!(occt_check::Analyzer::new(&s, true)
+        .unwrap()
+        .is_valid_shape()
+        .unwrap());
+}

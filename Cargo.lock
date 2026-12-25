@@ -865,6 +865,7 @@ dependencies = [
  "occt-brepadaptor",
  "occt-brepbuilder",
  "occt-brepbuilder2",
+ "occt-check",
  "occt-classify",
  "occt-convert",
  "occt-extrema2",

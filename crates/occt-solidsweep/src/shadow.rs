@@ -826,6 +826,41 @@ fn build<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4], full: bool) -> Result<
             s1: c.span(),
         });
     }
+    // A candidate whose shadow comes back over itself (a line along a screw's axis, longer than
+    // the lead: its shadow in helical coordinates is a circle, gone round once per lead) is cut
+    // where it does, into pieces that coincide, and so are aliases of one another below.
+    let mut k = 0;
+    while k < sh.cands.len() {
+        let rec = recurrences(&sh, k);
+        if rec.is_empty() {
+            k += 1;
+            continue;
+        }
+        let c = sh.cands[k].clone();
+        let (a, b) = c.range();
+        let mut ts = vec![a];
+        ts.extend(rec);
+        ts.push(b);
+        let pieces: Vec<Cand> = ts
+            .windows(2)
+            .map(|w| match c {
+                Cand::Edge { edge, .. } => Cand::Edge {
+                    edge,
+                    t0: w[0],
+                    t1: w[1],
+                },
+                Cand::Contact { curve, .. } => Cand::Contact {
+                    curve,
+                    s0: w[0],
+                    s1: w[1],
+                },
+                Cand::Line { .. } => unreachable!("lines are added later"),
+            })
+            .collect();
+        let np = pieces.len();
+        sh.cands.splice(k..k + 1, pieces);
+        k += np;
+    }
     // Candidates whose shadows coincide point for point (the two rims of a drum along a slide)
     // are one: keeping both would only split each at every point of the other.
     let mut keep = vec![true; sh.cands.len()];
@@ -847,8 +882,28 @@ fn build<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4], full: bool) -> Result<
                 .map(|k| sh.eval(j, aj + (bj - aj) * k as f64 / 8.0))
                 .collect();
             let near = |p: &V2, q: &V2| dist2(*p, *q) <= 1e-10 * tool.scale;
+            // point for point at proportional parameters, or (the pieces of one curve whose
+            // shadow goes round over itself, parameterized unevenly: a characteristic curve's
+            // turns) with the same ends and each one's points on the other
+            let same_source = matches!(
+                (&sh.cands[i], &sh.cands[j]),
+                (Cand::Edge { edge: a, .. }, Cand::Edge { edge: b, .. }) if a == b
+            ) || matches!(
+                (&sh.cands[i], &sh.cands[j]),
+                (Cand::Contact { curve: a, .. }, Cand::Contact { curve: b, .. }) if a == b
+            );
+            let same_ends = same_source
+                && ((near(&pi[0], &pj[0]) && near(&pi[8], &pj[8]))
+                    || (near(&pi[0], &pj[8]) && near(&pi[8], &pj[0])));
             if pi.iter().zip(&pj).all(|(p, q)| near(p, q))
                 || pi.iter().zip(pj.iter().rev()).all(|(p, q)| near(p, q))
+                || (same_ends
+                    && pj
+                        .iter()
+                        .all(|q| off_shadow(&sh, i, *q) <= 1e-10 * tool.scale)
+                    && pi
+                        .iter()
+                        .all(|p| off_shadow(&sh, j, *p) <= 1e-10 * tool.scale))
             {
                 *kj = false;
                 alias[i].push(sh.cands[j].clone());
@@ -1511,4 +1566,84 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
     }
     sh.loops = loops;
     Ok(())
+}
+
+/// The parameters inside candidate `c` where its shadow comes back onto its own start running
+/// along itself the same way: where the shadow covers itself over again, not where it crosses.
+fn recurrences(sh: &Shadow, c: usize) -> Vec<f64> {
+    let (a, b) = sh.cands[c].range();
+    let scale = sh.tool.scale;
+    let n = 256;
+    let q0 = sh.eval(c, a);
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    let golden = |f: &dyn Fn(f64) -> f64, mut lo: f64, mut hi: f64| -> f64 {
+        for _ in 0..200 {
+            let (x, y) = (hi - g * (hi - lo), lo + g * (hi - lo));
+            if f(x) < f(y) {
+                hi = y;
+            } else {
+                lo = x;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    // the distance of `p` from the shadow's first stretch, up to `w` along the candidate
+    let delta = 1e-3 * (b - a);
+    let off_start = |p: V2, w: f64| -> f64 {
+        let d = |s: f64| dist2(sh.eval(c, s), p);
+        let m = 64;
+        let k = (0..=m)
+            .min_by(|&i, &j| {
+                d(a + w * i as f64 / m as f64).total_cmp(&d(a + w * j as f64 / m as f64))
+            })
+            .unwrap_or(0);
+        let h = w / m as f64;
+        let s0 = a + h * k as f64;
+        d(golden(&d, (s0 - h).max(a), s0 + h))
+    };
+    let f = |t: f64| dist2(sh.eval(c, t), q0);
+    let ts: Vec<f64> = (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect();
+    let fs: Vec<f64> = ts.iter().map(|&t| f(t)).collect();
+    let mut out = Vec::new();
+    for i in 1..n {
+        if !(fs[i] <= fs[i - 1] && fs[i] <= fs[i + 1]) {
+            continue;
+        }
+        let t = golden(&f, ts[i - 1], ts[i + 1]);
+        if f(t) > 1e-9 * scale || t - a <= 4.0 * delta || b - t <= 2.0 * delta {
+            continue;
+        }
+        // running on along its start the same way, not crossing or touching it (one arriving
+        // back along its start runs on past it, off the start's stretch; a shadow that folds
+        // back over itself is split at its cusps and their mirror points instead)
+        let tol = 1e-8 * scale;
+        let along = |w: f64| off_start(sh.eval(c, t + w), 0.5 * (t - a)) <= tol;
+        if along(delta) && along(2.0 * delta) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// The distance of `p` from the shadow of candidate `c`.
+fn off_shadow(sh: &Shadow, c: usize, p: V2) -> f64 {
+    let (a, b) = sh.cands[c].range();
+    let d = |s: f64| dist2(sh.eval(c, s), p);
+    let m = 64;
+    let h = (b - a) / m as f64;
+    let k = (0..=m)
+        .min_by(|&i, &j| d(a + h * i as f64).total_cmp(&d(a + h * j as f64)))
+        .unwrap_or(0);
+    let s0 = a + h * k as f64;
+    let (mut lo, mut hi) = ((s0 - h).max(a), (s0 + h).min(b));
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    for _ in 0..200 {
+        let (x, y) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        if d(x) < d(y) {
+            hi = y;
+        } else {
+            lo = x;
+        }
+    }
+    d(0.5 * (lo + hi))
 }

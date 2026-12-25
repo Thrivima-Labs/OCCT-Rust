@@ -82,26 +82,42 @@ fn partial(
             }
         }
     }
-    let fr = &fr;
-    let sref = angular_frame(tl, fr)?;
     let pts = tl.samples(24);
-    if let Frame::Axial { k, .. } = *fr {
-        if k == 0.0 {
-            // the turn must not bring the tool back over where it started
-            let mut lo = f64::INFINITY;
-            let mut hi = f64::NEG_INFINITY;
-            for p in &pts {
-                let (_, s) = fr.project(*p, sref);
-                lo = lo.min(s);
-                hi = hi.max(s);
-            }
-            if (t1 - t0) + (hi - lo) >= 2.0 * PI - 1e-3 {
-                return Err(SweepError::Envelope(
-                    "the turn carries the tool round onto where it started; only a whole turn is swept then".into(),
-                ));
+    // Axial coordinates hold one branch of angles: the sweep must fit in it. A turn that does not
+    // brings the tool back over where it started; a screw that does not may bring it back over
+    // its earlier turns (a pin taller than the lead), and is swept in global helical
+    // coordinates, where the paths are whole helices (the layered route unites the turns).
+    if let Frame::Axial { k, .. } = fr {
+        let sref = angular_frame(tl, &fr)?;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for p in &pts {
+            let (_, s) = fr.project(*p, sref);
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+        // (the samples are a hair inside the tool's angular extent: the margin covers it)
+        if (t1 - t0) + (hi - lo) >= 2.0 * PI - 1e-3 {
+            match motion {
+                Motion::Screw { axis, .. } if k != 0.0 => {
+                    fr = Frame::helical(axis, k);
+                    // the turns overlap where a helix meets the tool more than once: the
+                    // layered route, which also says when none does
+                    let win = shadow_box(&fr, 0.0, &pts, 0.05 * tl.scale);
+                    if let Some(s) = crate::layered::layered_solid(tl, &fr, t0, t1, win)? {
+                        return Ok((s, true));
+                    }
+                }
+                _ => {
+                    return Err(SweepError::Envelope(
+                        "the turn carries the tool round onto where it started; only a whole turn is swept then".into(),
+                    ))
+                }
             }
         }
     }
+    let fr = &fr;
+    let sref = angular_frame(tl, fr)?;
     // the certificate: the motion sweeps (t1 − t0) times the shadow's measure in orbit coordinates
     let window = shadow_box(fr, sref, &pts, 0.05 * tl.scale);
     let sh = build_shadow(tl, *fr, window)?;
