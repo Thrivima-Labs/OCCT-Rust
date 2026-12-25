@@ -112,8 +112,16 @@
 //! vertices, edges, wires, faces, shells with their orientation, solids). The certificates
 //! measure the solid; a solid whose parts overlap one another measures right too, the overlap
 //! counted twice, and only the check sees it. A failure, or a check that cannot be completed,
-//! is a refusal. It costs 1–5% of a call (0.8–8 ms on the a2 repros).
+//! is a refusal. Before the gate, every edge's tolerance is raised to the deviation between its
+//! 3D curve and its pcurves, measured densely (`tolerance`: every knot span of both curves, the
+//! largest sample refined); `BRepCheck`'s 23 samples miss the peaks between fitted curves, and a
+//! tolerance below the true gap makes Booleans downstream fragile (a drum a hair off edge-on,
+//! whose shadow ends in slivers 5e-8 wide, failed the gate without it). It costs 1–5% of a call (0.8–8 ms on the a2 repros).
 //! `OCCT_SWEEP_TIMING=1` prints the time of each stage.
+//!
+//! An envelope whose coarse volume (Gauss–Kronrod to 1e-4, a few milliseconds) is already ten
+//! times its error estimate off the certificate's value is refused without the fine integral
+//! (hundreds of milliseconds): the screen can only refuse a route early, never pass a solid.
 //!
 //! Faces whose boundary runs into a pole along one meridian and out along another with no
 //! degenerate edge (the corner balls `MakeOffsetShape` makes) get one first (`tool::healed`).
@@ -264,6 +272,7 @@ mod profile;
 mod shadow;
 mod sheetcurve;
 mod timing;
+mod tolerance;
 mod tool;
 mod v3;
 mod valid;

@@ -990,11 +990,16 @@ pub(crate) fn envelope_solid(
 
     // 6. sew, close, certify
     let solid = sew_solid(&faces, max_tol, scale)?;
+    let expect = tool_volume + expect_extra;
+    if let Some(v) = crate::envelope::volume_far_off(&solid, expect) {
+        return Err(SweepError::Envelope(format!(
+            "the envelope does not bound the swept volume (it has about {v:.6}, the motion sweeps {expect:.9}): some path of the motion meets the tool twice, or the envelope folds through itself"
+        )));
+    }
     let v = occt_gprop::volume_properties_eps(&solid, 1e-9, false, false)
         .map_err(cons("volume"))?
         .0
         .mass();
-    let expect = tool_volume + expect_extra;
     if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
         eprintln!(
             "envelope: volume {v} expected {expect} ({:.2e})",
@@ -1094,4 +1099,22 @@ pub(crate) fn motion_trsf(fr: &Frame, t: f64) -> occt_gp::Trsf {
         }
     }
     tr
+}
+
+/// The solid's volume, when a coarse integral (Gauss–Kronrod to 1e-4, a few milliseconds where the
+/// certifying one to 1e-9 takes hundreds) already puts it ten times its error estimate (the
+/// Kronrod estimate, itself far above the error it bounds), and at least 1e-3, away from
+/// `expect`: a certificate that would certainly fail, refused without the fine integral.
+/// Otherwise `None`, and the fine integral decides; so the screen can only refuse a route early,
+/// never pass a solid.
+pub(crate) fn volume_far_off(solid: &Shape, expect: f64) -> Option<f64> {
+    let (p, rel) =
+        occt_gprop::volume_properties_gk(solid, 1e-4, false, false, false, false, false).ok()?;
+    let v = p.mass();
+    let off = (v - expect).abs();
+    (v.is_finite()
+        && rel.is_finite()
+        && off > 1e-3 * expect.abs()
+        && off > 10.0 * rel * v.abs().max(expect.abs()))
+    .then_some(v)
 }

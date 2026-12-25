@@ -148,7 +148,14 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   - **The gate.** Every result now passes occt-check (closure, orientation, BRepCheck) before it is
     returned, at 1–5% of a call. A failure is refused, never returned.
   - **Speed.** Wall pcurves are refined on their own error only. The path certificate skips faces made
-    of paths and pieces outside a face's box. square-bar-screwed-partway went from 5.9 s to 0.5 s.
+    of paths and pieces outside a face's box. square-bar-screwed-partway went from 5.9 s to 0.5 s. An
+    envelope that a coarse volume (Gauss–Kronrod, 1e-4) already puts far off its certificate is refused
+    without the fine integral (bar-swung 1.25 s -> 0.82 s). The layered volume certificate (adaptive
+    gprop to 1e-9) stays the largest cost; OCCT takes the same time on the same solid (436 ms on bar-swung).
+  - **Honest tolerances.** Every edge's tolerance now covers the dense deviation between its 3D curve
+    and each pcurve (it was up to 6.9 times below it). Together with skipping internal and external
+    edges in the loop check, this makes the cuts of t-slot-round-a-corner and bull-nose-along-line-arc-line,
+    and the drum 2e-6° off edge-on, pass.
 
 ## Open follow-ups across crates
 

@@ -48,6 +48,8 @@ pub fn sweep_solid(tool: &Shape, motion: &Motion, t0: f64, t1: f64) -> Result<Sh
     crate::timing::start();
     let s = solid(tool, motion, t0, t1)?;
     crate::timing::mark("swept solid");
+    crate::tolerance::honest(&s)?;
+    crate::timing::mark("tolerances");
     crate::valid::check(&s, "the swept solid")?;
     crate::timing::mark("checked");
     Ok(s)
@@ -210,6 +212,8 @@ pub fn sweep_cut(
     crate::timing::start();
     let (swept, layered) = within(workpiece, tool, motion, t0, t1)?;
     crate::timing::mark("swept solid");
+    crate::tolerance::honest(&swept)?;
+    crate::timing::mark("tolerances");
     crate::valid::check(&swept, "the swept solid")?;
     crate::timing::mark("swept solid checked");
     let mut op = occt_bop::Cut::new(workpiece.clone(), swept.clone());
@@ -297,6 +301,8 @@ pub fn sweep_within(
     crate::timing::start();
     let s = within(workpiece, tool, motion, t0, t1)?.0;
     crate::timing::mark("swept solid");
+    crate::tolerance::honest(&s)?;
+    crate::timing::mark("tolerances");
     crate::valid::check(&s, "the swept solid")?;
     crate::timing::mark("checked");
     Ok(s)
@@ -594,7 +600,13 @@ fn loops_close(shape: &Shape) -> bool {
             let mut ex = Explorer::find(wx.current(), ShapeEnum::Edge);
             while ex.more() {
                 let e = Edge::from_shape_unchecked(ex.current().clone());
-                if !bt::degenerated(&e) {
+                // Internal and external edges bound nothing (a fuse leaves pieces of a tangent
+                // profile inside a face, dangling, as OCCT does): only the loops are checked.
+                let bounding = !matches!(
+                    ex.current().orientation(),
+                    occt_topo::Orientation::Internal | occt_topo::Orientation::External
+                );
+                if bounding && !bt::degenerated(&e) {
                     let (va, vz) = (first_vertex(&e, true), last_vertex(&e, true));
                     if va.as_shape().is_null() || vz.as_shape().is_null() {
                         return false;
@@ -644,6 +656,8 @@ pub fn sweep_solid_general(
         .mass()
         .abs();
     let s = crate::general::general_solid(&tl, motion, t0, t1, tool_volume)?;
+    crate::tolerance::honest(&s)?;
+    crate::timing::mark("tolerances");
     crate::valid::check(&s, "the swept solid")?;
     crate::timing::mark("checked");
     Ok(s)
@@ -680,4 +694,62 @@ pub fn sweep_cut_general(
     }
     crate::valid::check(&out, "the workpiece less the sweep")?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use occt_brepbuilder::{MakeEdge, MakeFace, MakePolygon};
+    use occt_geom::{HSurface, Plane, Surface};
+    use occt_gp::{Ax3, Pnt};
+    use occt_topo::topods::Builder;
+    use std::sync::Arc;
+
+    /// A face with an internal edge dangling inside it (as a fuse of a slide and an arc sweep
+    /// leaves, from the tangent profile at the join) has closed loops; only the internal edge
+    /// has no vertices taken as its ends.
+    #[test]
+    fn an_internal_dangling_edge_leaves_the_loops_closed() {
+        let pts = [
+            Pnt::new(0.0, 0.0, 0.0),
+            Pnt::new(4.0, 0.0, 0.0),
+            Pnt::new(4.0, 3.0, 0.0),
+            Pnt::new(0.0, 3.0, 0.0),
+        ];
+        let outer = MakePolygon::from_points(&pts, true)
+            .unwrap()
+            .wire()
+            .unwrap()
+            .clone();
+        let plane: HSurface = Arc::new(Surface::Plane(Plane::new(Ax3::default())));
+        let mut mf = MakeFace::surface_wire(&plane, &outer, true).unwrap();
+        let inner = MakeEdge::from_points(&Pnt::new(1.0, 1.0, 0.0), &Pnt::new(2.0, 1.5, 0.0))
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone();
+        let b = Builder;
+        let w = b.make_wire();
+        b.add(
+            w.as_shape(),
+            &inner.as_shape().oriented(occt_topo::Orientation::Internal),
+        )
+        .unwrap();
+        mf.add(&w).unwrap();
+        let face = mf.face_result().unwrap().clone().into_shape();
+        assert!(loops_close(&face));
+        // an open loop is still found
+        let open = MakePolygon::from_points(&pts[..3], false)
+            .unwrap()
+            .wire()
+            .unwrap()
+            .clone();
+        let face = MakeFace::surface_wire(&plane, &open, true)
+            .unwrap()
+            .face_result()
+            .unwrap()
+            .clone()
+            .into_shape();
+        assert!(!loops_close(&face));
+    }
 }
