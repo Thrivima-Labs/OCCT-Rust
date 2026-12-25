@@ -288,6 +288,18 @@ pairs the blank's triangles with each other, the blank being one embedded surfac
 (`RawShell::embedded`), nor seeds from triangles farther outside the blank than eight mean
 edges.)
 
+*Pose cache, face boxes once.* Profiles of the slowest cases (one thread) put 27% of a
+tumbling torus in the canal sheets' frames, each evaluation recomputing every step's sine and
+cosine. `CompoundMotion::turns_at(t)` gives each step's `(sin, cos)`, and `apply_d1_with` /
+`apply_vec_with` use them through `rotate_vec_sc`, the arithmetic `rotate_vec` itself ends in:
+the canal keeps the last pose per thread (context id, `t`'s bits), and its outputs are the same
+to the bit (tori half, thin, torus, full; hypoid, cube, worm wheel compared whole). Face boxes are
+computed once per face. Not done: the worm wheel's face boxes are dominated by golden-section
+refinements (about 80k, some 4.8M curve points), because near-flat coordinates sampled at
+rounding noise make many samples local extremes. Skipping them needs a proved bound on the
+coordinate's bend between samples, or the box stops being exact. Caching the 257 samples per
+edge for its other side saves 1.5%.
+
 The scan over ×1.08 … ×1.15 in steps of 0.0025 (29 tubes, `volume_properties_eps` 1e-9) all build:
 
 | tube × | volume | area |
@@ -341,7 +353,18 @@ The sweep found three refusals with general causes, now fixed:
   leaves through the ring's outer radius): where that curve meets the tip edge, the flank's sheet
   near one point covers the edge's whole path, so the tip edge's ribbon jumps from `[t_c, ∞)` to
   `(−∞, t_c]` and has to be glued to the flank blown up at that point, as the canal's conical
-  points are. Spiroid and tapered threads need tapered worms, bevel and hypoid the polyhedral
+  points are. Round 7 analysis (not built): at that point the contact time's numerator
+  `r (a_y + r cos θ − N l)` does not vanish (for the helicon, `N l = a_y`, it is `r² cos θ`, and
+  `θ ≈ ±77.6°` there), so the contact times meet at no finite point. The edge's contact
+  conditions are linear in `t`: `n·v(t) = α + β t`, the flank's `β ∝ n_y` (the velocity's only
+  `t`-dependent part is `(l t/N) ŷ`). Its `β` changes sign at the curve while `α` keeps its
+  own, so the edge's active set (both conditions) is a bounded interval on one side and a
+  half-line on the other, over a whole range of `θ` and not only near the curve. Charted by
+  `w = 1/t`, the flank's contact curve `w = −β/α` is smooth through the pole. The build this
+  needs: corner pieces over `(θ, w)` with curvilinear sides glued to the flank's tip side
+  parametrised alike, and free sides at `|t| = T` (a placed point is at least `|p_x − l t|`
+  from the gear's axis, so `T = (max |p_x| + ρ_max)/|l|` proves them outside the blank).
+  Spiroid and tapered threads need tapered worms, bevel and hypoid the polyhedral
   sheets below.
 - Polyhedral tools (`poly`). Seen from the tool a body point moves at `W = ω_b × p + v_b`; face
   `j` bounds the swept solid where `g_j = W · n_j = 0`, a segment across it (linear in `p`), an
