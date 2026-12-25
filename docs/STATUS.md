@@ -425,6 +425,36 @@ One rule, for every builder that grows or shrinks a solid around a hole or a rou
   keep their degenerated pole edge; dropping it left each such face's wire open in UV, and
   every one of those solids failed BRepCheck in memory (they read back valid).
 
+## Triangles that close
+
+The triangles of a closed solid must close: each side used once each way (`occt-io/tests/stl_closes.rs`). Graded by
+its triangles instead of its STEP file, 76 of brep-bench's 705 cases failed; four faults and what replaced them:
+
+- **An edge used at two places** (the rims of a prism, the ends of a slide) had the interior points of both at the
+  first: `edge_discret::to_curve_adaptor` handed `GCPnts` the bare curve without the edge's location. A porting
+  mistake.
+- **A placed face was placed twice** by `MeshResult::triangulation_for_face` and by `HLRBRep_PolyAlgo`, the nodes
+  being placed already. The nodes now stay as they were made, and `MeshResult::occurrence_of` says which triangles an
+  occurrence of a face has and what moves them there. The polyhedral hidden-line algorithm also tells edges apart by
+  their location now, as OCCT's `IsSame` map does. A porting mistake.
+- **A face is meshed at each of its places in one shell** (`model_builder::face_homes`), where OCCT meshes a TShape
+  once: its rims there are other edges, cut by other neighbours. A shell used again (parts of an assembly) is still
+  meshed once. A departure from OCCT.
+- **Triangles with their corners on one line** (at the apex of a cone, two nodes of a ruling with the pole) were
+  dropped from the STL by an absolute area of 5e-13, which opens the mesh, and loses every triangle of a part a few
+  microns across. `tidy::merge_flat_triangles` gives the middle corner to the neighbour across the long side, and
+  the writer drops only a triangle two of whose corners are written as one point. A departure: OCCT keeps the flat
+  triangles, without a normal.
+- **Two faces joining the same two points of their shared rim** (tangent sheets, as in Viviani's cut) put four
+  triangles on one segment: `tidy::part_shared_chords` cuts all but one of them. A departure.
+
+Still open, 15 of the 76 (`int-scratch/meshbad.sh` in the benchmark notes): plane faces whose chords cross because the
+face is narrower than the deflection, or with an ear left out beside an arc (cnc/flat-end-mill-profile,
+swept/key-carried-along-a-spline, cnc/pocket-with-an-island; OCCT 7.9.3 leaves the same holes), a face that fails
+outright (fillet/variable-radius-to-a-point), trimmed tori (offset/reuleaux-tetrahedron-grown, offset/meissner-body-grown),
+fillet/nurbs-cylinder-rim, fillet/drafted-cross-inside-corners-run-into-its-rounds, swept/tumbling-cube, and solids
+thinner than the deflection asked for.
+
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
 - bopds (PaveFiller MakeBlocks): a section pave block whose ends lie on an existing ON/IN edge (its vertices, or on
