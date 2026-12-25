@@ -41,6 +41,7 @@ pub mod shape_upgrade;
 pub mod split_curve;
 pub mod split_surface;
 pub mod tool;
+mod union_edge;
 pub mod unify_same_domain;
 pub mod wire_divide;
 
