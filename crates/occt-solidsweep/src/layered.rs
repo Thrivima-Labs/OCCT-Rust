@@ -445,6 +445,14 @@ fn contour_point(
         }
     }
     let guess = if same >= 0.0 { g1 } else { g2 };
+    // Contours that coincide at proportional parameters (the two ends of a box about a turn's
+    // axis through its middle) are met there exactly. Newton is not needed, and where the
+    // shadow runs back on itself (its speed zero at the end of an arc) it would settle only to
+    // the square root of the precision and leave the samples too rough to fit.
+    let pg = cand_point(sh, curves, al, guess)?;
+    if dist2(sh.fr.project(pg, sh.sref).0, q) <= 1e-13 * sh.tool.scale {
+        return Ok(pg);
+    }
     let mut x = guess;
     let (lo, hi) = (b0.min(b1), b0.max(b1));
     let h = 1e-7 * (hi - lo);
@@ -597,7 +605,28 @@ fn fit(
         };
         let ((ta2, ta3), (tb2, tb3)) = match ends {
             Some(((ua, pa), (ub, pb))) => ((Some(ua), pa), (Some(ub), pb)),
-            None => (tangent(0, 1, 2, d), tangent(m - 1, m - 2, m - 3, -d)),
+            None => {
+                // where the curve stops at the end (its speed in the arc's parameter zero: an
+                // alias that runs on past the fold of the arc's own contour), the three-point
+                // derivative is noise of either sign; the way in is then the chord to the next
+                // sample, `p(a + d) − p(a)` being `p″d²/2` there
+                let mean = norm(sub(all[m - 1].1, all[0].1)) / (b - a);
+                let robust = |t: (Option<V2>, V3), i0: usize, i1: usize, h: f64| {
+                    if norm(t.1) > 1e-4 * mean {
+                        return t;
+                    }
+                    let p = mul(sub(all[i1].1, all[i0].1), 1.0 / h);
+                    let uv = match (uv_of(i0), uv_of(i1)) {
+                        (Some(x), Some(y)) => Some([(y[0] - x[0]) / h, (y[1] - x[1]) / h]),
+                        _ => None,
+                    };
+                    (uv, p)
+                };
+                (
+                    robust(tangent(0, 1, 2, d), 0, 1, d),
+                    robust(tangent(m - 1, m - 2, m - 3, -d), m - 1, m - 2, -d),
+                )
+            }
         };
         // the samples proper: a, grid, b
         let skip = if ends.is_none() { 3 } else { 1 };
@@ -1435,15 +1464,55 @@ pub(crate) fn layered_solid(
         )));
     }
     crate::timing::mark("layered: volume certified");
-    certify_paths(&solid, &mut ob, fr, sref, t0, t1, &sh)?;
+    certify_paths(&solid, fr, sref, t0, t1, &sh)?;
     crate::timing::mark("layered: paths certified");
     Ok(Some(solid))
 }
 
 /// The solid's crossings with a grid of paths over the shadow against the exact `S(q)`.
+/// Whether the path through `q` crosses the swept solid (`ob_r`) where the exact sweep of the
+/// tool (`ob`) does: `Ok(false)` when it grazes either and says nothing.
+#[allow(clippy::too_many_arguments)]
+fn path_agrees(
+    ob: &mut Orbits,
+    ob_r: &mut Orbits,
+    fr: &Frame,
+    q: V2,
+    sref: f64,
+    t0: f64,
+    t1: f64,
+    scale: f64,
+) -> Result<bool> {
+    let (Some(h), Some(hr)) = (ob.hits(q)?, ob_r.hits(q)?) else {
+        return Ok(false);
+    };
+    let mut want = Vec::new();
+    for (a, z) in groups(&h, t1 - t0) {
+        want.push(h[a].s + t0);
+        want.push(h[z].s + t1);
+    }
+    let got: Vec<f64> = hr.iter().map(|x| x.s).collect();
+    let speed = norm(fr.velocity(fr.lift(q, sref))).max(1e-300);
+    let ok = want.len() == got.len()
+        && want.iter().zip(&got).all(|(w, g)| {
+            let mut d = w - g;
+            if fr.is_axial() {
+                d -= 2.0 * std::f64::consts::PI * (d / (2.0 * std::f64::consts::PI)).round();
+            }
+            d.abs() * speed <= 1e-6 * scale
+        });
+    if !ok {
+        return Err(SweepError::Envelope(format!(
+            "the layered sweep disagrees with the exact sweep along a path ({} crossings, the motion makes {})",
+            got.len(),
+            want.len()
+        )));
+    }
+    Ok(true)
+}
+
 fn certify_paths(
     solid: &Shape,
-    ob: &mut Orbits,
     fr: &Frame,
     sref: f64,
     t0: f64,
@@ -1451,13 +1520,11 @@ fn certify_paths(
     sh: &Shadow,
 ) -> Result<()> {
     let scale = sh.tool.scale;
-    let res = Tool::new(solid)?;
     let sref_r = if fr.is_axial() {
         sref + 0.5 * (t0 + t1)
     } else {
         sref
     };
-    let mut ob_r = Orbits::new(&res, *fr, sref_r)?;
     // the shadow's box, from the arcs
     let mut b = [
         f64::INFINITY,
@@ -1475,39 +1542,53 @@ fn certify_paths(
     }
     let n = 17;
     let (ja, jb) = (0.381966011250105, 0.267949192431123);
-    let mut checked = 0;
+    let mut qs: Vec<V2> = Vec::with_capacity(n * n);
     for i in 0..n {
         for j in 0..n {
-            let q = [
+            qs.push([
                 b[0] + (b[1] - b[0]) * ((i as f64 + ja) / n as f64),
                 b[2] + (b[3] - b[2]) * ((j as f64 + jb) / n as f64),
-            ];
-            let (Some(h), Some(hr)) = (ob.hits(q)?, ob_r.hits(q)?) else {
-                continue;
-            };
-            let mut want = Vec::new();
-            for (a, z) in groups(&h, t1 - t0) {
-                want.push(h[a].s + t0);
-                want.push(h[z].s + t1);
-            }
-            let got: Vec<f64> = hr.iter().map(|x| x.s).collect();
-            let speed = norm(fr.velocity(fr.lift(q, sref))).max(1e-300);
-            let ok = want.len() == got.len()
-                && want.iter().zip(&got).all(|(w, g)| {
-                    let mut d = w - g;
-                    if fr.is_axial() {
-                        d -=
-                            2.0 * std::f64::consts::PI * (d / (2.0 * std::f64::consts::PI)).round();
-                    }
-                    d.abs() * speed <= 1e-6 * scale
-                });
-            if !ok {
-                return Err(SweepError::Envelope(format!(
-                    "the layered sweep disagrees with the exact sweep along a path ({} crossings, the motion makes {})",
-                    got.len(),
-                    want.len()
-                )));
-            }
+            ]);
+        }
+    }
+    // the paths are independent: each thread meets them with its own intersectors (the results
+    // come back in order, so the first disagreement reported is the same on any number of cores)
+    // (the tools hold caches no two threads may share: each run of paths builds its own from the
+    // shapes; the runs are fixed by the grid alone, so the answer is the same on any number of
+    // cores)
+    let tool_shape = sh.tool.shape.clone();
+    let curves = &sh.curves;
+    let fr_c = *fr;
+    let runs = occt_parallel::threads().clamp(1, n);
+    let mut chunks: Vec<Vec<V2>> = qs
+        .chunks(qs.len().div_ceil(runs))
+        .map(|c| c.to_vec())
+        .collect();
+    let per_run: Vec<Result<Vec<bool>>> = occt_parallel::map_mut(
+        true,
+        true,
+        &mut chunks,
+        &mut (),
+        || (),
+        |_, _, run| -> Result<Vec<bool>> {
+            let (tool, res) = (Tool::new(&tool_shape)?, Tool::new(solid)?);
+            let mut ob = Orbits::new(&tool, fr_c, sref)?.with_contours(curves);
+            let mut ob_r = Orbits::new(&res, fr_c, sref_r)?;
+            run.iter()
+                .map(|q| path_agrees(&mut ob, &mut ob_r, &fr_c, *q, sref, t0, t1, scale))
+                .collect()
+        },
+    );
+    let mut out: Vec<Result<bool>> = Vec::new();
+    for r in per_run {
+        match r {
+            Ok(v) => out.extend(v.into_iter().map(Ok)),
+            Err(e) => out.push(Err(e)),
+        }
+    }
+    let mut checked = 0;
+    for r in out {
+        if r? {
             checked += 1;
         }
     }

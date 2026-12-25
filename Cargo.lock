@@ -881,6 +881,7 @@ dependencies = [
  "occt-io",
  "occt-motion",
  "occt-offset",
+ "occt-parallel",
  "occt-prim",
  "occt-sewing",
  "occt-shapeanalysis",

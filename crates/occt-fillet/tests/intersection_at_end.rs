@@ -272,8 +272,10 @@ fn root_round_ends_on_a_tangent_notch_wall() {
         ana.is_valid(&s).unwrap(),
         "the rounded part is a valid solid"
     );
-    let v = brep_gprop::volume_properties(&s, false, false)
+    // Integrated adaptively: the fixed Gauss rule alone is off by about 1e-9 on these faces.
+    let v = brep_gprop::volume_properties_eps(&s, 1e-13, false, false)
         .unwrap()
+        .0
         .mass();
     assert!(
         (v - NOTCH_GOLDEN).abs() <= 1e-9 * NOTCH_GOLDEN,

@@ -181,6 +181,28 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     arc: 384 exactly (8e-10) fixed, 0.36 s; following, the slide and the turn united, 0.9 s. A ball
     along a line and an arc whose speed jumps at the joint was refused (its certificate off by 2.3e-5,
     the kink inside a time interval); it now passes at 2e-8.
+  - **Speed: the layered path certificate.** Its 289 paths run in parallel (each run of paths with its
+    own intersectors; the runs are fixed by the grid, so the answer does not depend on the cores),
+    and a turn's paths are met as circles rather than their degree-9 interpolants. flat-ring-swung
+    1.15 s -> 0.62 s at 3 threads (paths certified 634 -> 180 ms; 450 ms on one core);
+    square-bar-screwed 550 -> 417 ms, pin-screwed-whole-turn 739 -> 537 ms. Repro statuses and
+    volumes unchanged.
+  - **Tools built any way (a1's prism box).** A box from a sketch and an extrude (MakePrism) turned
+    about an axis through its middle was refused: two bottom edges whose shadows coincide run
+    opposite ways, and the layered route matched them at proportional parameters as if they ran
+    the same way. Aliases are now stored running alongside the arc they stand for, and an alias
+    stopping at the arc's end (speed zero there) gets its end tangent from the chord, not from a
+    three-point derivative of noise. tests/tool_construction.rs sweeps one box built four ways
+    (MakeBox, prism up, prism down from a reversed sketch, six faces sewn with scrambled wires)
+    under a slide, a slide along its faces, a turn, a screw and a path, all equal (2e-10 against
+    the turn's closed form).
+  - **Paths joined without Booleans.** Pieces whose envelopes run on through a joint (a round mill
+    along a tangent line-arc-line) are sewn: caps at the joints dropped, planar regions in the tool's
+    flat planes rebuilt from the free edges. Steady pieces' volumes (and the union's) use the boundary
+    integrator, one frame per piece. bull-nose-along-line-arc-line as one PathMotion through
+    `sweep_cut_general`: 0.44 s, 7.8e-12 against the closed form (the old runner 0.62 s; three
+    `sweep_cut`s in sequence 3.8 s, nearly all in the Booleans against the previous cut's slot,
+    whose faces touch the next sweep along the joint; the fused pieces 5 s).
 
 ## Open follow-ups across crates
 

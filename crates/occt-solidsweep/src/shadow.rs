@@ -37,6 +37,23 @@ pub(crate) enum Cand {
 }
 
 impl Cand {
+    /// The same candidate run the other way (its range from its end to its start).
+    pub fn reversed(&self) -> Cand {
+        match *self {
+            Cand::Edge { edge, t0, t1 } => Cand::Edge {
+                edge,
+                t0: t1,
+                t1: t0,
+            },
+            Cand::Contact { curve, s0, s1 } => Cand::Contact {
+                curve,
+                s0: s1,
+                s1: s0,
+            },
+            Cand::Line { a, b } => Cand::Line { a: b, b: a },
+        }
+    }
+
     pub fn range(&self) -> (f64, f64) {
         match *self {
             Cand::Edge { t0, t1, .. } => (t0, t1),
@@ -895,8 +912,10 @@ fn build<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4], full: bool) -> Result<
             let same_ends = same_source
                 && ((near(&pi[0], &pj[0]) && near(&pi[8], &pj[8]))
                     || (near(&pi[0], &pj[8]) && near(&pi[8], &pj[0])));
-            if pi.iter().zip(&pj).all(|(p, q)| near(p, q))
-                || pi.iter().zip(pj.iter().rev()).all(|(p, q)| near(p, q))
+            let forward = pi.iter().zip(&pj).all(|(p, q)| near(p, q));
+            let backward = pi.iter().zip(pj.iter().rev()).all(|(p, q)| near(p, q));
+            if forward
+                || backward
                 || (same_ends
                     && pj
                         .iter()
@@ -906,7 +925,15 @@ fn build<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4], full: bool) -> Result<
                         .all(|p| off_shadow(&sh, j, *p) <= 1e-10 * tool.scale))
             {
                 *kj = false;
-                alias[i].push(sh.cands[j].clone());
+                // the alias runs alongside `i` (its range reversed if it runs the other way),
+                // so that proportional parameters of the two are over the same shadow point;
+                // which way an edge runs is the wire's business, not the shadow's
+                let reversed = !forward && (backward || !near(&pi[0], &pj[0]));
+                alias[i].push(if reversed {
+                    sh.cands[j].reversed()
+                } else {
+                    sh.cands[j].clone()
+                });
             }
         }
     }

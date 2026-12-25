@@ -1233,18 +1233,6 @@ fn swept_flat_faces(
     tol: f64,
 ) -> Result<Vec<Shape>> {
     let scale = tl.scale;
-    let mut sewing = occt_sewing::Sewing::new(tol, true, true, true, false);
-    for f in faces {
-        sewing.add(f).map_err(cons("sewing"))?;
-    }
-    sewing.perform().map_err(cons("sewing"))?;
-    let mut free: Vec<occt_topo::Edge> = Vec::new();
-    for i in 1..=sewing.nb_free_edges() {
-        let e = sewing.free_edge(i).map_err(cons("free edge"))?;
-        if !bt::degenerated(&e) {
-            free.push(e);
-        }
-    }
     // the planes, in the world, at the start (the motion keeps them)
     let mut planes: Vec<(V3, V3)> = Vec::new();
     for (fi, _) in ctx.flat.iter().enumerate().filter(|x| *x.1) {
@@ -1257,6 +1245,29 @@ fn swept_flat_faces(
             .any(|(q, m)| norm(cross(*m, n)) <= 1e-10 && dot(sub(p, *q), *m).abs() <= 1e-9 * scale)
         {
             planes.push((p, n));
+        }
+    }
+    regions_in_planes(faces, &planes, tol, scale)
+}
+
+/// The planar faces that close `faces`: the edges they leave free (after sewing them with `tol`)
+/// must all lie in `planes`, each plane's forming the loops of its regions.
+pub(crate) fn regions_in_planes(
+    faces: &[Shape],
+    planes: &[(V3, V3)],
+    tol: f64,
+    scale: f64,
+) -> Result<Vec<Shape>> {
+    let mut sewing = occt_sewing::Sewing::new(tol, true, true, true, false);
+    for f in faces {
+        sewing.add(f).map_err(cons("sewing"))?;
+    }
+    sewing.perform().map_err(cons("sewing"))?;
+    let mut free: Vec<occt_topo::Edge> = Vec::new();
+    for i in 1..=sewing.nb_free_edges() {
+        let e = sewing.free_edge(i).map_err(cons("free edge"))?;
+        if !bt::degenerated(&e) {
+            free.push(e);
         }
     }
     let on = |e: &occt_topo::Edge, (q, n): (V3, V3)| -> bool {
@@ -1272,7 +1283,7 @@ fn swept_flat_faces(
     };
     let mut used = vec![false; free.len()];
     let mut out = Vec::new();
-    for &(q, n) in &planes {
+    for &(q, n) in planes {
         let mut edges: Vec<Shape> = Vec::new();
         for (k, e) in free.iter().enumerate() {
             if !used[k] && on(e, (q, n)) {
@@ -1282,7 +1293,7 @@ fn swept_flat_faces(
         }
         if edges.is_empty() {
             return Err(SweepError::Construction(
-                "a face sliding within its plane left no boundary there".into(),
+                "a planar region left no boundary in its plane".into(),
             ));
         }
         let wires =
@@ -1293,7 +1304,7 @@ fn swept_flat_faces(
     }
     if used.iter().any(|u| !u) {
         return Err(SweepError::Envelope(
-            "the envelope did not close: edges are left free outside the planes faces slide in"
+            "the envelope did not close: edges are left free outside the planes of its planar regions"
                 .into(),
         ));
     }
