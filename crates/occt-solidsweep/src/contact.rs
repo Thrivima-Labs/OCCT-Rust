@@ -264,6 +264,27 @@ pub(crate) fn contact_edge(tool: &Tool, fr: &Frame, ei: usize) -> bool {
     })
 }
 
+/// Whether `g ≡ 0` along edge `ei` on face `fi` (one side of the edge), the face itself not
+/// sliding within itself: the face's characteristic set runs along the edge, whatever the face on
+/// its other side does (a half torus cut along a meridian whose plane holds the motion's axis,
+/// against the flat cut that leads or trails whole). Taken as [`contact_edge`] takes it.
+pub(crate) fn contact_side(tool: &Tool, fr: &Frame, ei: usize, fi: usize) -> bool {
+    let e = &tool.edges[ei];
+    if e.degenerate || inert(tool, fr, fi) {
+        return false;
+    }
+    let f = &tool.faces[fi];
+    e.sides.iter().filter(|(sf, _)| *sf == fi).any(|(_, pc)| {
+        (0..=8).all(|k| {
+            let t = e.t0 + (e.t1 - e.t0) * (0.03 + 0.94 * k as f64 / 8.0);
+            let uv = uv_on(pc, t);
+            let g = contact_gn(f, fr, uv[0], uv[1]);
+            let vel = norm(fr.velocity(e.point(t)));
+            g.is_finite() && g.abs() <= 1e-10 * vel.max(1e-300 + 1e-12 * tool.scale)
+        })
+    })
+}
+
 /// The distance from point `p` to edge `e`: golden-section refinement around every one of 64
 /// samples that is nearer than its neighbours, so exact to rounding for a point near the edge.
 /// Every local minimum is refined, not only the nearest sample: on a closed edge the two end
@@ -324,7 +345,7 @@ pub(crate) fn boundary_roots(tool: &Tool, fr: &Frame, fi: usize) -> Vec<Root> {
                 continue;
             }
             let m = 256;
-            let on_contact = contact_edge(tool, fr, ei);
+            let on_contact = contact_side(tool, fr, ei, fi);
             let gt = |t: f64| {
                 let uv = uv_on(pc, t);
                 if on_contact {
@@ -853,7 +874,7 @@ fn clip(
     // right: the curve is cut there.
     let on_edges: Vec<usize> = (0..tool.edges.len())
         .filter(|&ei| {
-            tool.edges[ei].sides.iter().any(|(sf, _)| *sf == fi) && contact_edge(tool, fr, ei)
+            tool.edges[ei].sides.iter().any(|(sf, _)| *sf == fi) && contact_side(tool, fr, ei, fi)
         })
         .collect();
     let on_tol = 1e-9 * tool.scale;

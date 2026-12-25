@@ -159,6 +159,19 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   than the grid (1/24 of the window) can still be refused for the other reason; nothing is returned either way.
   `tests/closed_forms.rs` `hollow_ball_slid_less_than_its_cavity_is_refused_for_its_closed_meet` (lengths 0.3 to
   3.9 in two directions refused for that reason; 4.5 the slid ball's closed form).
+- **Contact on one side of an edge (round 5):** an edge along which `g ≡ 0` on one face only (a half ring cut
+  by a plane through its axis that holds the turn's axis: the cut circle is a characteristic curve of the torus,
+  the flat cut leads or trails whole) was taken as no contact edge, since that needed `g ≡ 0` on every side. The
+  torus's roots were then read off `g` itself along the circle, zero to rounding, and a sharp edge's lead/trail
+  sign likewise: the envelope route returned a wrong envelope its volume certificate caught, and the general
+  route found saddles that end nowhere or an arrangement that "changes". Now a face takes such an edge as its
+  own contact edge (`contact_side`), its roots where `g`'s derivative across it changes sign, and the general
+  route's silhouette ranges read the sign of that derivative into the face. An edge with `g ≡ 0` on neither side
+  takes the same path as before; on both sides its roots are as before, and a sharp one's lead/trail sign comes
+  from the derivative instead of from rounding. `tests/half_rings.rs`: half rings turned and
+  carried round an arc against the closed-form swing (radii 1.5/0.5, 1.5/1.2, 2/0.3, both halves, 1e-7; the
+  built sheets are fitted, the flux agrees to 6e-11), and both halves along the S at equal volumes by the
+  path's symmetry. These are the pieces of the ring carried along a spline (its union is open).
 - band.rs takes an edge's direction in a wire from the edge's own orientation, not from
   `WireExplorer::orientation` (the current vertex's in the edge, which says nothing for an edge closed on one
   vertex). No band wire holds such an edge yet (a region closing round the axis is refused before), so nothing
