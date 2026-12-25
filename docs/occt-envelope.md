@@ -165,7 +165,7 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 
 ## Tests
 
-`cargo test --release -p occt-envelope`: 38 pass (the tumbling cube, directly and through
+`cargo test --release -p occt-envelope`: 39 pass (the torus tumble at tube ×1.105; the tumbling cube, directly and through
 `sweep_solid` from a box; a cube slid aslant in closed form; the bevel tooth's refusal; worm wheel against the two-kernel mean, coaxial turns, near-orthogonal and the tube ×1.1 tumbles included) — known volumes for prisms turned about a corner and
 about an outside axis, a plate cut by a turning bar (compound of two solids), a torus slid along its
 axis (volume and area to 1e-8, also through `sweep_solid` from an `occt-prim` torus), the motion's
@@ -205,9 +205,29 @@ tumbling tori were swept by hand instead. Each of the four was run at tube radiu
 ×1.0000001, and at motion range ×0.93 and ×1.07 (the tumble example's `TUBE=` and `SPAN=`), which
 is 20 variants. All 20 now build. The last refusal was a crossing at sin 9.9e-4 (the torus at tube
 ×1.1); it built once small-angle crossings were certified in space, and its volume is smooth in the
-tube radius to 5e-10 (second differences over steps of 5e-4). Tube ×1.09, ×1.105 and ×1.11 (not
-bench numbers) still refuse: a degenerate end of a crossing whose continuation is uncertain to
-1–2.6e-8.
+tube radius to 5e-10 (second differences over steps of 5e-4). Tube ×1.09 and ×1.105 (not bench
+numbers) refused too: a degenerate end of a crossing whose continuation was uncertain to
+1–3e-8. The continuation interpolated five nodes over the short range where they are accurate
+(the crossing's run on that pair of patches starts at a seam, a few thousandths from the end);
+it now fits polynomials in the distance to the end by least squares to nodes three times as
+dense, each weighted by its accuracy in space, and compares degrees 4 and 3. Both build now,
+and a fine scan of the torus tumble over tube ×1.08 … ×1.1075 in steps of 0.0025 (volumes by
+`volume_properties_eps` 1e-9) has volume third differences constant at 6.4e-8 to 1e-9 and area
+third differences at −1.0e-7 to 4e-9: no step in the curve where the trimming changes. Tube
+×1.1035 and beyond (×1.11 included) still refuse, the end uncertain to 1.1e-8 against 1e-8:
+there the accurate nodes span only a factor 4.4 in distance, their error growing as 1/r². A
+blown-up system for the end, `(F(m + r e) − F(m − r e)) / r = 0` in a chart across the glue,
+would grow only as 1/r. `a_tube_past_the_bench_builds_on_its_smooth_curve` locks in ×1.105.
+
+| tube × | volume | area |
+|---|---|---|
+| 1.0800 | 27.691343612899 | 61.643142181335 |
+| 1.0850 | 27.845646148372 | 61.798920749816 |
+| 1.0900 | 28.000338389055 | 61.954906206755 |
+| 1.0950 | 28.155420851126 | 62.111097723244 |
+| 1.1000 | 28.310894048705 | 62.267494481946 |
+| 1.1050 | 28.466758493911 | 62.424095695923 |
+| 1.1075 | 28.544837593877 | 62.502472731314 |
 
 The sweep found three refusals with general causes, now fixed:
 

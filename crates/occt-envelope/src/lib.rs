@@ -424,6 +424,24 @@ mod tests {
         }
     }
 
+    /// The tumbling torus at tube ×1.105 (r = 0.5525, not a bench number) was refused: a
+    /// crossing's degenerate end, continued by interpolating five nodes over the short range
+    /// where they are accurate, was uncertain to 2.9e-8. Fitted by least squares to the denser
+    /// nodes, weighted by their accuracy, it is placed to 1e-8, and the volume lies on the curve
+    /// through tube ×1.08 … ×1.1075 in steps of 0.0025 (third differences constant to 1e-9 on a
+    /// volume of 28; scan in docs/occt-envelope.md).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn a_tube_past_the_bench_builds_on_its_smooth_curve() {
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.5525 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.25).turn([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], -1.0);
+        let a = 75f64.to_radians();
+        let (s, rep) = sweep_canal_report(&tool, &m, -a, a).unwrap();
+        let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+        let ev = 28.466758493911;
+        assert!((v - ev).abs() < 1e-9 * ev, "volume {v} vs {ev} ({rep:?})");
+    }
+
     #[test]
     fn quarter_turn_prism_volume() {
         let tool = PrismTool { frame: z_frame(), profile: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], z0: -1.0, z1: 2.0 };

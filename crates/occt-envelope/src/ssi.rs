@@ -1494,11 +1494,15 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
         pair.inside(&q, 1e-12).then_some(q)
     };
     const NODES: usize = 4;
-    const RATIO: f64 = 0.75;
+    // nodes close together: the continuation is fitted to all of them in the least-squares
+    // sense, which averages their noise where the accurate range is short
+    const RATIO: f64 = 0.9;
     let r_top = (0.45 * reach).min(0.05);
     let seed_at = |r: f64| *pts.iter().min_by(|a, b| (rho(a) - r).abs().total_cmp(&(rho(b) - r).abs())).unwrap();
     // solve from the top down while accurate: nodes r_top / 2^k
     let mut nodes: Vec<(f64, [f64; 4])> = Vec::new();
+    // each node's accuracy in space (the weight of its equation in the fit)
+    let mut accs: Vec<f64> = Vec::new();
     if std::env::var("ENVELOPE_DEBUG").is_ok() {
         eprintln!("  degenerate end: run {} of {} points, reach {reach:.3e}, r_top {r_top:.3e}, last {:?}", pts.len(), pts_all.len(), pts.last());
         for p in pts_all.iter().rev().take(6) {
@@ -1517,10 +1521,12 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
             );
         }
         // accurate where the point is: in space
-        if pair.space_sensitivity(&q, w) * eta > NODE_ACCURACY * size {
+        let acc = pair.space_sensitivity(&q, w) * eta;
+        if acc > NODE_ACCURACY * size {
             break;
         }
         nodes.push((r, q));
+        accs.push(acc.max(f64::MIN_POSITIVE));
         seed = q;
         if nodes.len() >= 2 {
             let p = nodes[nodes.len() - 2].1;
@@ -1539,44 +1545,44 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
             nodes.len()
         ));
     }
-    // the nodes for the polynomial: about doubling distances from the nearest accurate one,
-    // or spread evenly (in log) over the accurate range when that is shorter
+    // the continuation: polynomials in r fitted, each node weighted by its accuracy, to the
+    // nodes from the nearest accurate one out to 16 times as far (farther ones only add the
+    // higher terms the degree leaves out)
     let r_low = nodes.last().unwrap().0;
-    let r_high = nodes[0].0;
-    let span = (r_high / r_low).ln().min((2f64).ln() * NODES as f64);
-    let mut near: Vec<(f64, [f64; 4])> = Vec::new();
-    for j in (0..=NODES).rev() {
-        let target = r_low * (span * j as f64 / NODES as f64).exp();
-        let pick = *nodes.iter().min_by(|a, b| (a.0 / target).ln().abs().total_cmp(&(b.0 / target).ln().abs())).unwrap();
-        if near.last().is_none_or(|l: &(f64, [f64; 4])| l.0 != pick.0) {
-            near.push(pick);
-        }
-    }
-    if near.len() < NODES + 1 {
+    let fit: Vec<(f64, [f64; 4], f64)> =
+        nodes.iter().zip(&accs).filter(|(n, _)| n.0 <= 16.0 * r_low * (1.0 + 1e-12)).map(|(n, a)| (n.0, n.1, *a)).collect();
+    if fit.len() < NODES + 2 {
         return Err("the degenerate end of a crossing cannot be placed: too few distinct solutions near it".into());
     }
-    let poly = |x: f64, m: usize| -> [f64; 4] {
-        // Neville over the m nodes nearest the glue
-        let pick: Vec<&(f64, [f64; 4])> = near.iter().rev().take(m).collect();
+    let r_join = fit[0].0;
+    let coef = |deg: usize| -> Option<Vec<[f64; 4]>> {
+        let rows: Vec<Vec<f64>> = fit.iter().map(|n| (0..=deg).map(|j| (n.0 / r_join).powi(j as i32) / n.2).collect()).collect();
+        let mut out = vec![[0.0; 4]; deg + 1];
+        for k in 0..4 {
+            let rhs: Vec<f64> = fit.iter().map(|n| n.1[k] / n.2).collect();
+            let c = least_squares(&rows, &rhs)?;
+            for j in 0..=deg {
+                out[j][k] = c[j];
+            }
+        }
+        Some(out)
+    };
+    let (Some(c_hi), Some(c_lo)) = (coef(NODES), coef(NODES - 1)) else {
+        return Err("the degenerate end of a crossing cannot be placed: its continuation is singular".into());
+    };
+    let poly = |x: f64, c: &Vec<[f64; 4]>| -> [f64; 4] {
         let mut out = [0.0; 4];
         for k in 0..4 {
-            let mut p: Vec<f64> = pick.iter().map(|n| n.1[k]).collect();
-            for lev in 1..m {
-                for i in 0..m - lev {
-                    let (xi, xj) = (pick[i].0, pick[i + lev].0);
-                    p[i] = ((x - xj) * p[i] - (x - xi) * p[i + 1]) / (xi - xj);
-                }
-            }
-            out[k] = p[0];
+            out[k] = c.iter().rev().fold(0.0, |acc, cj| acc * (x / r_join) + cj[k]);
         }
         out
     };
-    let e_hi = poly(0.0, NODES + 1);
-    let e_lo = poly(0.0, NODES);
+    let e_hi = poly(0.0, &c_hi);
+    let e_lo = poly(0.0, &c_lo);
     // how far apart in space the two orders put the end (on either patch)
     let unc = norm(sub(pair.fa(&e_hi), pair.fa(&e_lo))).max(norm(sub(pair.fb(&e_hi), pair.fb(&e_lo)))) / size;
     if std::env::var("ENVELOPE_DEBUG").is_ok() {
-        eprintln!("degenerate end: nodes {} lowest {:.3e} end {e_hi:?} uncertainty {unc:.2e}", nodes.len(), near.last().unwrap().0);
+        eprintln!("degenerate end: nodes {} fitted {} lowest {r_low:.3e} end {e_hi:?} uncertainty {unc:.2e}", nodes.len(), fit.len());
     }
     if unc > END_UNCERTAINTY {
         return Err(format!("the degenerate end of a crossing is uncertain ({unc:.1e} of the size)"));
@@ -1587,11 +1593,10 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     // solved points down to the polynomial's farthest node (the curve is refined by Newton
     // there), then the polynomial, densely, from that node to the locus (not refined: nearer
     // than its farthest node the solutions are noisier, and joining them would kink the curve)
-    let r_join = near[0].0;
     let mut tail: Vec<([f64; 4], bool)> = nodes.iter().filter(|n| n.0 >= r_join).map(|n| (n.1, false)).collect();
     for i in (1..48).rev() {
         let x = r_join * i as f64 / 48.0;
-        tail.push((poly(x, NODES + 1), true));
+        tail.push((poly(x, &c_hi), true));
     }
     let q = place(0.0, e_hi);
     let (gap, snap) = fold_gap(pair.shell, pair.pa, &q[..2], pair.pb, &q[2..]);
@@ -1606,6 +1611,47 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     }
     tail.push((snap, true));
     Ok((unc.max(gap.min(off)), (keep, tail)))
+}
+
+/// The least-squares solution of `rows · x = rhs` (Householder QR), or `None` when the columns
+/// are dependent.
+fn least_squares(rows: &[Vec<f64>], rhs: &[f64]) -> Option<Vec<f64>> {
+    let (m, n) = (rows.len(), rows.first()?.len());
+    if m < n {
+        return None;
+    }
+    let mut a: Vec<Vec<f64>> = rows.to_vec();
+    let mut b = rhs.to_vec();
+    for j in 0..n {
+        let norm_j = (j..m).map(|i| a[i][j] * a[i][j]).sum::<f64>().sqrt();
+        let scale = (0..m).map(|i| a[i][j].abs()).fold(0.0, f64::max);
+        if norm_j <= 1e-13 * scale.max(f64::MIN_POSITIVE) || norm_j == 0.0 {
+            return None;
+        }
+        let alpha = if a[j][j] > 0.0 { -norm_j } else { norm_j };
+        let mut v: Vec<f64> = (j..m).map(|i| a[i][j]).collect();
+        v[0] -= alpha;
+        let vv = v.iter().map(|x| x * x).sum::<f64>();
+        if vv == 0.0 {
+            continue;
+        }
+        for c in j..n {
+            let d = (j..m).map(|i| v[i - j] * a[i][c]).sum::<f64>() * 2.0 / vv;
+            for i in j..m {
+                a[i][c] -= d * v[i - j];
+            }
+        }
+        let d = (j..m).map(|i| v[i - j] * b[i]).sum::<f64>() * 2.0 / vv;
+        for i in j..m {
+            b[i] -= d * v[i - j];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for j in (0..n).rev() {
+        let s: f64 = (j + 1..n).map(|c| a[j][c] * x[c]).sum();
+        x[j] = (b[j] - s) / a[j][j];
+    }
+    Some(x)
 }
 
 /// Where a crossing runs into a point at which corners of both patches meet (sheets that start
