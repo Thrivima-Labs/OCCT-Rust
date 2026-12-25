@@ -457,7 +457,7 @@ fn extract_ordered_edges(wire: &Wire) -> Vec<(Edge, Pnt, Pnt)> {
         let p1 = if !v1.is_null() {
             bt::pnt(&v1)
         } else {
-            let (Some(c), _, f, _) = bt::curve(e) else {
+            let Ok((Some(c), f, _)) = bt::curve_transformed(e) else {
                 return (Pnt::default(), Pnt::default());
             };
             c.value(f).unwrap_or_default()
@@ -465,7 +465,7 @@ fn extract_ordered_edges(wire: &Wire) -> Vec<(Edge, Pnt, Pnt)> {
         let p2 = if !v2.is_null() {
             bt::pnt(&v2)
         } else {
-            let (Some(c), _, _, l) = bt::curve(e) else {
+            let Ok((Some(c), _, l)) = bt::curve_transformed(e) else {
                 return (Pnt::default(), Pnt::default());
             };
             c.value(l).unwrap_or_default()
@@ -523,7 +523,7 @@ fn extract_ordered_edges(wire: &Wire) -> Vec<(Edge, Pnt, Pnt)> {
 }
 
 fn edge_to_prim(edge: &Edge, p0_3d: Pnt, p1_3d: Pnt, frame: &PlaneFrame) -> Option<Prim> {
-    let (Some(c3d), _, f, l) = bt::curve(edge) else {
+    let Ok((Some(c3d), f, l)) = bt::curve_transformed(edge) else {
         return None;
     };
     let rev = edge.orientation() == Orientation::Reversed;
