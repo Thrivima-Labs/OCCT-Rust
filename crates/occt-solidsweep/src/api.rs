@@ -78,6 +78,17 @@ fn partial(
     t1: f64,
 ) -> Result<(Shape, bool)> {
     let mut fr = *fr;
+    // a slide shorter than the tolerance the pieces are sewn with (at least 1e-6 of the tool's
+    // size) leaves walls the sewing would close up: refused, rather than a solid built from them
+    if let Frame::Linear { d, .. } = fr {
+        let dist = norm(d) * (t1 - t0);
+        if dist <= 1e-6 * tl.scale {
+            return Err(SweepError::BadMotion(format!(
+                "the slide moves the tool by {dist:.1e}, within the tolerance its faces are sewn with ({:.1e}); the swept solid is the tool itself to that tolerance",
+                1e-6 * tl.scale
+            )));
+        }
+    }
     if let Frame::Axial { o, a, k, .. } = fr {
         // On the axis the paths shrink to points (a turn) or to lines (a screw), and axial
         // coordinates are singular there. A screw is then swept in global helical coordinates,

@@ -116,6 +116,31 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   with the cores (ring pushed in past its fold took 2.5 s CPU at 16 threads against 0.8 s at one).
   Meet curves that close on themselves are refused (a hollow ball or closed hollow box slid by less than its
   cavity's width); open tools meet along curves that end on contours or edges.
+- **Elementary walls (round 5, a: sphere):** under a slide a sphere's characteristic curve is the great circle square to
+  the slide, derived from the sphere's own centre and radius (the traced points only check it): the edge is that exact
+  circle, its parameter curve the circle's exact inverse interpolated in its own angle (points spread along the
+  parameter curve's length, so passing near a pole costs no accuracy; affine, so exact, on a meridian or the equator).
+  A circle square to the slide (that one, or a tool edge) sweeps a circular cylinder face; pieces of one circle cut
+  at a seam or a pole make one wall. A ball slid any way: one cylinder and the two half balls, volume and area to
+  1e-10, at the same speed as the fitted form (the volume certificate dominates).
+- **Elementary walls (round 5, a: cylinder):** a slide over a cylinder not along its axis touches it along the two
+  generators where the radial direction is square to the slide, solved from the cylinder's own frame: exact lines with
+  straight parameter lines. A straight segment (that, or a tool edge) slid off its line sweeps a parallelogram of a
+  plane; a circle slid neither square to its plane nor in it sweeps its exact extrusion (an elliptic cylinder, no
+  elementary type for it). A leaning cylinder and a ball-end mill slid aslant, level and rising: no fitted surface left,
+  volume to 1e-12 against the convex closed form (the fitted walls were 1e-9 off); the mill's moves 10–25 ms.
+- **Elementary walls (round 5, a: cone; limits):** a slide over a cone touches it along the generators where
+  `cos α (r(u)·d) = sin α (a·d)`, solved from the cone's own frame; none when the slide is steeper than the half-angle,
+  one along the slide (sweeping nothing) at the limit. Frustums and pointed cones slid square, steep and along a
+  generator: exact, to 1e-10 against the convex closed form. A slide shorter than the tolerance faces are sewn with
+  (1e-6 of the tool's size) is refused with that reason (it was refused before too, by a construction failure or the
+  certificate); a ball slid 1e-5 is still the capsule.
+- **Fewer faces (round 5, a):** pieces of one tool face of revolution on one side, split only by its seam, are made
+  one face on the surface turned about its axis (the seam moved out of the region; every edge keeps its exact
+  parameter curve, moved by the turn; checked by area, else left as two valid faces); wall pieces of one circle cut
+  at a seam or a pole are one wall. A ball-end mill slid aslant is now 9 faces with no fitted surface (3 cylinders,
+  3 planes, 2 sphere pieces, 1 extrusion; was 12 with 5 B-splines), 14–28 ms CPU a move (was 30–62): the shadow
+  measure (~9 ms) and the volume certificate (~8 ms) are most of it.
 - **Cylinders slid along their axes (round 5):** the steady slide refused any face sliding within itself that was not
   flat (a ball-end mill's shank plunged or raised). A face on a cylinder whose axis runs along the slide now sweeps
   its region of the cylinder, built in the face's own parameters (the slide shifts `v` only) as a flat face's region
@@ -413,6 +438,36 @@ One rule, for every builder that grows or shrinks a solid around a hole or a rou
 - The eighth-of-a-ball corners of the grown drilled plate, bored block and countersunk plate
   keep their degenerated pole edge; dropping it left each such face's wire open in UV, and
   every one of those solids failed BRepCheck in memory (they read back valid).
+
+## Triangles that close
+
+The triangles of a closed solid must close: each side used once each way (`occt-io/tests/stl_closes.rs`). Graded by
+its triangles instead of its STEP file, 76 of brep-bench's 705 cases failed; four faults and what replaced them:
+
+- **An edge used at two places** (the rims of a prism, the ends of a slide) had the interior points of both at the
+  first: `edge_discret::to_curve_adaptor` handed `GCPnts` the bare curve without the edge's location. A porting
+  mistake.
+- **A placed face was placed twice** by `MeshResult::triangulation_for_face` and by `HLRBRep_PolyAlgo`, the nodes
+  being placed already. The nodes now stay as they were made, and `MeshResult::occurrence_of` says which triangles an
+  occurrence of a face has and what moves them there. The polyhedral hidden-line algorithm also tells edges apart by
+  their location now, as OCCT's `IsSame` map does. A porting mistake.
+- **A face is meshed at each of its places in one shell** (`model_builder::face_homes`), where OCCT meshes a TShape
+  once: its rims there are other edges, cut by other neighbours. A shell used again (parts of an assembly) is still
+  meshed once. A departure from OCCT.
+- **Triangles with their corners on one line** (at the apex of a cone, two nodes of a ruling with the pole) were
+  dropped from the STL by an absolute area of 5e-13, which opens the mesh, and loses every triangle of a part a few
+  microns across. `tidy::merge_flat_triangles` gives the middle corner to the neighbour across the long side, and
+  the writer drops only a triangle two of whose corners are written as one point. A departure: OCCT keeps the flat
+  triangles, without a normal.
+- **Two faces joining the same two points of their shared rim** (tangent sheets, as in Viviani's cut) put four
+  triangles on one segment: `tidy::part_shared_chords` cuts all but one of them. A departure.
+
+Still open, 15 of the 76 (`int-scratch/meshbad.sh` in the benchmark notes): plane faces whose chords cross because the
+face is narrower than the deflection, or with an ear left out beside an arc (cnc/flat-end-mill-profile,
+swept/key-carried-along-a-spline, cnc/pocket-with-an-island; OCCT 7.9.3 leaves the same holes), a face that fails
+outright (fillet/variable-radius-to-a-point), trimmed tori (offset/reuleaux-tetrahedron-grown, offset/meissner-body-grown),
+fillet/nurbs-cylinder-rim, fillet/drafted-cross-inside-corners-run-into-its-rounds, swept/tumbling-cube, and solids
+thinner than the deflection asked for.
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
