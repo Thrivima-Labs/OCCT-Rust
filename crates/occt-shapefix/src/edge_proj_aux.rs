@@ -101,7 +101,7 @@ impl ShapeFixEdgeProjAux {
     fn init_2d(&mut self, preci: f64) {
         self.first_done = false;
         self.last_done = false;
-        let (Some(surface), _) = bt::surface(&self.face) else {
+        let Ok(Some(surface)) = bt::surface_transformed(&self.face) else {
             return;
         };
         let (Some(mut curve2d), mut cf, mut cl, _) = bt::curve_on_surface(&self.edge, &self.face)
@@ -371,7 +371,7 @@ impl ShapeFixEdgeProjAux {
 
     /// `ShapeFix_EdgeProjAux::Init3d`.
     pub fn init_3d(&mut self, preci: f64) {
-        let (Some(surface), _) = bt::surface(&self.face) else {
+        let Ok(Some(surface)) = bt::surface_transformed(&self.face) else {
             return;
         };
         let (Some(mut curve2d), _, _, _) = bt::curve_on_surface(&self.edge, &self.face) else {

@@ -14,21 +14,19 @@ use std::sync::Arc;
 use occt_bop::history::History;
 use occt_bop::shape_ext::ShapeKey;
 use occt_brepadaptor::BRepAdaptorCurve;
-use occt_convert::geom2d_convert::CompCurveToBSplineCurve2d;
-use occt_convert::geom_convert::CompCurveToBSplineCurve;
-use occt_convert::ParameterisationType;
-use occt_geom::geom2d::{Curve2d, GeomCurve2d, HCurve2d, Line2d, TrimmedCurve2d};
+use occt_geom::geom2d::{Curve2d, GeomCurve2d, Line2d};
 use occt_geom::{
-    Circle, Curve, CurveType, Ellipse, GeomCurve, GeomSurface, HCurve, HSurface, Line, Plane,
-    Surface, TrimmedCurve,
+    Curve, CurveType, GeomCurve, GeomSurface, HSurface, Plane, Surface,
 };
 use occt_gp::{precision, Cylinder, Dir, Pln, Pnt, Pnt2d, Vec3, XYZ};
-use occt_shapeanalysis::shape_analysis::{self, ShapeAnalysisCurve, ShapeAnalysisEdge, ShapeAnalysisSurface};
+use occt_shapeanalysis::shape_analysis::{self, ShapeAnalysisCurve, ShapeAnalysisEdge};
 use occt_shapeanalysis::shape_build::ShapeBuildReShape;
 use occt_shapefix::{ShapeFixFace, ShapeFixShell};
 use occt_topo::brep::tool;
 use occt_topo::top_tools::{IndexedDataMapOfShapeListOfShape, IndexedMapOfShape, MapOfShape};
 use occt_topo::{top_exp, Builder, Edge, Face, Location, Orientation, Shape, ShapeEnum, Vertex, Wire};
+
+use crate::union_edge::{changed_faces, give_pcurve, onto_one_turn, same_cover, union_edge};
 
 /// Context wrapper pairing `ShapeBuildReShape` with explicit `BRepTools_History`
 /// recording (since `occt-brepbuilder2::ReShape` does not expose `History()` directly).
@@ -111,6 +109,12 @@ impl TrackedContext {
         }
         h
     }
+}
+
+/// Edges merged into one: the vertices between them, and the faces they bound.
+struct MergedChain {
+    inner: Vec<Shape>,
+    faces: Vec<ShapeKey>,
 }
 
 /// Port of `ShapeUpgrade_UnifySameDomain`.
@@ -266,10 +270,25 @@ impl UnifySameDomain {
     }
 
     /// Performs unification and fills history.
+    /// Merges the faces and edges asked for. The whole shape is held against what it was: if the faces and edges
+    /// merged together do not cover it, the faces alone are, then the edges alone, then nothing.
     pub fn build(&mut self) {
         if self.init_shape.is_null() {
             return;
         }
+        let (faces, edges) = (self.unify_faces, self.unify_edges);
+        for (f, e) in [(faces, edges), (faces, false), (false, edges)] {
+            self.attempt(f, e);
+            let (gone, added) = changed_faces(&self.init_shape, &self.shape);
+            if same_cover(&gone, &added) {
+                break;
+            }
+            self.attempt(false, false);
+        }
+        self.fill_history();
+    }
+
+    fn attempt(&mut self, unify_faces: bool, unify_edges: bool) {
         self.context.clear();
         self.face_plane_map.clear();
         self.ef_map.clear();
@@ -330,16 +349,15 @@ impl UnifySameDomain {
             &mut self.ef_map,
         );
 
-        if self.unify_faces {
+        if unify_faces {
             self.unify_faces_impl();
         }
-        if self.unify_edges {
+        if unify_edges {
             self.unify_edges_impl();
         }
         if let Some(orig_keep) = orig_keep_shapes {
             self.keep_shapes = orig_keep;
         }
-        self.fill_history();
     }
 
     fn unify_faces_impl(&mut self) {
@@ -684,6 +702,9 @@ impl UnifySameDomain {
                     )
                 {
                     let new_face_s: Shape = full_cyl_face.into();
+                    if !same_cover(&faces, std::slice::from_ref(&new_face_s)) {
+                        continue;
+                    }
                     self.context.merge(&faces, &new_face_s);
                     if let Some(ref b_new) = bot_new {
                         if !bot_old.is_empty() {
@@ -727,12 +748,8 @@ impl UnifySameDomain {
                 }
             }
 
-            if !is_plane {
-                for be in &boundary_edges {
-                    if let Some(edge) = crate::as_edge(be) {
-                        ensure_pcurve_on_face(&edge, &new_face_fwd, &faces);
-                    }
-                }
+            if !is_plane && !boundary_edges.iter().filter_map(crate::as_edge).all(|e| give_pcurve(&e, &new_face_fwd)) {
+                continue;
             }
 
             // Chain boundary edges into closed wires.
@@ -741,6 +758,24 @@ impl UnifySameDomain {
                 continue;
             }
 
+            // On a surface of its own, so that no other face on the old one gets the curves moved here.
+            let new_face_fwd = match onto_one_turn(&wires, &new_face_fwd) {
+                None => new_face_fwd,
+                Some(curves) => {
+                    let own = Arc::new(final_surf.as_ref().clone());
+                    let face: Shape = bb.make_face_loc(Some(own), &final_loc, self.lin_tol).into();
+                    let face = Face::from_shape_unchecked(face.oriented(Orientation::Forward));
+                    let given = curves.into_iter().all(|(e, c, f, l)| {
+                        let tol = tool::tolerance_edge(&e);
+                        bb.update_edge_pcurve_face(&e, Some(c), &face, tol).is_ok()
+                            && bb.range_face(&e, &face, f, l).is_ok()
+                    });
+                    if !given {
+                        continue;
+                    }
+                    face
+                }
+            };
             let new_face_fwd_s: Shape = new_face_fwd.clone().into();
             for w in &wires {
                 let _ = bb.add(&new_face_fwd_s, w);
@@ -794,6 +829,9 @@ impl UnifySameDomain {
             }
 
             let new_face_s: Shape = final_face.into();
+            if !same_cover(&faces, std::slice::from_ref(&new_face_s)) {
+                continue;
+            }
             self.context.merge(&faces, &new_face_s);
             for f in &faces {
                 self.face_new_face.insert(ShapeKey(f.clone()), new_face_s.clone());
@@ -859,44 +897,39 @@ impl UnifySameDomain {
             }
         }
 
-        let is_merged = self.merge_seq(&seq_edges, &map_edge_faces, &vf_map, &shared_vert);
-
-        let mut changed_faces = IndexedMapOfShape::new();
-        if is_merged {
-            for i in 1..=nb_e {
-                let e = map_edge_faces.find_key(i);
-                if self.context.is_recorded(e) {
-                    for f in map_edge_faces.find_from_index(i) {
-                        changed_faces.add(f);
+        // A merge that changes what a face covers is taken back: the vertices it removed are kept, and the rest is
+        // merged again without it. Each round keeps at least one vertex more.
+        let before = self.context.clone();
+        let changed_faces = loop {
+            let merged = self.merge_seq(&seq_edges, &map_edge_faces, &vf_map, &shared_vert);
+            let mut changed_faces = IndexedMapOfShape::new();
+            if !merged.is_empty() {
+                for i in 1..=nb_e {
+                    if self.context.is_recorded(map_edge_faces.find_key(i)) {
+                        for f in map_edge_faces.find_from_index(i) {
+                            changed_faces.add(f);
+                        }
                     }
                 }
             }
-        }
-
-        let prec = precision::confusion();
-        for i in 1..=changed_faces.extent() {
-            let old_f_key = changed_faces.find_key(i).clone();
-            let f_s = self.context.apply(&old_f_key);
-            let Some(face) = crate::as_face(&f_s) else { continue };
-            let mut sff = ShapeFixFace::from_face(&face);
-            sff.set_precision(prec);
-            sff.set_min_tolerance(prec);
-            sff.set_max_tolerance(1.0_f64.max(prec * 1000.0));
-            sff.set_fix_orientation_mode(0);
-            sff.set_fix_add_natural_bound_mode(0);
-            sff.set_fix_intersecting_wires_mode(0);
-            sff.set_fix_loop_wires_mode(0);
-            sff.set_fix_split_face_mode(0);
-            sff.set_fix_periodic_degenerated_mode(0);
-            sff.perform();
-            let new_f: Shape = sff.face().clone().into();
-            if !new_f.is_same(&f_s) {
-                self.context.replace(&f_s, &new_f);
+            let mut spoilt: HashSet<ShapeKey> = HashSet::new();
+            for i in 1..=changed_faces.extent() {
+                let f = changed_faces.find_key(i).clone();
+                if !self.refit_face(&f) {
+                    spoilt.insert(ShapeKey(f));
+                }
             }
-            if !new_f.is_same(&old_f_key) {
-                self.context.modifications.insert(ShapeKey(old_f_key), vec![new_f]);
+            let mut kept_more = false;
+            for chain in merged.iter().filter(|c| c.faces.iter().any(|f| spoilt.contains(f))) {
+                for v in &chain.inner {
+                    kept_more |= shared_vert.add(v);
+                }
             }
-        }
+            if !kept_more {
+                break changed_faces;
+            }
+            self.context = before.clone();
+        };
 
         if changed_faces.extent() > 0 {
             let mut res1 = self.context.apply(&a_res);
@@ -935,14 +968,44 @@ impl UnifySameDomain {
         }
     }
 
+    /// Fixes a face whose edges were merged and records it; false when it no longer covers what it did.
+    fn refit_face(&mut self, old: &Shape) -> bool {
+        let prec = precision::confusion();
+        let f_s = self.context.apply(old);
+        let Some(face) = crate::as_face(&f_s) else { return false };
+        let mut sff = ShapeFixFace::from_face(&face);
+        sff.set_precision(prec);
+        sff.set_min_tolerance(prec);
+        sff.set_max_tolerance(1.0_f64.max(prec * 1000.0));
+        sff.set_fix_orientation_mode(0);
+        sff.set_fix_add_natural_bound_mode(0);
+        sff.set_fix_intersecting_wires_mode(0);
+        sff.set_fix_loop_wires_mode(0);
+        sff.set_fix_split_face_mode(0);
+        sff.set_fix_periodic_degenerated_mode(0);
+        set_fix_wire_modes(&mut sff);
+        // The merged edges' curves stand where the curves they replace stood. This would bring each wire into the
+        // surface's own range by itself, and a hole apart from the edge round it (OCCT leaves it on).
+        sff.fix_wire_tool_mut().set_fix_shifted_mode(0);
+        sff.perform();
+        let new_f: Shape = sff.face().clone().into();
+        if !new_f.is_same(&f_s) {
+            self.context.replace(&f_s, &new_f);
+        }
+        if !new_f.is_same(old) {
+            self.context.modifications.insert(ShapeKey(old.clone()), vec![new_f.clone()]);
+        }
+        same_cover(std::slice::from_ref(old), &[new_f])
+    }
+
     fn merge_seq(
         &mut self,
         seq_edges: &[Shape],
         ef_map: &IndexedDataMapOfShapeListOfShape,
         vf_map: &IndexedDataMapOfShapeListOfShape,
         non_merg_vert: &MapOfShape,
-    ) -> bool {
-        let mut is_merged = false;
+    ) -> Vec<MergedChain> {
+        let mut merged = Vec::new();
 
         // Group edges that share the exact same set of incident faces.
         let mut used = vec![false; seq_edges.len()];
@@ -1051,124 +1114,19 @@ impl UnifySameDomain {
                     .values()
                     .filter_map(crate::as_face)
                     .collect();
-                if let Some(out_edge) = self.merge_sub_seq(&sub, &faces_for_chain) {
+                if let Some(out_edge) = union_edge(&sub, &faces_for_chain, self.lin_tol, self.concat_bsplines) {
                     let old_shapes: Vec<Shape> = sub.iter().map(|e| e.clone().into()).collect();
                     let out_s: Shape = out_edge.into();
                     self.context.merge(&old_shapes, &out_s);
-                    is_merged = true;
+                    merged.push(MergedChain {
+                        inner: sub[1..].iter().map(|e| top_exp::first_vertex(e, true).into()).collect(),
+                        faces: seed_faces.keys().cloned().collect(),
+                    });
                 }
             }
         }
 
-        is_merged
-    }
-
-    fn merge_sub_seq(&self, chain: &[Edge], adj_faces: &[Face]) -> Option<Edge> {
-        if chain.len() < 2 {
-            return None;
-        }
-        let first_e = &chain[0];
-        let last_e = &chain[chain.len() - 1];
-        let v_first = top_exp::first_vertex(first_e, true);
-        let v_last = top_exp::last_vertex(last_e, true);
-
-        let (c0_opt, _, f0, l0) = tool::curve(first_e);
-        let c0 = c0_opt?;
-        let base_type = curve_base_type(&c0);
-
-        let (new_curve, new_f, new_l): (HCurve, f64, f64) = match base_type {
-            CurveBaseType::Line => {
-                let p1 = tool::pnt(&v_first);
-                let p2 = tool::pnt(&v_last);
-                let dv = Vec3::from_points(&p1, &p2);
-                let len = dv.magnitude();
-                if len <= self.lin_tol {
-                    return None;
-                }
-                let dir = Dir::from_vec(dv).ok()?;
-                let line = Line::from_pnt_dir(p1, dir);
-                (Arc::new(Curve::Line(line)), 0.0, len)
-            }
-            CurveBaseType::Circle => {
-                let circ = extract_circle(&c0)?;
-                let mut total_span = 0.0_f64;
-                for e in chain {
-                    let (_, _, ef, el) = tool::curve(e);
-                    total_span += (el - ef).abs();
-                }
-                let (nf, nl) = if first_e.orientation() == Orientation::Forward {
-                    (f0, f0 + total_span)
-                } else {
-                    (l0 - total_span, l0)
-                };
-                (Arc::new(Curve::Circle(circ)), nf, nl)
-            }
-            CurveBaseType::Ellipse => {
-                let ell = extract_ellipse(&c0)?;
-                let mut total_span = 0.0_f64;
-                for e in chain {
-                    let (_, _, ef, el) = tool::curve(e);
-                    total_span += (el - ef).abs();
-                }
-                let (nf, nl) = if first_e.orientation() == Orientation::Forward {
-                    (f0, f0 + total_span)
-                } else {
-                    (l0 - total_span, l0)
-                };
-                (Arc::new(Curve::Ellipse(ell)), nf, nl)
-            }
-            CurveBaseType::BSplineOrBezier if self.concat_bsplines => {
-                let mut comp = CompCurveToBSplineCurve::new(ParameterisationType::RationalC1);
-                for e in chain {
-                    let (ec_opt, _, ef, el) = tool::curve(e);
-                    let ec = ec_opt?;
-                    let tc = TrimmedCurve::new(ec, ef, el, true, false).ok()?;
-                    let ok = comp
-                        .add(&Curve::Trimmed(tc), self.lin_tol, true, true, 0)
-                        .unwrap_or(false);
-                    if !ok {
-                        return None;
-                    }
-                }
-                let bs = comp.bspline_curve()?.clone();
-                let nf = bs.first_parameter();
-                let nl = bs.last_parameter();
-                (Arc::new(Curve::BSpline(bs)), nf, nl)
-            }
-            _ => return None,
-        };
-
-        let bb = Builder;
-        let max_tol = chain
-            .iter()
-            .map(tool::tolerance_edge)
-            .fold(self.lin_tol, f64::max);
-        let out_edge = bb.make_edge(Some(new_curve.clone()), max_tol);
-        let _ = bb.range(&out_edge, new_f, new_l, false);
-
-        let vf_ori = v_first.oriented(Orientation::Forward);
-        let vl_ori = v_last.oriented(Orientation::Reversed);
-        let _ = bb.add(out_edge.as_shape(), vf_ori.as_shape());
-        let _ = bb.add(out_edge.as_shape(), vl_ori.as_shape());
-
-        // Merge/rebuild pcurves on every adjacent face.
-        let sae = ShapeAnalysisEdge::new();
-        for face in adj_faces {
-            if let Some(pcurve) = build_union_pcurve(chain, face, self.lin_tol, self.concat_bsplines, &sae) {
-                let pf = pcurve.first_parameter();
-                let pl = pcurve.last_parameter();
-                let _ = bb.update_edge_pcurve_face(&out_edge, Some(pcurve), face, max_tol);
-                let _ = bb.range_face(&out_edge, face, pf, pl);
-            }
-        }
-
-        // Preserve closed flag if start and end vertices match.
-        if v_first.is_same(&v_last) {
-            let s: Shape = out_edge.clone().into();
-            s.set_closed(true);
-        }
-
-        Some(out_edge)
+        merged
     }
 
     fn fill_history(&mut self) {
@@ -1230,42 +1188,6 @@ impl UnifySameDomain {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CurveBaseType {
-    Line,
-    Circle,
-    Ellipse,
-    BSplineOrBezier,
-    Other,
-}
-
-fn curve_base_type(c: &Curve) -> CurveBaseType {
-    match c {
-        Curve::Trimmed(tc) => curve_base_type(tc.basis_curve()),
-        Curve::Line(_) => CurveBaseType::Line,
-        Curve::Circle(_) => CurveBaseType::Circle,
-        Curve::Ellipse(_) => CurveBaseType::Ellipse,
-        Curve::BSpline(_) | Curve::Bezier(_) => CurveBaseType::BSplineOrBezier,
-        _ => CurveBaseType::Other,
-    }
-}
-
-fn extract_circle(c: &Curve) -> Option<Circle> {
-    match c {
-        Curve::Circle(ci) => Some(*ci),
-        Curve::Trimmed(tc) => extract_circle(tc.basis_curve()),
-        _ => None,
-    }
-}
-
-fn extract_ellipse(c: &Curve) -> Option<Ellipse> {
-    match c {
-        Curve::Ellipse(el) => Some(*el),
-        Curve::Trimmed(tc) => extract_ellipse(tc.basis_curve()),
-        _ => None,
-    }
-}
-
 fn is_linear_adaptor(ba: &BRepAdaptorCurve) -> Option<Dir> {
     let f = ba.first_parameter();
     let l = ba.last_parameter();
@@ -1288,7 +1210,7 @@ fn is_linear_adaptor(ba: &BRepAdaptorCurve) -> Option<Dir> {
 }
 
 fn get_line_edge_points(edge: &Edge) -> Option<(Pnt, Vec3)> {
-    let (c_opt, _, mut f, mut l) = tool::curve(edge);
+    let (c_opt, mut f, mut l) = tool::curve_transformed(edge).ok()?;
     let mut c = c_opt?;
     while let Curve::Trimmed(tc) = c.as_ref() {
         c = tc.basis_curve().clone();
@@ -1452,64 +1374,6 @@ fn generate_sub_seq(
     }
 
     res
-}
-
-fn build_union_pcurve(
-    chain: &[Edge],
-    face: &Face,
-    lin_tol: f64,
-    concat_bsplines: bool,
-    sae: &ShapeAnalysisEdge,
-) -> Option<HCurve2d> {
-    let (p0_opt, f0, l0) = sae.pcurve_face(&chain[0], face, false);
-    let p0 = p0_opt?;
-    match p0.as_ref() {
-        Curve2d::Line(_) => {
-            let (_, _, _, _) = (f0, l0, 0, 0);
-            let p_start = p0.d0(if chain[0].orientation() == Orientation::Forward {
-                f0
-            } else {
-                l0
-            })
-            .ok()?;
-            let last_e = chain.last()?;
-            let (pl_opt, fl, ll) = sae.pcurve_face(last_e, face, false);
-            let pl = pl_opt?;
-            let p_end = pl
-                .d0(if last_e.orientation() == Orientation::Forward {
-                    ll
-                } else {
-                    fl
-                })
-                .ok()?;
-            let dx = p_end.x() - p_start.x();
-            let dy = p_end.y() - p_start.y();
-            let len = (dx * dx + dy * dy).sqrt();
-            if len <= precision::p_confusion() {
-                return None;
-            }
-            let dir = occt_gp::Dir2d::new(dx, dy).ok()?;
-            let l2d = Line2d::from_pnt_dir(p_start, dir);
-            let tc = TrimmedCurve2d::new(Arc::new(Curve2d::Line(l2d)), 0.0, len, true, false).ok()?;
-            Some(Arc::new(Curve2d::Trimmed(tc)))
-        }
-        Curve2d::BSpline(_) | Curve2d::Bezier(_) if concat_bsplines => {
-            let mut comp = CompCurveToBSplineCurve2d::new(ParameterisationType::RationalC1);
-            for e in chain {
-                let (ep_opt, ef, el) = sae.pcurve_face(e, face, false);
-                let ep = ep_opt?;
-                let tc = TrimmedCurve2d::new(ep, ef, el, true, false).ok()?;
-                let ok = comp
-                    .add(&Curve2d::Trimmed(tc), lin_tol, true)
-                    .unwrap_or(false);
-                if !ok {
-                    return None;
-                }
-            }
-            Some(Arc::new(Curve2d::BSpline(comp.bspline_curve()?.clone())))
-        }
-        _ => None,
-    }
 }
 
 fn edge_face_set(e: &Shape, ef_map: &IndexedDataMapOfShapeListOfShape) -> HashMap<ShapeKey, Shape> {
@@ -1879,54 +1743,6 @@ fn add_ordinary_edges(
     is_dropped
 }
 
-fn ensure_pcurve_on_face(edge: &Edge, ref_face: &Face, orig_faces: &[Shape]) {
-    let sae = ShapeAnalysisEdge::new();
-    if sae.has_pcurve_face(edge, ref_face) {
-        return;
-    }
-    let (surf_opt, _) = tool::surface(ref_face);
-    let Some(surf) = surf_opt else { return };
-    let (c3d_opt, _, f, l) = tool::curve(edge);
-    let Some(c3d) = c3d_opt else { return };
-    let _ = orig_faces;
-    let mut sas = ShapeAnalysisSurface::new(surf.clone());
-    let p1 = c3d.d0(f).unwrap_or_default();
-    let p2 = c3d.d0(l).unwrap_or_default();
-    let pm = c3d.d0((f + l) * 0.5).unwrap_or_default();
-    let uv1 = sas.value_of_uv(p1, precision::confusion());
-    let uv2 = sas.value_of_uv(p2, precision::confusion());
-    let uvm = sas.value_of_uv(pm, precision::confusion());
-    let mut du = uv2.x() - uv1.x();
-    let dv = uv2.y() - uv1.y();
-    if surf.is_u_periodic() {
-        let per = surf.u_period().unwrap_or(std::f64::consts::TAU);
-        if (uvm.x() - uv1.x()).abs() > per * 0.5 {
-            if uvm.x() > uv1.x() {
-                du -= per;
-            } else {
-                du += per;
-            }
-        }
-    }
-    let dlen = (du * du + dv * dv).sqrt();
-    if dlen <= precision::p_confusion() {
-        return;
-    }
-    if let Ok(dir2d) = occt_gp::Dir2d::new(du, dv) {
-        let l2d = Line2d::from_pnt_dir(uv1, dir2d);
-        if let Ok(tc) = TrimmedCurve2d::new(Arc::new(Curve2d::Line(l2d)), 0.0, dlen, true, false) {
-            let bb = Builder;
-            let _ = bb.update_edge_pcurve_face(
-                edge,
-                Some(Arc::new(Curve2d::Trimmed(tc))),
-                ref_face,
-                precision::confusion(),
-            );
-            let _ = bb.range_face(edge, ref_face, 0.0, dlen);
-        }
-    }
-}
-
 fn build_wires_from_edges(edges: &[Shape]) -> Vec<Shape> {
     let bb = Builder;
     let mut remaining: Vec<Edge> = edges.iter().filter_map(crate::as_edge).collect();
@@ -1966,6 +1782,19 @@ fn build_wires_from_edges(edges: &[Shape]) -> Vec<Shape> {
     }
 
     wires
+}
+
+/// `SetFixWireModes`: what must not be mended in a wire that was good before its edges were merged.
+fn set_fix_wire_modes(sff: &mut ShapeFixFace) {
+    let wire = sff.fix_wire_tool_mut();
+    wire.set_fix_self_intersection_mode(0);
+    wire.set_fix_non_adjacent_intersecting_edges_mode(0);
+    wire.set_fix_lacking_mode(0);
+    wire.set_fix_notched_edges_mode(0);
+    wire.set_modify_topology_mode(false);
+    wire.set_modify_remove_loop_mode(0);
+    wire.set_fix_gaps_by_ranges_mode(false);
+    wire.set_fix_small_mode(0);
 }
 
 /// Silence unused import warning for `shape_analysis` when used in helpers.

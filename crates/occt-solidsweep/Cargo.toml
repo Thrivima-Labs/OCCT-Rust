@@ -31,3 +31,4 @@ occt-parallel = { path = "../occt-parallel" }
 [dev-dependencies]
 occt-io = { path = "../occt-io" }
 occt-offset = { path = "../occt-offset" }
+occt-fillet = { path = "../occt-fillet" }

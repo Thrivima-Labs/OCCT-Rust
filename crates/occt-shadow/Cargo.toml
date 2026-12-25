@@ -37,3 +37,9 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 [[bin]]
 name = "occt-shadow"
 path = "src/main.rs"
+
+[dev-dependencies]
+occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
+occt-sewing = { path = "../occt-sewing" }
+occt-shapeanalysis = { path = "../occt-shapeanalysis" }
+occt-shapefix = { path = "../occt-shapefix" }

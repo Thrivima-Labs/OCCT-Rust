@@ -668,7 +668,7 @@ impl ShapeAnalysisWire {
                 p2d1 = fp2d;
                 p2d2 = lp2d;
                 dgnr = true;
-                let (c3d, _, a, b) = bt::curve(&e2);
+                let (c3d, a, b) = bt::curve_transformed(&e2).unwrap_or((None, 0.0, 0.0));
                 if let Some(c3d) = c3d {
                     if let Ok(pm) = c3d.value(0.5 * (a + b)) {
                         if pm.square_distance(&p1) > prec_vtx * prec_vtx {

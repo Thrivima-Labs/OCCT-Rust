@@ -33,6 +33,7 @@ pub mod make_simple_offset;
 pub mod minkowski;
 pub mod offset;
 pub(crate) mod offset2d;
+pub(crate) mod own_frame;
 pub mod shape_maps;
 pub(crate) mod shell_builders;
 pub mod simple_offset;

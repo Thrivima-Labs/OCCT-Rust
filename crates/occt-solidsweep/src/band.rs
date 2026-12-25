@@ -238,7 +238,9 @@ pub(crate) fn band_faces(
         let mut segs: Vec<Seg> = Vec::new();
         while ex.more() {
             let e = ex.current().clone();
-            let rev = ex.orientation().map_err(cons("band wire"))? == Orientation::Reversed;
+            // (the edge's own orientation in the wire: `WireExplorer::orientation` is the current
+            // vertex's in the edge, which says nothing for an edge closed on one vertex)
+            let rev = e.as_shape().orientation() == Orientation::Reversed;
             let first = {
                 let (Some(c), a, b) = bt::curve_transformed(&e).map_err(cons("band edge"))? else {
                     return Err(SweepError::Construction("a band edge has no curve".into()));
@@ -489,7 +491,7 @@ pub(crate) fn band_faces(
             let mut area2 = 0.0;
             while ex.more() {
                 let pe = ex.current().clone();
-                let o = ex.orientation().map_err(cons("band wire"))?;
+                let o = pe.as_shape().orientation();
                 ex.next().map_err(cons("band wire"))?;
                 let (Some(c), a, b) = bt::curve_transformed(&pe).map_err(cons("band edge"))? else {
                     return Err(SweepError::Construction("a band piece's edge".into()));

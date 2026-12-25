@@ -32,6 +32,7 @@ use occt_prim::prism::MakePrism;
 use occt_prim::revol::MakeRevol;
 use occt_sewing::Sewing;
 use occt_shapefix::edge::ShapeFixEdge;
+use occt_shapefix::wire::ShapeFixWire;
 use occt_topo::brep::tool as bt;
 use occt_topo::{
     top_exp, Builder, Edge, Explorer, Face, Orientation, Shape, ShapeEnum, Shell, Solid, State,
@@ -88,6 +89,16 @@ fn fix_face_pcurves(face: &Face, tol: f64) {
             let _ = sfe.fix_same_parameter_face(&e, face, tol);
         }
         exp_e.next();
+    }
+    // each edge was projected by itself: on a periodic surface it may lie a period away from its neighbours
+    let mut exp_w = Explorer::find(face.as_shape(), ShapeEnum::Wire);
+    while exp_w.more() {
+        if let Ok(w) = Wire::try_from(exp_w.current().clone()) {
+            let mut sfw = ShapeFixWire::from_wire_face(&w, face, tol);
+            sfw.fix_reorder(false);
+            sfw.fix_shifted();
+        }
+        exp_w.next();
     }
 }
 
@@ -1553,7 +1564,6 @@ fn build_rounded_box_minkowski(bmin: [f64; 3], bmax: [f64; 3], r: f64, tol: f64)
         (Pnt::new(x0, y0, z0), PI, 3.0 * FRAC_PI_2, -FRAC_PI_2, 0.0),
         (Pnt::new(x1, y0, z0), 3.0 * FRAC_PI_2, TAU, -FRAC_PI_2, 0.0),
     ];
-    let bb = Builder;
     for (cp, u0, u1, v0, v1) in corners {
         let ax3 = Ax3::new(cp, Dir::DZ, Dir::DX).ok()?;
         let sph = SphericalSurface::new(ax3, r).ok()?;
@@ -1563,24 +1573,8 @@ fn build_rounded_box_minkowski(bmin: [f64; 3], bmax: [f64; 3], r: f64, tol: f64)
             .face_result()
             .ok()?
             .clone();
-        let clean_f = bb.make_face(Some(Arc::clone(&surf)), tol);
-        let mut exp_w = Explorer::find(f.as_shape(), ShapeEnum::Wire);
-        while exp_w.more() {
-            let new_w = bb.make_wire();
-            let mut exp_e = Explorer::find(exp_w.current(), ShapeEnum::Edge);
-            while exp_e.more() {
-                if let Ok(e) = Edge::try_from(exp_e.current().clone()) {
-                    if !bt::degenerated(&e) {
-                        let _ = bb.add(new_w.as_shape(), e.as_shape());
-                    }
-                }
-                exp_e.next();
-            }
-            new_w.as_shape().set_closed(true);
-            let _ = bb.add(clean_f.as_shape(), new_w.as_shape());
-            exp_w.next();
-        }
-        let _ = sewing.add(clean_f.as_shape());
+        // with its degenerated pole edge: without it the wire does not close in UV
+        let _ = sewing.add(f.as_shape());
     }
 
     sewing.perform().ok()?;

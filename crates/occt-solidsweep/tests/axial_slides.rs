@@ -125,3 +125,56 @@ fn ball_end_mill_plunged_and_raised() {
         );
     }
 }
+
+/// A bull-nose mill (radius 2, its bottom corner rounded to 0.5) slid level. Each characteristic
+/// curve on the corner's quarter torus ends on the circle where the torus meets the flat bottom,
+/// at the torus's own `v` bound `−π/2`; this direction puts one end a rounding below it, which
+/// was read as crossing the torus's `v` seam (a seam the quarter torus does not span), and the
+/// slide was refused. The convex closed form: the tool's volume plus the slide's length times the
+/// silhouette's area.
+#[test]
+fn bull_nose_slid_level_where_a_curve_ends_a_rounding_off_its_face() {
+    let c = Pnt::new(0.0, 0.0, -1.5);
+    let drum = MakeOneAxis::cylinder_axes(Ax2::from_pnt_dir(c, Dir::DZ), 2.0, 6.5)
+        .solid()
+        .unwrap()
+        .into_shape();
+    let mut rim = Vec::new();
+    let mut ex = occt_topo::top_exp::Explorer::find(&drum, occt_topo::ShapeEnum::Edge);
+    while ex.more() {
+        let e = occt_topo::Edge::from_shape_unchecked(ex.current().clone());
+        let (a, b) = occt_topo::brep::tool::range(&e);
+        let m = occt_topo::brep::tool::curve(&e).0.unwrap();
+        let m = occt_geom::GeomCurve::d0(&*m, 0.5 * (a + b)).unwrap();
+        if (m.z() + 1.5).abs() < 1e-9
+            && (m.x().hypot(m.y()) - 2.0).abs() < 1e-9
+            && !rim
+                .iter()
+                .any(|r: &occt_topo::Edge| r.as_shape().is_same(e.as_shape()))
+        {
+            rim.push(e);
+        }
+        ex.next();
+    }
+    let mut f = occt_fillet::MakeFillet::new(drum);
+    for e in &rim {
+        f.add_radius(0.5, e);
+    }
+    f.build();
+    let mill = f.shape().unwrap().clone();
+    // the corner's profile, a square of side r less a quarter disc, turned about the axis
+    let r: f64 = 0.5;
+    let cut = r * r * (1.0 - PI / 4.0);
+    let moment = 1.75 * r * r - (1.5 + 4.0 * r / (3.0 * PI)) * PI * r * r / 4.0;
+    let v0 = PI * 4.0 * 6.5 - 2.0 * PI * moment;
+    assert!(rel(vol(&mill), v0) < 1e-10, "{} vs {v0}", vol(&mill));
+    let silhouette = 4.0 * 6.5 - 2.0 * cut;
+    for len in [3.0, 1.0] {
+        let d = [0.8265881946023534, -0.5628072108138116];
+        let v = Vec3::new(len * d[0], len * d[1], 0.0);
+        let s = sweep_solid(&mill, &Motion::slide(v), 0.0, 1.0).unwrap_or_else(|e| panic!("{e}"));
+        let n = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        let ve = v0 + len * n * silhouette;
+        assert!(rel(vol(&s), ve) < 1e-9, "{len}: {} vs {ve}", vol(&s));
+    }
+}

@@ -23,7 +23,7 @@ use occt_topo::top_loc::Location;
 use occt_topo::topods::{Builder, Edge, Iterator as TIterator, Shape, Shell, Vertex, Wire};
 
 use crate::enums::ThruSectionErrorStatus;
-use crate::helpers::{curve_copy_trimmed, curve_reverse_inplace, curve_transform_inplace, tshape_key};
+use crate::helpers::{curve_copy_trimmed, curve_reverse_inplace, curve_transform_inplace, shape_key, ShapeKey};
 use crate::{Error, Result};
 
 /// Port of `DetectKPart` in `BRepFill_Generator.cxx`.
@@ -382,10 +382,10 @@ fn create_kpart(edge1: &Edge, edge2: &Edge, i_type: i32) -> Result<Option<HSurfa
 
 fn create_new_edge(
     the_edge: &Edge,
-    copied_edges: &mut HashMap<usize, Shape>,
+    copied_edges: &mut HashMap<ShapeKey, Shape>,
     the_wire: &Wire,
-    modif_wires: &mut Vec<(usize, Wire)>,
-    modif_set: &mut HashMap<usize, ()>,
+    modif_wires: &mut Vec<(ShapeKey, Wire)>,
+    modif_set: &mut HashMap<ShapeKey, ()>,
 ) -> Result<Edge> {
     let b = Builder;
     let new_edge = the_edge.empty_copied();
@@ -394,8 +394,8 @@ fn create_new_edge(
         b.add(new_edge.as_shape(), it.value())?;
         it.next();
     }
-    copied_edges.insert(tshape_key(the_edge.as_shape()), new_edge.as_shape().clone());
-    let wk = tshape_key(the_wire.as_shape());
+    copied_edges.insert(shape_key(the_edge.as_shape()), new_edge.as_shape().clone());
+    let wk = shape_key(the_wire.as_shape());
     if let std::collections::hash_map::Entry::Vacant(e) = modif_set.entry(wk) {
         e.insert(());
         modif_wires.push((wk, the_wire.clone()));
@@ -407,8 +407,8 @@ fn create_new_edge(
 pub struct Generator {
     my_wires: Vec<Wire>,
     my_shell: Shell,
-    my_map: HashMap<usize, Vec<Shape>>,
-    my_old_new_shapes: HashMap<usize, Shape>,
+    my_map: HashMap<ShapeKey, Vec<Shape>>,
+    my_old_new_shapes: HashMap<ShapeKey, Shape>,
     my_reshaper: ReShape,
     my_mutable_input: bool,
     my_status: ThruSectionErrorStatus,
@@ -455,7 +455,7 @@ impl Generator {
 
     pub fn generated_shapes(&self, section: &Shape) -> &[Shape] {
         self.my_map
-            .get(&tshape_key(section))
+            .get(&shape_key(section))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -463,7 +463,7 @@ impl Generator {
     pub fn result_shape(&self, shape: &Shape) -> Shape {
         let mut a_new = self
             .my_old_new_shapes
-            .get(&tshape_key(shape))
+            .get(&shape_key(shape))
             .cloned()
             .unwrap_or_else(|| shape.clone());
         loop {
@@ -486,8 +486,8 @@ impl Generator {
             return Ok(());
         }
 
-        let mut modif_wires: Vec<(usize, Wire)> = Vec::new();
-        let mut modif_set: HashMap<usize, ()> = HashMap::new();
+        let mut modif_wires: Vec<(ShapeKey, Wire)> = Vec::new();
+        let mut modif_set: HashMap<ShapeKey, ()> = HashMap::new();
         let mut a_first_wire = true;
         let mut u_closed = false;
         let mut degen_first = false;
@@ -527,7 +527,7 @@ impl Generator {
 
             let mut ex1 = WireExplorer::new(&wire1)?;
             let mut ex2 = WireExplorer::new(&wire2)?;
-            let mut map: HashMap<usize, Edge> = HashMap::new();
+            let mut map: HashMap<ShapeKey, Edge> = HashMap::new();
             let mut tantque = ex1.more() && ex2.more();
 
             while tantque {
@@ -543,7 +543,7 @@ impl Generator {
                     b.add(e.as_shape(), v1l.oriented(Orientation::Reversed).as_shape())?;
                     b.range(&e, 0.0, 1.0, false)?;
                     self.my_old_new_shapes
-                        .insert(tshape_key(an_or_edge1.as_shape()), e.as_shape().clone());
+                        .insert(shape_key(an_or_edge1.as_shape()), e.as_shape().clone());
                     e
                 } else {
                     an_or_edge1.clone()
@@ -556,7 +556,7 @@ impl Generator {
                     b.add(e.as_shape(), v2l.oriented(Orientation::Reversed).as_shape())?;
                     b.range(&e, 0.0, 1.0, false)?;
                     self.my_old_new_shapes
-                        .insert(tshape_key(an_or_edge2.as_shape()), e.as_shape().clone());
+                        .insert(shape_key(an_or_edge2.as_shape()), e.as_shape().clone());
                     e
                 } else {
                     an_or_edge2.clone()
@@ -676,7 +676,7 @@ impl Generator {
                     (0.0, 1.0)
                 };
 
-                let kf = tshape_key(vf_to_map.as_shape());
+                let kf = shape_key(vf_to_map.as_shape());
                 let edge3 = if let Some(prev_e) = map.get(&kf) {
                     prev_e.reversed()
                 } else {
@@ -703,7 +703,7 @@ impl Generator {
                     e3
                 };
 
-                let kl = tshape_key(vl_to_map.as_shape());
+                let kl = shape_key(vl_to_map.as_shape());
                 let mut common_edge = false;
                 if let Some(ce) = map.get(&kl) {
                     let rev = ce.reversed();
@@ -737,7 +737,7 @@ impl Generator {
 
                 if !self.my_mutable_input {
                     if !degen1 {
-                        let k1 = tshape_key(edge1.as_shape());
+                        let k1 = shape_key(edge1.as_shape());
                         if let Some(existing) = self.my_old_new_shapes.get(&k1) {
                             edge1 = occt_topo::topods::edge(existing)?;
                         } else if a_first_wire
@@ -755,7 +755,7 @@ impl Generator {
                         }
                     }
                     if !degen2 {
-                        let k2 = tshape_key(edge2.as_shape());
+                        let k2 = shape_key(edge2.as_shape());
                         if let Some(existing) = self.my_old_new_shapes.get(&k2) {
                             edge2 = occt_topo::topods::edge(existing)?;
                         } else if i_type != 4
@@ -875,7 +875,7 @@ impl Generator {
                 if !degen1 || i_type != 4 {
                     let a_red = if degen1 { &edge1 } else { &an_or_edge1 };
                     self.my_map
-                        .entry(tshape_key(a_red.as_shape()))
+                        .entry(shape_key(a_red.as_shape()))
                         .or_default()
                         .push(face.as_shape().clone());
                 }

@@ -482,7 +482,7 @@ fn attach_cylinder_boundary_pcurve(
 ) -> Result<()> {
     let bb = Builder;
     let id = Location::default();
-    let (c3d_opt, _, f, l) = tool::curve(edge);
+    let (c3d_opt, f, l) = tool::curve_transformed(edge)?;
     let c3d = c3d_opt.ok_or(Error::Failure("Missing 3D curve on boundary edge"))?;
 
     // Check if the boundary curve is a Circle perpendicular to the cylinder axis -> exact 2D Line!

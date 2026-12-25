@@ -666,6 +666,12 @@ fn merged_pair(
         Surface::Torus(c) => *c.axis(),
         _ => return Ok(None),
     };
+    // the same sense: both pieces face the way the tool face does
+    if p.as_shape().orientation() != q.as_shape().orientation()
+        || p.as_shape().orientation() != tool_face.as_shape().orientation()
+    {
+        return Ok(None);
+    }
     let pf = Face::from_shape_unchecked(p.as_shape().oriented(Orientation::Forward));
     let qf = Face::from_shape_unchecked(q.as_shape().oriented(Orientation::Forward));
     for f in [&pf, &qf] {
@@ -708,7 +714,11 @@ fn merged_pair(
         return Ok(None);
     };
     let seam = &lp[0][ip];
-    if !bt::is_closed_on_surface(seam, Some(&hs), &loc) {
+    // the loops run the seam opposite ways (the pieces lie on either side of it, each with its
+    // material on the same side of its own loop)
+    if seam.as_shape().orientation() == lq[0][iq].as_shape().orientation()
+        || !bt::is_closed_on_surface(seam, Some(&hs), &loc)
+    {
         return Ok(None);
     }
     let pc_mid = |e: &Edge, f: &Face| -> Option<V2> {
@@ -818,4 +828,45 @@ fn merged_pair(
     Ok(Some(Face::from_shape_unchecked(
         nf.as_shape().oriented(p.as_shape().orientation()),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The half of a ball through which the sphere's seam runs comes from the split in two pieces;
+    /// they merge, but not once one of them faces the other way.
+    #[test]
+    fn seam_pieces_merge_only_with_the_same_sense() {
+        let ball =
+            occt_prim::api::MakeOneAxis::sphere_center(occt_gp::Pnt::new(0.0, 0.0, 0.0), 2.5)
+                .solid()
+                .unwrap()
+                .into_shape();
+        let tl = crate::tool::Tool::new(&ball).unwrap();
+        let d = [0.6, -0.8, 0.0];
+        let e1 = crate::v3::perpendicular(d);
+        let fr = crate::motion::Frame::Linear {
+            e1,
+            e2: crate::v3::cross(d, e1),
+            d,
+            inv_d2: 1.0,
+        };
+        let split = crate::envelope::split_tool(&tl, &fr, true).unwrap();
+        // the seam runs through one half only
+        let two: Vec<_> = [&split.trailing, &split.leading]
+            .into_iter()
+            .filter(|s| s.len() == 2)
+            .collect();
+        assert_eq!(two.len(), 1, "the seam splits one half in two");
+        for side in two {
+            let (p, q) = (&side[0].0, &side[1].0);
+            let tf = &tl.faces[side[0].1].face;
+            assert!(merged_pair(p, q, tf).unwrap().is_some());
+            let flipped = occt_topo::Face::from_shape_unchecked(q.as_shape().reversed());
+            assert!(merged_pair(p, &flipped, tf).unwrap().is_none());
+            let both = occt_topo::Face::from_shape_unchecked(p.as_shape().reversed());
+            assert!(merged_pair(&both, &flipped, tf).unwrap().is_none());
+        }
+    }
 }
