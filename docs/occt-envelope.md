@@ -203,7 +203,7 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 
 ## Tests
 
-`cargo test --release -p occt-envelope`: 62 pass, 3 studies ignored (a cylinder under a steady turn through occt-solidsweep; the pulled-back derivatives against differences and their proved bounds; a centred box turned about an outside axis, one
+`cargo test --release -p occt-envelope`: 77 pass, 4 studies ignored (a cylinder under a steady turn through occt-solidsweep; the pulled-back derivatives against differences and their proved bounds; a centred box turned about an outside axis, one
 turn and coaxial turns, and the same overlap through the general planar route, against the closed
 form; the torus tumble at tube ×1.105, and at ×1.11, ×1.13, ×1.15 on
 the fine scan; the bevel and hypoid gears cut from their blanks; the tumbling cube, directly and through
