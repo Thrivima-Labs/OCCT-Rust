@@ -218,9 +218,13 @@ The sweep found three refusals with general causes, now fixed:
   while the gear turns) and every sheet is closed-form: flank at contact
   `l t* = p_x − n_x (p_y − N l)/n_y`, tip edge between its two contacts, tip torus. Sheets carried
   past the blank end on free sides (`RawShell::free`), checked outside it by bisected chord tests.
-  The helicon needs its flank sheets split along `n_y = 0`, where the contact runs to infinity and
-  the sheet leaves through the ring's outer radius; spiroid and tapered threads need tapered
-  worms, bevel and hypoid the polyhedral sheets below.
+  The helicon's flanks have a curve `n_y = 0` across the ring where the contact runs to infinity.
+  Splitting the flank there is not enough (tried: the strips beside it can be dropped, the sheet
+  leaves through the ring's outer radius): where that curve meets the tip edge, the flank's sheet
+  near one point covers the edge's whole path, so the tip edge's ribbon jumps from `[t_c, ∞)` to
+  `(−∞, t_c]` and has to be glued to the flank blown up at that point, as the canal's conical
+  points are. Spiroid and tapered threads need tapered worms, bevel and hypoid the polyhedral
+  sheets below.
 - Polyhedral tools under spatial motions (tumbling cube, a prism under crossed axes, the bevel and
   hypoid cutters) need face/edge/vertex envelope sheets: on a planar face the characteristic line
   is linear in the point, so face sheets are ruled between vertex events, edge sheets are the
