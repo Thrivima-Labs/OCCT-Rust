@@ -14,9 +14,11 @@
 //! * [`sweep_prism`] / [`sweep_prism_with`], [`sweep_canal`] / [`sweep_canal_report`] and
 //!   [`sweep_polyhedron`] / [`sweep_polyhedron_report`] ([`poly::Polyhedron`]) take the tool as
 //!   numbers; [`sweep_hob`] / [`sweep_hob_report`] cut a blank of revolution with a worm's
-//!   thread turning in mesh with it ([`hob::Hob`]); [`cut_revolved_blank`] /
-//!   [`cut_revolved_blank_report`] cut one ([`poly::RevolvedBlank`]) with a convex polyhedron
-//!   under any compound motion (bevel and hypoid gears cut by a pinion's tooth).
+//!   thread turning in mesh with it ([`hob::Hob`]); [`sweep_thread`] / [`sweep_thread_report`]
+//!   sweep the thread itself, straight or tapered ([`thread_sweep::ThreadSweep`]);
+//!   [`cut_revolved_blank`] / [`cut_revolved_blank_report`] cut a blank of revolution
+//!   ([`poly::RevolvedBlank`]) with a convex polyhedron under any compound motion (bevel and
+//!   hypoid gears cut by a pinion's tooth).
 //! * The motion is plain data: [`CompoundMotion::new`]`().turn(origin, axis, rate).slide(v)…`,
 //!   applied in order, every step driven by the same `t` (a gear pair is two turns whose rates are
 //!   in the gear ratio). Any rigid motion given as a placement and velocity at `t` fits the same
@@ -85,6 +87,8 @@
 //!   swallowtail tips, and simple conical points: built when every step can be vouched for.
 //! * Blanks of revolution hobbed by a worm: worm wheels ([`hob`]), and helicon and spiroid face
 //!   gears ([`hob_taper`]).
+//! * A worm's thread itself, straight or tapered, with its two ends ([`thread_sweep`]): built where
+//!   every crossing's end can be placed.
 //! * Convex polyhedra under any compound motion ([`poly`]): the tumbling cube; cutting a blank of
 //!   revolution, where the parts of the tool certified never to reach the blank are not swept:
 //!   the straight bevel and hypoid gears.
@@ -102,6 +106,7 @@
 
 pub mod api;
 pub mod assemble;
+mod bounds;
 pub mod brep;
 pub mod canal;
 pub mod chart;
@@ -114,6 +119,7 @@ pub mod planar;
 pub mod poly;
 pub mod ssi;
 mod thread;
+pub mod thread_sweep;
 pub mod trim;
 
 pub use api::{recognize, sweep_solid, sweep_solid_with, Tool};
@@ -353,6 +359,20 @@ pub fn sweep_tapered_hob(h: &hob_taper::TaperedHob) -> Result<Shape, EnvelopeErr
 /// [`sweep_tapered_hob`] with what the construction measured.
 pub fn sweep_tapered_hob_report(h: &hob_taper::TaperedHob) -> Result<(Shape, assemble::Report), EnvelopeError> {
     let (raw, grids, doubts) = hob_taper::raw_shell(h).map_err(EnvelopeError::Unsupported)?;
+    let built = assemble::solid_from_raw(&raw, &grids)?;
+    doubts.none().map_err(EnvelopeError::Topology)?;
+    Ok(built)
+}
+
+/// The solid a stretch of a worm's thread passes through as it turns in mesh with a gear, seen from
+/// the gear: [`thread_sweep::ThreadSweep`].
+pub fn sweep_thread(s: &thread_sweep::ThreadSweep) -> Result<Shape, EnvelopeError> {
+    sweep_thread_report(s).map(|x| x.0)
+}
+
+/// [`sweep_thread`] with what the construction measured.
+pub fn sweep_thread_report(s: &thread_sweep::ThreadSweep) -> Result<(Shape, assemble::Report), EnvelopeError> {
+    let (raw, grids, doubts) = thread_sweep::raw_shell(s).map_err(EnvelopeError::Unsupported)?;
     let built = assemble::solid_from_raw(&raw, &grids)?;
     doubts.none().map_err(EnvelopeError::Topology)?;
     Ok(built)

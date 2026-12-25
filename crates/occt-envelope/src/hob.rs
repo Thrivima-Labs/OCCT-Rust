@@ -175,10 +175,7 @@ pub(crate) fn cut_membership(blank: Vec<[f64; 2]>, thread: Thread, t0: f64, t1: 
         match thread.reaches(t0, t1, x) {
             Reach::Never => b,
             Reach::At(_, f) => -f,
-            Reach::Unsure => {
-                doubts.0.fetch_add(1, Ordering::Relaxed);
-                f64::NAN
-            }
+            Reach::Unsure => doubts.unsure(),
         }
     }
 }
@@ -188,6 +185,12 @@ pub(crate) fn cut_membership(blank: Vec<[f64; 2]>, thread: Thread, t0: f64, t1: 
 pub struct Doubts(Arc<AtomicUsize>);
 
 impl Doubts {
+    /// Counts a point, and gives the value that reads as neither side.
+    pub(crate) fn unsure(&self) -> f64 {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        f64::NAN
+    }
+
     pub fn none(&self) -> Result<(), String> {
         match self.0.load(Ordering::Relaxed) {
             0 => Ok(()),

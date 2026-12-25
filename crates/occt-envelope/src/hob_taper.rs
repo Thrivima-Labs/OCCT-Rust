@@ -35,13 +35,17 @@
 //! `x` runs over the stretch where the worm's tube reaches the blank at all, `θ` on the tip circle
 //! over the window where the circle does. The stretch is cut where a zero enters or leaves that
 //! window, and where two zeros pass each other clear of the blank (an arc between them shrinks to a
-//! point there), so that each piece has its arcs' ends in one order. Per tooth space and piece: the flanks
-//! at their contact over `(x, u)`, the tip edges over `(x, σ)` between their arcs' ends, the tip
-//! cone at its contact over `(x, ξ)` (it sweeps a surface of revolution about the gear's axis),
-//! glued edge to edge and piece to piece; the other tooth spaces are turned copies. Sheets clear
-//! of the blank are left out, and a side glued to nothing is checked to be clear of it. The
-//! membership test is proved over the whole motion ([`crate::thread`]).
+//! point there), so that each piece has its arcs' ends in one order. These places are zeros of
+//! closed-form functions of `x`, and ranges of the functions and of their slopes prove that they are
+//! all there are, as they prove that a flank's two contacts exist and stay apart over the stretch.
+//! Per tooth space and piece: the flanks at their contact over `(x, u)`, the tip edges over
+//! `(x, σ)` between their arcs' ends, the tip cone at its contact over `(x, ξ)` (it sweeps a surface
+//! of revolution about the gear's axis), glued edge to edge and piece to piece; the other tooth
+//! spaces are turned copies. Sheets clear of the blank are left out, and a side glued to nothing is
+//! checked to be clear of it. The membership test is proved over the whole motion
+//! ([`crate::thread`]).
 
+use crate::bounds::{above_zero, zeros, Jet, Span};
 use crate::hob::{blank_sd, blank_shell, cut_membership, Doubts, Shell};
 use crate::motion::V3;
 use crate::patch::{Patch, RawShell, Side};
@@ -111,26 +115,26 @@ impl From<&crate::hob::Hob> for TaperedHob {
 }
 
 /// A value with its derivatives by a sheet's two parameters.
-type D = [f64; 3];
+pub(crate) type D = [f64; 3];
 
 /// The worm in mesh, in the frame the axes stand still in.
-struct Mesh {
-    a: f64,
-    c: f64,
-    n: f64,
-    l: f64,
-    r0: f64,
-    kappa: f64,
-    tan: f64,
-    above: f64,
-    half: f64,
+pub(crate) struct Mesh {
+    pub(crate) a: f64,
+    pub(crate) c: f64,
+    pub(crate) n: f64,
+    pub(crate) l: f64,
+    pub(crate) r0: f64,
+    pub(crate) kappa: f64,
+    pub(crate) tan: f64,
+    pub(crate) above: f64,
+    pub(crate) half: f64,
     /// The flanks' reference directions, to keep their roots on one branch of `atan2`.
     turn: [f64; 2],
 }
 
 impl Mesh {
     /// The worm in mesh with a gear of `n` teeth, the flanks' roots told apart about `x = xm`.
-    fn new(w: &TaperedWorm, n: f64, xm: f64) -> Mesh {
+    pub(crate) fn new(w: &TaperedWorm, n: f64, xm: f64) -> Mesh {
         let mut m = Mesh {
             a: w.axis_y,
             c: w.axis_z,
@@ -179,20 +183,14 @@ impl Mesh {
         )
     }
 
-    /// How near flank `s`'s two contacts at `(x, r)` are to meeting: 1 where they do.
-    fn flank_fold(&self, s: f64, x: f64, r: f64) -> f64 {
-        let (a, b, d) = self.flank_coefs(s, x, r);
-        (d / a.hypot(b)).abs()
-    }
-
     /// `g_f`, flank `s`'s velocity along its outward normal.
-    fn g_flank(&self, s: f64, x: f64, r: f64, th: f64) -> f64 {
+    pub(crate) fn g_flank(&self, s: f64, x: f64, r: f64, th: f64) -> f64 {
         let (a, b, d) = self.flank_coefs(s, x, r);
         (a * th.cos() + b * th.sin() - d) / self.n
     }
 
     /// Flank `s`'s contact angle at `(x, r)` on root `k` (±1), with its slopes in `x` and `r`.
-    fn flank(&self, s: f64, k: f64, x: f64, r: f64) -> (f64, f64, f64) {
+    pub(crate) fn flank(&self, s: f64, k: f64, x: f64, r: f64) -> (f64, f64, f64) {
         let (a, b, d) = self.flank_coefs(s, x, r);
         let nx = s - self.kappa * self.tan;
         let base = self.turn[(s > 0.0) as usize];
@@ -209,9 +207,80 @@ impl Mesh {
         )
     }
 
+    /// The tip or root cone's `N g_c` (outward from a tip) at `(x, r, θ)`, as ranges.
+    pub(crate) fn cone_range(&self, x: Jet, r: Jet, th: Jet) -> Jet {
+        let k = Jet::from(self.kappa);
+        -(k * self.a.into() + (x + k * r) * th.sin_cos().1)
+    }
+
+    /// `(A, B, D)` of [`Mesh::flank_coefs`], as ranges, and `n_x` and `s l`.
+    fn flank_coefs_range(&self, s: f64, x: Jet, r: Jet) -> ([Jet; 3], Jet, Jet) {
+        let tan = Jet::from(self.tan);
+        let nx = Jet::from(s) - Jet::from(self.kappa) * tan;
+        let sl = Jet::from(s * self.l);
+        let d = sl * self.n.into() - nx * self.a.into();
+        ([nx * r - x * tan, -(sl * x / r), d], nx, sl)
+    }
+
+    /// `N g_f` of flank `s` at `(x, r, θ)`, as ranges.
+    pub(crate) fn flank_range(&self, s: f64, x: Jet, r: Jet, th: Jet) -> Jet {
+        let ([a, b, d], ..) = self.flank_coefs_range(s, x, r);
+        let (sn, cs) = th.sin_cos();
+        a * cs + b * sn - d
+    }
+
+    /// `N g_f / s` of either flank on a cone's contact on branch `b` (the terms with `tan φ` are
+    /// a multiple of `g_c`, so zero there), as ranges.
+    pub(crate) fn flank_on_cone_range(&self, b: f64, x: Jet, r: Jet) -> Jet {
+        let k = Jet::from(self.kappa);
+        let cs = -(k * self.a.into()) / (x + k * r);
+        let sn = Jet::from(b) * (Jet::from(1.0) - cs.square()).sqrt();
+        r * cs + self.a.into() - Jet::from(self.l) * (Jet::from(self.n) + x * sn / r)
+    }
+
+    /// Whether a cone's two contacts exist and stay apart from `x0` to `x1`, the cone at `u` from
+    /// the pitch line: `x + κ r` is linear in `x`, so its ends tell.
+    pub(crate) fn cone_apart(&self, x: [f64; 2], u: f64) -> bool {
+        let e = x.map(|x| x + self.kappa * (self.r0 + self.kappa * x + u));
+        e[0] * e[1] > 0.0
+            && e.iter()
+                .all(|e| (self.kappa * self.a / e).abs() < 1.0 - 1e-4)
+    }
+
+    /// Whether flank `s`'s two contacts are proved to exist and to stay apart all over
+    /// `x × u`.
+    pub(crate) fn flank_apart(&self, s: f64, x: [f64; 2], u: [f64; 2]) -> bool {
+        let near = Span::from((1.0 - 1e-4) * (1.0 - 1e-4));
+        let gap = |x: Span, u: Span| {
+            let r = Jet::from(self.r0) + Jet::from(self.kappa) * x.into() + u.into();
+            let ([a, b, d], ..) = self.flank_coefs_range(s, x.into(), r);
+            near * (a.v.square() + b.v.square()) - d.v.square()
+        };
+        above_zero(&gap, x, u)
+    }
+
+    /// Whether the time `t` on flank `s`'s contact `k` is proved to be monotone along the thread
+    /// (at a fixed `u`) all over `x × u`: `l ∂t/∂x = l ∂θ/∂x − 1 < 0`, multiplied out.
+    pub(crate) fn flank_passes(&self, s: f64, k: f64, x: [f64; 2], u: [f64; 2]) -> bool {
+        let ahead = |x: Span, u: Span| {
+            let r = Jet::from(self.r0) + Jet::from(self.kappa) * x.into() + u.into();
+            let ([a, b, d], nx, sl) = self.flank_coefs_range(s, x.into(), r);
+            let (a, b, d) = (a.v, b.v, d.v);
+            let rr = a.square() + b.square();
+            let w = (rr - d.square()).sqrt();
+            let k = Span::from(k);
+            let cs = (a * d - k * b * w) / rr;
+            let sn = (b * d + k * a * w) / rr;
+            let turn = Span::from(self.tan) * cs + sl.v / r.v * sn
+                - Span::from(self.kappa) * (nx.v * cs + sl.v * x / r.v.square() * sn);
+            Span::from(1.0 - 1e-3) * w + Span::from(self.l) * k * turn
+        };
+        above_zero(&ahead, x, u)
+    }
+
     /// The point `(x, r, θ)` of the thread at middle-line offset `ξ`, where the motion puts it on
     /// the gear, turned by `rot`; with its derivatives.
-    fn place(&self, rot: f64, x: D, r: D, th: D, xi: D) -> (V3, V3, V3) {
+    pub(crate) fn place(&self, rot: f64, x: D, r: D, th: D, xi: D) -> (V3, V3, V3) {
         let (st, ct) = th[0].sin_cos();
         let p = [x[0], self.a + r[0] * ct, self.c + r[0] * st];
         // l t = ξ − x + l θ, and the gear's frame turns by −t / N
@@ -549,26 +618,16 @@ pub fn raw_shell(
 
     let m = Mesh::new(w, n, 0.5 * (xa + xb));
     // the contacts exist over that stretch and never meet
-    let xs = |i: usize| xa + (xb - xa) * i as f64 / 1024.0;
-    let side = (xa + kappa * m.r_tip(xa)).signum();
-    let us = |j: usize| -w.below + (w.above + w.below) * j as f64 / 32.0;
-    for i in 0..=1024 {
-        let x = xs(i);
-        let e = x + kappa * m.r_tip(x);
-        if e * side <= 1e-6 * size || m.crest_cos(x).abs() > 1.0 - 1e-4 {
-            return Err(
-                "the tip's contact with the gear begins or ends inside the blank's reach".into(),
-            );
-        }
-        for s in [-1.0, 1.0] {
-            for j in 0..=32 {
-                if m.flank_fold(s, x, w.r_pitch + kappa * x + us(j)) > 1.0 - 1e-4 {
-                    return Err(
-                        "a flank's two contacts with the gear meet inside the blank's reach".into(),
-                    );
-                }
-            }
-        }
+    if [-1.0, 1.0]
+        .iter()
+        .any(|&s| !m.flank_apart(s, [xa, xb], [-w.below, w.above]))
+    {
+        return Err("a flank's two contacts with the gear meet inside the blank's reach".into());
+    }
+    if !m.cone_apart([xa, xb], w.above) {
+        return Err(
+            "the tip's contact with the gear begins or ends inside the blank's reach".into(),
+        );
     }
     let m = Arc::new(m);
     let h_tip = w.half_width - w.above * tan;
@@ -608,15 +667,18 @@ pub fn raw_shell(
     let in_window = |th: f64| {
         (window[0]..=window[1]).contains(&(th + 2.0 * PI * ((window[0] - th) / (2.0 * PI)).ceil()))
     };
-    // where half the angle between two of them, or one and an end of the window, passes through
-    // zero (in its sine, which does not mind whole turns)
-    let mut crossings = |off: &dyn Fn(f64) -> f64,
+    // where `off`, half the angle between two of them or one and an end of the window, passes
+    // through zero (in its sine, which does not mind whole turns): the zeros of `g`, which are
+    // proved to be all of them, each then bisected on the angle
+    let mut crossings = |g: &dyn Fn(Jet) -> Jet,
+                         off: &dyn Fn(f64) -> f64,
                          keep: &mut dyn FnMut(f64) -> Result<bool, String>|
      -> Result<(), String> {
-        for j in 0..1024 {
-            let (mut a, mut b) = (xs(j), xs(j + 1));
+        let found = zeros(g, xa, xb).ok_or("the tip edge's contacts only just meet")?;
+        for [mut a, mut b] in found {
             let (fa, fb) = ((0.5 * off(a)).sin(), (0.5 * off(b)).sin());
             if fa * fb > 0.0 {
+                // another branch's
                 continue;
             }
             for _ in 0..80 {
@@ -636,16 +698,22 @@ pub fn raw_shell(
         }
         Ok(())
     };
+    let tip = |x: Jet| Jet::from(m.r0 + m.above) + Jet::from(m.kappa) * x;
     for i in 0..6 {
         for at in window {
-            crossings(&|x| zero(i, x) - at, &mut |_| Ok(true))?;
+            let g = |x: Jet| match i {
+                0 | 1 => m.cone_range(x, tip(x), at.into()),
+                _ => m.flank_range(if i < 4 { -1.0 } else { 1.0 }, x, tip(x), at.into()),
+            };
+            crossings(&g, &|x| zero(i, x) - at, &mut |_| Ok(true))?;
         }
     }
     // on the tip's contact the terms of g_f with tan φ add up to g_c = 0, so the two flanks' are
     // ± the same number there and pass zero at the same x: one flank tells it
     for i in 0..2 {
         for j in 4..6 {
-            crossings(&|x| zero(i, x) - zero(j, x), &mut |x| {
+            let g = |x: Jet| m.flank_on_cone_range(2.0 * i as f64 - 1.0, x, tip(x));
+            crossings(&g, &|x| zero(i, x) - zero(j, x), &mut |x| {
                 let th = zero(i, x);
                 if !in_window(th) {
                     return Ok(false);
@@ -678,16 +746,10 @@ pub fn raw_shell(
             }
         }
         for (si, s) in [-1.0f64, 1.0].into_iter().enumerate() {
-            let arcs = m.arcs(s, xm, window);
-            for i in 0..=256 {
-                let x = c[0] + (c[1] - c[0]) * (i as f64 + 0.5) / 257.0;
-                if m.arcs(s, x, window) != arcs {
-                    return Err(
-                        "a tip edge's contacts change order between the places found".into(),
-                    );
-                }
-            }
-            for (lo, hi) in arcs {
+            // the arcs' ends come in one order over the piece: two of them, or one and an end of
+            // the window, pass each other only at the cuts (the tip's two contacts, and a
+            // flank's, are apart everywhere)
+            for (lo, hi) in m.arcs(s, xm, window) {
                 for e in [lo, hi] {
                     if let End::Flank { k, turns } = e {
                         let known = &mut flank_turns[si][(k > 0.0) as usize];
