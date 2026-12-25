@@ -308,6 +308,22 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- bopds: `MakePCurveOnFace` on a surface of revolution, when the generic projection's pcurve comes out more than
+  1e-3 (and ten times the requested tolerance) away from the edge, also projects through the meridian: each sampled
+  point goes to the basis parameter whose (distance from the axis, height) image is nearest, and to the angle about
+  the axis from that basis point's radial direction; 65 Chebyshev-spaced samples are interpolated, and the closer of
+  the two pcurves is kept. OCCT loses itself near a parallel along which the surface is singular (the basis curve's
+  tangent along the turning direction), e.g. the swung seam circle of a ball-end cutter at its top and bottom:
+  `BOPTools_AlgoTools2D::Make2D` gives 8.0 there for an arc lying on the face, the meridian path 1.1e-5
+  (`tests/pcurve_on_revolution.rs`). In the 5-axis dome's step-1970 pair this replaces OCCT's 9.47 edge/vertex
+  tolerance by 2.05e-2; the result then fails BRepCheck's 2D closure at that vertex (the 0.0198 3D gap of a
+  tangential triple point maps to a 0.04 parametric gap at the singular parallel), which OCCT's 9.47 hid.
+- fillet (rolling ball, custom path): the station solver may carry a bounded B-spline face past its natural
+  parameter range by 4 radii (through the surface's resolution, at most half the range), evaluating the end spans'
+  polynomials, as OCCT's walk carries on past a face boundary before the blend is cut at the face where the edge
+  ends. Before, the solver was clamped to the natural range and the last station of the 3DBenchy hull's stem and
+  transom edges (contacts leaning past the deck cap) found no section; now the three rounds agree with OCCT's to
+  4e-8 in volume and area (`tests/benchy_hull_rounds.rs`).
 - inttools: the coaxial path (`coaxial.rs`) now also takes a surface of revolution whose basis curve leaves the
   meridian plane (the seam circle of a ball-end cutter, square to its axis, swung about a line across it). Its
   meridian is the image of the basis curve under p -> (|radial(p)|, h(p)), with the basis parameter; it is fitted by a

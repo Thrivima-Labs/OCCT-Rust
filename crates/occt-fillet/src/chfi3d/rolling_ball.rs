@@ -292,20 +292,31 @@ fn surface_tangent_step(surf: &Surface, u: f64, v: f64, delta_3d: &Vec3) -> (f64
 /// Determine safe parameter bounds for `FunctionSetRoot` on `surf`.
 /// Periodic/elementary unbounded coordinates get wide bounds so continuation never hits a seam wall.
 /// Polynomial `BezierSurface` extends smoothly beyond `[0, 1]` when a rolling ball leans past a face edge.
-fn solver_surface_bounds(surf: &Surface) -> (f64, f64, f64, f64) {
+/// A bounded B-spline surface is continued past each bounded side by `reach` (a 3D length, through the
+/// surface's parametric resolution, at most half its range): its end spans' polynomials carry on smoothly, as
+/// OCCT carries the walk past a face boundary on the extended surface, so a ball whose contact leans past the
+/// face where the edge ends still finds its section.
+fn solver_surface_bounds(surf: &Surface, reach: f64) -> (f64, f64, f64, f64) {
     if matches!(surf, Surface::Bezier(_)) {
         return (-0.5, 1.5, -0.5, 1.5);
     }
     let (u0, u1, v0, v1) = surf.bounds();
+    let (mut ext_u, mut ext_v) = (0.0, 0.0);
+    if reach > 0.0 && matches!(surf, Surface::BSpline(_)) {
+        if let Ok(ad) = GeomAdaptorSurface::new(&Arc::new(surf.clone())) {
+            ext_u = ad.u_resolution(reach).min(0.5 * (u1 - u0));
+            ext_v = ad.v_resolution(reach).min(0.5 * (v1 - v0));
+        }
+    }
     let (inf_u, sup_u) = if surf.is_u_periodic() || u0 < -1e6 || u1 > 1e6 {
         (-1e6, 1e6)
     } else {
-        (u0, u1)
+        (u0 - ext_u, u1 + ext_u)
     };
     let (inf_v, sup_v) = if surf.is_v_periodic() || v0 < -1e6 || v1 > 1e6 {
         (-1e6, 1e6)
     } else {
-        (v0, v1)
+        (v0 - ext_v, v1 + ext_v)
     };
     (inf_u, sup_u, inf_v, sup_v)
 }
@@ -626,8 +637,9 @@ fn sample_rolling_ball_sections_ext(
 
         let mut func = BlendFuncConstRad::new(surf1_ad, surf2_ad, curv_ad);
 
-        let (u1_lo, u1_hi, v1_lo, v1_hi) = solver_surface_bounds(s1_arc.as_ref());
-        let (u2_lo, u2_hi, v2_lo, v2_hi) = solver_surface_bounds(s2_arc.as_ref());
+        let reach = 4.0 * r1.max(r2);
+        let (u1_lo, u1_hi, v1_lo, v1_hi) = solver_surface_bounds(s1_arc.as_ref(), reach);
+        let (u2_lo, u2_hi, v2_lo, v2_hi) = solver_surface_bounds(s2_arc.as_ref(), reach);
         let bounds_arr = ([u1_lo, v1_lo, u2_lo, v2_lo], [u1_hi, v1_hi, u2_hi, v2_hi]);
         let mut infb = Vector::new(1, 4);
         let mut supb = Vector::new(1, 4);
@@ -866,8 +878,9 @@ fn sample_rolling_ball_sections_ext(
             let outward_dir = if at_start { anchor_sec.nplan.reversed() } else { anchor_sec.nplan };
             let (Some(s1_arc), _) = brep_tool::surface(&seg.f1) else { return None };
             let (Some(s2_arc), _) = brep_tool::surface(&seg.f2) else { return None };
-            let (u1_lo, u1_hi, v1_lo, v1_hi) = solver_surface_bounds(s1_arc.as_ref());
-            let (u2_lo, u2_hi, v2_lo, v2_hi) = solver_surface_bounds(s2_arc.as_ref());
+            let reach = 4.0 * r_end;
+            let (u1_lo, u1_hi, v1_lo, v1_hi) = solver_surface_bounds(s1_arc.as_ref(), reach);
+            let (u2_lo, u2_hi, v2_lo, v2_hi) = solver_surface_bounds(s2_arc.as_ref(), reach);
             let bounds_arr = ([u1_lo, v1_lo, u2_lo, v2_lo], [u1_hi, v1_hi, u2_hi, v2_hi]);
             let (u1_0, v1_0) = project_pnt_on_surface(s1_arc.as_ref(), None, None, None, &anchor_sec.p1)?;
             let (u2_0, v2_0) = project_pnt_on_surface(s2_arc.as_ref(), None, None, None, &anchor_sec.p2)?;
@@ -3017,7 +3030,7 @@ fn solve_surface_chord_point(
         return Ok((p, n));
     }
 
-    let (u_lo, u_hi, v_lo, v_hi) = solver_surface_bounds(surf);
+    let (u_lo, u_hi, v_lo, v_hi) = solver_surface_bounds(surf, 0.0);
     let (du0, dv0) = surface_tangent_step(surf, u_e, v_e, &w_init.scaled(dist));
     let mut u = (u_e + du0).clamp(u_lo, u_hi);
     let mut v = (v_e + dv0).clamp(v_lo, v_hi);
