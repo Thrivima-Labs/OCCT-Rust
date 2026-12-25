@@ -1184,6 +1184,32 @@ impl<'a> StepContext<'a> {
             )?)));
         }
 
+        // a torus whose tube reaches its axis: the whole of it, as Geom_ToroidalSurface is (OCCT's
+        // reader also leaves select_outer to the face's bounds)
+        if let Some(args) = ent.simple_args("DEGENERATE_TOROIDAL_SURFACE") {
+            let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!(
+                    "#{id} DEGENERATE_TOROIDAL_SURFACE missing placement"
+                ))
+            })?;
+            let major_r = args.get(2).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!(
+                    "#{id} DEGENERATE_TOROIDAL_SURFACE missing major_radius"
+                ))
+            })? * self.scale;
+            let minor_r = args.get(3).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!(
+                    "#{id} DEGENERATE_TOROIDAL_SURFACE missing minor_radius"
+                ))
+            })? * self.scale;
+            let ax2 = self.axis2(ax_id)?;
+            return Ok(Arc::new(Surface::Torus(ToroidalSurface::new(
+                Ax3::from_ax2(&ax2),
+                major_r,
+                minor_r,
+            )?)));
+        }
+
         if let Some(args) = ent.simple_args("TOROIDAL_SURFACE") {
             let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
                 IoError::ParseError(format!("#{id} TOROIDAL_SURFACE missing placement"))
