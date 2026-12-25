@@ -88,7 +88,7 @@ impl Elem {
     }
 
     /// The surface's own parameters of a point on it (its inverse, exact).
-    fn params(&self, p: V3) -> V2 {
+    pub fn params(&self, p: V3) -> V2 {
         use occt_gp::elslib as el;
         let p = pnt(p);
         let (u, v) = match self {

@@ -590,6 +590,39 @@ pub(crate) fn wall_surface(
     }
 }
 
+/// A tool edge (or a piece of one) whose 3D curve is a circle: that circle (the edge's location
+/// applied) over the edge's range.
+fn exact_edge(e: &Edge) -> Result<Option<(HCurve, f64, f64)>> {
+    let (c, a, b) = bt::curve_transformed(e).map_err(cons("edge curve"))?;
+    let Some(c) = c else {
+        return Ok(None);
+    };
+    Ok(match &*c {
+        Curve::Circle(_) => Some((c.clone(), a.min(b), a.max(b))),
+        _ => None,
+    })
+}
+
+/// The fitted or exact form of a characteristic piece.
+enum Fit {
+    Spline(Fitted),
+    Exact(crate::exact::ExactPiece),
+}
+
+/// The parameters on its face of a characteristic piece at `s` (past the end of a closed curve,
+/// continued by its wrap), shifted into the face's domain.
+fn piece_uv(tl: &Tool, fr: &Frame, curves: &[ContactCurve], pc: &Piece, s: f64) -> V2 {
+    let c = &curves[pc.curve];
+    let f = &tl.faces[pc.face];
+    let span = c.span();
+    let (s2, extra) = if c.closed && s > span {
+        (s - span, c.wrap)
+    } else {
+        (s, [0.0, 0.0])
+    };
+    add2(add2(c.eval(f, fr, s2.min(span)), extra), pc.shift)
+}
+
 /// An edge's 3D curve as a B-spline over its own range.
 fn edge_bspline(e: &Edge) -> Result<BSplineCurve> {
     let (c, a, b) = bt::curve_transformed(e).map_err(cons("edge curve"))?;
@@ -607,13 +640,38 @@ fn edge_bspline(e: &Edge) -> Result<BSplineCurve> {
     .map_err(cons("edge curve"))
 }
 
+/// A curve the motion carries along as a wall: in B-spline form, or exact (a line or a circle)
+/// over its range, whose wall may be an elementary surface ([`crate::exact::exact_wall`]).
+pub(crate) enum WallCurve {
+    Spline(BSplineCurve),
+    Exact(HCurve, f64, f64),
+}
+
+impl WallCurve {
+    /// The curve as a B-spline over its own range.
+    pub fn spline(&self) -> Result<BSplineCurve> {
+        match self {
+            WallCurve::Spline(c) => Ok(c.clone()),
+            WallCurve::Exact(c, a, b) => {
+                let tc =
+                    TrimmedCurve::new(c.clone(), *a, *b, true, true).map_err(cons("wall curve"))?;
+                occt_convert::geom_convert::curve_to_bspline_curve(
+                    &Curve::Trimmed(tc),
+                    occt_convert::ParameterisationType::TgtThetaOver2,
+                )
+                .map_err(cons("wall curve"))
+            }
+        }
+    }
+}
+
 /// The tool's faces split along their characteristic curves into trailing and leading pieces,
 /// and the curves the motion carries along as walls (characteristic edges, and sharp edges
 /// between a trailing and a leading piece).
 pub(crate) struct Split {
     pub trailing: Vec<(Face, usize)>,
     pub leading: Vec<(Face, usize)>,
-    pub walls_from: Vec<BSplineCurve>,
+    pub walls_from: Vec<WallCurve>,
     /// Exact points on each wall's curve.
     pub wall_samples: Vec<Vec<V3>>,
     /// Largest tolerance of the fitted edges.
@@ -659,6 +717,7 @@ pub(crate) fn split_tool_over(
             c
         }));
     }
+    crate::timing::mark("envelope: characteristic curves traced");
     let pcs: Vec<Piece> = pieces(tl, fr, &curves)?
         .into_iter()
         .filter(|pc| !on_an_edge(tl, fr, &curves, pc))
@@ -672,14 +731,35 @@ pub(crate) fn split_tool_over(
     // 2. characteristic edges
     let bld = Builder;
     let mut contact_edges: Vec<Vec<Edge>> = vec![Vec::new(); tl.faces.len()];
-    let mut walls_from: Vec<BSplineCurve> = Vec::new();
+    let mut walls_from: Vec<WallCurve> = Vec::new();
     // exact points on each wall's curve, for the occlusion test (the fit is 1e-7 off the
     // surface, and a line through a point that far inside crosses it twice, ~1e-3 away)
     let mut wall_samples: Vec<Vec<V3>> = Vec::new();
     let mut max_tol = 1e-7 * scale;
     let mut inner: Vec<(V3, Vertex)> = Vec::new();
     for pc in &pcs {
-        let fit = fit_piece(tl, fr, &curves, pc)?;
+        let whole_closed = curves[pc.curve].closed && pc.ends[0].is_none() && pc.ends[1].is_none();
+        let samples = exact_samples(tl, fr, &curves, pc);
+        let exact =
+            if curves[pc.curve].own.is_none() && over.get(pc.face).is_none_or(|o| o.is_none()) {
+                let at = |s: f64| piece_uv(tl, fr, &curves, pc, s);
+                crate::exact::exact_piece(
+                    &tl.faces[pc.face],
+                    fr,
+                    &at,
+                    pc.sa,
+                    pc.sb,
+                    whole_closed,
+                    &samples,
+                    scale,
+                )
+            } else {
+                None
+            };
+        let fit = match exact {
+            Some(x) => Fit::Exact(x),
+            None => Fit::Spline(fit_piece(tl, fr, &curves, pc)?),
+        };
         // an end inside the face (a saddle of the contact function, where curves cross) is one
         // vertex for every curve through it
         let mut inner_vertex = |p: V3| -> Vertex {
@@ -690,47 +770,64 @@ pub(crate) fn split_tool_over(
             inner.push((p, v.clone()));
             v
         };
-        let whole_closed = curves[pc.curve].closed && pc.ends[0].is_none() && pc.ends[1].is_none();
+        let (c3, c2, ra, rb, err): (HCurve, HCurve2d, f64, f64, f64) = match &fit {
+            Fit::Spline(f) => (
+                Rc::new(Curve::BSpline(f.c3.clone())),
+                Rc::new(Curve2d::BSpline(f.c2.clone())),
+                0.0,
+                f.len,
+                f.err,
+            ),
+            Fit::Exact(x) => (
+                x.c3.clone(),
+                Rc::new(Curve2d::BSpline(x.c2.clone())),
+                x.a,
+                x.b,
+                x.err,
+            ),
+        };
         let v0 = match pc.ends[0] {
             Some((e, t, p)) => verts.get(tl, e, t, p),
-            None => inner_vertex(from_pnt(&fit.c3.value(0.0).map_err(cons("vertex"))?)),
+            None => inner_vertex(from_pnt(&c3.value(ra).map_err(cons("vertex"))?)),
         };
         let v1 = match pc.ends[1] {
             Some((e, t, p)) => verts.get(tl, e, t, p),
             None if whole_closed => v0.clone(),
-            None => inner_vertex(from_pnt(&fit.c3.value(fit.len).map_err(cons("vertex"))?)),
+            None => inner_vertex(from_pnt(&c3.value(rb).map_err(cons("vertex"))?)),
         };
-        let c3: HCurve = Rc::new(Curve::BSpline(fit.c3.clone()));
         if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
             eprintln!(
-                "char edge: face {} curve {} s {}..{} ends {:?} len {} v0 {:?} v1 {:?}",
+                "char edge: face {} curve {} s {}..{} ends {:?} range {ra}..{rb} exact {} v0 {:?} v1 {:?}",
                 pc.face,
                 pc.curve,
                 pc.sa,
                 pc.sb,
                 pc.ends.map(|e| e.map(|x| x.0)),
-                fit.len,
+                matches!(fit, Fit::Exact(_)),
                 bt::pnt(&v0),
                 bt::pnt(&v1)
             );
         }
-        let me = MakeEdge::curve_vertices_params(&c3, &v0, &v1, 0.0, fit.len)
+        let me = MakeEdge::curve_vertices_params(&c3, &v0, &v1, ra, rb)
             .map_err(cons("characteristic edge"))?;
         let e = me.edge().map_err(cons("characteristic edge"))?.clone();
-        let c2: HCurve2d = Rc::new(Curve2d::BSpline(fit.c2.clone()));
-        let tol = (2.0 * fit.err).max(1e-7 * scale);
+        let tol = (2.0 * err).max(1e-7 * scale);
         max_tol = max_tol.max(tol);
         bld.update_edge_pcurve_face(&e, Some(c2), &tl.faces[pc.face].face, tol)
             .map_err(cons("characteristic pcurve"))?;
         bld.update_edge_tol(&e, tol)
             .map_err(cons("characteristic edge"))?;
-        bld.range_face(&e, &tl.faces[pc.face].face, 0.0, fit.len)
+        bld.range_face(&e, &tl.faces[pc.face].face, ra, rb)
             .map_err(cons("characteristic pcurve"))?;
         contact_edges[pc.face].push(e);
-        walls_from.push(fit.c3);
-        wall_samples.push(exact_samples(tl, fr, &curves, pc));
+        walls_from.push(match fit {
+            Fit::Spline(f) => WallCurve::Spline(f.c3),
+            Fit::Exact(x) => WallCurve::Exact(x.c3, x.a, x.b),
+        });
+        wall_samples.push(samples);
     }
 
+    crate::timing::mark("envelope: characteristic edges");
     // 3. the tool's edges, split where characteristic curves end on them
     let mut sub_edges: Vec<Vec<Edge>> = Vec::with_capacity(tl.edges.len());
     for (ei, eg) in tl.edges.iter().enumerate() {
@@ -884,6 +981,7 @@ pub(crate) fn split_tool_over(
         }
     }
 
+    crate::timing::mark("envelope: faces split");
     // 5. walls: characteristic edges, and sharp edges between a trailing and a leading piece
     for (ei, subs) in sub_edges.iter().enumerate() {
         if tl.edges[ei].degenerate {
@@ -896,6 +994,19 @@ pub(crate) fn split_tool_over(
             }
             let (tr, ld) = side_class[k - 1];
             if tr == 1 && ld == 1 {
+                if let Some(w) = exact_edge(s)? {
+                    let (c, a, b) = (&w.0, w.1, w.2);
+                    let mut pts = Vec::new();
+                    for k in 1..=5 {
+                        pts.push(from_pnt(
+                            &c.value(a + (b - a) * k as f64 / 6.0)
+                                .map_err(cons("wall curve"))?,
+                        ));
+                    }
+                    walls_from.push(WallCurve::Exact(w.0, a, b));
+                    wall_samples.push(pts);
+                    continue;
+                }
                 let c = edge_bspline(s)?;
                 let (a, b) = (c.first_parameter(), c.last_parameter());
                 let mut pts = Vec::new();
@@ -905,7 +1016,7 @@ pub(crate) fn split_tool_over(
                             .map_err(cons("wall curve"))?,
                     ));
                 }
-                walls_from.push(c);
+                walls_from.push(WallCurve::Spline(c));
                 wall_samples.push(pts);
             }
         }
@@ -940,6 +1051,7 @@ pub(crate) fn envelope_solid(
     } = split_tool(tl, fr, true)?;
     // faces sliding within themselves: their swept regions in their own planes
     let flat = crate::inert::swept_inert_faces(tl, fr, t0, t1)?;
+    crate::timing::mark("envelope: inert faces");
     // 5b. a slide whose paths meet the tool more than once: some piece is hidden behind
     //     another part of the tool, and its sweep is not on the boundary (the certificate below
     //     would refuse it too; this says why, before the work of building it)
@@ -991,7 +1103,14 @@ pub(crate) fn envelope_solid(
                 .collect()
         }
     };
-    for c in &walls_from {
+    for wc in &crate::exact::merge_circles(walls_from, scale) {
+        if let WallCurve::Exact(c3, a, b) = wc {
+            if let Some(f) = crate::exact::exact_wall(fr, c3, *a, *b, t0, t1)? {
+                faces.push(f);
+                continue;
+            }
+        }
+        let c = &wc.spline()?;
         for w in cuts.windows(2) {
             let (s, err) = wall_surface(fr, c, w[0], w[1])?;
             if err.is_some_and(|e| e > 1e-13) {
@@ -1011,8 +1130,10 @@ pub(crate) fn envelope_solid(
         }
     }
 
+    crate::timing::mark("envelope: walls");
     // 6. sew, close, certify
     let solid = sew_solid(&faces, max_tol, scale)?;
+    crate::timing::mark("envelope: sewn");
     let expect = tool_volume + expect_extra;
     if let Some(v) = crate::envelope::volume_far_off(&solid, expect) {
         return Err(SweepError::Envelope(format!(
@@ -1020,6 +1141,7 @@ pub(crate) fn envelope_solid(
         )));
     }
     let v = crate::volume::volume(&solid, fr, 1e-9)?;
+    crate::timing::mark("envelope: volume certified");
     if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
         eprintln!(
             "envelope: volume {v} expected {expect} ({:.2e})",

@@ -116,6 +116,13 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   with the cores (ring pushed in past its fold took 2.5 s CPU at 16 threads against 0.8 s at one).
   Meet curves that close on themselves are refused (a hollow ball or closed hollow box slid by less than its
   cavity's width); open tools meet along curves that end on contours or edges.
+- **Elementary walls (round 5, a: sphere):** under a slide a sphere's characteristic curve is the great circle square to
+  the slide, derived from the sphere's own centre and radius (the traced points only check it): the edge is that exact
+  circle, its parameter curve the circle's exact inverse interpolated in its own angle (points spread along the
+  parameter curve's length, so passing near a pole costs no accuracy; affine, so exact, on a meridian or the equator).
+  A circle square to the slide (that one, or a tool edge) sweeps a circular cylinder face; pieces of one circle cut
+  at a seam or a pole make one wall. A ball slid any way: one cylinder and the two half balls, volume and area to
+  1e-10, at the same speed as the fitted form (the volume certificate dominates).
 - **Cylinders slid along their axes (round 5):** the steady slide refused any face sliding within itself that was not
   flat (a ball-end mill's shank plunged or raised). A face on a cylinder whose axis runs along the slide now sweeps
   its region of the cylinder, built in the face's own parameters (the slide shifts `v` only) as a flat face's region
