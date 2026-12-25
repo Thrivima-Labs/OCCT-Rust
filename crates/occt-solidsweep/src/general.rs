@@ -1765,7 +1765,7 @@ pub(crate) fn planar_regions(q: V3, n: V3, wires: &[Shape], scale: f64) -> Resul
 }
 
 /// The swept solid of `tool` (as `tl`, of volume `tool_volume`) under the general motion `m`
-/// from `t0` to `t1`.
+/// from `t0` to `t1`: [`general_cells`] with the one cell.
 pub(crate) fn general_solid(
     tl: &Tool,
     m: &dyn RigidMotion,
@@ -1773,6 +1773,35 @@ pub(crate) fn general_solid(
     t1: f64,
     tool_volume: f64,
 ) -> Result<Shape> {
+    let mut out = general_cells(&[tl], m, t0, t1, &[tool_volume])?;
+    Ok(out.swap_remove(0))
+}
+
+/// One cell's part of a general sweep: its tool, its fitting tolerance, the point its fluxes are
+/// taken about, the faces the motion keeps, the cut directions of its closed chains, its sections
+/// by time and its sheets' sample counts.
+struct CellRun<'a> {
+    tl: &'a Tool,
+    tol: f64,
+    c0: V3,
+    ctx: Ctx,
+    cut_dirs: Vec<(V3, V3)>,
+    secs: Vec<Analysis>,
+    ms: Vec<usize>,
+}
+
+/// The centroid of a chain's dense points.
+fn chain_centroid(ch: &Chain) -> V3 {
+    let mut c = [0.0; 3];
+    for d in &ch.dense {
+        c = add(c, d.p);
+    }
+    mul(c, 1.0 / ch.dense.len() as f64)
+}
+
+/// A cell's setup: the probes at the start, the middle and the end fix how many closed chains
+/// it has and the directions their halves are cut along.
+fn cell_run<'a>(tl: &'a Tool, m: &dyn RigidMotion, t0: f64, t1: f64) -> Result<CellRun<'a>> {
     let scale = tl.scale;
     let tol = FIT * scale;
     let pts = tl.samples(12);
@@ -1800,16 +1829,9 @@ pub(crate) fn general_solid(
     }
     // each closed chain of the start, matched through the probes by its centroid: the axis of
     // largest spread of all its samples
-    let centroid = |ch: &Chain| -> V3 {
-        let mut c = [0.0; 3];
-        for d in &ch.dense {
-            c = add(c, d.p);
-        }
-        mul(c, 1.0 / ch.dense.len() as f64)
-    };
     let mut cut_dirs: Vec<(V3, V3)> = Vec::new(); // (centroid at start, direction)
     for ch in probe[0].chains.iter().filter(|c| c.closed) {
-        let c_start = centroid(ch);
+        let c_start = chain_centroid(ch);
         let mut all: Vec<V3> = ch.dense.iter().map(|d| d.p).collect();
         for a in &probe[1..] {
             let near = a
@@ -1817,7 +1839,8 @@ pub(crate) fn general_solid(
                 .iter()
                 .filter(|c| c.closed && c.face == ch.face)
                 .min_by(|x, y| {
-                    norm(sub(centroid(x), c_start)).total_cmp(&norm(sub(centroid(y), c_start)))
+                    norm(sub(chain_centroid(x), c_start))
+                        .total_cmp(&norm(sub(chain_centroid(y), c_start)))
                 })
                 .ok_or_else(|| {
                     SweepError::Envelope(
@@ -1848,49 +1871,88 @@ pub(crate) fn general_solid(
         }
         cut_dirs.push((c_start, e));
     }
-    let set_cuts = |a: &mut Analysis| -> Result<()> {
-        // place each closed chain's halves at its cut
-        let closed: Vec<usize> = (0..a.chains.len())
-            .filter(|&i| a.chains[i].closed)
-            .collect();
-        for ci in closed {
-            let c = centroid(&a.chains[ci]);
-            let dir = cut_dirs
-                .iter()
-                .min_by(|x, y| norm(sub(x.0, c)).total_cmp(&norm(sub(y.0, c))))
-                .map(|x| x.1)
-                .ok_or_else(|| {
-                    SweepError::Envelope(
-                        "a closed characteristic curve appears during the motion".into(),
-                    )
-                })?;
-            let l = closed_cut(tl, a, ci, dir)?;
-            let total = a.chains[ci].total;
-            let mut k = 0;
-            for (_, s) in a.sources.iter_mut() {
-                if let Source::Chain { chain, l0, l1 } = s {
-                    if *chain == ci {
-                        *l0 = l + 0.5 * total * k as f64;
-                        *l1 = *l0 + 0.5 * total;
-                        k += 1;
-                    }
+    Ok(CellRun {
+        tl,
+        tol,
+        c0,
+        ctx,
+        cut_dirs,
+        secs: Vec::new(),
+        ms: Vec::new(),
+    })
+}
+
+/// Place each closed chain's halves at its cut.
+fn set_cuts(tl: &Tool, cut_dirs: &[(V3, V3)], a: &mut Analysis) -> Result<()> {
+    let closed: Vec<usize> = (0..a.chains.len())
+        .filter(|&i| a.chains[i].closed)
+        .collect();
+    for ci in closed {
+        let c = chain_centroid(&a.chains[ci]);
+        let dir = cut_dirs
+            .iter()
+            .min_by(|x, y| norm(sub(x.0, c)).total_cmp(&norm(sub(y.0, c))))
+            .map(|x| x.1)
+            .ok_or_else(|| {
+                SweepError::Envelope(
+                    "a closed characteristic curve appears during the motion".into(),
+                )
+            })?;
+        let l = closed_cut(tl, a, ci, dir)?;
+        let total = a.chains[ci].total;
+        let mut k = 0;
+        for (_, s) in a.sources.iter_mut() {
+            if let Source::Chain { chain, l0, l1 } = s {
+                if *chain == ci {
+                    *l0 = l + 0.5 * total * k as f64;
+                    *l1 = *l0 + 0.5 * total;
+                    k += 1;
                 }
             }
         }
-        Ok(())
-    };
+    }
+    Ok(())
+}
 
-    // sections at the nodes and the midpoints, kept by time
-    let mut secs: Vec<Analysis> = Vec::new();
-    let get = |t: f64, secs: &mut Vec<Analysis>| -> Result<usize> {
-        if let Some(i) = secs.iter().position(|a| a.t == t) {
-            return Ok(i);
-        }
-        let mut a = analyse(tl, m, t, &ctx)?;
-        set_cuts(&mut a)?;
-        secs.push(a);
-        Ok(secs.len() - 1)
-    };
+/// The cell's section at `t`, kept by time.
+fn section_at(cr: &mut CellRun, m: &dyn RigidMotion, t: f64) -> Result<usize> {
+    if let Some(i) = cr.secs.iter().position(|a| a.t == t) {
+        return Ok(i);
+    }
+    let mut a = analyse(cr.tl, m, t, &cr.ctx)?;
+    set_cuts(cr.tl, &cr.cut_dirs, &mut a)?;
+    cr.secs.push(a);
+    Ok(cr.secs.len() - 1)
+}
+
+/// What a cell's converged run hands to the assembly.
+struct CellSheets {
+    tracks: Vec<Track>,
+    surfaces: Vec<BSplineSurface>,
+    idx: Vec<usize>,
+    worst: f64,
+    swept: f64,
+}
+
+/// The general sweep of the cells of one tool (closed solids sharing faces, each of which meets
+/// every path of the motion once) over shared time nodes: the nodes are refined wherever any
+/// cell's sheets need it, so that a sheet swept by an edge two cells share (a cut circle) is the
+/// same in both and is built once, one face in both cells' shells. One cell is the plain general
+/// sweep, through the same code with the same nodes. Each cell's solid is certified on its own
+/// (flux against volume, the tool held throughout); their union is the caller's.
+pub(crate) fn general_cells(
+    cells: &[&Tool],
+    m: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+    tool_volumes: &[f64],
+) -> Result<Vec<Shape>> {
+    let mut runs: Vec<CellRun> = cells
+        .iter()
+        .map(|tl| cell_run(tl, m, t0, t1))
+        .collect::<Result<_>>()?;
+    // the finest tolerance of the cells: the one the refinement in time aims at
+    let tol_min = runs.iter().map(|r| r.tol).fold(f64::INFINITY, f64::min);
     let mut nodes: Vec<f64> = (0..=START_INTERVALS)
         .map(|i| {
             if i == START_INTERVALS {
@@ -1900,7 +1962,6 @@ pub(crate) fn general_solid(
             }
         })
         .collect();
-    let mut ms: Vec<usize> = Vec::new();
     // the worst error of the last round refined in time, and how many rounds running have failed
     // to halve it (the refinement creeping, see below)
     let mut last_worst = f64::INFINITY;
@@ -1913,191 +1974,226 @@ pub(crate) fn general_solid(
             times.push(0.5 * (w[0] + w[1]));
         }
         times.push(t1);
-        let idx: Vec<usize> = times
-            .iter()
-            .map(|&t| get(t, &mut secs))
+        let idxs: Vec<Vec<usize>> = runs
+            .iter_mut()
+            .map(|r| {
+                times
+                    .iter()
+                    .map(|&t| section_at(r, m, t))
+                    .collect::<Result<Vec<usize>>>()
+            })
             .collect::<Result<_>>()?;
         // follow the sheets from the start: the same keys at every instant, matched by their
         // middles, each run the way its neighbour in time runs
-        let first = &secs[idx[0]];
-        let mut tracks: Vec<Track> = first
-            .sources
-            .iter()
-            .enumerate()
-            .map(|(si, (k, _))| Track {
-                key: *k,
-                at: vec![(si, false)],
-                m: START_SAMPLES,
-                sign: 0.0,
-            })
-            .collect();
-        for w in idx.windows(2) {
-            let (pa, pb) = (&secs[w[0]], &secs[w[1]]);
-            let mut keys_a: Vec<Key> = pa.sources.iter().map(|s| s.0).collect();
-            let mut keys_b: Vec<Key> = pb.sources.iter().map(|s| s.0).collect();
-            keys_a.sort();
-            keys_b.sort();
-            if keys_a != keys_b {
-                if debug() {
-                    eprintln!(
-                        "general: arrangement at {} {keys_a:?}\n  at {} {keys_b:?}",
-                        pa.t, pb.t
-                    );
-                }
-                return Err(SweepError::Envelope(format!(
-                    "the characteristic curves change their arrangement between t = {} and t = {}; the general route does not sweep such motions yet",
-                    pa.t, pb.t
-                )));
-            }
-            let mut taken = vec![false; pb.sources.len()];
-            for tr in tracks.iter_mut() {
-                let (sa, ra) = *tr.at.last().unwrap();
-                let (a0, am, a1) = pa.source_ends(tl, sa);
-                let (a0, a1) = if ra { (a1, a0) } else { (a0, a1) };
-                let mut best: Option<(f64, usize)> = None;
-                for (sb, (kb, _)) in pb.sources.iter().enumerate() {
-                    if taken[sb] || *kb != tr.key {
-                        continue;
-                    }
-                    let (_, bm, _) = pb.source_ends(tl, sb);
-                    let d = norm(sub(bm, am));
-                    if best.is_none_or(|b| d < b.0) {
-                        best = Some((d, sb));
-                    }
-                }
-                let (_, sb) = best.ok_or_else(|| SweepError::Construction("sheet match".into()))?;
-                taken[sb] = true;
-                let (b0, _, b1) = pb.source_ends(tl, sb);
-                let rev =
-                    norm(sub(b0, a0)) + norm(sub(b1, a1)) > norm(sub(b0, a1)) + norm(sub(b1, a0));
-                tr.at.push((sb, rev));
-            }
-        }
-        if ms.len() != tracks.len() {
-            ms = vec![START_SAMPLES; tracks.len()];
-        }
-        for (k, tr) in tracks.iter_mut().enumerate() {
-            tr.m = ms[k];
-            // the leading side, the same all along
-            let mut sg = 0.0;
-            for (j, &(si, rev)) in tr.at.iter().enumerate() {
-                let s = secs[idx[j]].sign(tl, si)? * if rev { -1.0 } else { 1.0 };
-                if sg == 0.0 {
-                    sg = s;
-                } else if s != sg {
-                    return Err(SweepError::Envelope(
-                        "a sheet changes the side it leads on during the motion".into(),
-                    ));
-                }
-            }
-            tr.sign = sg;
-        }
-        // sample, fit and measure
-        let mut worst_s: Vec<f64> = vec![0.0; tracks.len()];
-        let mut bad_interval = vec![false; nodes.len() - 1];
-        // the largest error at each interval's midpoint row, over the sheets
-        let mut interval_err = vec![0.0f64; nodes.len() - 1];
-        let mut surfaces: Vec<BSplineSurface> = Vec::new();
-        let mut flux: Vec<f64> = vec![0.0; idx.len()];
-        let mut worst = 0.0f64;
-        let mut facing: Vec<(f64, f64)> = vec![(f64::INFINITY, f64::NEG_INFINITY); tracks.len()];
-        for (k, tr) in tracks.iter().enumerate() {
-            let samples: Vec<Sampled> = tr
-                .at
+        let mut all_tracks: Vec<Vec<Track>> = Vec::with_capacity(runs.len());
+        for (r, idx) in runs.iter_mut().zip(&idxs) {
+            let (tl, secs) = (r.tl, &r.secs);
+            let first = &secs[idx[0]];
+            let mut tracks: Vec<Track> = first
+                .sources
                 .iter()
                 .enumerate()
-                .map(|(j, &(si, rev))| secs[idx[j]].sample(tl, si, tr.m, rev))
-                .collect();
-            for (j, s) in samples.iter().enumerate() {
-                flux[j] += tr.sign * circulation(&secs[idx[j]].tw, c0, &s.pts, ctx.plane_n)?;
-            }
-            // the sheet through the nodes (even entries of idx), even samples
-            let rows: Vec<Vec<V3>> = (0..idx.len())
-                .step_by(2)
-                .map(|j| {
-                    let pose = &secs[idx[j]].pose;
-                    samples[j]
-                        .pts
-                        .iter()
-                        .step_by(2)
-                        .map(|p| pose.apply(*p))
-                        .collect()
+                .map(|(si, (k, _))| Track {
+                    key: *k,
+                    at: vec![(si, false)],
+                    m: START_SAMPLES,
+                    sign: 0.0,
                 })
                 .collect();
-            let surf = sheet_surface(&rows, &nodes)?;
-            // across the sheet, at the odd samples of the nodes and at every sample of the
-            // midpoints
-            let n = 2 * tr.m;
-            for (j, s) in samples.iter().enumerate() {
-                let sec = &secs[idx[j]];
-                let step = if j % 2 == 0 { 2 } else { 1 };
-                let start = if j % 2 == 0 { 1 } else { 0 };
-                let mut e_row = 0.0f64;
-                for i in (start..=n).step_by(step) {
-                    let q = surf
-                        .d0(i as f64 / n as f64, sec.t)
-                        .map_err(cons("a sheet"))?;
-                    let ex = sec.pose.apply(s.pts[i]);
-                    let nn = sec.pose.rotate(s.nrm[i]);
-                    // the sheet's own normal against the envelope's, at every sample: a sheet
-                    // that turns over (the motion bending tighter than the tool, the envelope
-                    // folding back through itself) changes the sign
-                    if j % 2 == 0 {
-                        let d = surf
-                            .d1(i as f64 / n as f64, sec.t)
-                            .map_err(cons("a sheet"))?;
-                        let (su, st) = (from_vec(&d.d1u), from_vec(&d.d1v));
-                        let den = norm(su) * norm(st);
-                        if den > 0.0 {
-                            let c = dot(cross(su, st), nn) / den;
-                            facing[k].0 = facing[k].0.min(c);
-                            facing[k].1 = facing[k].1.max(c);
-                        }
+            for w in idx.windows(2) {
+                let (pa, pb) = (&secs[w[0]], &secs[w[1]]);
+                let mut keys_a: Vec<Key> = pa.sources.iter().map(|s| s.0).collect();
+                let mut keys_b: Vec<Key> = pb.sources.iter().map(|s| s.0).collect();
+                keys_a.sort();
+                keys_b.sort();
+                if keys_a != keys_b {
+                    if debug() {
+                        eprintln!(
+                            "general: arrangement at {} {keys_a:?}\n  at {} {keys_b:?}",
+                            pa.t, pb.t
+                        );
                     }
-                    let e = dot(sub(from_pnt(&q), ex), nn).abs();
-                    let e = if e.is_finite() { e } else { f64::INFINITY };
-                    e_row = e_row.max(e);
-                }
-                worst = worst.max(e_row);
-                if e_row > tol && debug() {
-                    eprintln!(
-                        "  off: sheet {k} {:?} at t {} (row {j}) by {e_row:.2e}",
-                        tr.key, sec.t
-                    );
-                }
-                if j % 2 == 1 {
-                    interval_err[j / 2] = interval_err[j / 2].max(e_row);
-                }
-                if e_row > tol {
-                    if j % 2 == 0 {
-                        worst_s[k] = worst_s[k].max(e_row);
-                    } else {
-                        bad_interval[j / 2] = true;
-                    }
-                }
-            }
-            surfaces.push(surf);
-        }
-        if debug() {
-            eprintln!(
-                "general: {} intervals, samples {:?}, worst {worst:.2e} (tol {tol:.1e}), {} intervals off",
-                nodes.len() - 1,
-                tracks.iter().map(|t| t.m).collect::<Vec<_>>(),
-                bad_interval.iter().filter(|b| **b).count()
-            );
-        }
-        let s_bad: Vec<usize> = (0..tracks.len()).filter(|&k| worst_s[k] > tol).collect();
-        let t_bad = bad_interval.iter().any(|b| *b);
-        if !s_bad.is_empty() || t_bad {
-            for &k in &s_bad {
-                ms[k] *= 2;
-                if ms[k] > MAX_SAMPLES {
-                    return Err(SweepError::Accuracy(format!(
-                        "a sheet of the general sweep could not be fitted within {FIT:.0e} of the tool's size along its sections"
+                    return Err(SweepError::Envelope(format!(
+                        "the characteristic curves change their arrangement between t = {} and t = {}; the general route does not sweep such motions yet",
+                        pa.t, pb.t
                     )));
                 }
+                let mut taken = vec![false; pb.sources.len()];
+                for tr in tracks.iter_mut() {
+                    let (sa, ra) = *tr.at.last().unwrap();
+                    let (a0, am, a1) = pa.source_ends(tl, sa);
+                    let (a0, a1) = if ra { (a1, a0) } else { (a0, a1) };
+                    let mut best: Option<(f64, usize)> = None;
+                    for (sb, (kb, _)) in pb.sources.iter().enumerate() {
+                        if taken[sb] || *kb != tr.key {
+                            continue;
+                        }
+                        let (_, bm, _) = pb.source_ends(tl, sb);
+                        let d = norm(sub(bm, am));
+                        if best.is_none_or(|b| d < b.0) {
+                            best = Some((d, sb));
+                        }
+                    }
+                    let (_, sb) =
+                        best.ok_or_else(|| SweepError::Construction("sheet match".into()))?;
+                    taken[sb] = true;
+                    let (b0, _, b1) = pb.source_ends(tl, sb);
+                    let rev = norm(sub(b0, a0)) + norm(sub(b1, a1))
+                        > norm(sub(b0, a1)) + norm(sub(b1, a0));
+                    tr.at.push((sb, rev));
+                }
             }
-            if t_bad && s_bad.is_empty() {
+            if r.ms.len() != tracks.len() {
+                r.ms = vec![START_SAMPLES; tracks.len()];
+            }
+            for (k, tr) in tracks.iter_mut().enumerate() {
+                tr.m = r.ms[k];
+                // the leading side, the same all along
+                let mut sg = 0.0;
+                for (j, &(si, rev)) in tr.at.iter().enumerate() {
+                    let s = r.secs[idx[j]].sign(tl, si)? * if rev { -1.0 } else { 1.0 };
+                    if sg == 0.0 {
+                        sg = s;
+                    } else if s != sg {
+                        return Err(SweepError::Envelope(
+                            "a sheet changes the side it leads on during the motion".into(),
+                        ));
+                    }
+                }
+                tr.sign = sg;
+            }
+            all_tracks.push(tracks);
+        }
+        // sample, fit and measure
+        let mut bad_interval = vec![false; nodes.len() - 1];
+        // the largest error at each interval's midpoint row, over the sheets of every cell
+        let mut interval_err = vec![0.0f64; nodes.len() - 1];
+        let mut worst = 0.0f64;
+        let mut cell_worst_s: Vec<Vec<f64>> = Vec::with_capacity(runs.len());
+        let mut cell_surfaces: Vec<Vec<BSplineSurface>> = Vec::with_capacity(runs.len());
+        let mut cell_flux: Vec<Vec<f64>> = Vec::with_capacity(runs.len());
+        let mut cell_facing: Vec<Vec<(f64, f64)>> = Vec::with_capacity(runs.len());
+        let mut cell_worst: Vec<f64> = Vec::with_capacity(runs.len());
+        for ((r, idx), tracks) in runs.iter().zip(&idxs).zip(&all_tracks) {
+            let (tl, secs, tol) = (r.tl, &r.secs, r.tol);
+            let mut worst_s: Vec<f64> = vec![0.0; tracks.len()];
+            let mut surfaces: Vec<BSplineSurface> = Vec::new();
+            let mut flux: Vec<f64> = vec![0.0; idx.len()];
+            let mut worst_c = 0.0f64;
+            let mut facing: Vec<(f64, f64)> =
+                vec![(f64::INFINITY, f64::NEG_INFINITY); tracks.len()];
+            for (k, tr) in tracks.iter().enumerate() {
+                let samples: Vec<Sampled> = tr
+                    .at
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &(si, rev))| secs[idx[j]].sample(tl, si, tr.m, rev))
+                    .collect();
+                for (j, s) in samples.iter().enumerate() {
+                    flux[j] +=
+                        tr.sign * circulation(&secs[idx[j]].tw, r.c0, &s.pts, r.ctx.plane_n)?;
+                }
+                // the sheet through the nodes (even entries of idx), even samples
+                let rows: Vec<Vec<V3>> = (0..idx.len())
+                    .step_by(2)
+                    .map(|j| {
+                        let pose = &secs[idx[j]].pose;
+                        samples[j]
+                            .pts
+                            .iter()
+                            .step_by(2)
+                            .map(|p| pose.apply(*p))
+                            .collect()
+                    })
+                    .collect();
+                let surf = sheet_surface(&rows, &nodes)?;
+                // across the sheet, at the odd samples of the nodes and at every sample of the
+                // midpoints
+                let n = 2 * tr.m;
+                for (j, s) in samples.iter().enumerate() {
+                    let sec = &secs[idx[j]];
+                    let step = if j % 2 == 0 { 2 } else { 1 };
+                    let start = if j % 2 == 0 { 1 } else { 0 };
+                    let mut e_row = 0.0f64;
+                    for i in (start..=n).step_by(step) {
+                        let q = surf
+                            .d0(i as f64 / n as f64, sec.t)
+                            .map_err(cons("a sheet"))?;
+                        let ex = sec.pose.apply(s.pts[i]);
+                        let nn = sec.pose.rotate(s.nrm[i]);
+                        // the sheet's own normal against the envelope's, at every sample: a
+                        // sheet that turns over (the motion bending tighter than the tool, the
+                        // envelope folding back through itself) changes the sign
+                        if j % 2 == 0 {
+                            let d = surf
+                                .d1(i as f64 / n as f64, sec.t)
+                                .map_err(cons("a sheet"))?;
+                            let (su, st) = (from_vec(&d.d1u), from_vec(&d.d1v));
+                            let den = norm(su) * norm(st);
+                            if den > 0.0 {
+                                let c = dot(cross(su, st), nn) / den;
+                                facing[k].0 = facing[k].0.min(c);
+                                facing[k].1 = facing[k].1.max(c);
+                            }
+                        }
+                        let e = dot(sub(from_pnt(&q), ex), nn).abs();
+                        let e = if e.is_finite() { e } else { f64::INFINITY };
+                        e_row = e_row.max(e);
+                    }
+                    worst = worst.max(e_row);
+                    worst_c = worst_c.max(e_row);
+                    if e_row > tol && debug() {
+                        eprintln!(
+                            "  off: sheet {k} {:?} at t {} (row {j}) by {e_row:.2e}",
+                            tr.key, sec.t
+                        );
+                    }
+                    if j % 2 == 1 {
+                        interval_err[j / 2] = interval_err[j / 2].max(e_row);
+                    }
+                    if e_row > tol {
+                        if j % 2 == 0 {
+                            worst_s[k] = worst_s[k].max(e_row);
+                        } else {
+                            bad_interval[j / 2] = true;
+                        }
+                    }
+                }
+                surfaces.push(surf);
+            }
+            if debug() {
+                eprintln!(
+                    "general: {} intervals, samples {:?}, worst {worst_c:.2e} (tol {tol:.1e}), {} intervals off",
+                    nodes.len() - 1,
+                    tracks.iter().map(|t| t.m).collect::<Vec<_>>(),
+                    bad_interval.iter().filter(|b| **b).count()
+                );
+            }
+            cell_worst_s.push(worst_s);
+            cell_surfaces.push(surfaces);
+            cell_flux.push(flux);
+            cell_facing.push(facing);
+            cell_worst.push(worst_c);
+        }
+        let s_bad: Vec<Vec<usize>> = runs
+            .iter()
+            .zip(&cell_worst_s)
+            .map(|(r, ws)| (0..ws.len()).filter(|&k| ws[k] > r.tol).collect())
+            .collect();
+        let any_s_bad = s_bad.iter().any(|b| !b.is_empty());
+        let t_bad = bad_interval.iter().any(|b| *b);
+        if any_s_bad || t_bad {
+            for (r, bad) in runs.iter_mut().zip(&s_bad) {
+                for &k in bad {
+                    r.ms[k] *= 2;
+                    if r.ms[k] > MAX_SAMPLES {
+                        return Err(SweepError::Accuracy(format!(
+                            "a sheet of the general sweep could not be fitted within {FIT:.0e} of the tool's size along its sections"
+                        )));
+                    }
+                }
+            }
+            if t_bad && !any_s_bad {
                 // halving an interval takes its error down sixteenfold, but the interpolating
                 // sheet's error on the intervals next to it grows with the change of step. Where
                 // the error sits just under the tolerance all along, that pushes the next interval
@@ -2111,7 +2207,7 @@ pub(crate) fn general_solid(
                 };
                 last_worst = worst;
                 let mut split = bad_interval.clone();
-                let near = |i: usize| interval_err[i] > REFINE_ALONG * tol;
+                let near = |i: usize| interval_err[i] > REFINE_ALONG * tol_min;
                 let bad_at: Vec<usize> = (0..split.len())
                     .filter(|&i| bad_interval[i] && creeping >= 2)
                     .collect();
@@ -2146,108 +2242,721 @@ pub(crate) fn general_solid(
         }
         // a sheet that turns over: its points are passed through again by the tool, and the
         // envelope must be trimmed where it crosses itself, which this route does not do
-        if let Some(k) = (0..tracks.len()).find(|&k| facing[k].0 < -FOLD && facing[k].1 > FOLD) {
-            return Err(SweepError::Envelope(format!(
-                "a sheet of the envelope ({:?}) folds back through itself: the motion bends tighter than the tool there; the general route does not trim self-crossing sheets yet",
-                tracks[k].key
-            )));
+        for (tracks, facing) in all_tracks.iter().zip(&cell_facing) {
+            if let Some(k) = (0..tracks.len()).find(|&k| facing[k].0 < -FOLD && facing[k].1 > FOLD)
+            {
+                return Err(SweepError::Envelope(format!(
+                    "a sheet of the envelope ({:?}) folds back through itself: the motion bends tighter than the tool there; the general route does not trim self-crossing sheets yet",
+                    tracks[k].key
+                )));
+            }
         }
         crate::timing::mark("general: sheets");
-        // the edges between leading faces and faces kept on curved surfaces
-        if ctx.round.iter().any(|r| r.is_some()) {
-            for (j, &si) in idx.iter().enumerate() {
-                flux[j] += kept_edges_circulation(tl, &secs[si], c0, &ctx)?;
+        let mut done: Vec<CellSheets> = Vec::with_capacity(runs.len());
+        for (((((r, idx), tracks), surfaces), mut flux), worst_c) in runs
+            .iter()
+            .zip(idxs)
+            .zip(all_tracks)
+            .zip(cell_surfaces)
+            .zip(cell_flux)
+            .zip(cell_worst)
+        {
+            // the edges between leading faces and faces kept on curved surfaces
+            if r.ctx.round.iter().any(|x| x.is_some()) {
+                for (j, &si) in idx.iter().enumerate() {
+                    flux[j] += kept_edges_circulation(r.tl, &r.secs[si], r.c0, &r.ctx)?;
+                }
             }
+            crate::timing::mark("general: kept edges");
+            // the swept volume: Simpson over each interval
+            let mut swept = 0.0;
+            for i in 0..nodes.len() - 1 {
+                let h = nodes[i + 1] - nodes[i];
+                swept += h / 6.0 * (flux[2 * i] + 4.0 * flux[2 * i + 1] + flux[2 * i + 2]);
+            }
+            done.push(CellSheets {
+                tracks,
+                surfaces,
+                idx,
+                worst: worst_c,
+                swept: swept.abs(),
+            });
         }
-        crate::timing::mark("general: kept edges");
-        // the swept volume: Simpson over each interval
-        let mut swept = 0.0;
-        for i in 0..nodes.len() - 1 {
-            let h = nodes[i + 1] - nodes[i];
-            swept += h / 6.0 * (flux[2 * i] + 4.0 * flux[2 * i + 1] + flux[2 * i + 2]);
+        if runs.len() == 1 {
+            let solid = one_cell_solid(&runs[0], done.swap_remove(0), t0, t1, tool_volumes[0])?;
+            return Ok(vec![solid]);
         }
-        let swept = swept.abs();
+        return cells_solids(&runs, done, t0, t1, tool_volumes);
+    }
+}
 
-        // caps and sheets, sewn
-        // (faces sliding within themselves there are left out of the split: those that do so
-        // throughout sweep planar regions, those that do so at that end alone go whole to the
-        // side they are on just inside the range)
-        let (s0, s1) = (&secs[idx[0]], &secs[idx[idx.len() - 1]]);
-        let Split {
-            mut trailing,
-            max_tol: tol0,
-            ..
-        } = crate::envelope::split_tool_over(tl, &s0.fr, true, &s0.over)?;
-        let Split {
-            mut leading,
-            max_tol: tol1,
-            ..
-        } = crate::envelope::split_tool_over(tl, &s1.fr, true, &s1.over)?;
-        for (fi, fg) in tl.faces.iter().enumerate() {
-            if s0.class[fi].is_some_and(|c| c < 0.0) {
-                trailing.push((fg.face.clone(), fi));
+/// A cell's caps: the tool's trailing side at the start and its leading side at the end, placed
+/// there (faces sliding within themselves at an end go whole to the side they are on just inside
+/// the range), with the largest tolerance of the split.
+fn caps(r: &CellRun, cs: &CellSheets) -> Result<(Vec<Shape>, f64)> {
+    let tl = r.tl;
+    let (s0, s1) = (&r.secs[cs.idx[0]], &r.secs[cs.idx[cs.idx.len() - 1]]);
+    let Split {
+        mut trailing,
+        max_tol: tol0,
+        ..
+    } = crate::envelope::split_tool_over(tl, &s0.fr, true, &s0.over)?;
+    let Split {
+        mut leading,
+        max_tol: tol1,
+        ..
+    } = crate::envelope::split_tool_over(tl, &s1.fr, true, &s1.over)?;
+    for (fi, fg) in tl.faces.iter().enumerate() {
+        if s0.class[fi].is_some_and(|c| c < 0.0) {
+            trailing.push((fg.face.clone(), fi));
+        }
+        if s1.class[fi].is_some_and(|c| c > 0.0) {
+            leading.push((fg.face.clone(), fi));
+        }
+    }
+    let loc0 = Location::new(&s0.pose.trsf());
+    let loc1 = Location::new(&s1.pose.trsf());
+    let mut faces: Vec<Shape> = Vec::new();
+    for (f, _) in &trailing {
+        faces.push(f.as_shape().moved(&loc0));
+    }
+    for (f, _) in &leading {
+        faces.push(f.as_shape().moved(&loc1));
+    }
+    Ok((faces, tol0.max(tol1)))
+}
+
+/// A sheet's face over its whole parameter range.
+fn sheet_face(s: BSplineSurface, t0: f64, t1: f64) -> Result<Shape> {
+    let hs: HSurface = Rc::new(Surface::BSpline(s));
+    let mf = MakeFace::surface_bounds(&hs, 0.0, 1.0, t0, t1, 1e-9).map_err(cons("sheet face"))?;
+    Ok(mf
+        .face_result()
+        .map_err(cons("sheet face"))?
+        .as_shape()
+        .clone())
+}
+
+/// The swept solid's volume against the tool's and the flux (Simpson over the nodes).
+fn certify_volume(solid: &Shape, expect: f64, n_sheets: usize) -> Result<()> {
+    let v = occt_gprop::volume_properties_eps(solid, 1e-9, false, false)
+        .map_err(cons("volume"))?
+        .0
+        .mass();
+    if debug() {
+        eprintln!(
+            "general: volume {v} expected {expect} ({:.2e}), {} sheets",
+            (v - expect).abs() / expect.abs(),
+            n_sheets
+        );
+    }
+    if v.is_nan() || (v - expect).abs() > 1e-6 * expect.abs() {
+        return Err(SweepError::Envelope(format!(
+            "the envelope does not bound the swept volume (it has {v:.9}, the motion sweeps {expect:.9}): some point is passed through twice, or the envelope folds through itself"
+        )));
+    }
+    Ok(())
+}
+
+/// One cell's caps and sheets, sewn, and certified.
+fn one_cell_solid(
+    r: &CellRun,
+    cs: CellSheets,
+    t0: f64,
+    t1: f64,
+    tool_volume: f64,
+) -> Result<Shape> {
+    let tl = r.tl;
+    let scale = tl.scale;
+    let (mut faces, cap_tol) = caps(r, &cs)?;
+    let n_sheets = cs.tracks.len();
+    for s in cs.surfaces {
+        faces.push(sheet_face(s, t0, t1)?);
+    }
+    let mut max_tol = cap_tol.max(2.0 * cs.worst).max(r.tol);
+    let s0 = &r.secs[cs.idx[0]];
+    if (0..tl.faces.len()).any(|fi| r.ctx.kept(fi)) {
+        let (kept, t) = swept_kept_faces(
+            tl,
+            &r.ctx,
+            &s0.pose,
+            &faces,
+            (10.0 * max_tol).max(1e-6 * scale),
+        )?;
+        faces.extend(kept);
+        max_tol = max_tol.max(t);
+        crate::timing::mark("general: kept faces' regions");
+    }
+    let solid = sew_solid(&faces, max_tol, scale)?;
+    certify_volume(&solid, tool_volume + cs.swept, n_sheets)?;
+    crate::timing::mark("general: sewn, volume");
+    contains_the_tool_throughout(tl, &solid, &r.secs, &cs.idx)?;
+    crate::timing::mark("general: holds the tool");
+    Ok(solid)
+}
+
+/// The cells' solids, sharing the faces of the sheets two cells sweep along an edge they share
+/// (and those faces' edges). Each such sheet is built once: the cells' fits of it agree within
+/// their tolerances, or the sweep is refused. Every other face of every cell is sewn in one
+/// manifold pass: along a shared sheet's edge a face of one cell meets a face of the other there,
+/// so these faces close up by themselves (into the boundary of the cells' union before any
+/// trimming). The shared sheets are then faces on that pass's own edges, so that a cell's shell
+/// is its sewn faces and the shared sheets, and an edge where two cells and a shared sheet meet
+/// is one edge in both shells. (Sewing all faces at once in non-manifold mode does not do this
+/// reliably: it leaves some of the edges three faces meet at unmerged, depending on the order of
+/// the faces.)
+fn cells_solids(
+    runs: &[CellRun],
+    done: Vec<CellSheets>,
+    t0: f64,
+    t1: f64,
+    tool_volumes: &[f64],
+) -> Result<Vec<Shape>> {
+    let scale = runs.iter().map(|r| r.tl.scale).fold(0.0f64, f64::max);
+    // the faces sewn together, and the shared sheets, apart
+    let mut faces: Vec<Shape> = Vec::new();
+    let mut shared_faces: Vec<Shape> = Vec::new();
+    // each cell's faces: Ok(index into faces) or Err(index into shared_faces)
+    let mut own: Vec<Vec<std::result::Result<usize, usize>>> = vec![Vec::new(); runs.len()];
+    let mut max_tol = 0.0f64;
+    // the sheets along edges of a cell, built so far: (cell, sheet, index into shared_faces)
+    let mut along: Vec<(usize, usize, usize)> = Vec::new();
+    // which of those another cell has used
+    let mut used_twice: Vec<bool> = Vec::new();
+    for (c, (r, cs)) in runs.iter().zip(&done).enumerate() {
+        if (0..r.tl.faces.len()).any(|fi| r.ctx.kept(fi)) {
+            return Err(SweepError::Envelope(
+                "a cell with faces the motion keeps in their own surfaces; the cells' sweep does not take those yet".into(),
+            ));
+        }
+        let (cf, cap_tol) = caps(r, cs)?;
+        max_tol = max_tol.max(cap_tol).max(2.0 * cs.worst).max(r.tol);
+        for f in cf {
+            own[c].push(Ok(faces.len()));
+            faces.push(f);
+        }
+        for (k, tr) in cs.tracks.iter().enumerate() {
+            let surf = &cs.surfaces[k];
+            let edge = match tr.key {
+                Key::Edge { edge, .. } => Some(&r.tl.edges[edge].edge),
+                _ => None,
+            };
+            // a sheet swept by an edge of an earlier cell: the same sheet, built there
+            let mut shared = None;
+            if let Some(e) = edge {
+                for (n, &(c2, k2, si)) in along.iter().enumerate() {
+                    let Key::Edge { edge: e2, .. } = done[c2].tracks[k2].key else {
+                        continue;
+                    };
+                    if c2 == c || !runs[c2].tl.edges[e2].edge.as_shape().is_same(e.as_shape()) {
+                        continue;
+                    }
+                    let off = sheets_apart(surf, &done[c2].surfaces[k2], t0, t1)?;
+                    if off > 2.0 * r.tol.max(runs[c2].tol) {
+                        return Err(SweepError::Envelope(format!(
+                            "two cells' sheets along the edge they share stand {off:.2e} apart"
+                        )));
+                    }
+                    if used_twice[n] {
+                        return Err(SweepError::Envelope(
+                            "an edge shared by more than two cells; the cells' sweep takes two cells to an edge".into(),
+                        ));
+                    }
+                    used_twice[n] = true;
+                    shared = Some(si);
+                    break;
+                }
             }
-            if s1.class[fi].is_some_and(|c| c > 0.0) {
-                leading.push((fg.face.clone(), fi));
+            if let Some(si) = shared {
+                own[c].push(Err(si));
+                continue;
+            }
+            let face = sheet_face(surf.clone(), t0, t1)?;
+            if edge.is_some() {
+                // kept apart until it is known whether another cell shares it
+                along.push((c, k, shared_faces.len()));
+                used_twice.push(false);
+                own[c].push(Err(shared_faces.len()));
+                shared_faces.push(face);
+            } else {
+                own[c].push(Ok(faces.len()));
+                faces.push(face);
             }
         }
-        let loc0 = Location::new(&s0.pose.trsf());
-        let loc1 = Location::new(&s1.pose.trsf());
-        let mut faces: Vec<Shape> = Vec::new();
-        for (f, _) in &trailing {
-            faces.push(f.as_shape().moved(&loc0));
+    }
+    // a sheet along an edge no other cell has is an ordinary face of its cell
+    let mut moved: Vec<Option<usize>> = vec![None; shared_faces.len()];
+    for (n, &(_, _, si)) in along.iter().enumerate() {
+        if !used_twice[n] {
+            moved[si] = Some(faces.len());
+            faces.push(shared_faces[si].clone());
         }
-        for (f, _) in &leading {
-            faces.push(f.as_shape().moved(&loc1));
+    }
+    for list in own.iter_mut() {
+        for x in list.iter_mut() {
+            if let Err(si) = *x {
+                if let Some(fi) = moved[si] {
+                    *x = Ok(fi);
+                }
+            }
         }
-        for s in surfaces {
-            let hs: HSurface = Rc::new(Surface::BSpline(s));
-            let mf = MakeFace::surface_bounds(&hs, 0.0, 1.0, t0, t1, 1e-9)
-                .map_err(cons("sheet face"))?;
-            faces.push(
-                mf.face_result()
-                    .map_err(cons("sheet face"))?
-                    .as_shape()
-                    .clone(),
+    }
+    let sew_tol = (10.0 * max_tol).max(1e-6 * scale);
+    let mut sewing = occt_sewing::Sewing::new(sew_tol, true, true, true, false);
+    for f in &faces {
+        sewing.add(f).map_err(cons("sewing"))?;
+    }
+    sewing.perform().map_err(cons("sewing"))?;
+    let sewn: Vec<Shape> = faces.iter().map(|f| sewing.modified(f)).collect();
+    let mut on_shared: Vec<Option<Shape>> = vec![None; shared_faces.len()];
+    for (si, f) in shared_faces.iter().enumerate() {
+        if moved[si].is_none() {
+            on_shared[si] = Some(face_on_edges(f, &sewn, sew_tol)?);
+        }
+    }
+    if debug() {
+        eprintln!(
+            "cells: {} faces sewn, {} sheets shared, cells {:?}",
+            faces.len(),
+            on_shared.iter().filter(|f| f.is_some()).count(),
+            own
+        );
+    }
+    let b = occt_topo::Builder;
+    let mut out = Vec::with_capacity(runs.len());
+    for (c, (r, cs)) in runs.iter().zip(&done).enumerate() {
+        let cell_faces: Vec<Shape> = own[c]
+            .iter()
+            .map(|x| match *x {
+                Ok(fi) => sewn[fi].clone(),
+                Err(si) => on_shared[si].clone().expect("a shared sheet's face"),
+            })
+            .collect();
+        let oriented = orient_alike(&cell_faces)?;
+        let shell = b.make_shell();
+        for f in &oriented {
+            b.add(shell.as_shape(), f).map_err(cons("shell"))?;
+        }
+        check_shell(shell.as_shape())?;
+        let ms = occt_brepbuilder::MakeSolid::from_shells(&[shell]).map_err(cons("solid"))?;
+        let solid = crate::profile::outward(ms.solid().clone().into_shape());
+        certify_volume(&solid, tool_volumes[c] + cs.swept, cs.tracks.len())?;
+        contains_the_tool_throughout(r.tl, &solid, &r.secs, &cs.idx)?;
+        out.push(solid);
+    }
+    crate::timing::mark("general: cells sewn, certified");
+    Ok(out)
+}
+
+/// The face `f` (a sheet over its whole parameter rectangle, whose edges' parameter curves are
+/// straight) rebuilt on the edges of the sewn faces `sewn` that lie along its own: each of its
+/// edges is matched to the sewn edge with the same ends whose points stand within `tol` of it,
+/// and given a parameter curve on `f`'s surface (the straight one, carried to the sewn edge's
+/// range), checked against the edge's points. An edge with no such match is refused.
+fn face_on_edges(f: &Shape, sewn: &[Shape], tol: f64) -> Result<Shape> {
+    use occt_geom::geom2d::{Curve2d, GeomCurve2d};
+    let ff = f.oriented(occt_topo::Orientation::Forward);
+    let face = occt_topo::Face::from_shape_unchecked(ff.clone());
+    let (surf, loc) = bt::surface(&face);
+    let surf = surf.ok_or_else(|| SweepError::Construction("a sheet face's surface".into()))?;
+    let trsf = loc.transformation();
+    let b = occt_topo::Builder;
+    // the sewn edges, once each
+    let mut map = occt_topo::IndexedMapOfShape::new();
+    for s in sewn {
+        let mut ex = Explorer::find(s, ShapeEnum::Edge);
+        while ex.more() {
+            map.add(ex.current());
+            ex.next();
+        }
+    }
+    let point = |e: &occt_topo::Edge, t: f64| -> Result<V3> {
+        let (c, l, _, _) = bt::curve(e);
+        let c = c.ok_or_else(|| SweepError::Construction("an edge's curve".into()))?;
+        Ok(from_pnt(
+            &c.d0(t)
+                .map_err(cons("an edge"))?
+                .transformed(l.transformation()),
+        ))
+    };
+    let nf = b.make_face_loc(Some(surf.clone()), &loc, bt::tolerance_face(&face));
+    let mut wx = Explorer::find(&ff, ShapeEnum::Wire);
+    while wx.more() {
+        let wire = b.make_wire();
+        let mut ex = occt_topo::topods::Iterator::new(wx.current(), true, true);
+        while ex.more() {
+            let e = occt_topo::Edge::from_shape_unchecked(ex.value().clone());
+            if bt::degenerated(&e) {
+                // its parameter curve is on the surface already
+                b.add(wire.as_shape(), e.as_shape()).map_err(cons("wire"))?;
+                ex.next();
+                continue;
+            }
+            let (c2, a, bb, _) = bt::curve_on_surface(&e, &face);
+            let c2 = c2.ok_or_else(|| SweepError::Construction("a sheet edge's curve".into()))?;
+            let (pa, pm, pb) = (
+                c2.d0(a).map_err(cons("a sheet edge"))?,
+                c2.d0(0.5 * (a + bb)).map_err(cons("a sheet edge"))?,
+                c2.d0(bb).map_err(cons("a sheet edge"))?,
             );
+            let mid = occt_gp::Pnt2d::new(0.5 * (pa.x() + pb.x()), 0.5 * (pa.y() + pb.y()));
+            if mid.distance(&pm) > 1e-12 * (1.0 + pa.distance(&pb)) {
+                return Err(SweepError::Construction(
+                    "a shared sheet's edge whose parameter curve is not straight".into(),
+                ));
+            }
+            // the sheet edge as the image of its straight parameter line, `l` in [0, 1] from
+            // its curve's first point to its last (whichever way the face uses it)
+            let uv_at = |l: f64| {
+                [
+                    pa.x() + (pb.x() - pa.x()) * l,
+                    pa.y() + (pb.y() - pa.y()) * l,
+                ]
+            };
+            let on_line = |l: f64| -> Result<(V3, V3)> {
+                let [u, v] = uv_at(l);
+                let d = surf.d1(u, v).map_err(cons("a shared sheet's edge"))?;
+                let dl = add(
+                    mul(from_vec(&d.d1u), pb.x() - pa.x()),
+                    mul(from_vec(&d.d1v), pb.y() - pa.y()),
+                );
+                let q = from_pnt(&d.p.transformed(trsf));
+                let dl = from_vec(&occt_gp::Vec3::new(dl[0], dl[1], dl[2]).transformed(trsf));
+                Ok((q, dl))
+            };
+            // the nearest point of the line's image to `p`: the nearest of a coarse sampling,
+            // then Newton; its `l` and distance
+            let project = |p: V3| -> Result<(f64, f64)> {
+                let mut l = 0.0;
+                let mut best = f64::INFINITY;
+                for i in 0..=64 {
+                    let li = i as f64 / 64.0;
+                    let d = norm(sub(on_line(li)?.0, p));
+                    if d < best {
+                        best = d;
+                        l = li;
+                    }
+                }
+                for _ in 0..50 {
+                    let (q, dl) = on_line(l)?;
+                    let den = dot(dl, dl);
+                    if den <= 0.0 {
+                        break;
+                    }
+                    let step = dot(sub(p, q), dl) / den;
+                    l = (l + step).clamp(0.0, 1.0);
+                    if step.abs() < 1e-15 {
+                        break;
+                    }
+                }
+                Ok((l, norm(sub(on_line(l)?.0, p))))
+            };
+            // the sewn edges along it: ends and middle within `tol`, by their ends' `l`
+            let mut pieces: Vec<(f64, f64, occt_topo::Edge)> = Vec::new();
+            for i in 1..=map.extent() {
+                let s = occt_topo::Edge::from_shape_unchecked(map.find_key(i).clone());
+                if bt::degenerated(&s) {
+                    continue;
+                }
+                let (_, _, ta, tb) = bt::curve(&s);
+                let (la, da) = project(point(&s, ta)?)?;
+                if da > tol {
+                    continue;
+                }
+                let (lb, db) = project(point(&s, tb)?)?;
+                let (lm, dm) = project(point(&s, 0.5 * (ta + tb))?)?;
+                if db > tol || dm > tol || (lm - la) * (lb - lm) <= 0.0 {
+                    continue;
+                }
+                pieces.push((la, lb, s));
+            }
+            pieces.sort_by(|x, y| x.0.min(x.1).total_cmp(&y.0.min(y.1)));
+            // they cover the edge once, end to end
+            let mut reach = 0.0f64;
+            for (la, lb, _) in &pieces {
+                let (lo, hi) = (la.min(*lb), la.max(*lb));
+                if (lo - reach).abs() > 1e-6 {
+                    return Err(SweepError::Envelope(
+                        "a shared sheet's edge is not covered once by the cells' sewn edges".into(),
+                    ));
+                }
+                reach = hi;
+            }
+            if pieces.is_empty() || (reach - 1.0).abs() > 1e-6 {
+                return Err(SweepError::Envelope(
+                    "a shared sheet's edge meets no sewn edges of the cells end to end".into(),
+                ));
+            }
+            for (la, lb, s) in &pieces {
+                let (_, _, sa_t, sb_t) = bt::curve(s);
+                let c2 = piece_pcurve(s, *la, *lb, sa_t, sb_t, &uv_at, &on_line, &surf, trsf, tol)?;
+                let dev = c2.1;
+                let line: occt_geom::geom2d::HCurve2d = Rc::new(Curve2d::BSpline(c2.0));
+                b.update_edge_pcurve(s, Some(line), Some(&surf), &loc, dev)
+                    .map_err(cons("a shared sheet's edge"))?;
+            }
+            // in the wire the way `e` is used in the sheet face: along `l` when `e` is forward
+            let forward = e.orientation() != occt_topo::Orientation::Reversed;
+            let order: Vec<usize> = if forward {
+                (0..pieces.len()).collect()
+            } else {
+                (0..pieces.len()).rev().collect()
+            };
+            for k in order {
+                let (la, lb, s) = &pieces[k];
+                let along = lb > la;
+                let o = if along == forward {
+                    occt_topo::Orientation::Forward
+                } else {
+                    occt_topo::Orientation::Reversed
+                };
+                b.add(wire.as_shape(), &s.as_shape().oriented(o))
+                    .map_err(cons("wire"))?;
+            }
+            ex.next();
         }
-        let max_tol = tol0.max(tol1).max(2.0 * worst).max(tol);
-        let mut max_tol = max_tol;
-        if (0..tl.faces.len()).any(|fi| ctx.kept(fi)) {
-            let (kept, t) = swept_kept_faces(
-                tl,
-                &ctx,
-                &s0.pose,
-                &faces,
-                (10.0 * max_tol).max(1e-6 * scale),
-            )?;
-            faces.extend(kept);
-            max_tol = max_tol.max(t);
-            crate::timing::mark("general: kept faces' regions");
+        b.add(nf.as_shape(), wire.as_shape())
+            .map_err(cons("face"))?;
+        wx.next();
+    }
+    Ok(if f.orientation() == occt_topo::Orientation::Reversed {
+        nf.as_shape().reversed()
+    } else {
+        nf.as_shape().clone()
+    })
+}
+
+/// The parameter curve, on the sheet's surface, of the sewn edge `s` (over its range `[sa, sb]`)
+/// lying along the sheet edge's straight parameter line between `la` (at `s`'s first end) and
+/// `lb`: each point of `s` found on the line (Newton from the even split of `[la, lb]`), and a
+/// curve fitted through them by `s`'s own parameter, to within `tol` in space at the midpoints;
+/// with the deviation reached.
+#[allow(clippy::too_many_arguments)]
+fn piece_pcurve(
+    s: &occt_topo::Edge,
+    la: f64,
+    lb: f64,
+    sa: f64,
+    sb: f64,
+    uv_at: &dyn Fn(f64) -> [f64; 2],
+    on_line: &dyn Fn(f64) -> Result<(V3, V3)>,
+    surf: &HSurface,
+    trsf: &occt_gp::Trsf,
+    tol: f64,
+) -> Result<(occt_geom::geom2d::BSplineCurve2d, f64)> {
+    use occt_geom::geom2d::{BSplineCurve2d, GeomCurve2d};
+    let point = |t: f64| -> Result<V3> {
+        let (c, l, _, _) = bt::curve(s);
+        let c = c.ok_or_else(|| SweepError::Construction("an edge's curve".into()))?;
+        Ok(from_pnt(
+            &c.d0(t)
+                .map_err(cons("an edge"))?
+                .transformed(l.transformation()),
+        ))
+    };
+    let (lo, hi) = (la.min(lb), la.max(lb));
+    let mut n = 8usize;
+    loop {
+        let ps: Vec<f64> = (0..=n)
+            .map(|i| sa + (sb - sa) * i as f64 / n as f64)
+            .collect();
+        let mut uv: Vec<[f64; 2]> = Vec::with_capacity(n + 1);
+        for (i, &pp) in ps.iter().enumerate() {
+            let mut l = la + (lb - la) * i as f64 / n as f64;
+            if i > 0 && i < n {
+                let target = point(pp)?;
+                for _ in 0..50 {
+                    let (q, dl) = on_line(l)?;
+                    let den = dot(dl, dl);
+                    if den <= 0.0 {
+                        break;
+                    }
+                    let step = dot(sub(target, q), dl) / den;
+                    l = (l + step).clamp(lo, hi);
+                    if step.abs() < 1e-15 {
+                        break;
+                    }
+                }
+            }
+            uv.push(uv_at(l));
         }
-        let solid = sew_solid(&faces, max_tol, scale)?;
-        let v = occt_gprop::volume_properties_eps(&solid, 1e-9, false, false)
-            .map_err(cons("volume"))?
-            .0
-            .mass();
-        let expect = tool_volume + swept;
-        if debug() {
-            eprintln!(
-                "general: volume {v} expected {expect} ({:.2e}), {} sheets",
-                (v - expect).abs() / expect.abs(),
-                tracks.len()
-            );
+        let r = Interpolator::<2>::with_parameters(&uv, &ps, false, 1e-15)
+            .ok()
+            .and_then(|mut it| {
+                it.perform().ok()?;
+                it.result().cloned()
+            })
+            .ok_or_else(|| {
+                SweepError::Construction("a shared sheet edge's parameter curve".into())
+            })?;
+        let c2 = BSplineCurve2d::new(
+            r.poles
+                .iter()
+                .map(|p| occt_gp::Pnt2d::new(p[0], p[1]))
+                .collect(),
+            r.knots.clone(),
+            r.mults.clone(),
+            r.degree,
+            false,
+        )
+        .map_err(cons("a shared sheet's edge"))?;
+        let mut dev = 0.0f64;
+        for i in 0..=2 * n {
+            let t = sa + (sb - sa) * i as f64 / (2 * n) as f64;
+            let w = c2.d0(t).map_err(cons("a shared sheet's edge"))?;
+            let q = surf
+                .d0(w.x(), w.y())
+                .map_err(cons("a shared sheet's edge"))?;
+            dev = dev.max(norm(sub(from_pnt(&q.transformed(trsf)), point(t)?)));
         }
-        if v.is_nan() || (v - expect).abs() > 1e-6 * expect.abs() {
+        if dev.is_finite() && dev <= tol {
+            return Ok((c2, dev));
+        }
+        if n >= 4096 || dev.is_nan() {
             return Err(SweepError::Envelope(format!(
-                "the envelope does not bound the swept volume (it has {v:.9}, the motion sweeps {expect:.9}): some point is passed through twice, or the envelope folds through itself"
+                "a shared sheet does not lie on the cells' edge along it ({dev:.2e} off)"
             )));
         }
-        crate::timing::mark("general: sewn, volume");
-        contains_the_tool_throughout(tl, &solid, &secs, &idx)?;
-        crate::timing::mark("general: holds the tool");
-        return Ok(solid);
+        n *= 2;
     }
+}
+
+/// The faces of one closed shell turned to agree with the first (a cap, as the tool has it):
+/// across every edge two faces use it in opposite senses. A face reached both ways with
+/// different turns (the faces do not make an orientable shell) is refused. A face shared with
+/// another cell may end up turned in one shell only; it is the same face either way.
+fn orient_alike(faces: &[Shape]) -> Result<Vec<Shape>> {
+    let n = faces.len();
+    // each face's edges with the sense it uses them in, as given
+    let mut map = occt_topo::IndexedMapOfShape::new();
+    let mut uses: Vec<Vec<(usize, i32)>> = vec![Vec::new(); n];
+    for (i, f) in faces.iter().enumerate() {
+        let mut ex = Explorer::find(f, ShapeEnum::Edge);
+        while ex.more() {
+            let e = ex.current();
+            let sgn = match e.orientation() {
+                occt_topo::Orientation::Forward => 1,
+                occt_topo::Orientation::Reversed => -1,
+                _ => 0,
+            };
+            let mut k = map.find_index(e);
+            if k == 0 {
+                map.add(e);
+                k = map.extent();
+            }
+            uses[i].push((k, sgn));
+            ex.next();
+        }
+    }
+    let mut by_edge: Vec<Vec<(usize, i32)>> = vec![Vec::new(); map.extent() + 1];
+    for (i, u) in uses.iter().enumerate() {
+        for &(k, sgn) in u {
+            by_edge[k].push((i, sgn));
+        }
+    }
+    let mut turn: Vec<i32> = vec![0; n];
+    if n > 0 {
+        turn[0] = 1;
+    }
+    let mut queue = vec![0usize];
+    while let Some(i) = queue.pop() {
+        for &(k, sgn) in &uses[i] {
+            for &(j, sj) in &by_edge[k] {
+                if j == i || sgn == 0 || sj == 0 {
+                    continue;
+                }
+                // face j must use the edge against face i's sense
+                let want = -(sgn * turn[i]) * sj;
+                if turn[j] == 0 {
+                    turn[j] = want;
+                    queue.push(j);
+                } else if turn[j] != want {
+                    return Err(SweepError::Envelope(
+                        "a cell's faces do not make an orientable shell".into(),
+                    ));
+                }
+            }
+        }
+    }
+    if turn.contains(&0) {
+        return Err(SweepError::Envelope(
+            "a cell's faces do not make one connected shell".into(),
+        ));
+    }
+    Ok(faces
+        .iter()
+        .zip(&turn)
+        .map(|(f, &t)| if t > 0 { f.clone() } else { f.reversed() })
+        .collect())
+}
+
+/// The largest distance between two fits of one sheet (over `u` in `[0, 1]`, either way round,
+/// and `t` in `[t0, t1]`), at a grid of points.
+fn sheets_apart(a: &BSplineSurface, b: &BSplineSurface, t0: f64, t1: f64) -> Result<f64> {
+    let n = 16;
+    let (mut same, mut flip) = (0.0f64, 0.0f64);
+    for i in 0..=n {
+        let u = i as f64 / n as f64;
+        for j in 0..=n {
+            let t = t0 + (t1 - t0) * j as f64 / n as f64;
+            let p = from_pnt(&a.d0(u, t).map_err(cons("a sheet"))?);
+            let q = from_pnt(&b.d0(u, t).map_err(cons("a sheet"))?);
+            let qf = from_pnt(&b.d0(1.0 - u, t).map_err(cons("a sheet"))?);
+            same = same.max(norm(sub(p, q)));
+            flip = flip.max(norm(sub(p, qf)));
+        }
+    }
+    Ok(same.min(flip))
+}
+
+/// A cell's shell is closed and its faces agree along every edge: each edge bounds two of its
+/// faces (or one twice, as a seam), used once each way.
+fn check_shell(shell: &Shape) -> Result<()> {
+    let mut map = occt_topo::IndexedMapOfShape::new();
+    let mut uses: Vec<(u32, i32)> = Vec::new();
+    let mut fx = Explorer::find(shell, ShapeEnum::Face);
+    while fx.more() {
+        let face = fx.current();
+        let mut ex = Explorer::find(face, ShapeEnum::Edge);
+        while ex.more() {
+            let e = ex.current();
+            let k = map.find_index(e);
+            let k = if k == 0 {
+                map.add(e);
+                uses.push((0, 0));
+                uses.len()
+            } else {
+                k
+            };
+            let sgn = match e.orientation() {
+                occt_topo::Orientation::Forward => 1,
+                occt_topo::Orientation::Reversed => -1,
+                _ => 0,
+            };
+            uses[k - 1].0 += 1;
+            uses[k - 1].1 += sgn;
+            ex.next();
+        }
+        fx.next();
+    }
+    for (i, &(n, s)) in uses.iter().enumerate() {
+        let e = occt_topo::Edge::from_shape_unchecked(map.find_key(i + 1).clone());
+        if bt::degenerated(&e) {
+            continue;
+        }
+        if n != 2 || s != 0 {
+            let (va, vb) = (
+                occt_topo::top_exp::first_vertex(&e, false),
+                occt_topo::top_exp::last_vertex(&e, false),
+            );
+            let (pa, pb) = (bt::pnt(&va), bt::pnt(&vb));
+            return Err(SweepError::Envelope(format!(
+                "a cell's shell does not close (an edge bounds {n} of its faces, orientations summing to {s}; from ({:.4}, {:.4}, {:.4}) to ({:.4}, {:.4}, {:.4}))",
+                pa.x(), pa.y(), pa.z(), pb.x(), pb.y(), pb.z()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The swept solid holds the tool at every instant: points a little inside the tool's faces,
@@ -2307,4 +3016,118 @@ fn contains_the_tool_throughout(
         eprintln!("general: the result holds the tool at {checked} carried points");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use occt_geom::{BezierCurve, Curve, HCurve};
+    use occt_gp::{Ax2, Dir};
+    use occt_motion::{PathMotion, PathOrientation};
+
+    fn vol(s: &Shape) -> f64 {
+        occt_gprop::volume_properties_eps(s, 1e-10, false, false)
+            .unwrap()
+            .0
+            .mass()
+    }
+
+    fn faces_of(s: &Shape) -> Vec<Shape> {
+        let mut out = Vec::new();
+        let mut ex = Explorer::find(s, ShapeEnum::Face);
+        while ex.more() {
+            out.push(ex.current().clone());
+            ex.next();
+        }
+        out
+    }
+
+    /// The upright ring (radii 1.5 and 0.5, axis y through (0, 0, 0.5)) split by the plane
+    /// x = 0 into its front and back halves, which share the two cut discs.
+    fn ring_cells() -> Vec<Shape> {
+        let ring = occt_prim::api::MakeOneAxis::torus_axes(
+            Ax2::from_pnt_dir(Pnt::new(0.0, 0.0, 0.5), Dir::new(0.0, 1.0, 0.0).unwrap()),
+            1.5,
+            0.5,
+        )
+        .solid()
+        .unwrap()
+        .into_shape();
+        let bx = occt_prim::api::MakeBox::from_corners(
+            &Pnt::new(0.0, -10.0, -10.0),
+            &Pnt::new(10.0, 10.0, 10.0),
+        )
+        .solid()
+        .unwrap()
+        .into_shape();
+        let cut = faces_of(&bx)
+            .into_iter()
+            .find(|f| {
+                let mut ex = Explorer::find(f, ShapeEnum::Vertex);
+                let mut all = true;
+                while ex.more() {
+                    let v = occt_topo::Vertex::from_shape_unchecked(ex.current().clone());
+                    all &= bt::pnt(&v).x().abs() < 1e-12;
+                    ex.next();
+                }
+                all
+            })
+            .unwrap();
+        let mut sp = occt_bop::SplitterApi::new();
+        sp.set_arguments(vec![ring]);
+        sp.set_tools(vec![cut]);
+        sp.build();
+        assert!(sp.is_done() && !sp.has_errors());
+        let mut out = Vec::new();
+        let mut ex = Explorer::find(sp.shape(), ShapeEnum::Solid);
+        while ex.more() {
+            out.push(ex.current().clone());
+            ex.next();
+        }
+        assert_eq!(out.len(), 2);
+        out
+    }
+
+    fn s_motion() -> PathMotion {
+        let poles = [(0.0, 0.0), (10.0, 0.0), (20.0, 20.0), (30.0, 20.0)]
+            .iter()
+            .map(|&(x, y)| Pnt::new(x, y, 0.0))
+            .collect();
+        let curve: HCurve = Rc::new(Curve::Bezier(BezierCurve::new(poles).unwrap()));
+        PathMotion::new(
+            curve,
+            PathOrientation::Follow {
+                up: Dir::new(0.0, 0.0, 1.0).unwrap(),
+            },
+        )
+    }
+
+    /// The ring's halves along the S, swept as two cells over shared nodes: each certified on its
+    /// own, each as large as when swept alone, and the sheets of the two cut circles one face in
+    /// both shells.
+    #[test]
+    fn two_cells_of_a_ring_share_their_cut_sheets() {
+        let cells = ring_cells();
+        let tools: Vec<Tool> = cells.iter().map(|c| Tool::new(c).unwrap()).collect();
+        let vols: Vec<f64> = cells.iter().map(vol).collect();
+        let m = s_motion();
+        let refs: Vec<&Tool> = tools.iter().collect();
+        let both = general_cells(&refs, &m, 0.0, 1.0, &vols).unwrap_or_else(|e| panic!("{e}"));
+        for (k, tl) in tools.iter().enumerate() {
+            let alone = general_solid(tl, &m, 0.0, 1.0, vols[k]).unwrap();
+            let (a, b) = (vol(&both[k]), vol(&alone));
+            eprintln!(
+                "cell {k}: {a} with the other, {b} alone ({:.1e})",
+                (a - b).abs() / b
+            );
+            assert!((a - b).abs() <= 1e-8 * b);
+            assert!(crate::valid::check(&both[k], "a cell").is_ok());
+        }
+        let (fa, fb) = (faces_of(&both[0]), faces_of(&both[1]));
+        let shared = fa
+            .iter()
+            .filter(|f| fb.iter().any(|g| g.is_same(f)))
+            .count();
+        assert_eq!(shared, 2, "the two cut circles' sheets, one face each");
+    }
 }

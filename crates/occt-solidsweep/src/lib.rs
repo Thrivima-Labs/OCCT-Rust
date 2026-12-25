@@ -249,6 +249,15 @@
 //! vanishes along it on that face, whatever the other side does, and reads roots and lead/trail
 //! there from `g`'s derivative into the face.
 //!
+//! Cells of one tool (closed solids sharing faces, as a ring's two halves share its cut discs)
+//! sweep together over one set of time nodes (refined wherever any cell's sheets need it), so
+//! that the sheet an edge two cells share sweeps is one face in both cells' solids, with its
+//! edges (the saddle trajectories, the cut circles' arcs at the ends) one edge in both. The cells'
+//! other faces are sewn in one manifold pass (they close up by themselves, into the boundary of
+//! the cells' union before trimming), and each shared sheet is then made a face on that pass's
+//! edges, its parameter curves fitted to them. Each cell's solid is certified on its own. One cell
+//! takes the same code with the same nodes as before (its build is unchanged to the bit).
+//!
 //! A ball whose path comes back over itself is refused, as it must be. Times: 0.6–1.3 s for these;
 //! on brep-bench, ball-turned-while-slid takes 0.9–1.4 s and the bull-nose mill along a spline (cut)
 //! 1.8–3.3 s.

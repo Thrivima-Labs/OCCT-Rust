@@ -172,6 +172,18 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   carried round an arc against the closed-form swing (radii 1.5/0.5, 1.5/1.2, 2/0.3, both halves, 1e-7; the
   built sheets are fitted, the flux agrees to 6e-11), and both halves along the S at equal volumes by the
   path's symmetry. These are the pieces of the ring carried along a spline (its union is open).
+- **Cells swept together (round 5):** `general_cells` sweeps the cells of one tool (solids sharing faces) over
+  shared time nodes, so the sheet of an edge two cells share is one face (one TShape) in both cells' solids, with
+  its edges. All other faces are sewn in one manifold pass (along a shared sheet's edge a face of each cell meets
+  there, so they close by themselves); each shared sheet is rebuilt on that pass's edges, its parameter curves
+  fitted to them to the sewing tolerance and checked in space. Sewing every face at once in non-manifold mode
+  left one of the twelve three-face edges of the ring's halves unmerged, and a different set when the faces came
+  in another order (it is OCCT's algorithm, which keeps the shorter edge as the reference after swapping the
+  longest to the front), so it is not used. Each cell is certified on its own (flux, holds the tool). One cell
+  goes through the same code with the same nodes: the STEP of every swept/ and cnc/ case is byte-identical
+  before and after, except rounded-block-slid-aslant, which differs between two runs of the same binary (also
+  with one thread; it does not take the general route). Test: the ring's halves along the S as two cells, each
+  within 3.8e-10 of its volume swept alone, valid, the two cut-circle sheets shared.
 - band.rs takes an edge's direction in a wire from the edge's own orientation, not from
   `WireExplorer::orientation` (the current vertex's in the edge, which says nothing for an edge closed on one
   vertex). No band wire holds such an edge yet (a region closing round the axis is refused before), so nothing
