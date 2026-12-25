@@ -277,6 +277,22 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
     (`GFace::v_knot_crossings`). At a C0 knot the inner integral jumps. OCCT's rule then reports convergence on
     values up to 1e-3 off, at any tolerance: golden shapes `bsurf_face8`, `bsurf_face11`, `bsurf_natural8`,
     `bsurf_natural9`, `bsurf_natural11`.
-  - 15 to 21 Kronrod points per knot span instead of as few as 5.
-  Measured against adaptive Gauss at 1e-12 on 213 golden shapes, all ten values agree within 5.2e-10, in 0.08 s;
-  OCCT's rule takes 0.6 s for the volume alone. `occt-gprop/tests/full_props.rs`.
+  - 15 to 21 Kronrod points per piece instead of as few as 5.
+  - **split only at knots of continuity C2 or less, not at every knot** (`GFace::u_pieces`, `t_pieces`).
+    OCCT splits both integrals at every knot of the surface and of the boundary's pcurves, so the cost grows with
+    the knot count whatever the tolerance: a fitted envelope (brep-bench `swept/tumbling-torus-full-turn`, 44
+    degree-7 faces with up to 569 × 277 simple knots) took 53 s. Across a C3 or smoother knot the integrand
+    (first derivatives) stays C2 and the spans follow the tolerance; across a C2 knot it is only C1 and the
+    Kronrod estimate passes values 5e-9 off (golden `bsurf_natural4`), so those stay breaks.
+  - **every face may spend its share of the body's error** (`vinert_full::Budget`): `eps` times the body's
+    rough unsigned integral, over the face count, however small the face's own. A sliver face whose cone is
+    nearly flat otherwise asks for an error below what its integrand can show and runs every span to the
+    iteration limit (three faces of that envelope: 110 s once the knot splits were gone).
+  - B-spline surfaces are evaluated on their own spans, not through the adaptor's one-span cache, which nodes
+    across hundreds of knots rebuild at almost every point.
+  The same integration gives `surface_properties_full` (area, centre and inertia; `surface_properties_eps`,
+  OCCT's adaptive rule, has the per-value loop and took 35 s on that envelope). On it now: volume 1.2 s, surface
+  1.4 s at 1e-9, both within 2.5e-11 of a 1e-11 run; at 1e-7, 0.55 s. Measured against adaptive Gauss at 1e-12
+  on 213 golden shapes, all ten volume values agree within 5.2e-10, in 0.13 s (OCCT's rule: 0.6 s for the
+  volume alone); the surface values on 216 within 1.6e-11. `occt-gprop/tests/full_props.rs`, which also checks
+  that 300 × 150 inserted knots cost what the shape costs (4 ms against 2.5 ms; 19 s split at every knot).

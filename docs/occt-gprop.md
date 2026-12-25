@@ -15,7 +15,7 @@ checked against OCCT 8.0.2 itself (`oracle/gprop.cpp`, `goldens/gprop.json`): **
 | BRepGProp_Gauss (fixed and adaptive, natural / domain, Sinert / Vinert by point or plane) | `gauss.rs` |
 | BRepGProp_Sinert, BRepGProp_Vinert | `inert.rs` |
 | BRepGProp_VinertGK, BRepGProp_TFunction, BRepGProp_UFunction | `vinert_gk.rs` |
-| — (not a port: volume, centre and inertia in one Gauss–Kronrod pass) | `vinert_full.rs` (`volume_properties_full`) |
+| — (not a port: volume, or area, centre and inertia in one Gauss–Kronrod pass) | `vinert_full.rs` (`volume_properties_full`, `surface_properties_full`) |
 | BRepGProp_Cinert, BRepGProp_EdgeTool | `cinert.rs` |
 | BRepGProp_Face | `face.rs` (`GFace`) |
 | BRepGProp_Domain | `domain.rs` |
@@ -25,6 +25,7 @@ checked against OCCT 8.0.2 itself (`oracle/gprop.cpp`, `goldens/gprop.json`): **
 
 Public API: `linear_properties`, `surface_properties`, `surface_properties_eps`, `volume_properties`,
 `volume_properties_eps`, `volume_properties_gk`, `volume_properties_gk_plane`, `volume_properties_full`,
+`surface_properties_full`,
 `GProps`, `PrincipalProps`;
 `face::GFace`, `domain::Domain`, `inert::{Sinert, Vinert, VRef}` and `vinert_gk::VinertGK` for per-face work.
 Errors: `Error::{Domain, NotDone, Construction, NullObject, NotImplemented, Gp,
@@ -75,6 +76,13 @@ Measured on the readable golden shapes plus two swept bodies, against adaptive G
   error. A screw-swept body's volume is off by 5.5e-5 of itself (37 ms); `volume_properties_full` gets 4.4e-11
   in 99 ms. A capsule-slotted block: 1.1e-9 in 1.3 ms against 5.3e-11 in 37 ms.
 - across the 215 shapes, fixed 60 ms in total against full 215 ms.
+
+Its cost follows the tolerance and the integrand's smoothness, not the knot count: both integrals are split
+only at knots of continuity C2 or less, every face may spend its share of the body's error, and B-spline
+surfaces are evaluated on their own spans. On brep-bench's `swept/tumbling-torus-full-turn` (44 degree-7
+faces, up to 569 × 277 knots) the volume took 53 s and takes 1.2 s at 1e-9 (0.55 s at 1e-7); the fixed rule,
+0.5 s, is 9e-6 off there. `surface_properties_full` is the same integration for a shell's area, centre and
+inertia: 1.4 s on that body, where `surface_properties_eps` (OCCT's per-value loop) took 35 s.
 
 ## Benchmarks
 

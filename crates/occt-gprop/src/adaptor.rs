@@ -374,6 +374,27 @@ impl SurfaceAdaptor {
         })
     }
 
+    /// The point and first derivatives as [`d1`](Self::d1) gives them, but a B-spline surface's
+    /// inside its bounds evaluated on its own spans (not a port; `vinert_full`). The adaptor keeps
+    /// one span's polynomial cache, rebuilt whenever a point falls in another span: integration
+    /// nodes across a surface with hundreds of knots fall in a new span almost every time, and
+    /// the rebuild costs several evaluations.
+    pub fn d1_spanwise(&self, u: f64, v: f64) -> Result<(Pnt, Vec3, Vec3)> {
+        if let (SurfData::BSpline(_), Some(bs)) = (&self.data, self.bspline()) {
+            if u > self.u_first && u < self.u_last && v > self.v_first && v < self.v_last {
+                let r = occt_geom::GeomSurface::d1(bs, u, v).map_err(geom)?;
+                let (mut p, mut du, mut dv) = (r.p, r.d1u, r.d1v);
+                if self.trsf.form() != TrsfForm::Identity {
+                    p.transform(&self.trsf);
+                    du.transform(&self.trsf);
+                    dv.transform(&self.trsf);
+                }
+                return Ok((p, du, dv));
+            }
+        }
+        self.d1(u, v)
+    }
+
     /// GeomAdaptor_TransformedSurface::EvalD1: the point and first derivatives, transformed by the location.
     #[inline]
     pub fn d1(&self, u: f64, v: f64) -> Result<(Pnt, Vec3, Vec3)> {
