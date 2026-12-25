@@ -11792,6 +11792,51 @@ mod tests {
     }
 
     #[test]
+    fn motion_sweep_carries_a_box_along_a_line_and_an_arc_following_it() {
+        // The 4 × 4 × 4 box centred on the path's start slides 10 (4 × 4 × 14) and then turns a
+        // quarter about the arc's centre (20, 25), its section 8…12 from it and ±2 across. A
+        // circle of radius r meets the section in one arc below 12 and in two beyond (out to
+        // √148), so the turn sweeps 4 [16 + π/4 (148 − 64) + E], E = ∫ 2r acos(12/r) dr over
+        // [12, √148] = 148 atan(1/6) − 24. The two overlap in the box at the joint.
+        let mut feats = vec![
+            ms_rect("sk_plate", "A", "plane:top", 0.0, 0.0, 40.0, 40.0),
+            ms_extrude("plate", "B", "region:sk_plate:l1+l2+l3+l4", 10.0),
+            ms_rect(
+                "sk_box",
+                "C",
+                "frame:0,0,3;0,0,1;1,0,0",
+                8.0,
+                13.0,
+                12.0,
+                17.0,
+            ),
+            ms_extrude("box", "D", "region:sk_box:l1+l2+l3+l4", 4.0),
+        ];
+        feats.push(ms_line_arc_path("E"));
+        feats.push(ms_sweep(
+            "F",
+            "box",
+            json!({
+                "motion": {"t": "choice", "v": "path"},
+                "path": {"t": "refs", "v": ["sline:sk_path:l1", "sline:sk_path:a1"]},
+                "orientation": {"t": "choice", "v": "follow"}
+            }),
+        ));
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert!(w.eligible, "{:?}", w.fallback_reason);
+        assert_eq!(
+            w.features_status["ms"]["status"], "ok",
+            "{:?}",
+            w.features_status["ms"]
+        );
+        let e = 148.0 * (1.0f64 / 6.0).atan() - 24.0;
+        let turned = 4.0 * (16.0 + PI / 4.0 * 84.0 + e);
+        let want = 16000.0 - (224.0 + turned - 64.0);
+        let v = part_volume(&w, "plate");
+        assert!((v - want).abs() < 1e-6 * 16000.0, "{v} vs {want}");
+    }
+
+    #[test]
     fn motion_sweep_carries_a_ball_along_a_line_and_an_arc() {
         // Fixed: the ball r = 3 centred on the path's start rides the path itself: a tube of
         // length 10 + 10·π/2 with a half ball at each end, 9π·(10 + 5π) + 36π.
