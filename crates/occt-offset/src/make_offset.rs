@@ -1057,7 +1057,44 @@ impl MakeOffset {
             }
         }
 
+        // 8. The general engine (`engine::OffsetEngine`, the classic path of
+        //    `BRepOffset_MakeOffset::MakeThickSolid`) with the closing faces as caps.
+        if let Some(res) = self.run_general_engine_thick() {
+            self.offset_shape = res;
+            self.done = true;
+            return;
+        }
+
         self.error = OffsetError::UnknownError;
+    }
+
+    /// The general engine's thick solid (`MakeThickSolid` with the closing faces as caps), in the
+    /// intersection mode asked for, when it is a valid solid of positive volume. The engine has
+    /// the arc join only with caps, and one offset for all faces.
+    fn run_general_engine_thick(&self) -> Option<Shape> {
+        if self.join != JoinType::Arc || !self.face_offset.is_empty() {
+            return None;
+        }
+        let caps: Vec<Face> = self
+            .faces
+            .iter()
+            .map(|f| Face::from_shape_unchecked(f.clone()))
+            .collect();
+        let mut eng = crate::engine::OffsetEngine::new(
+            &self.shape_in,
+            self.offset,
+            self.tol,
+            self.inter,
+            self.join,
+            self.thickening,
+        )
+        .with_closing_faces(caps);
+        let res = eng.make_thick_solid().ok()?;
+        if res.shape_type() != ShapeEnum::Solid {
+            return None;
+        }
+        let res = shell_builders::ensure_positive_solid(res);
+        shell_builders::is_valid_positive_solid(&res, self.tol).then_some(res)
     }
 
     fn offset_solid_with_voids(

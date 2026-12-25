@@ -19,6 +19,8 @@ pub enum Error {
     Gp(occt_gp::Error),
     /// An error from the adaptors (GeomAdaptor_SurfaceOfRevolution, BRepAdaptor_Curve).
     Adaptor(occt_brepadaptor::Error),
+    /// An error from a shape modification (BRepBuilderAPI_GTransform).
+    Modify(String),
 }
 
 impl std::fmt::Display for Error {
@@ -32,6 +34,7 @@ impl std::fmt::Display for Error {
             Error::Geom(e) => write!(f, "{e}"),
             Error::Gp(e) => write!(f, "{e}"),
             Error::Adaptor(e) => write!(f, "{e}"),
+            Error::Modify(e) => write!(f, "{e}"),
         }
     }
 }
@@ -57,6 +60,12 @@ impl From<occt_gp::Error> for Error {
 impl From<occt_brepadaptor::Error> for Error {
     fn from(e: occt_brepadaptor::Error) -> Self {
         Error::Adaptor(e)
+    }
+}
+
+impl From<occt_brepbuilder2::Error> for Error {
+    fn from(e: occt_brepbuilder2::Error) -> Self {
+        Error::Modify(e.to_string())
     }
 }
 

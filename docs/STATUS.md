@@ -367,7 +367,28 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   opposes the face's; the edges lying wholly past it (parallels only) shrink to one degenerated edge at the
   apex, the generatrices crossing it end there, as OCCT builds a face that had a degenerated edge; a face
   whose other edges cross the apex is refused. The degenerated edge is not shared with tangent neighbours.
-  Exact to 1e-15 against the closed form: `occt-offset/tests/engine_arc.rs`.
+  Exact to 1e-15 against the closed form: `occt-offset/tests/engine_arc.rs`. This also lets `MakeThickSolid`
+  shell a ball-tipped cone open past its tip. OCCT 8.0.2 fails there with `BRepOffset_UnknownError`: its open
+  offset shell (the cone's top circle moved onto the other nappe) is dropped by `SelectShells`, and no offset
+  face is left. Checked in `occt-offset/tests/engine_caps.rs`, exact to 1e-15 against the closed form.
+- offset (general engine, `engine/loops.rs`, caps): `BRepOffset_MakeLoops::BuildOnContext` closes the loops of
+  each closing face with `BOPAlgo_BuilderFace`, as `Build`/`BuildFaces` do, in place of `BRepAlgo_Loop`, so there
+  is no vertex substitution (`myVerVerMap`) to replay. `ToContext`'s map, which OCCT walks in hash order, is
+  walked in insertion order; its entries are independent. Same faces as OCCT on every golden of
+  `occt-offset/tests/engine_caps.rs`.
+- brepfill (new operations, no OCCT counterpart): `DevelopableLoft` builds the convex hull of two planar convex
+  sections, each point joined to the points of the other section that share a supporting plane. `ThruSections`
+  (edge to edge) stays OCCT's and unchanged. Each section is first normalised: collinear lines and co-circular
+  arcs are merged, and the caps are rebuilt from the new edges. `LoftWithGuides` uses Coons patches (two sections)
+  or Gordon surfaces (more than two), not `GeomFill_Coons`. Rational sections and guides are approximated as
+  polynomial B-splines within the tolerance, and guides are reparametrized piecewise-affinely (C0). Both are proved
+  against closed forms in `occt-brepfill/tests/{developable_loft,loft_with_guides}.rs`.
+- offset (new operation, no OCCT counterpart): `minkowski_sum` is the exact sum of convex solids bounded by planes,
+  cylinder patches and sphere patches, built from the Gauss-map overlay. It is proved against closed forms in
+  `occt-offset/tests/minkowski.rs`.
+- prim (new primitive, no OCCT counterpart): `MakeEllipsoid` is OCCT's `BRepBuilderAPI_GTransform` of a sphere, so
+  it is exact and has OCCT's topology. It is checked against the volume, inertia and Carlson-integral area in
+  `occt-prim/tests/ellipsoid.rs`.
 - offset (general engine, intersection join, `engine/inter_join.rs`, `inter2d_join.rs`, `extent.rs`): `TrimEdges`
   builds neither `anEdgesOrigins` nor `theETrimEInf` (used only by the planar splitting mode, not ported);
   `ContextIntByInt` and the caps' history are skipped (the engine has no caps); `EnlargeGeometry` keeps only the

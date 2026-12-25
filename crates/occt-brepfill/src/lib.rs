@@ -27,6 +27,7 @@ pub mod developable;
 pub mod enums;
 pub mod error;
 pub mod generator;
+pub mod guided_loft;
 pub(crate) mod helpers;
 pub mod location_law;
 pub mod pipe;
@@ -35,6 +36,7 @@ pub mod section;
 pub mod section_law;
 pub mod section_placement;
 pub mod sweep;
+pub mod transition_loft;
 
 pub use enums::{BRepPipeError, PipeError, ThruSectionErrorStatus, TransitionMode, TransitionStyle, TrihedronKind, TypeOfContact};
 pub use error::{Error, Result};
