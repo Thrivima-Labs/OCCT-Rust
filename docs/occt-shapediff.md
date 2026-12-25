@@ -97,6 +97,12 @@ To compare the port's in-memory shape with OCCT's text byte for byte, write it f
 locations to 15 digits, so the port's in-memory shape is usually only EQUIVALENT to OCCT's *read-back* shape; the
 written texts are what must be identical. `compare_texts(a, b, &opts)` reads both texts and compares.
 
+To save a shape that must read back bit for bit (a dump of a failing case, which must fail the same way), use
+`brep_write::write_exact`: the same format with every number to 17 significant figures (`%.17g`, exact for a
+correctly rounding reader) and vertex tolerances as they are. This departs from OCCT's writer on purpose: through
+OCCT's 15 figures 2π reads back 4 ulps long, and a sweep's tool dumped that way once failed where the original did
+not (tests/exact_roundtrip.rs).
+
 `Report` fields worth asserting on: `verdict`, `differences` (each with `category`, `location` such as
 `"face 3 / face 3"`, `what`, `a`, `b`, `abs`, `ulps`, `beyond`), `unmatched_a/b`, `structure_equal`,
 `order_differs`, `numbers` (compared, bit-identical, max ulps, max abs), `max_face_distance`, `max_edge_distance`,
