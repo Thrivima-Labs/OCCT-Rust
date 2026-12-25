@@ -332,9 +332,59 @@ The sweep found three refusals with general causes, now fixed:
 
 `tumbles_round_their_public_numbers` locks the first two in.
 
+## Crossed tumbles (round 8)
+
+*Cuspidal edges and tips from their own equations* (`canal/cusp.rs`). An offset sheet
+`x = σ + k n` keeps σ's normal, so `x_θ × x_t = D n` with `D = (x_θ × x_t)·n` closed-form
+(`sheet_jac`). The cuspidal edge is `D = 0` (a simple zero: the sheet's orientation flips across
+it). A swallowtail tip is where the Jacobian's kernel `κ` is tangent to the edge: `∇D·κ = 0`.
+Tips solve by Newton with `D` at 1e-16 and the tangency at 1e-10 (∇D by differences, step 1e-6:
+closed-form second derivatives would remove that floor). Forward: two tips on the inner sheet
+away from the conical point, at (θ, t) = (0.32514344, 0.27496233) and (2.97299855, 0.62270863);
+the crossings' polynomial continuation had put them 6e-8 (θ) and 1e-7 (v) off. Reverse: six on
+the inner sheet and one on the outer (the probe test, `--ignored`, lists them). Not yet used by
+the build.
+
+*Forward builds.* Its refusal at a tip beside the conical point was a side error, not accuracy:
+the face is a sliver (1.1e-6 across its chart, in a cell 0.04 wide, its crossing hugging the
+cusp), and the graph chart's side was set from a probe placed by the cell's size, which missed
+the face. The side now comes from the face's own loop. 8 tip faces; surface error 6.2e-10, curve
+1.0e-9, edges 1e-7; volume 16.610999701619 (gprop, eps 1e-9) against 16.61099981025777 through
+STEP in the harness (1.1e-7 apart, within the bound area × curve error ≈ 8e-8 to 1e-7). 30–55 s,
+most of it the graded tip fits. Tightening (`ENVELOPE_FIT_SCALE` = 4, 16) is refused: the graded
+graph-chart fits stall at 1.9e-10 and 4.7e-11 past 5000 × 150 spans. So forward is accurate to
+about 1e-7, not 1e-9; better needs the cusp-regular chart below.
+
+*Reverse.* A crossing next to a tip was traced twice (a continuation came back across the glue
+it left by; tips 6e-7 apart), which kept the tip cell refusing at every size. Duplicates are now
+dropped (`same_curve`). The refusal is now: "a crossing curve on patch 16 ends inside it (curve
+22 side 0 at (8.0922, 0.1863))". Curve 22 runs from the tip at (θ 1.8311, t 1.0781) to patch
+16's side; its side-1 end is on the glue at u = 8.13617 and its continuation (curve 24, on
+patches 16–21) was traced from a seed, but the two ends do not meet within trim's tolerance.
+Both are placed by continuation next to the tip, where it is ill-conditioned. Next step: place
+the junction from the crossing's own equations on the glue (a 3-unknown Newton with the glue
+fixing one parameter), not from either curve's continuation.
+
+*Union, intersection, difference* need reverse. Not tried in occt-bop yet.
+
+*The chart regular across the cusp* (the next step for accuracy). On a cusp-adjacent face, use
+`(a, b) ↦ (θ, t) = c(a) + b m(a)` with `c` the traced edge (`D = 0`, solved exactly) and `m` a
+transversal. The sheet is analytic in `(a, b)`, rank one only on `b = 0`, which bounds the box and
+touches the face only at the tip. Evaluation is direct (no inversion, unlike the graph chart,
+whose Newton inversion is what costs seconds per tip face), and the box never crosses the cusp,
+so no point has a second pre-image in it.
+
+*Helicon and tapered worms.* n5 (round 8) found a chart without the pole: parametrise a flank's
+contact by the axial position `x` instead of θ. The flank is a helicoid of lead
+`l = 1/(1 − s κ τ)` (`κ` the cone's taper, `τ = tan 20°`). At given `(x, r)`,
+`A cos θ + B sin θ = D` with `A = s τ x − n_x r`, `B = x / r`, `D = n_x (a − N l)`, `n_x = 1 − s κ τ`.
+So `θ = atan2(B, A) ± acos(D / hypot(A, B))`, and `n_y = 0` is `x = ∞`. n5 writes it
+(`hob_taper.rs`) for `κ = 0` too. The tip edge's active set at the pole is a half-line on one
+side, not the interval between contacts (above).
+
 ## Open
 
-- The crossed tumbles. Their degenerate ends are now placed, with nodes and uncertainty measured in
+- The crossed tumbles: see the section above. Their degenerate ends are now placed, with nodes and uncertainty measured in
   space. But the swallowtail is thin (crossing angle about 0.1·ρ), and its crossing hugs the
   cuspidal edges along its whole length. There the sheet's parameters are fixed only to about
   √ε, the guide polynomial misses by 1e-7, and the faces beside it are near-singular well outside
