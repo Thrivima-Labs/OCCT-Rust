@@ -181,7 +181,8 @@ fn tip_charts(ctx: &Ctx, tr: &Trimmed, cells: &[Cell], boxes: &FaceBoxes) -> Res
             }
             let mid = 0.5 * (b[2 * tip.axis] + b[2 * tip.axis + 1]);
             let sign = if mid > tip.uv[tip.axis] { 1.0 } else { -1.0 };
-            charts[fi] = Some(Graph::new(ctx.shell, ctx.curves, cell, sign).map_err(EnvelopeError::Topology)?);
+            let face: Vec<P2> = std::iter::once(&f.outer).chain(f.holes.iter()).flatten().flat_map(|e| (0..=16).map(move |j| ctx.edge_uv(e, j as f64 / 16.0))).collect();
+            charts[fi] = Some(Graph::new(ctx.shell, ctx.curves, cell, sign, &face).map_err(EnvelopeError::Topology)?);
             found += 1;
         }
         if found != 2 {
@@ -214,6 +215,12 @@ pub fn solid_from_raw(shell: &RawShell, grids: &[(usize, usize)]) -> Result<(Sha
     // a cell round each swallowtail's tip, cut off the rest of its patch, for the faces there to
     // be given graph charts (crate::chart)
     let mut cells: Vec<Cell> = Vec::new();
+    if timing {
+        for t in &tips {
+            let c = &curves[t.curve];
+            eprintln!("tip {t:?}: curve {} on patches {}-{}, {} points, from {:?} to {:?}", t.curve, c.pa, c.pb, c.q.len(), c.q[0], c.q[c.q.len() - 1]);
+        }
+    }
     for tip in &tips {
         let cell = cell_for(&*shell.patches[tip.patch], &curves[tip.curve], *tip, &tips).map_err(EnvelopeError::Topology)?;
         if timing {
@@ -460,7 +467,16 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], boxes: &FaceBoxes, r
                 // (graded towards the box's side along the crossing, where the tip is)
                 let vk = graded_knots(b[2], b[3], 8, if b[2].abs() < b[3].abs() { b[2] } else { b[3] }, 1e-4);
                 let tf = std::time::Instant::now();
-                let fit = fit_surface_graded(&gev, uk, vk, tol).map_err(|e| EnvelopeError::Approximation(format!("a face at a swallowtail's tip: {}", e.0)))?;
+                let fit = fit_surface_graded(&gev, uk, vk, tol).map_err(|e| {
+                    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                        let nan: Vec<_> = (0..=40).flat_map(|i| (0..=40).map(move |j| (i, j))).filter_map(|(i, j)| {
+                            let (s, w) = (b[0] + (b[1] - b[0]) * i as f64 / 40.0, b[2] + (b[3] - b[2]) * j as f64 / 40.0);
+                            gev(s, w)[0].is_nan().then_some((i, j))
+                        }).collect();
+                        eprintln!("tip face {fi} on patch {k}: chart box {b:?}; unevaluable at {} of 41x41 grid points, e.g. {:?}", nan.len(), &nan[..nan.len().min(12)]);
+                    }
+                    EnvelopeError::Approximation(format!("a face at a swallowtail's tip: {}", e.0))
+                })?;
                 if std::env::var("ENVELOPE_DEBUG").is_ok() {
                     eprintln!("tip face {fi}: chart box {b:?}, {}x{} spans, error {:.2e}, {:.2?}", fit.uknots.len() - 1, fit.vknots.len() - 1, fit.error, tf.elapsed());
                 }

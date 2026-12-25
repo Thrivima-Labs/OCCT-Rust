@@ -28,12 +28,61 @@ use crate::bopds::pave_block::PaveBlockHandle;
 use crate::bopds::shape_info::ShapeInfo;
 use crate::boptools::algo_tools::AlgoTools;
 
+/// The shape records' storage: blocks of a fixed size, as OCCT's NCollection_Vector holds them.
+/// The table grows all through an operation (split edges, new faces), and a single vector would
+/// double at each step: copying every record, and holding up to twice the memory needed.
+struct Lines {
+    blocks: Vec<Vec<ShapeInfo>>,
+    len: usize,
+}
+
+impl Lines {
+    const BLOCK: usize = 1024;
+
+    fn new() -> Self {
+        Lines {
+            blocks: Vec::new(),
+            len: 0,
+        }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn push(&mut self, si: ShapeInfo) {
+        if self.len.is_multiple_of(Self::BLOCK) {
+            self.blocks.push(Vec::with_capacity(Self::BLOCK));
+        }
+        self.blocks.last_mut().unwrap().push(si);
+        self.len += 1;
+    }
+    fn clear(&mut self) {
+        self.blocks.clear();
+        self.len = 0;
+    }
+}
+
+impl std::ops::Index<usize> for Lines {
+    type Output = ShapeInfo;
+    #[inline]
+    fn index(&self, i: usize) -> &ShapeInfo {
+        &self.blocks[i / Self::BLOCK][i % Self::BLOCK]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Lines {
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut ShapeInfo {
+        &mut self.blocks[i / Self::BLOCK][i % Self::BLOCK]
+    }
+}
+
 /// Data structure for Boolean Operations (`BOPDS_DS`).
 pub struct DS {
     arguments: Vec<Shape>,
     nb_source_shapes: usize,
     ranges: Vec<IndexRange>,
-    lines: Vec<ShapeInfo>,
+    lines: Lines,
     /// Keyed by same-shape identity `(tshape_ptr, location_hash)` via `ShapeMapHasher`.
     map_shape_index: HashMap<ShapeKey, i32>,
     pave_blocks_pool: Vec<Vec<PaveBlockHandle>>,
@@ -92,7 +141,7 @@ impl DS {
             arguments: Vec::new(),
             nb_source_shapes: 0,
             ranges: Vec::new(),
-            lines: Vec::new(),
+            lines: Lines::new(),
             map_shape_index: HashMap::new(),
             pave_blocks_pool: Vec::new(),
             map_pb_cb: HashMap::new(),
@@ -234,7 +283,6 @@ impl DS {
         }
         let args = self.arguments.clone();
         self.ranges.reserve(args.len());
-        self.lines.reserve(500);
 
         let mut i1 = 0i32;
         for s in &args {
