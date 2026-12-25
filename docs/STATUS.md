@@ -560,6 +560,14 @@ refused. The fillet and chamfer builders work on such a copy when their input is
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- bopds (PaveFiller, `PutBoundPaveOnCurve`): the end of a section curve that runs out on the edge of a face gets its
+  vertex. OCCT places the end in each face's parameter plane; where the faces are near tangent to each other the curve
+  comes to the edge at a shallow angle, and its end lies on the edge to within the edge's tolerance and still beside
+  it in the plane, so it is called outside. Without the vertex the curve has no block and all of it is dropped, with no
+  error: a sheet swept by half a ring crossing the other half's end torus lost a section 4.7 long, whose end is 2.0e-7
+  from an edge of tolerance 4.7e-7 (OCCT 8.0.2 loses it the same way; its face/face step finds the curve). Now such an
+  end counts as on the face when the stretch of curve leading to it lies in both faces
+  (`occt-solidsweep/tests/crossing_ends_on_a_rim.rs`).
 - shapeupgrade (`UnifySameDomain`): what is merged must cover what was there. The merged edge is one curve through
   the whole chain, checked against every piece of it and against each face to within the edge's tolerance; every
   merged face must have the area of the faces it replaces and enclose nothing between itself and them
