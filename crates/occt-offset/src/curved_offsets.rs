@@ -21,9 +21,10 @@ use occt_bnd::{brep_bnd_lib, BndBox};
 use occt_bop::{Fuse, ShapeKey};
 use occt_brepbuilder::{MakeEdge, MakeFace, MakeWire};
 use occt_classify::brep_class3d::SolidClassifier;
+use occt_approx2::approx_curve::ApproxCurve3d;
 use occt_geom::{
-    Circle, Curve, CylindricalSurface, Ellipse, GeomCurve, GeomSurface, Plane, SphericalSurface,
-    Surface, SurfaceOfRevolution, ToroidalSurface,
+    BSplineCurve, Circle, Curve, CylindricalSurface, Ellipse, GeomAdaptorCurve, GeomCurve, GeomSurface,
+    OffsetCurve, Plane, Shape as GeomShape, SphericalSurface, Surface, SurfaceOfRevolution, ToroidalSurface,
 };
 use occt_gp::{precision, Ax1, Ax2, Ax3, Dir, Pnt, Vec3};
 use occt_gprop::brep_gprop;
@@ -946,7 +947,7 @@ pub(crate) fn try_offset_spheroid(shape: &Shape, offset: f64, tol: f64) -> Optio
     let Surface::Revolution(rev) = unwrap_surface(surf.as_ref()) else {
         return None;
     };
-    let Curve::Ellipse(el) = rev.basis_curve().as_ref() else {
+    let Curve::Ellipse(el) = unwrap_curve(rev.basis_curve().as_ref()) else {
         return None;
     };
 
@@ -1018,64 +1019,72 @@ pub(crate) fn try_offset_spheroid(shape: &Shape, offset: f64, tol: f64) -> Optio
     let pl_ax3 = Ax3::new(center, pl_n, r_dir).ok()?;
     let pl_surf: Arc<Surface> = Arc::new(Surface::Plane(Plane::new(pl_ax3)));
 
+    // The meridian's parallel: the ellipse's offset curve, fitted by a B-spline to 1e-9 (STEP has no offset
+    // of a conic), from t0 to t1 (angles from the equator, as eval_rz).
+    let el_curve: Arc<Curve> = rev.basis_curve().clone();
+    let el_n = *el.position().direction();
+    let theta = |t: f64| -> f64 {
+        let (ct, st) = (t.cos(), t.sin());
+        let d = r_vec.multiplied(a * ct).added(&z_vec.multiplied(b * st));
+        (d.dot(&ey) / el.minor_radius()).atan2(d.dot(&ex) / el.major_radius())
+    };
+    let fit = |t0: f64, t1: f64| -> Option<(Arc<Curve>, Pnt, Pnt)> {
+        // The side of the offset: the one eval_rz takes.
+        let tm = 0.5 * (t0 + t1);
+        let (rm, zm) = eval_rz(tm);
+        let want = make_meridian_pt(rm, zm);
+        let mut chosen = None;
+        for sign in [1.0, -1.0] {
+            let oc = OffsetCurve::new(el_curve.clone(), sign * offset, el_n, false).ok()?;
+            if oc.value(theta(tm)).ok()?.distance(&want) <= 1e-9 * (a + b) {
+                chosen = Some(Arc::new(Curve::Offset(oc)));
+                break;
+            }
+        }
+        let oc = chosen?;
+        let (mut u0, mut u1) = (theta(t0), theta(t1));
+        let reversed = u1 < u0;
+        if reversed {
+            std::mem::swap(&mut u0, &mut u1);
+        }
+        let ad = GeomAdaptorCurve::with_bounds(&oc, u0, u1).ok()?;
+        let ap = ApproxCurve3d::new(&ad.into(), 1e-9, GeomShape::C2, 100, 14).ok()?;
+        if !ap.has_result() || ap.max_error() > 1e-8 {
+            return None;
+        }
+        let mut bs = ap.curve()?.clone();
+        // Ends exactly on the axis (r = 0) or on the equator (z = 0), as the meridian's.
+        let n = bs.nb_poles();
+        let pin = |i: i32, t: f64, bs: &mut BSplineCurve| -> Option<Pnt> {
+            let (r, z) = eval_rz(t);
+            let on_equator = split_equator && (t.abs() - t_lo.abs()).abs() < 1e-15;
+            let p = if on_equator { make_meridian_pt(r, 0.0) } else { make_meridian_pt(0.0, z) };
+            if bs.pole(i).ok()?.distance(&p) > 1e-7 {
+                return None;
+            }
+            bs.set_pole(i, p).ok()?;
+            Some(p)
+        };
+        let (i0, i1) = if reversed { (n, 1) } else { (1, n) };
+        let p0 = pin(i0, t0, &mut bs)?;
+        let p1 = pin(i1, t1, &mut bs)?;
+        Some((Arc::new(Curve::BSpline(bs)), p0, p1))
+    };
     let mut mw = MakeWire::new();
-    let n_pts = 49usize;
     let p_south: Pnt;
     let p_north: Pnt;
 
     if !split_equator {
-        let mut pts = Vec::with_capacity(n_pts);
-        for i in 0..n_pts {
-            let t = t_lo + (t_hi - t_lo) * (i as f64) / ((n_pts - 1) as f64);
-            let (mut rv, zv) = eval_rz(t);
-            if i == 0 || i == n_pts - 1 {
-                rv = 0.0;
-            }
-            pts.push(make_meridian_pt(rv.max(0.0), zv));
-        }
-        p_south = pts[0];
-        p_north = pts[n_pts - 1];
-        let mut interp = GeomApiInterpolate::new(&pts, false, 1e-7).ok()?;
-        if (t_hi - FRAC_PI_2).abs() < 1e-6 {
-            let _ = interp.load_ends(&r_vec, &r_vec.reversed(), true);
-        }
-        interp.perform().ok()?;
-        let c: Arc<Curve> = Arc::new(Curve::BSpline(interp.curve().ok()?));
+        let (c, p0, p1) = fit(t_lo, t_hi)?;
+        p_south = p0;
+        p_north = p1;
         mw.add_edge(MakeEdge::curve(&c).ok()?.edge().ok()?).ok()?;
     } else {
-        // Two smooth arcs meeting at equator z = 0.
-        let mut pts_lo = Vec::with_capacity(25);
-        let mut pts_hi = Vec::with_capacity(25);
-        for i in 0..25 {
-            let frac = (i as f64) / 24.0;
-            let t_a = -FRAC_PI_2 + (-t_lo - (-FRAC_PI_2)) * frac;
-            let (mut ra, mut za) = eval_rz(t_a);
-            if i == 0 {
-                ra = 0.0;
-            }
-            if i == 24 {
-                za = 0.0;
-            }
-            pts_lo.push(make_meridian_pt(ra.max(0.0), za));
-
-            let t_b = t_lo + (FRAC_PI_2 - t_lo) * frac;
-            let (mut rb, mut zb) = eval_rz(t_b);
-            if i == 0 {
-                zb = 0.0;
-            }
-            if i == 24 {
-                rb = 0.0;
-            }
-            pts_hi.push(make_meridian_pt(rb.max(0.0), zb));
-        }
-        p_south = pts_lo[0];
-        p_north = pts_hi[24];
-        let mut i1 = GeomApiInterpolate::new(&pts_lo, false, 1e-7).ok()?;
-        i1.perform().ok()?;
-        let c1: Arc<Curve> = Arc::new(Curve::BSpline(i1.curve().ok()?));
-        let mut i2 = GeomApiInterpolate::new(&pts_hi, false, 1e-7).ok()?;
-        i2.perform().ok()?;
-        let c2: Arc<Curve> = Arc::new(Curve::BSpline(i2.curve().ok()?));
+        // Two arcs meeting at the cusp on the equator.
+        let (c1, p0, _) = fit(-FRAC_PI_2, -t_lo)?;
+        let (c2, _, p1) = fit(t_lo, FRAC_PI_2)?;
+        p_south = p0;
+        p_north = p1;
         mw.add_edge(MakeEdge::curve(&c1).ok()?.edge().ok()?).ok()?;
         mw.add_edge(MakeEdge::curve(&c2).ok()?.edge().ok()?).ok()?;
     }

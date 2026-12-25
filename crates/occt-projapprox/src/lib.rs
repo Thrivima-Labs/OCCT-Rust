@@ -34,5 +34,6 @@ pub mod hcomp;
 pub mod check_curve_on_surface;
 pub mod geom2d_convert_approx;
 pub mod curvlin;
+pub mod brep_convert;
 
 pub use error::{Error, Result};

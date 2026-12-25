@@ -1,0 +1,1478 @@
+//! Where the raw boundary crosses itself: every curve along which two of its patches (or one
+//! patch with itself) meet, traced exactly.
+//!
+//! Seeds come from intersecting the triangles of a fine mesh of the raw boundary (triangles
+//! that share a vertex, glued ones included, are neighbours and not intersected). From each
+//! seed, Newton's method finds an exact point (the patches agree to 1e-12 of the size); a march
+//! along `n_a × n_b`, corrected by Newton at every step, follows the curve in the four
+//! parameters of the pair until it closes or leaves a patch, where its end is solved exactly on
+//! the patch's side. Seeds near a traced curve are spent. A seed that converges onto a glue
+//! (both parameter points the same point of the raw boundary) is no crossing. Two patches that
+//! meet at a small angle are traced like any others, but an error ε in either moves their
+//! crossing by about ε / sin of the angle: there every node is solved down to the evaluation
+//! noise and its place in space certified to 2e-9 of the size from the measured sensitivity, or
+//! the crossing is refused (two patches tangent along a curve cannot be certified).
+
+use crate::motion::{add, cross, dot, norm, scale, sub, unit, V3};
+use crate::patch::{derivs, Glue, Mesh, RawShell, Side};
+use std::collections::HashMap;
+
+/// An exact curve along which patch `pa` (parameters `q[0..2]`) meets patch `pb` (`q[2..4]`).
+#[derive(Clone, Debug)]
+pub struct Traced {
+    pub pa: usize,
+    pub pb: usize,
+    /// exact points (raw parameters), in order
+    pub q: Vec<[f64; 4]>,
+    /// cumulative 3D arc length at each point
+    pub arc: Vec<f64>,
+    pub closed: bool,
+    /// per point: continued by a polynomial near a tangential end rather than solved; the
+    /// curve between two such points (or one and its solved neighbour) is not refined
+    pub soft: Vec<bool>,
+    /// second derivatives of the guiding cubic spline at the points
+    pub m2: Vec<[f64; 4]>,
+}
+
+pub(crate) struct Pair<'a> {
+    pub shell: &'a RawShell<'a>,
+    pub pa: usize,
+    pub pb: usize,
+}
+
+impl Pair<'_> {
+    fn da(&self) -> [f64; 4] {
+        self.shell.patches[self.pa].domain()
+    }
+    fn db(&self) -> [f64; 4] {
+        self.shell.patches[self.pb].domain()
+    }
+    /// scale of each parameter (domain extents)
+    pub fn scales(&self) -> [f64; 4] {
+        let a = self.da();
+        let b = self.db();
+        [a[1] - a[0], a[3] - a[2], b[1] - b[0], b[3] - b[2]]
+    }
+    pub fn fa(&self, q: &[f64; 4]) -> V3 {
+        self.shell.patches[self.pa].eval(q[0], q[1])
+    }
+    pub fn fb(&self, q: &[f64; 4]) -> V3 {
+        self.shell.patches[self.pb].eval(q[2], q[3])
+    }
+    fn residual(&self, q: &[f64; 4]) -> V3 {
+        sub(self.fa(q), self.fb(q))
+    }
+    /// 3×4 Jacobian of F_a(a) − F_b(b), columns in raw parameters.
+    fn jac(&self, q: &[f64; 4]) -> [V3; 4] {
+        let (au, av) = derivs(&*self.shell.patches[self.pa], q[0], q[1]);
+        let (bu, bv) = derivs(&*self.shell.patches[self.pb], q[2], q[3]);
+        [au, av, scale(bu, -1.0), scale(bv, -1.0)]
+    }
+    /// Whether `q` lies inside both domains (with a relative slack).
+    fn inside(&self, q: &[f64; 4], slack: f64) -> bool {
+        let a = self.da();
+        let b = self.db();
+        let s = self.scales();
+        q[0] >= a[0] - slack * s[0]
+            && q[0] <= a[1] + slack * s[0]
+            && q[1] >= a[2] - slack * s[1]
+            && q[1] <= a[3] + slack * s[1]
+            && q[2] >= b[0] - slack * s[2]
+            && q[2] <= b[1] + slack * s[2]
+            && q[3] >= b[2] - slack * s[3]
+            && q[3] <= b[3] + slack * s[3]
+    }
+
+    /// How far (normalised parameters) the solution of the crossing equations with the extra
+    /// row `w` moves per unit of error in evaluating F_a − F_b: the norm of the inverse
+    /// linearisation's first three columns.
+    fn sensitivity(&self, q: &[f64; 4], w: [f64; 4]) -> f64 {
+        let s = self.scales();
+        let j = self.jac(q);
+        let jn: [V3; 4] = [scale(j[0], s[0]), scale(j[1], s[1]), scale(j[2], s[2]), scale(j[3], s[3])];
+        let mut total = 0.0;
+        for e in 0..3 {
+            let mut m = [[0.0; 5]; 4];
+            for (i, mi) in m.iter_mut().enumerate().take(3) {
+                for k in 0..4 {
+                    mi[k] = jn[k][i];
+                }
+                mi[4] = if i == e { 1.0 } else { 0.0 };
+            }
+            m[3][..4].copy_from_slice(&w);
+            match solve4(m) {
+                Some(x) => total += x.iter().map(|v| v * v).sum::<f64>(),
+                None => return f64::INFINITY,
+            }
+        }
+        total.sqrt()
+    }
+
+    /// How far in space the solution's two images move per unit change of the residual (the
+    /// larger of the two): what an error in `F_a − F_b` costs where it matters. Next to a
+    /// cuspidal edge or a swallowtail's tip the parameters are ill-determined along the
+    /// direction the patch's derivative nearly loses, while the point in space is not.
+    fn space_sensitivity(&self, q: &[f64; 4], w: [f64; 4]) -> f64 {
+        let s = self.scales();
+        let j = self.jac(q);
+        let jn: [V3; 4] = [scale(j[0], s[0]), scale(j[1], s[1]), scale(j[2], s[2]), scale(j[3], s[3])];
+        let (mut ta, mut tb) = (0.0, 0.0);
+        for e in 0..3 {
+            let mut m = [[0.0; 5]; 4];
+            for (i, mi) in m.iter_mut().enumerate().take(3) {
+                for k in 0..4 {
+                    mi[k] = jn[k][i];
+                }
+                mi[4] = if i == e { 1.0 } else { 0.0 };
+            }
+            m[3][..4].copy_from_slice(&w);
+            match solve4(m) {
+                Some(x) => {
+                    let va = add(scale(jn[0], x[0]), scale(jn[1], x[1]));
+                    let vb = add(scale(jn[2], x[2]), scale(jn[3], x[3]));
+                    ta += dot(va, va);
+                    tb += dot(vb, vb);
+                }
+                None => return f64::INFINITY,
+            }
+        }
+        ta.max(tb).sqrt()
+    }
+
+    /// Newton with three equations F_a − F_b = 0 and a fourth `row · (q − q0) = rhs` (in
+    /// normalised parameters); `row = None` takes the least-norm step instead.
+    pub fn newton(&self, q0: [f64; 4], row: Option<([f64; 4], [f64; 4])>, tol: f64) -> Option<[f64; 4]> {
+        let s = self.scales();
+        let mut q = q0;
+        for _ in 0..40 {
+            let r = self.residual(&q);
+            let c4 = row.map(|(w, qq)| (0..4).map(|k| w[k] * (q[k] - qq[k]) / s[k]).sum::<f64>());
+            if norm(r) <= tol && c4.is_none_or(|c| c.abs() <= 1e-14) {
+                return Some(q);
+            }
+            let j = self.jac(&q);
+            // normalised Jacobian columns
+            let jn: [V3; 4] = [scale(j[0], s[0]), scale(j[1], s[1]), scale(j[2], s[2]), scale(j[3], s[3])];
+            let dx: [f64; 4] = match row {
+                Some((w, _)) => {
+                    let mut m = [[0.0; 5]; 4];
+                    for (i, mi) in m.iter_mut().enumerate().take(3) {
+                        for k in 0..4 {
+                            mi[k] = jn[k][i];
+                        }
+                        mi[4] = -r[i];
+                    }
+                    m[3][..4].copy_from_slice(&w);
+                    m[3][4] = -c4.unwrap();
+                    solve4(m)?
+                }
+                None => {
+                    // least norm: dx = Jᵀ (J Jᵀ)⁻¹ (−r)
+                    let mut a = [[0.0; 3]; 3];
+                    for (i, ai) in a.iter_mut().enumerate() {
+                        for (k, aik) in ai.iter_mut().enumerate() {
+                            *aik = (0..4).map(|c| jn[c][i] * jn[c][k]).sum();
+                        }
+                    }
+                    let y = solve3(a, [-r[0], -r[1], -r[2]])?;
+                    let mut d = [0.0; 4];
+                    for (c, dc) in d.iter_mut().enumerate() {
+                        *dc = (0..3).map(|i| jn[c][i] * y[i]).sum();
+                    }
+                    d
+                }
+            };
+            let step: f64 = dx.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if !step.is_finite() || step > 0.2 {
+                return None;
+            }
+            for k in 0..4 {
+                q[k] += dx[k] * s[k];
+            }
+        }
+        let r = self.residual(&q);
+        (norm(r) <= tol * 10.0).then_some(q)
+    }
+
+    /// Newton steps on the crossing equations with the extra row `w · (q − q0) = 0` (normalised)
+    /// from `q0`, for as long as they shrink the residual: the most accurate solution the
+    /// evaluation allows. Returns it and its residual.
+    fn polish(&self, q0: [f64; 4], w: [f64; 4]) -> ([f64; 4], f64) {
+        let s = self.scales();
+        let mut best = (q0, norm(self.residual(&q0)));
+        let mut q = q0;
+        for _ in 0..12 {
+            let r = self.residual(&q);
+            let c4 = (0..4).map(|k| w[k] * (q[k] - q0[k]) / s[k]).sum::<f64>();
+            let j = self.jac(&q);
+            let mut m = [[0.0; 5]; 4];
+            for (i, mi) in m.iter_mut().enumerate().take(3) {
+                for k in 0..4 {
+                    mi[k] = j[k][i] * s[k];
+                }
+                mi[4] = -r[i];
+            }
+            m[3][..4].copy_from_slice(&w);
+            m[3][4] = -c4;
+            let Some(dx) = solve4(m) else { break };
+            for k in 0..4 {
+                q[k] += dx[k] * s[k];
+            }
+            let rn = norm(self.residual(&q));
+            if rn.is_nan() || rn >= best.1 {
+                break;
+            }
+            best = (q, rn);
+        }
+        best
+    }
+
+    /// The curve's tangent in normalised parameter space (unit), and the 3D tangent.
+    pub fn tangent(&self, q: &[f64; 4]) -> Option<([f64; 4], V3, f64)> {
+        let s = self.scales();
+        let j = self.jac(q);
+        // the sheets' normals, exact where the patches know them (on a cuspidal edge too)
+        let line = |p: usize, u: f64, v: f64, a: V3, b: V3| {
+            self.shell.patches[p].normal_line(u, v).unwrap_or_else(|| {
+                let n = cross(a, b);
+                scale(n, 1.0 / norm(n).max(1e-300))
+            })
+        };
+        let na = line(self.pa, q[0], q[1], j[0], j[1]);
+        let nb = line(self.pb, q[2], q[3], j[2], j[3]);
+        let t3 = cross(na, nb);
+        let sin = norm(t3);
+        // the curve's direction in the (normalised) parameters: the null vector of the
+        // normalised 3×4 Jacobian, by its signed 3×3 minors (well defined while the Jacobian has
+        // rank 3, as it has where one sheet is singular and the other crosses it)
+        let jn: [V3; 4] = [scale(j[0], s[0]), scale(j[1], s[1]), scale(j[2], s[2]), scale(j[3], s[3])];
+        let det3 = |a: V3, b: V3, c: V3| dot(a, cross(b, c));
+        let mut tq = [
+            det3(jn[1], jn[2], jn[3]),
+            -det3(jn[0], jn[2], jn[3]),
+            det3(jn[0], jn[1], jn[3]),
+            -det3(jn[0], jn[1], jn[2]),
+        ];
+        let l: f64 = tq.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let scale_j: f64 = jn.iter().map(|c| norm(*c)).fold(0.0, f64::max);
+        if l <= 1e-14 * scale_j.powi(3) {
+            return None;
+        }
+        for x in &mut tq {
+            *x /= l;
+        }
+        // its sense: along the crossing's direction in space where the curve moves in space
+        let vel = [
+            (0..2).map(|k| jn[k][0] * tq[k]).sum::<f64>(),
+            (0..2).map(|k| jn[k][1] * tq[k]).sum::<f64>(),
+            (0..2).map(|k| jn[k][2] * tq[k]).sum::<f64>(),
+        ];
+        let t3u = if sin > 0.0 { scale(t3, 1.0 / sin) } else { unit(vel) };
+        if dot(vel, t3u) < 0.0 {
+            for x in &mut tq {
+                *x = -*x;
+            }
+        }
+        Some((tq, t3u, sin))
+    }
+}
+
+fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for c in 0..3 {
+        let p = (c..3).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))?;
+        if a[p][c].abs() < 1e-300 {
+            return None;
+        }
+        a.swap(c, p);
+        b.swap(c, p);
+        for r in c + 1..3 {
+            let f = a[r][c] / a[c][c];
+            for k in c..3 {
+                a[r][k] -= f * a[c][k];
+            }
+            b[r] -= f * b[c];
+        }
+    }
+    let mut x = [0.0; 3];
+    for c in (0..3).rev() {
+        x[c] = (b[c] - (c + 1..3).map(|k| a[c][k] * x[k]).sum::<f64>()) / a[c][c];
+    }
+    Some(x)
+}
+
+fn solve4(mut m: [[f64; 5]; 4]) -> Option<[f64; 4]> {
+    for c in 0..4 {
+        let p = (c..4).max_by(|&i, &j| m[i][c].abs().total_cmp(&m[j][c].abs()))?;
+        if m[p][c].abs() < 1e-300 {
+            return None;
+        }
+        m.swap(c, p);
+        for r in c + 1..4 {
+            let f = m[r][c] / m[c][c];
+            for k in c..5 {
+                m[r][k] -= f * m[c][k];
+            }
+        }
+    }
+    let mut x = [0.0; 4];
+    for c in (0..4).rev() {
+        x[c] = (m[c][4] - (c + 1..4).map(|k| m[c][k] * x[k]).sum::<f64>()) / m[c][c];
+    }
+    Some(x)
+}
+
+/// Least squares `[a b] x = t`.
+fn lsq2(a: V3, b: V3, t: V3) -> Option<[f64; 2]> {
+    let (aa, ab, bb) = (dot(a, a), dot(a, b), dot(b, b));
+    let det = aa * bb - ab * ab;
+    if det.abs() < 1e-300 {
+        return None;
+    }
+    let (at, bt) = (dot(a, t), dot(b, t));
+    Some([(bb * at - ab * bt) / det, (aa * bt - ab * at) / det])
+}
+
+/// Intersection segment of two triangles, with each end's barycentric weights in both.
+#[allow(clippy::type_complexity)]
+fn tri_tri(p: [V3; 3], q: [V3; 3]) -> Option<([[f64; 3]; 2], [[f64; 3]; 2], [V3; 2])> {
+    let np = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+    let nq = cross(sub(q[1], q[0]), sub(q[2], q[0]));
+    let dq: Vec<f64> = q.iter().map(|x| dot(np, sub(*x, p[0]))).collect();
+    let dp: Vec<f64> = p.iter().map(|x| dot(nq, sub(*x, q[0]))).collect();
+    if (dq.iter().all(|&d| d > 0.0) || dq.iter().all(|&d| d < 0.0))
+        || (dp.iter().all(|&d| d > 0.0) || dp.iter().all(|&d| d < 0.0))
+    {
+        return None;
+    }
+    let l = cross(np, nq);
+    if norm(l) < 1e-30 {
+        return None; // coplanar: no transversal crossing
+    }
+    // where the edges of a triangle cross the other's plane: points and barycentrics
+    let crossings = |t: &[V3; 3], d: &[f64]| -> Vec<(V3, [f64; 3])> {
+        let mut out = Vec::new();
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            if (d[i] > 0.0) != (d[j] > 0.0) || d[i] == 0.0 {
+                if d[i] == d[j] {
+                    continue;
+                }
+                let s = d[i] / (d[i] - d[j]);
+                if !(0.0..=1.0).contains(&s) {
+                    continue;
+                }
+                let mut w = [0.0; 3];
+                w[i] = 1.0 - s;
+                w[j] = s;
+                out.push((
+                    [
+                        t[i][0] + (t[j][0] - t[i][0]) * s,
+                        t[i][1] + (t[j][1] - t[i][1]) * s,
+                        t[i][2] + (t[j][2] - t[i][2]) * s,
+                    ],
+                    w,
+                ));
+            }
+        }
+        out
+    };
+    let cp = crossings(&p, &dp);
+    let cq = crossings(&q, &dq);
+    if cp.len() < 2 || cq.len() < 2 {
+        return None;
+    }
+    let proj = |x: V3| dot(l, x);
+    let (mut a0, mut a1) = (cp[0], cp[1]);
+    if proj(a0.0) > proj(a1.0) {
+        std::mem::swap(&mut a0, &mut a1);
+    }
+    let (mut b0, mut b1) = (cq[0], cq[1]);
+    if proj(b0.0) > proj(b1.0) {
+        std::mem::swap(&mut b0, &mut b1);
+    }
+    let lo = proj(a0.0).max(proj(b0.0));
+    let hi = proj(a1.0).min(proj(b1.0));
+    if lo > hi {
+        return None;
+    }
+    let bary = |t: &[V3; 3], x: V3| -> [f64; 3] {
+        let e1 = sub(t[1], t[0]);
+        let e2 = sub(t[2], t[0]);
+        let w = lsq2(e1, e2, sub(x, t[0])).unwrap_or([0.0, 0.0]);
+        [1.0 - w[0] - w[1], w[0], w[1]]
+    };
+    let pick = |lo_end: bool| -> (V3, [f64; 3], [f64; 3]) {
+        let (pa, pb) = if lo_end { (a0, b0) } else { (a1, b1) };
+        let use_a = if lo_end { proj(pa.0) >= proj(pb.0) } else { proj(pa.0) <= proj(pb.0) };
+        if use_a {
+            (pa.0, pa.1, bary(&q, pa.0))
+        } else {
+            (pb.0, bary(&p, pb.0), pb.1)
+        }
+    };
+    let e0 = pick(true);
+    let e1 = pick(false);
+    Some(([e0.1, e1.1], [e0.2, e1.2], [e0.0, e1.0]))
+}
+
+fn on_side(d: [f64; 4], u: f64, v: f64, tol: f64) -> Vec<(Side, f64)> {
+    let mut s = Vec::new();
+    let (su, sv) = (d[1] - d[0], d[3] - d[2]);
+    if (u - d[0]).abs() <= tol * su {
+        s.push((Side::U0, (v - d[2]) / sv));
+    }
+    if (u - d[1]).abs() <= tol * su {
+        s.push((Side::U1, (v - d[2]) / sv));
+    }
+    if (v - d[2]).abs() <= tol * sv {
+        s.push((Side::V0, (u - d[0]) / su));
+    }
+    if (v - d[3]).abs() <= tol * sv {
+        s.push((Side::V1, (u - d[0]) / su));
+    }
+    s
+}
+
+/// Whether (pa, a) and (pb, b) are the same point of the raw boundary (equal, or glued).
+pub(crate) fn same_point(shell: &RawShell, glue: &[Glue], pa: usize, a: [f64; 2], pb: usize, b: [f64; 2], tol: f64) -> bool {
+    let da = shell.patches[pa].domain();
+    let db = shell.patches[pb].domain();
+    if pa == pb && ((a[0] - b[0]) / (da[1] - da[0])).abs() <= tol && ((a[1] - b[1]) / (da[3] - da[2])).abs() <= tol {
+        return true;
+    }
+    for (sa, fa) in on_side(da, a[0], a[1], tol) {
+        for (sb, fb) in on_side(db, b[0], b[1], tol) {
+            for g in glue {
+                let m = (g.pa == pa && g.a == sa && g.pb == pb && g.b == sb)
+                    || (g.pb == pa && g.b == sa && g.pa == pb && g.a == sb);
+                if m {
+                    let f = if g.flip { 1.0 - fb } else { fb };
+                    if (fa - f).abs() <= tol {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// How far apart (normalised parameters, through the identity or a glue) the two parameter
+/// points of a crossing are as points of the raw boundary, and their common point if snapped.
+pub(crate) fn fold_gap(shell: &RawShell, pa: usize, a: &[f64], pb: usize, b: &[f64]) -> (f64, [f64; 4]) {
+    let da = shell.patches[pa].domain();
+    let db = shell.patches[pb].domain();
+    let na = [(a[0] - da[0]) / (da[1] - da[0]), (a[1] - da[2]) / (da[3] - da[2])];
+    let nb = [(b[0] - db[0]) / (db[1] - db[0]), (b[1] - db[2]) / (db[3] - db[2])];
+    let mut best = (f64::INFINITY, [a[0], a[1], b[0], b[1]]);
+    if pa == pb {
+        let g = (na[0] - nb[0]).hypot(na[1] - nb[1]);
+        let m = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+        best = (g, [m[0], m[1], m[0], m[1]]);
+    }
+    // a side in normalised terms: (fixed coordinate index, its value, running coordinate index)
+    let side = |s: Side| match s {
+        Side::U0 => (0usize, 0.0, 1usize),
+        Side::U1 => (0, 1.0, 1),
+        Side::V0 => (1, 0.0, 0),
+        Side::V1 => (1, 1.0, 0),
+    };
+    let denorm = |d: [f64; 4], n: [f64; 2]| [d[0] + n[0] * (d[1] - d[0]), d[2] + n[1] * (d[3] - d[2])];
+    for g in &shell.glue {
+        for (p1, s1, p2, s2) in [(g.pa, g.a, g.pb, g.b), (g.pb, g.b, g.pa, g.a)] {
+            if p1 != pa || p2 != pb {
+                continue;
+            }
+            let (fa, va, ra) = side(s1);
+            let (fb, vb, rb) = side(s2);
+            let ta = na[ra];
+            let tb = if g.flip { 1.0 - nb[rb] } else { nb[rb] };
+            let gap = (na[fa] - va).abs() + (nb[fb] - vb).abs() + (ta - tb).abs();
+            if gap < best.0 {
+                let t = 0.5 * (ta + tb);
+                let mut a2 = na;
+                a2[fa] = va;
+                a2[ra] = t;
+                let mut b2 = nb;
+                b2[fb] = vb;
+                b2[rb] = if g.flip { 1.0 - t } else { t };
+                let (x, y) = (denorm(da, a2), denorm(db, b2));
+                best = (gap, [x[0], x[1], y[0], y[1]]);
+            }
+        }
+    }
+    best
+}
+
+/// The images of patch `p`'s point `x` (raw parameters) across the glues of the sides within
+/// `within` (normalised) of it: the point continued over the glue onto the patch beyond, as far
+/// outside that patch's side as it is inside `p`'s (raw parameters of the patch beyond).
+fn images(shell: &RawShell, p: usize, x: &[f64], within: f64) -> Vec<(usize, [f64; 2])> {
+    let d = shell.patches[p].domain();
+    let n = [(x[0] - d[0]) / (d[1] - d[0]), (x[1] - d[2]) / (d[3] - d[2])];
+    // a side in normalised terms: (fixed coordinate index, its value, running coordinate index)
+    let side = |s: Side| match s {
+        Side::U0 => (0usize, 0.0, 1usize),
+        Side::U1 => (0, 1.0, 1),
+        Side::V0 => (1, 0.0, 0),
+        Side::V1 => (1, 1.0, 0),
+    };
+    let mut out = Vec::new();
+    for g in &shell.glue {
+        for (p1, s1, p2, s2) in [(g.pa, g.a, g.pb, g.b), (g.pb, g.b, g.pa, g.a)] {
+            if p1 != p {
+                continue;
+            }
+            let (fa, va, ra) = side(s1);
+            let depth = (n[fa] - va).abs();
+            if depth > within {
+                continue;
+            }
+            let (fb, vb, rb) = side(s2);
+            let mut m = [0.0; 2];
+            m[rb] = if g.flip { 1.0 - n[ra] } else { n[ra] };
+            m[fb] = if vb == 0.0 { -depth } else { 1.0 + depth };
+            let d2 = shell.patches[p2].domain();
+            out.push((p2, [d2[0] + m[0] * (d2[1] - d2[0]), d2[2] + m[1] * (d2[3] - d2[2])]));
+        }
+    }
+    out
+}
+
+/// How far apart the two parameter points of a crossing are as points of the raw boundary, as
+/// [`fold_gap`] measures it but also through one more glue next to either point: a fold's end
+/// can lie by a corner where three sides meet (by a periodic patch's seam, say), with the two
+/// points on either side of it.
+pub(crate) fn fold_near(shell: &RawShell, pa: usize, a: &[f64], pb: usize, b: &[f64]) -> f64 {
+    let mut best = fold_gap(shell, pa, a, pb, b).0;
+    for (p2, y) in images(shell, pa, a, 0.05) {
+        best = best.min(fold_gap(shell, p2, &y, pb, b).0);
+    }
+    for (p2, y) in images(shell, pb, b, 0.05) {
+        best = best.min(fold_gap(shell, pa, a, p2, &y).0);
+    }
+    best
+}
+
+/// Every crossing curve of the raw boundary.
+pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
+    let size = shell.size;
+    // cell size from the mean triangle edge
+    let ntri = mesh.tris.len();
+    let mut mean = 0.0;
+    for t in &mesh.tris {
+        mean += norm(sub(mesh.pts[t[1]], mesh.pts[t[0]]));
+    }
+    mean /= ntri as f64;
+    let cell = 2.0 * mean;
+    let key = |x: f64| (x / cell).floor() as i64;
+    let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    let mut boxes = Vec::with_capacity(ntri);
+    for (ti, t) in mesh.tris.iter().enumerate() {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for &v in t {
+            for c in 0..3 {
+                lo[c] = lo[c].min(mesh.pts[v][c]);
+                hi[c] = hi[c].max(mesh.pts[v][c]);
+            }
+        }
+        boxes.push((lo, hi));
+        for x in key(lo[0])..=key(hi[0]) {
+            for y in key(lo[1])..=key(hi[1]) {
+                for z in key(lo[2])..=key(hi[2]) {
+                    grid.entry((x, y, z)).or_default().push(ti);
+                }
+            }
+        }
+    }
+    // seeds: (pa, pb, q) with pa <= pb
+    let mut seeds: Vec<(usize, usize, [f64; 4])> = Vec::new();
+    for (&(cx, cy, cz), list) in &grid {
+        for i in 0..list.len() {
+            for j in i + 1..list.len() {
+                let (ta, tb) = (list[i], list[j]);
+                let (la, ha) = boxes[ta];
+                let (lb, hb) = boxes[tb];
+                let lo = [la[0].max(lb[0]), la[1].max(lb[1]), la[2].max(lb[2])];
+                if lo[0] > ha[0].min(hb[0]) || lo[1] > ha[1].min(hb[1]) || lo[2] > ha[2].min(hb[2]) {
+                    continue;
+                }
+                // count the pair once: in the cell holding the low corner of the overlap
+                if (key(lo[0]), key(lo[1]), key(lo[2])) != (cx, cy, cz) {
+                    continue;
+                }
+                let (va, vb) = (mesh.tris[ta], mesh.tris[tb]);
+                if va.iter().any(|x| vb.contains(x)) {
+                    continue;
+                }
+                let p = [mesh.pts[va[0]], mesh.pts[va[1]], mesh.pts[va[2]]];
+                let q = [mesh.pts[vb[0]], mesh.pts[vb[1]], mesh.pts[vb[2]]];
+                if let Some((wa, wb, _)) = tri_tri(p, q) {
+                    let uva = mesh.tri_uv[ta];
+                    let uvb = mesh.tri_uv[tb];
+                    let at = |uv: &[[f64; 2]; 3], w: &[f64; 3]| {
+                        [
+                            uv[0][0] * w[0] + uv[1][0] * w[1] + uv[2][0] * w[2],
+                            uv[0][1] * w[0] + uv[1][1] * w[1] + uv[2][1] * w[2],
+                        ]
+                    };
+                    let a = at(&uva, &[(wa[0][0] + wa[1][0]) / 2.0, (wa[0][1] + wa[1][1]) / 2.0, (wa[0][2] + wa[1][2]) / 2.0]);
+                    let b = at(&uvb, &[(wb[0][0] + wb[1][0]) / 2.0, (wb[0][1] + wb[1][1]) / 2.0, (wb[0][2] + wb[1][2]) / 2.0]);
+                    let (pa, pb) = (mesh.tri_patch[ta], mesh.tri_patch[tb]);
+                    if pa <= pb {
+                        seeds.push((pa, pb, [a[0], a[1], b[0], b[1]]));
+                    } else {
+                        seeds.push((pb, pa, [b[0], b[1], a[0], a[1]]));
+                    }
+                }
+            }
+        }
+    }
+    seeds.sort_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)).then(x.2[0].total_cmp(&y.2[0])));
+    let tol = 1e-12 * size;
+    let mut curves: Vec<Traced> = Vec::new();
+    // points of traced curves per patch pair, hashed in their four parameters, for spending
+    // seeds (in parameters, not space: a crossing continued across a glue is another curve)
+    let mut spent: std::collections::HashSet<(usize, usize, [i64; 4])> = std::collections::HashSet::new();
+    let pkey = |pa: usize, pb: usize, q: &[f64; 4]| -> [i64; 4] {
+        let da = shell.patches[pa].domain();
+        let db = shell.patches[pb].domain();
+        let (ga, gb) = (mesh.grids[pa], mesh.grids[pb]);
+        [
+            ((q[0] - da[0]) / (da[1] - da[0]) * ga.0 as f64 / 3.0).floor() as i64,
+            ((q[1] - da[2]) / (da[3] - da[2]) * ga.1 as f64 / 3.0).floor() as i64,
+            ((q[2] - db[0]) / (db[1] - db[0]) * gb.0 as f64 / 3.0).floor() as i64,
+            ((q[3] - db[2]) / (db[3] - db[2]) * gb.1 as f64 / 3.0).floor() as i64,
+        ]
+    };
+    for &(pa, pb, q0) in &seeds {
+        let pair = Pair { shell, pa, pb };
+        if spent.contains(&(pa, pb, pkey(pa, pb, &q0))) {
+            continue;
+        }
+        let Some(q) = pair.newton(q0, None, tol) else { continue };
+        if !pair.inside(&q, 1e-9) {
+            continue;
+        }
+        if same_point(shell, &shell.glue, pa, [q[0], q[1]], pb, [q[2], q[3]], 1e-6) {
+            continue;
+        }
+        if spent.contains(&(pa, pb, pkey(pa, pb, &q))) {
+            continue;
+        }
+        let Some((tq, _, sin)) = pair.tangent(&q) else { continue };
+        // near a fold's end (where the crossing's two pre-images meet and the sheets turn
+        // tangent) the curve is traced from its transversal part; next to a glue, where the
+        // patches join tangentially, Newton also lands on the glue's own trivial solutions
+        if sin < FOLD_SIN && fold_near(shell, pa, &q[..2], pb, &q[2..]) < 0.05 {
+            continue;
+        }
+        // anywhere else a small angle is traced like any other, from a start solved down to
+        // the evaluation noise; the march certifies every node's place in space
+        let q = if sin < FOLD_SIN {
+            let (q, res) = pair.polish(q, tq);
+            let eta = 8.0 * f64::EPSILON * size;
+            if pair.space_sensitivity(&q, tq) * (res + eta) > NODE_ACCURACY * size {
+                let x = pair.fa(&q);
+                return Err(format!(
+                    "patches {pa} and {pb} meet at too small an angle (sin {sin:.1e}) to place their crossing to {NODE_ACCURACY:.0e} of the size near ({:.4}, {:.4}, {:.4})",
+                    x[0], x[1], x[2]
+                ));
+            }
+            q
+        } else {
+            q
+        };
+        if std::env::var("ENVELOPE_DEBUG").is_ok() {
+            eprintln!("seed {pa} {pb} {q0:?} -> {q:?} sin {sin:.3e}");
+        }
+        let c = march(&pair, q, mean)?;
+        // spend seeds along it (and in neighbouring cells), both ways round for a patch's own;
+        // along every chord between its points, which may be sparse where a degenerate end was
+        // placed by continuation
+        let mut along: Vec<[f64; 4]> = Vec::new();
+        let span = |x: &[f64; 4], y: &[f64; 4]| {
+            let (kx, ky) = (pkey(pa, pb, x), pkey(pa, pb, y));
+            (0..4).map(|k| (kx[k] - ky[k]).abs()).max().unwrap_or(0)
+        };
+        for w in c.q.windows(2) {
+            let n = span(&w[0], &w[1]).clamp(0, 10_000) as usize + 1;
+            for j in 0..n {
+                let f = j as f64 / n as f64;
+                along.push(std::array::from_fn(|k| w[0][k] + f * (w[1][k] - w[0][k])));
+            }
+        }
+        along.push(*c.q.last().unwrap());
+        for qq in &along {
+            let mut keys = vec![pkey(pa, pb, qq)];
+            if pa == pb {
+                keys.push(pkey(pa, pb, &[qq[2], qq[3], qq[0], qq[1]]));
+            }
+            for k in keys {
+                for d in 0..81i64 {
+                    let o = [d % 3 - 1, (d / 3) % 3 - 1, (d / 9) % 3 - 1, (d / 27) % 3 - 1];
+                    spent.insert((pa, pb, [k[0] + o[0], k[1] + o[1], k[2] + o[2], k[3] + o[3]]));
+                }
+            }
+        }
+        curves.push(c);
+    }
+    // a crossing that leaves a patch across a glue goes on in the patch glued there: trace
+    // every continuation from the exact exit (seeds can miss a short piece)
+    let mut next = 0;
+    while next < curves.len() {
+        let ci = next;
+        next += 1;
+        if curves[ci].closed {
+            continue;
+        }
+        for end in [curves[ci].q[0], *curves[ci].q.last().unwrap()] {
+            let (pa, pb) = (curves[ci].pa, curves[ci].pb);
+            if same_point(shell, &shell.glue, pa, [end[0], end[1]], pb, [end[2], end[3]], 1e-7) {
+                continue; // a degenerate end: nothing goes on
+            }
+            for which in 0..2 {
+                let (p, uv) = if which == 0 { (pa, [end[0], end[1]]) } else { (pb, [end[2], end[3]]) };
+                let d = shell.patches[p].domain();
+                for (sd, f) in on_side(d, uv[0], uv[1], 1e-9) {
+                    let Some(g) = shell.glue.iter().find(|g| (g.pa == p && g.a == sd) || (g.pb == p && g.b == sd)) else {
+                        continue;
+                    };
+                    let (p2, s2) = if g.pa == p && g.a == sd { (g.pb, g.b) } else { (g.pa, g.a) };
+                    let f2 = if g.flip { 1.0 - f } else { f };
+                    let uv2 = side_point2(shell.patches[p2].domain(), s2, f2);
+                    let q2 = if which == 0 { [uv2[0], uv2[1], end[2], end[3]] } else { [end[0], end[1], uv2[0], uv2[1]] };
+                    let (na, nb) = if which == 0 { (p2, pb) } else { (pa, p2) };
+                    // already traced?
+                    let known = curves.iter().any(|c| {
+                        let ends = [c.q[0], *c.q.last().unwrap()];
+                        ends.iter().any(|e| {
+                            let m = |x: &[f64; 4], y: &[f64; 4]| (0..4).all(|k| (x[k] - y[k]).abs() <= 1e-8 * (1.0 + y[k].abs()));
+                            (c.pa == na && c.pb == nb && m(e, &q2))
+                                || (c.pa == nb && c.pb == na && m(&[e[2], e[3], e[0], e[1]], &q2))
+                        })
+                    });
+                    if known {
+                        continue;
+                    }
+                    let pair = Pair { shell, pa: na, pb: nb };
+                    if same_point(shell, &shell.glue, na, [q2[0], q2[1]], nb, [q2[2], q2[3]], 1e-7) {
+                        continue;
+                    }
+                    // a small angle here is certified by the march, and a fold's end next to
+                    // the glue is ended there by it
+                    if pair.tangent(&q2).is_none() {
+                        continue;
+                    }
+                    let c = march(&pair, q2, mean)?;
+                    if c.length() > 1e-9 {
+                        curves.push(c);
+                    }
+                }
+            }
+        }
+    }
+    Ok(curves)
+}
+
+/// Second derivatives of the C2 cubic spline through `q` at parameters `arc` (periodic when
+/// closed, `arc` then one longer than `q`; otherwise with parabolic run-out at the ends).
+fn spline_m2(q: &[[f64; 4]], arc: &[f64], closed: bool) -> Vec<[f64; 4]> {
+    let n = q.len();
+    if n < 3 {
+        return vec![[0.0; 4]; n];
+    }
+    let h: Vec<f64> = (0..if closed { n } else { n - 1 }).map(|i| (arc[i + 1] - arc[i]).max(1e-300)).collect();
+    // rows: lower, diagonal, upper, right-hand sides
+    let mut lo = vec![0.0; n];
+    let mut di = vec![0.0; n];
+    let mut up = vec![0.0; n];
+    let mut rhs = vec![[0.0; 4]; n];
+    for i in 0..n {
+        if !closed && (i == 0 || i == n - 1) {
+            di[i] = 1.0;
+            if i == 0 {
+                up[i] = -1.0;
+            } else {
+                lo[i] = -1.0;
+            }
+            continue;
+        }
+        let ip = (i + n - 1) % n;
+        let inx = (i + 1) % n;
+        let (hp, hn) = (h[ip], h[i]);
+        lo[i] = hp;
+        di[i] = 2.0 * (hp + hn);
+        up[i] = hn;
+        for c in 0..4 {
+            rhs[i][c] = 6.0 * ((q[inx][c] - q[i][c]) / hn - (q[i][c] - q[ip][c]) / hp);
+        }
+    }
+    if !closed {
+        return thomas(&lo, &di, &up, &rhs);
+    }
+    // cyclic: Sherman–Morrison on the corner terms
+    let gamma = -di[0];
+    let mut d2 = di.clone();
+    d2[0] -= gamma;
+    d2[n - 1] -= lo[0] * up[n - 1] / gamma;
+    let mut lo2 = lo.clone();
+    let mut up2 = up.clone();
+    lo2[0] = 0.0;
+    up2[n - 1] = 0.0;
+    let x = thomas(&lo2, &d2, &up2, &rhs);
+    let mut uvec = vec![[0.0; 4]; n];
+    for c in 0..4 {
+        uvec[0][c] = gamma;
+        uvec[n - 1][c] = up[n - 1];
+    }
+    let z = thomas(&lo2, &d2, &up2, &uvec);
+    let mut out = x.clone();
+    for c in 0..4 {
+        let fact = (x[0][c] + lo[0] * x[n - 1][c] / gamma) / (1.0 + z[0][c] + lo[0] * z[n - 1][c] / gamma);
+        for i in 0..n {
+            out[i][c] = x[i][c] - fact * z[i][c];
+        }
+    }
+    out
+}
+
+fn thomas(lo: &[f64], di: &[f64], up: &[f64], rhs: &[[f64; 4]]) -> Vec<[f64; 4]> {
+    let n = di.len();
+    let mut c = vec![0.0; n];
+    let mut d = vec![[0.0; 4]; n];
+    c[0] = up[0] / di[0];
+    for k in 0..4 {
+        d[0][k] = rhs[0][k] / di[0];
+    }
+    for i in 1..n {
+        let m = di[i] - lo[i] * c[i - 1];
+        c[i] = up[i] / m;
+        for k in 0..4 {
+            d[i][k] = (rhs[i][k] - lo[i] * d[i - 1][k]) / m;
+        }
+    }
+    for i in (0..n - 1).rev() {
+        for k in 0..4 {
+            d[i][k] -= c[i] * d[i + 1][k];
+        }
+    }
+    d
+}
+
+fn side_point2(d: [f64; 4], s: Side, f: f64) -> [f64; 2] {
+    match s {
+        Side::U0 => [d[0], d[2] + f * (d[3] - d[2])],
+        Side::U1 => [d[1], d[2] + f * (d[3] - d[2])],
+        Side::V0 => [d[0] + f * (d[1] - d[0]), d[2]],
+        Side::V1 => [d[0] + f * (d[1] - d[0]), d[3]],
+    }
+}
+
+/// Marches from the exact point `q` both ways along the crossing curve.
+fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
+    let size = pair.shell.size;
+    let tol = 1e-12 * size;
+    let hmax = mesh_step.min(size / 100.0);
+    // points, closed, and a degenerate end to place once the whole curve is known
+    let mut halves: Vec<(Vec<[f64; 4]>, bool, Option<EndFix>)> = Vec::new();
+    for dir in [1.0, -1.0] {
+        let mut pts = vec![q];
+        let mut h = hmax * 0.25;
+        let (mut tq, mut t3, _) = pair.tangent(&q).ok_or("no tangent at a crossing")?;
+        for x in &mut tq {
+            *x *= dir;
+        }
+        t3 = scale(t3, dir);
+        let mut closed = false;
+        let mut ended = false;
+        let mut fix: Option<EndFix> = None;
+        let mut travelled = 0.0;
+        let mut travelled4 = 0.0;
+        let s4 = pair.scales();
+        let start3 = pair.fa(&q);
+        for _ in 0..400_000 {
+            let cur = *pts.last().unwrap();
+            // step size in normalised parameters from the 3D step: |dx/ds| along tq
+            let s = pair.scales();
+            let j = pair.jac(&cur);
+            let speed = norm([
+                (0..2).map(|k| j[k][0] * tq[k] * s[k]).sum::<f64>(),
+                (0..2).map(|k| j[k][1] * tq[k] * s[k]).sum::<f64>(),
+                (0..2).map(|k| j[k][2] * tq[k] * s[k]).sum::<f64>(),
+            ])
+            .max(1e-300);
+            let mut accepted = None;
+            // the step in the normalised parameters: from the step in space, capped where the
+            // curve barely moves in space (by a cuspidal edge, where it turns back in space)
+            let dlmax = 0.02;
+            for _ in 0..30 {
+                let dl = (h / speed).min(dlmax);
+                let mut pred = cur;
+                for k in 0..4 {
+                    pred[k] += tq[k] * dl * s[k];
+                }
+                if let Some(mut nq) = pair.newton(pred, Some((tq, pred)), tol) {
+                    if let Some((ntq, nt3, sin)) = pair.tangent(&nq) {
+                        // accepted on the curve's course in the parameters, which stays smooth
+                        // where its course in space turns back
+                        let turn = (0..4).map(|k| ntq[k] * tq[k]).sum::<f64>().abs().clamp(-1.0, 1.0).acos();
+                        let d4 = (0..4).map(|k| ((nq[k] - cur[k]) / s[k]).powi(2)).sum::<f64>().sqrt();
+                        let jump = norm(sub(pair.fa(&nq), pair.fa(&cur)));
+                        if turn < 0.15 && d4 < 2.0 * dl && d4 > 0.2 * dl {
+                            if sin < FOLD_SIN && fold_near(pair.shell, pair.pa, &nq[..2], pair.pb, &nq[2..]) >= 0.05 {
+                                // two sheets at a small angle: an error in either moves their
+                                // crossing by about its size over the angle's sine, so the node is
+                                // solved down to the evaluation noise and its place certified in
+                                // space, or the crossing is refused
+                                let (pq, res) = pair.polish(nq, tq);
+                                nq = pq;
+                                let eta = 8.0 * f64::EPSILON * size;
+                                let unc = pair.space_sensitivity(&nq, tq) * (res + eta);
+                                if unc > NODE_ACCURACY * size {
+                                    let x = pair.fa(&nq);
+                                    return Err(format!(
+                                        "patches {} and {} meet at too small an angle (sin {sin:.1e}) to place their crossing to {NODE_ACCURACY:.0e} of the size near ({:.4}, {:.4}, {:.4})",
+                                        pair.pa, pair.pb, x[0], x[1], x[2]
+                                    ));
+                                }
+                            }
+                            let ntq = if (0..4).map(|k| ntq[k] * tq[k]).sum::<f64>() < 0.0 { ntq.map(|x| -x) } else { ntq };
+                            let nt3 = if dot(nt3, t3) < 0.0 { scale(nt3, -1.0) } else { nt3 };
+                            accepted = Some((nq, ntq, nt3, turn, jump, d4));
+                            break;
+                        }
+                    }
+                }
+                h *= 0.5;
+                if h < 1e-9 * size {
+                    break;
+                }
+            }
+            let Some((nq, ntq, nt3, turn, jump, d4)) = accepted else {
+                let x = pair.fa(&cur);
+                return Err(format!(
+                    "lost the crossing of patches {} and {} near ({:.4}, {:.4}, {:.4}) at {:?} after {} points (sin {:.2e})",
+                    pair.pa, pair.pb, x[0], x[1], x[2], cur, pts.len(), pair.tangent(&cur).map_or(0.0, |t| t.2)
+                ));
+            };
+            // a self-crossing passing its swallowtail's tip: the two pre-images meet there and
+            // swap roles, after which the march would only retrace the same curve in space with
+            // the views exchanged. The pre-images' difference d runs through zero; a step that
+            // reverses d close to zero (relative to the step) has stepped over the tip.
+            if pair.pa == pair.pb {
+                let (s, d0) = (pair.scales(), [(cur[0] - cur[2]) / pair.scales()[0], (cur[1] - cur[3]) / pair.scales()[1]]);
+                let d1 = [(nq[0] - nq[2]) / s[0], (nq[1] - nq[3]) / s[1]];
+                let dd = [d1[0] - d0[0], d1[1] - d0[1]];
+                let l2 = dd[0] * dd[0] + dd[1] * dd[1];
+                if d0[0] * d1[0] + d0[1] * d1[1] < 0.0 && l2 > 0.0 {
+                    let w = (-(d0[0] * dd[0] + d0[1] * dd[1]) / l2).clamp(0.0, 1.0);
+                    let closest = (d0[0] + w * dd[0]).hypot(d0[1] + w * dd[1]);
+                    if closest < 0.5 * l2.sqrt() {
+                        if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                            eprintln!("stepped over a tip {}-{}: closest {closest:.2e} step {:.2e}", pair.pa, pair.pb, l2.sqrt());
+                        }
+                        let (_, snap) = fold_gap(pair.shell, pair.pa, &cur[..2], pair.pb, &cur[2..]);
+                        fix = Some(EndFix::Fold(snap));
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            // a fold's end: the two pre-images close in on one point of the raw boundary, where
+            // the crossing ends (a swallowtail's tip, or where an end pose's rim turns into the
+            // envelope's crease); march in on shrinking steps and end on their common point
+            if let Some((_, _, sin)) = pair.tangent(&nq) {
+                if sin < FOLD_SIN {
+                    let (gap, snap) = fold_gap(pair.shell, pair.pa, &nq[..2], pair.pb, &nq[2..]);
+                    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                        eprintln!("fold {}-{}: gap {gap:.3e} sin {sin:.3e} q {nq:?}", pair.pa, pair.pb);
+                    }
+                    if gap < 1e-4 {
+                        pts.push(nq);
+                        fix = Some(EndFix::Fold(snap));
+                        ended = true;
+                        break;
+                    }
+                    h = h.min(0.25 * gap.min(fold_near(pair.shell, pair.pa, &nq[..2], pair.pb, &nq[2..])) * size);
+                }
+            }
+            // left a domain: solve the end on the side crossed
+            if !pair.inside(&nq, 0.0) {
+                let end = exit_point(pair, &cur, &nq, tol).ok_or_else(|| {
+                    let x = pair.fa(&cur);
+                    format!("cannot end the crossing of patches {} and {} on a side near ({:.4}, {:.4}, {:.4})", pair.pa, pair.pb, x[0], x[1], x[2])
+                })?;
+                // ending on a glue between the two patches themselves: every point of the glue
+                // solves the crossing's equations there, so the end is where the curve, coming
+                // from its well-posed part, reaches the glue
+                if same_point(pair.shell, &pair.shell.glue, pair.pa, [end[0], end[1]], pair.pb, [end[2], end[3]], 1e-7) {
+                    pts.push(end);
+                    fix = Some(EndFix::Glue);
+                } else if norm(sub(pair.fa(&end), pair.fa(&cur))) > 1e-9 * size {
+                    pts.push(end);
+                } else {
+                    *pts.last_mut().unwrap() = end;
+                }
+                ended = true;
+                break;
+            }
+            travelled += jump;
+            travelled4 += d4;
+            let x = pair.fa(&nq);
+            let back4 = (0..4).map(|k| ((nq[k] - q[k]) / s4[k]).powi(2)).sum::<f64>().sqrt();
+            if dir > 0.0 && travelled4 > 8.0 * d4 && back4 < 0.75 * d4 {
+                closed = true;
+                break;
+            }
+            // a crossing of a patch with itself closes in space halfway round its loop of
+            // parameter pairs, where the pairs have swapped (the loop is kept as that half)
+            let swapped = pair.pa == pair.pb && {
+                let qs = [q[2], q[3], q[0], q[1]];
+                (0..4).map(|k| ((nq[k] - qs[k]) / s4[k]).powi(2)).sum::<f64>().sqrt() < 0.75 * d4
+            };
+            if dir > 0.0 && travelled > 4.0 * hmax && norm(sub(x, start3)) < 0.75 * jump.max(h) && swapped {
+                closed = true;
+                break;
+            }
+            pts.push(nq);
+            tq = ntq;
+            t3 = nt3;
+            if turn < 0.05 {
+                h = (h * 1.5).min(hmax);
+            }
+        }
+        if !closed && !ended {
+            return Err("a crossing curve neither closes nor ends".into());
+        }
+        let is_closed = closed;
+        halves.push((pts, closed, fix));
+        if is_closed {
+            break;
+        }
+    }
+    let mut soft_pts: Vec<[u64; 4]> = Vec::new();
+    let (q, closed) = if halves.len() == 1 {
+        (halves.remove(0).0, true)
+    } else {
+        let (back, _, fix_back) = halves.remove(1);
+        let (fwd, _, fix_fwd) = halves.remove(0);
+        let mut all: Vec<[f64; 4]> = back.into_iter().rev().collect();
+        all.extend(fwd.into_iter().skip(1));
+        // place the degenerate ends on the whole curve (the march may start next to one)
+        for (fix, at_end) in [(fix_fwd, true), (fix_back, false)] {
+            let Some(fix) = fix else { continue };
+            if !at_end {
+                all.reverse();
+            }
+            let tip = all.pop().unwrap();
+            if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                eprintln!("end fix {}-{} {} tip {tip:?}", pair.pa, pair.pb, matches!(fix, EndFix::Glue));
+            }
+            let (keep, tail) = match fix {
+                EndFix::Glue => glue_end(pair, &all, &tip)?,
+                EndFix::Fold(snap) => {
+                    all.push(tip);
+                    fold_end(pair, &all, &snap)?
+                }
+            };
+            all.truncate(keep);
+            for (p, is_soft) in tail {
+                if is_soft {
+                    soft_pts.push(p.map(f64::to_bits));
+                }
+                all.push(p);
+            }
+            if !at_end {
+                all.reverse();
+            }
+        }
+        (all, false)
+    };
+    // parametrised by chord length in the (normalised) parameters of both patches, not in
+    // space: at a degenerate end (an envelope's crease, a swallowtail's tip) the curve's speed
+    // in space vanishes, while its pre-images stay regular curves
+    let sc = pair.scales();
+    let chord = |a: &[f64; 4], b: &[f64; 4]| (0..4).map(|k| ((a[k] - b[k]) / sc[k]).powi(2)).sum::<f64>().sqrt();
+    let mut arc = vec![0.0];
+    for w in q.windows(2) {
+        arc.push(arc.last().unwrap() + chord(&w[0], &w[1]));
+    }
+    if closed {
+        // close the parameter through the first point again (a closed curve crosses no seam:
+        // the march ends a curve on every side)
+        arc.push(arc.last().unwrap() + chord(q.last().unwrap(), &q[0]));
+    }
+    let soft: Vec<bool> = q.iter().map(|p| soft_pts.contains(&p.map(f64::to_bits))).collect();
+    let m2 = spline_m2(&q, &arc, closed);
+    Ok(Traced { pa: pair.pa, pb: pair.pb, q, arc, closed, soft, m2 })
+}
+
+/// The exact point where the curve from `inq` (inside) to `outq` (outside a domain) leaves it.
+/// The end of a crossing curve on a glue the two patches share. There the patches touch (they
+/// join tangentially), so the crossing's equations hold all along the glue and cannot place the
+/// end, and near it they fix the curve only as well as the shrinking angle allows (with an
+/// envelope sheet's crease ending there, worse: the error grows like 1/ρ² at distance ρ). The
+/// curve is solved exactly at distances ρ₀·2ᵏ from the glue (along the parameter that meets it
+/// transversally) where the measured sensitivity keeps the solution to 1e-10 (normalised), and
+/// continued to the glue by the polynomial through those solutions. Returns how many of the
+/// marched points to keep (those farther than the solved ones) and the points that replace the
+/// rest, each flagged true if it comes from the polynomial (and is not to be refined).
+fn glue_end(pair: &Pair, pts: &[[f64; 4]], end: &[f64; 4]) -> Result<(usize, Vec<([f64; 4], bool)>), String> {
+    let s = pair.scales();
+    let lo = [pair.da()[0], pair.da()[2], pair.db()[0], pair.db()[2]];
+    let hi = [pair.da()[1], pair.da()[3], pair.db()[1], pair.db()[3]];
+    // the curve meets the glue transversally in one patch's parameters and may touch it
+    // tangentially in the other's (a polynomial in that distance would not fit): try every
+    // coordinate on its bound and keep the most certain end
+    let mut best: Option<(f64, (usize, Vec<([f64; 4], bool)>))> = None;
+    let mut why = String::from("a crossing ends on a glue but on no side");
+    for c in 0..4 {
+        for bound in [lo[c], hi[c]] {
+            if ((end[c] - bound) / s[c]).abs() > 1e-9 {
+                continue;
+            }
+            let sgn = if bound == lo[c] { 1.0 } else { -1.0 };
+            match degenerate_end(pair, pts, Degenerate::Glue { c, bound, sgn }) {
+                Ok((unc, r)) => {
+                    if best.as_ref().is_none_or(|b| unc < b.0) {
+                        best = Some((unc, r));
+                    }
+                }
+                Err(e) => why = e,
+            }
+        }
+    }
+    best.map(|b| b.1).ok_or(why)
+}
+
+/// How accurately (in space, of the size) a solution next to a degenerate end must be known to
+/// be a node of the continuation to the end.
+const NODE_ACCURACY: f64 = 2e-9;
+
+/// Below this sine of their angle, two sheets whose crossing's pre-images are close are taken
+/// to be next to a fold's end.
+const FOLD_SIN: f64 = 2e-3;
+/// How far apart (in space, of the size) two orders of the continuation may put a degenerate
+/// end: within the edges' tolerance (the last few hundredths of the curve are continued, and
+/// their distance from the faces is measured as edge tolerance).
+const END_UNCERTAINTY: f64 = 1e-8;
+
+/// An end of a marched curve on a degenerate locus, placed once the whole curve is known.
+#[derive(Clone, Copy)]
+enum EndFix {
+    /// left the domains on a glue between the two patches (at the curve's last point)
+    Glue,
+    /// the pre-images closed in on one point (where they meet)
+    Fold([f64; 4]),
+}
+
+/// A fold's end found by the march (the two pre-images close in on one point of the raw
+/// boundary, `snap`): on the diagonal of a patch's crossing with itself, or on a glue.
+fn fold_end(pair: &Pair, pts: &[[f64; 4]], snap: &[f64; 4]) -> Result<(usize, Vec<([f64; 4], bool)>), String> {
+    let last = *pts.last().unwrap();
+    let s = pair.scales();
+    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+        eprintln!("fold end {}-{}: last {last:?} snap {snap:?}", pair.pa, pair.pb);
+    }
+    if pair.pa == pair.pb {
+        let d = [(last[0] - last[2]) / s[0], (last[1] - last[3]) / s[1]];
+        let diag_gap = d[0].hypot(d[1]);
+        let (glue_gap, _) = fold_gap(pair.shell, pair.pa, &last[..2], pair.pb, &last[2..]);
+        if diag_gap <= glue_gap * 1.001 + 1e-14 {
+            let c = if d[0].abs() >= d[1].abs() { 0 } else { 1 };
+            let sgn = if d[c] >= 0.0 { 1.0 } else { -1.0 };
+            return degenerate_end(pair, pts, Degenerate::Diagonal { c, sgn }).map(|x| x.1);
+        }
+    }
+    glue_end(pair, pts, snap)
+}
+
+/// Where a crossing curve's equations hold identically: a glue between the two patches (`c`
+/// is the coordinate that runs into its `bound`, from the side `sgn`), or, for a patch's
+/// crossing with itself, the diagonal (both pre-images the same point: a swallowtail's tip),
+/// approached along coordinate `c` of the two pre-images' difference.
+#[derive(Clone, Copy, Debug)]
+enum Degenerate {
+    Glue { c: usize, bound: f64, sgn: f64 },
+    Diagonal { c: usize, sgn: f64 },
+}
+
+/// The end of a crossing curve on a degenerate locus (see [`Degenerate`]): near it the
+/// crossing's equations fix the curve only as well as the shrinking angle allows (with an
+/// envelope sheet's crease ending there, the error grows like 1/ρ² at distance ρ, at a
+/// swallowtail's tip like 1/ρ³). The curve is solved exactly at distances ρ₀·0.75ᵏ from the
+/// locus where the measured sensitivity keeps the solution to 2e-9 (normalised), and continued to the locus by the polynomial through the
+/// nearest solutions; two orders of that polynomial must agree on the end to 1e-7. Returns how
+/// many of the marched points to keep and the points that replace the rest, each flagged true
+/// if it comes from the polynomial (and is not to be refined).
+fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f64, (usize, Vec<([f64; 4], bool)>)), String> {
+    let s = pair.scales();
+    let rho = |q: &[f64; 4]| match kind {
+        Degenerate::Glue { c, bound, .. } => ((q[c] - bound) / s[c]).abs(),
+        Degenerate::Diagonal { c, .. } => ((q[c] - q[c + 2]) / s[c]).abs(),
+    };
+    // only the run of points that approaches the locus steadily (the curve may come back to
+    // the same side elsewhere)
+    let mut run = pts.len() - 1;
+    while run > 0 && rho(&pts[run - 1]) >= rho(&pts[run]) {
+        run -= 1;
+    }
+    let pts_all = pts;
+    let pts = &pts[run..];
+    let reach = pts.iter().map(rho).fold(0.0, f64::max);
+    let size = pair.shell.size;
+    let tol = 1e-14 * size;
+    // evaluation noise of F_a − F_b: a few ulps of the coordinates
+    let eta = 8.0 * f64::EPSILON * size;
+    let mut w = [0.0; 4];
+    match kind {
+        Degenerate::Glue { c, .. } => w[c] = 1.0,
+        Degenerate::Diagonal { c, .. } => {
+            w[c] = std::f64::consts::FRAC_1_SQRT_2;
+            w[c + 2] = -std::f64::consts::FRAC_1_SQRT_2;
+        }
+    }
+    let place = |r: f64, seed: [f64; 4]| -> [f64; 4] {
+        let mut g = seed;
+        match kind {
+            Degenerate::Glue { c, bound, sgn } => g[c] = bound + sgn * r * s[c],
+            Degenerate::Diagonal { c, sgn } => {
+                let m = 0.5 * (seed[c] + seed[c + 2]);
+                g[c] = m + 0.5 * sgn * r * s[c];
+                g[c + 2] = m - 0.5 * sgn * r * s[c];
+            }
+        }
+        g
+    };
+    let solve = |r: f64, seed: [f64; 4]| -> Option<[f64; 4]> {
+        let g = place(r, seed);
+        let q = pair.newton(g, Some((w, g)), tol)?;
+        pair.inside(&q, 1e-12).then_some(q)
+    };
+    const NODES: usize = 4;
+    const RATIO: f64 = 0.75;
+    let r_top = (0.45 * reach).min(0.05);
+    let seed_at = |r: f64| *pts.iter().min_by(|a, b| (rho(a) - r).abs().total_cmp(&(rho(b) - r).abs())).unwrap();
+    // solve from the top down while accurate: nodes r_top / 2^k
+    let mut nodes: Vec<(f64, [f64; 4])> = Vec::new();
+    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+        eprintln!("  degenerate end: run {} of {} points, reach {reach:.3e}, r_top {r_top:.3e}, last {:?}", pts.len(), pts_all.len(), pts.last());
+        for p in pts_all.iter().rev().take(6) {
+            eprintln!("    pt {p:?} rho {:.3e} sin {:?}", rho(p), pair.tangent(p).map(|t| t.2));
+        }
+    }
+    let mut seed = seed_at(r_top);
+    let mut r = r_top;
+    while let Some(q) = solve(r, seed).or_else(|| solve(r, seed_at(r))) {
+        if std::env::var("ENVELOPE_DEBUG").is_ok() {
+            eprintln!(
+                "  node r {r:.3e} accuracy {:.2e} in space {:.2e} sin {:?} q {q:?}",
+                pair.sensitivity(&q, w) * eta,
+                pair.space_sensitivity(&q, w) * eta / size,
+                pair.tangent(&q).map(|t| t.2)
+            );
+        }
+        // accurate where the point is: in space
+        if pair.space_sensitivity(&q, w) * eta > NODE_ACCURACY * size {
+            break;
+        }
+        nodes.push((r, q));
+        seed = q;
+        if nodes.len() >= 2 {
+            let p = nodes[nodes.len() - 2].1;
+            for k in 0..4 {
+                seed[k] = q[k] + (q[k] - p[k]) * RATIO;
+            }
+        }
+        r *= RATIO;
+        if r < 1e-9 {
+            break;
+        }
+    }
+    if nodes.len() < NODES + 1 {
+        return Err(format!(
+            "the degenerate end of a crossing cannot be placed: only {} accurate solutions near it",
+            nodes.len()
+        ));
+    }
+    // the nodes for the polynomial: about doubling distances from the nearest accurate one,
+    // or spread evenly (in log) over the accurate range when that is shorter
+    let r_low = nodes.last().unwrap().0;
+    let r_high = nodes[0].0;
+    let span = (r_high / r_low).ln().min((2f64).ln() * NODES as f64);
+    let mut near: Vec<(f64, [f64; 4])> = Vec::new();
+    for j in (0..=NODES).rev() {
+        let target = r_low * (span * j as f64 / NODES as f64).exp();
+        let pick = *nodes.iter().min_by(|a, b| (a.0 / target).ln().abs().total_cmp(&(b.0 / target).ln().abs())).unwrap();
+        if near.last().is_none_or(|l: &(f64, [f64; 4])| l.0 != pick.0) {
+            near.push(pick);
+        }
+    }
+    if near.len() < NODES + 1 {
+        return Err("the degenerate end of a crossing cannot be placed: too few distinct solutions near it".into());
+    }
+    let poly = |x: f64, m: usize| -> [f64; 4] {
+        // Neville over the m nodes nearest the glue
+        let pick: Vec<&(f64, [f64; 4])> = near.iter().rev().take(m).collect();
+        let mut out = [0.0; 4];
+        for k in 0..4 {
+            let mut p: Vec<f64> = pick.iter().map(|n| n.1[k]).collect();
+            for lev in 1..m {
+                for i in 0..m - lev {
+                    let (xi, xj) = (pick[i].0, pick[i + lev].0);
+                    p[i] = ((x - xj) * p[i] - (x - xi) * p[i + 1]) / (xi - xj);
+                }
+            }
+            out[k] = p[0];
+        }
+        out
+    };
+    let e_hi = poly(0.0, NODES + 1);
+    let e_lo = poly(0.0, NODES);
+    // how far apart in space the two orders put the end (on either patch)
+    let unc = norm(sub(pair.fa(&e_hi), pair.fa(&e_lo))).max(norm(sub(pair.fb(&e_hi), pair.fb(&e_lo)))) / size;
+    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+        eprintln!("degenerate end: nodes {} lowest {:.3e} end {e_hi:?} uncertainty {unc:.2e}", nodes.len(), near.last().unwrap().0);
+    }
+    if unc > END_UNCERTAINTY {
+        return Err(format!("the degenerate end of a crossing is uncertain ({unc:.1e} of the size)"));
+    }
+    // keep the marched points beyond the top node, then the nodes, then the polynomial's
+    let keep = run + pts.iter().position(|p| rho(p) < r_top).unwrap_or(pts.len()).max(1);
+    let _ = pts_all;
+    // solved points down to the polynomial's farthest node (the curve is refined by Newton
+    // there), then the polynomial, densely, from that node to the locus (not refined: nearer
+    // than its farthest node the solutions are noisier, and joining them would kink the curve)
+    let r_join = near[0].0;
+    let mut tail: Vec<([f64; 4], bool)> = nodes.iter().filter(|n| n.0 >= r_join).map(|n| (n.1, false)).collect();
+    for i in (1..48).rev() {
+        let x = r_join * i as f64 / 48.0;
+        tail.push((poly(x, NODES + 1), true));
+    }
+    let q = place(0.0, e_hi);
+    let (gap, snap) = fold_gap(pair.shell, pair.pa, &q[..2], pair.pb, &q[2..]);
+    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+        eprintln!("   end candidate: uncertainty {unc:.2e} gap {gap:.2e}");
+    }
+    // the continued curve must itself reach the locus: its two pre-images meet there
+    if gap > 1e-6 {
+        return Err(format!("a crossing's degenerate end does not close up ({gap:.1e})"));
+    }
+    tail.push((snap, true));
+    Ok((unc.max(gap), (keep, tail)))
+}
+
+fn exit_point(pair: &Pair, inq: &[f64; 4], outq: &[f64; 4], tol: f64) -> Option<[f64; 4]> {
+    let a = pair.da();
+    let b = pair.db();
+    let bounds = [(0, a[0], a[1]), (1, a[2], a[3]), (2, b[0], b[1]), (3, b[2], b[3])];
+    // the first side crossed along the chord
+    let mut best: Option<(f64, usize, f64)> = None;
+    for &(k, lo, hi) in &bounds {
+        for &edge in &[lo, hi] {
+            let d = outq[k] - inq[k];
+            if d == 0.0 {
+                continue;
+            }
+            let f = (edge - inq[k]) / d;
+            let crossing_out = (edge == lo && outq[k] < lo) || (edge == hi && outq[k] > hi);
+            if crossing_out && (0.0..=1.0).contains(&f) && best.is_none_or(|bb| f < bb.0) {
+                best = Some((f, k, edge));
+            }
+        }
+    }
+    let (f, k, edge) = best?;
+    let mut guess = *inq;
+    for c in 0..4 {
+        guess[c] = inq[c] + (outq[c] - inq[c]) * f;
+    }
+    guess[k] = edge;
+    let mut w = [0.0; 4];
+    w[k] = 1.0;
+    let q = pair.newton(guess, Some((w, guess)), tol)?;
+    let mut q = q;
+    q[k] = edge;
+    pair.inside(&q, 1e-9).then_some(q)
+}
+
+impl Traced {
+    /// The exact point at arc length `s` (clamped; wraps when closed).
+    pub fn eval(&self, shell: &RawShell, s: f64) -> [f64; 4] {
+        let n = self.q.len();
+        let total = *self.arc.last().unwrap();
+        let mut s = s;
+        if self.closed {
+            s = s.rem_euclid(total);
+        } else {
+            s = s.clamp(0.0, total);
+        }
+        let pt = |i: usize| -> [f64; 4] { self.q[i % n] };
+        // segment
+        let k = match self.arc.binary_search_by(|x| x.total_cmp(&s)) {
+            Ok(i) => {
+                if i < n {
+                    return self.q[i];
+                }
+                return self.q[0];
+            }
+            Err(i) => i - 1,
+        };
+        // a C2 cubic spline through the traced points guides the exact point: the hyperplane
+        // it is solved on moves smoothly with s, so the curve's parametrisation is smooth too
+        // (a C1 guide would leave jumps in its second derivative that fits cannot follow)
+        let (s0, s1) = (self.arc[k], self.arc[k + 1]);
+        let h = (s1 - s0).max(1e-300);
+        let (q0, q1) = (pt(k), pt(k + 1));
+        let (m0, m1) = (self.m2[k], self.m2[(k + 1) % n]);
+        let a = (s1 - s) / h;
+        let b = 1.0 - a;
+        let mut g = [0.0; 4];
+        let mut t = [0.0; 4];
+        for c in 0..4 {
+            g[c] = a * q0[c] + b * q1[c] + ((a * a * a - a) * m0[c] + (b * b * b - b) * m1[c]) * h * h / 6.0;
+            t[c] = (q1[c] - q0[c]) / h - (3.0 * a * a - 1.0) / 6.0 * h * m0[c] + (3.0 * b * b - 1.0) / 6.0 * h * m1[c];
+        }
+        let pair = Pair { shell, pa: self.pa, pb: self.pb };
+        let sc = pair.scales();
+        let mut w = [t[0] * sc[0], t[1] * sc[1], t[2] * sc[2], t[3] * sc[3]];
+        let l: f64 = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+        for x in &mut w {
+            *x /= l.max(1e-300);
+        }
+        if self.soft[k] || self.soft[(k + 1) % n] {
+            // next to a degenerate end the traced points are extrapolated, and the guide through
+            // them is only as good as they are; the exact crossing on the guide's hyperplane is
+            // still well defined in space (its position along the sheets' common tangent is
+            // what is ill-conditioned, and in space that costs the rounding over the sheets'
+            // angle), so it is taken where Newton settles near the guide
+            // (on a sheet's crossing with itself the swapped pair is a solution too, and next to
+            // the tip, where the two pre-images meet, it is near: the point must stay nearer the
+            // guide than a quarter of the pre-images' distance)
+            let apart = if self.pa == self.pb { ((g[0] - g[2]) / sc[0]).hypot((g[1] - g[3]) / sc[1]) } else { f64::INFINITY };
+            return match pair.newton(g, Some((w, g)), 1e-13 * shell.size) {
+                Some(q) if (0..4).map(|c| ((q[c] - g[c]) / sc[c]).powi(2)).sum::<f64>().sqrt() < (1e-4f64).min(0.25 * apart) => q,
+                _ => g,
+            };
+        }
+        match pair.newton(g, Some((w, g)), 1e-13 * shell.size) {
+            Some(q) => q,
+            None => {
+                if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                    eprintln!(
+                        "eval: newton failed at s {s} of {total} on curve {}-{}, sin {:?}",
+                        self.pa,
+                        self.pb,
+                        pair.tangent(&g).map(|t| t.2)
+                    );
+                }
+                g
+            }
+        }
+    }
+
+    pub fn length(&self) -> f64 {
+        *self.arc.last().unwrap()
+    }
+}

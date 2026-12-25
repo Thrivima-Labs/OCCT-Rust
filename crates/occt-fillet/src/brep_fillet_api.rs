@@ -14,7 +14,7 @@ use occt_blend::chfids::ChamfMode;
 use occt_geom::Shape as GeomAbsShape;
 use occt_topo::{Edge, Face, Shape, Vertex};
 
-use crate::chfi3d::{ChFi3dChBuilder, ChFi3dFilBuilder, FilletShape};
+use crate::chfi3d::{BlendSection, ChFi3dChBuilder, ChFi3dFilBuilder, FilletShape, VariableSection};
 use crate::error::Result;
 
 /// Port of `BRepFilletAPI_LocalOperation`.
@@ -95,8 +95,12 @@ impl MakeFillet {
         self.my_builder.add_variable(r1, r2, e.clone());
     }
 
-    /// Add an edge with linearly varying radius from `R1` to `R2` by normalized parameter `u ∈ [0, 1]`,
-    /// matching OCCT's `Add(TColgp_Array1OfPnt2d, E)` with endpoints `[(0, R1), (1, R2)]`.
+    /// Add an edge with linearly varying radius from `R1` to `R2` by normalized parameter `u ∈ [0, 1]`.
+    ///
+    /// Not OCCT's `Add(TColgp_Array1OfPnt2d, E)` with `[(0, R1), (1, R2)]`: that builds a `Law_Interpol`
+    /// through the points and its surface differs (on a 10 mm cube edge with r = 1 + z/10, OCCT 8.0.2
+    /// gives volume 994.9484; this, the circles square to the edge of a radius linear in z, gives
+    /// 994.9926, the closed form). See `set_variable_section` for the envelope of the same balls.
     pub fn add_variable_linear(&mut self, r1: f64, r2: f64, e: &Edge) {
         self.my_builder.add_variable_linear(r1, r2, e.clone());
     }
@@ -104,6 +108,27 @@ impl MakeFillet {
     /// `Add(UandR, E)`: add an edge with a piecewise-linear / interpolated `(param, radius)` law.
     pub fn add_par_and_rad(&mut self, par_and_rad: &[(f64, f64)], e: &Edge) {
         self.my_builder.add_par_and_rad(par_and_rad, e.clone());
+    }
+
+    /// Add an edge blended with a non-circular section: a conic, an elliptic (asymmetric) round, a
+    /// curvature-continuous blend or a Bézier section of the caller's own. `d1` is the setback on
+    /// `ref_face` (the edge's first face when `None`), `d2` on the other face. Not in OCCT, whose
+    /// sections are always circular; see `BlendSection`.
+    pub fn add_section(
+        &mut self,
+        section: BlendSection,
+        d1: f64,
+        d2: f64,
+        e: &Edge,
+        ref_face: Option<&Face>,
+    ) -> Result<()> {
+        self.my_builder.add_section(section, d1, d2, e.clone(), ref_face.cloned())
+    }
+
+    /// Make contour `ic`'s variable radius the envelope of its rolling balls
+    /// (`VariableSection::Envelope`) instead of OCCT's circles square to the spine. Not in OCCT.
+    pub fn set_variable_section(&mut self, ic: usize, vs: VariableSection) -> Result<()> {
+        self.my_builder.set_variable_section(ic, vs)
     }
 
     pub fn contour(&self, e: &Edge) -> usize {
@@ -259,6 +284,19 @@ impl MakeChamfer {
         self.my_builder.mode()
     }
 
+    /// Mitre the corners (not in OCCT 8.0.2, whose chamfers close a corner of three or more with
+    /// a corner face, and give up at four): each chamfer runs on until it meets its neighbours, so
+    /// where chamfers meet at a corner the solid is cut by all of their planes. Every face at a
+    /// chamfered edge and at its corners must be planar, and the edges convex; otherwise `build`
+    /// refuses with the reason.
+    pub fn set_mitre(&mut self, mitre: bool) {
+        self.my_builder.set_mitre(mitre);
+    }
+
+    pub fn mitre(&self) -> bool {
+        self.my_builder.mitre()
+    }
+
     /// `Add(E)`: add an edge without a chamfer distance set yet.
     pub fn add(&mut self, e: &Edge) {
         self.my_builder.add_edge(e.clone());
@@ -278,6 +316,16 @@ impl MakeChamfer {
     /// `AddDA(Dis, Angle, E, F)`: distance-angle chamfer (`Dis` along face `F`, `Angle` in radians).
     pub fn add_da(&mut self, dis: f64, angle: f64, e: &Edge, f: &Face) {
         self.my_builder.add_da(dis, angle, e.clone(), f.clone());
+    }
+
+    /// A chamfer whose distances vary linearly along edge `E` (beyond OCCT, which has none):
+    /// `on_f = (start, end)` on face `F` and `on_other = (start, end)` on the edge's other face,
+    /// from the edge's start (its natural first vertex) to its end. Built with straight sections
+    /// on a straight edge between two planes or an open circular edge between a plane and a
+    /// coaxial cylinder, one such edge per build; any other edge is refused.
+    pub fn add_variable(&mut self, on_f: (f64, f64), on_other: (f64, f64), e: &Edge, f: &Face) {
+        self.my_builder
+            .add_variable(on_f, on_other, e.clone(), f.clone());
     }
 
     pub fn contour(&self, e: &Edge) -> usize {

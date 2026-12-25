@@ -435,6 +435,61 @@ impl GInter {
         }
     }
 
+    /// Perform(C, D, TolConf, Tol): the self-intersections of one curve on its domain `d`. A line or
+    /// a conic has none; any other curve goes to the polygon / polygon auto intersection.
+    pub fn perform_self(&mut self, c: &Geom2dAdaptorCurve, d: &Domain, tol_conf: f64, tol: f64) -> Result<()> {
+        self.base.reset_fields();
+        match c.get_type() {
+            CurveType::Ellipse | CurveType::Circle | CurveType::Parabola | CurveType::Hyperbola | CurveType::Line => {}
+            _ => {
+                let mut pp = IntPolyPoly::new();
+                pp.base.set_reversed_parameters(false);
+                pp.perform_self(&CurveTool(c), d, tol_conf, tol)?;
+                self.base.set_values(&pp.base);
+            }
+        }
+        self.base.done = true;
+        Ok(())
+    }
+
+    /// Perform(C, TolConf, Tol): the self-intersections of one curve over the adaptor's whole range. Unlike
+    /// ComputeDomain this builds the domain straight from the first and last parameters (no periodic domain),
+    /// with the larger of the two tolerances at its ends; a curve infinite both ways is not done.
+    pub fn perform_self_whole(&mut self, c: &Geom2dAdaptorCurve, tol_conf: f64, tol: f64) -> Result<()> {
+        let tol_domain = if tol < tol_conf { tol_conf } else { tol };
+        match c.get_type() {
+            CurveType::Ellipse | CurveType::Circle | CurveType::Parabola | CurveType::Hyperbola | CurveType::Line => {
+                self.base.reset_fields();
+                self.base.done = true;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let paraminf = c.first_parameter();
+        let paramsup = c.last_parameter();
+        if precision::is_infinite(paraminf) && precision::is_infinite(paramsup) {
+            self.base.done = false;
+            return Ok(());
+        }
+        let mut d1 = Domain::default();
+        if paraminf > -precision::infinite() {
+            if paramsup < precision::infinite() {
+                d1.set_values(&c.value(paraminf)?, paraminf, tol_domain, &c.value(paramsup)?, paramsup, tol_domain);
+            } else {
+                d1.set_values_half(&c.value(paraminf)?, paraminf, tol_domain, true);
+            }
+        } else if paramsup < precision::infinite() {
+            d1.set_values_half(&c.value(paramsup)?, paramsup, tol_domain, false);
+        }
+        self.base.reset_fields();
+        let mut pp = IntPolyPoly::new();
+        pp.base.set_reversed_parameters(false);
+        pp.perform_self(&CurveTool(c), &d1, tol_conf, tol)?;
+        self.base.set_values(&pp.base);
+        self.base.done = true;
+        Ok(())
+    }
+
     /// Perform(C1, D1, C2, D2, TolConf, Tol)
     pub fn perform_domains(
         &mut self,

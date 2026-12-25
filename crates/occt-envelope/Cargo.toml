@@ -1,0 +1,21 @@
+[package]
+name = "occt-envelope"
+description = "Solids swept by a tool under a general rigid motion (compound turns and slides): envelopes, trimming and B-rep assembly on OCCT-Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+occt-gp = { path = "../occt-gp" }
+occt-geom = { path = "../occt-geom" }
+occt-topo = { path = "../occt-topo" }
+occt-brepbuilder = { path = "../occt-brepbuilder" }
+occt-brepbuilder2 = { path = "../occt-brepbuilder2" }
+occt-prim = { path = "../occt-prim" }
+occt-bop = { path = "../occt-bop" }
+occt-gprop = { path = "../occt-gprop" }
+occt-parallel = { path = "../occt-parallel" }
+occt-motion = { path = "../occt-motion" }
+
+[dev-dependencies]

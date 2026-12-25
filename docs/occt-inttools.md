@@ -61,6 +61,10 @@ Port of Open CASCADE Technology (OCCT) 8.0.2 `ModelingAlgorithms/TKBO/IntTools` 
   them by its own. OCCT keeps them enlarged by the tolerance of the first edge that needed them, so what comes out for
   an edge can depend on the edges before it, and in parallel mode on which thread was quicker (`tests/order.rs`: one
   line of 24 differed in 6 of about 90 random sets, mostly by the last bit of a parameter, once by 0.006).
+- `FaceFace` sends two faces turning about one axis, one of them a surface of revolution, to `src/coaxial.rs`: the
+  section is the parallels through the crossings of their meridians (a plane curve / curve intersection), exact
+  circles with iso-line pcurves, where OCCT walks the pair. The walk loses a crossing where the meridians agree to
+  high order. Tangent zones of the meridians still go to the walk. See docs/STATUS.md, "Deliberate departures".
 
 ## AddressSanitizer Findings
 
@@ -100,6 +104,5 @@ All 5 benchmark checksums match to every printed digit.
    - `src/bnd_curve_helper.rs`: `BndLib_Add3dCurve::Add` over `CurveAdaptor`.
    - `src/face_face.rs`: `project_line_on_plane` (`ProjLib_Plane::Project(gp_Lin)`).
    - `src/fclass2d.rs`: `polygon_properties` (`Poly::PolygonProperties`).
-3. **`IntTools_FaceFace::MakeCurve` `IsCurveValid`** (single-curve 2D self-intersection) is skipped because `occt-int2d` does not yet port single-curve self-intersection.
-4. **`IntTools_Context`:** `Bnd_OBB` and `Geom2dHatch_Hatcher` caches are not yet ported (not needed for V/E, V/F, E/E, E/F, F/F intersections).
-5. **Sequential `FaceFace::Perform`:** `theToRunParallel` is not yet wired to parallel execution.
+3. **`IntTools_Context`:** `Bnd_OBB` and `Geom2dHatch_Hatcher` caches are not yet ported (not needed for V/E, V/F, E/E, E/F, F/F intersections).
+4. **Sequential `FaceFace::Perform`:** `theToRunParallel` is not yet wired to parallel execution.

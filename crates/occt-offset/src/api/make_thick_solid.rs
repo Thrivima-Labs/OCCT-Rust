@@ -3,7 +3,7 @@
 //! Licensed under LGPL-2.1-only WITH OCCT-exception-1.0.
 
 use occt_gp::precision;
-use occt_topo::{Face, Shape};
+use occt_topo::{Explorer, Face, Shape, ShapeEnum};
 
 use crate::enums::{JoinType, OffsetAlgoKind, OffsetMode};
 use crate::make_offset::MakeOffset;
@@ -79,6 +79,65 @@ impl MakeThickSolid {
         self.done = true;
     }
 
+    /// A hollow with no opening: the solid less its inner parallel body (`offset < 0`), or its outer
+    /// parallel body less the solid (`offset > 0`). One solid bounded by the outside and a closed cavity
+    /// facing in. Not in OCCT, whose `MakeThickSolid` with no closing faces returns the offset shape
+    /// alone (see docs/STATUS.md, "Deliberate departures"). The parallel body is `MakeOffset`'s
+    /// (skin mode, the join given); the difference is the boolean Cut, so a cavity that comes out
+    /// touching the outside still gives the right set. Not done when `s` is not one closed solid, when the
+    /// offset fails, or when the cut leaves nothing or more than one solid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn make_closed_hollow_by_join(
+        &mut self,
+        s: &Shape,
+        offset: f64,
+        tol: f64,
+        intersection: bool,
+        self_inter: bool,
+        join: JoinType,
+    ) {
+        self.done = false;
+        self.shape = Shape::default();
+        self.last_used_algo = OffsetAlgoKind::Join;
+        if offset.abs() <= precision::confusion() || single_closed_solid(s).is_none() {
+            return;
+        }
+        self.offset_shape.initialize(
+            s,
+            offset,
+            tol.max(precision::confusion()),
+            OffsetMode::Skin,
+            intersection,
+            self_inter,
+            join,
+            false,
+            false,
+        );
+        self.offset_shape.make_offset_shape();
+        if !self.offset_shape.is_done() {
+            return;
+        }
+        let parallel = self.offset_shape.shape().clone();
+        if single_closed_solid(&parallel).is_none() {
+            return;
+        }
+        let (outer, inner) = if offset < 0.0 { (s.clone(), parallel) } else { (parallel, s.clone()) };
+        let mut cut = occt_bop::Cut::new(outer, inner);
+        cut.build();
+        if !cut.is_done() || cut.has_errors() {
+            return;
+        }
+        let r = cut.shape().clone();
+        let mut solids = Explorer::new(&r, ShapeEnum::Solid, ShapeEnum::Shape);
+        let Some(solid) = solids.more().then(|| solids.current().clone()) else { return };
+        solids.next();
+        if solids.more() {
+            return;
+        }
+        self.shape = solid;
+        self.done = true;
+    }
+
     pub fn make_thick_solid_by_simple(&mut self, s: &Shape, offset_value: f64) {
         self.done = false;
         self.shape = Shape::default();
@@ -90,6 +149,41 @@ impl MakeThickSolid {
             return;
         }
         self.shape = self.simple_offset_shape.get_result_shape().clone();
+        self.done = true;
+    }
+
+    /// A sheet (face or open shell) thickened by `below` against its normals and `above` along them (neither
+    /// negative, not both 0), by the simple algorithm: the faces moved by their own offset surfaces, walls ruled
+    /// between the boundaries. Not in OCCT, which thickens to one side only (see docs/STATUS.md, "Deliberate
+    /// departures"): the sheet is first moved by `-below` (`BRepOffset_MakeSimpleOffset` without walls), and
+    /// that is thickened by `above + below` as `make_thick_solid_by_simple` does. The solid is oriented to
+    /// enclose a positive volume.
+    pub fn make_thick_solid_by_simple_both_sides(&mut self, s: &Shape, below: f64, above: f64) {
+        self.done = false;
+        self.shape = Shape::default();
+        self.last_used_algo = OffsetAlgoKind::Simple;
+        if below < 0.0 || above < 0.0 || below + above <= precision::confusion() {
+            return;
+        }
+        let base = if below > 0.0 {
+            let mut moved = MakeSimpleOffset::new();
+            moved.initialize(s, -below);
+            moved.perform();
+            if !moved.is_done() {
+                return;
+            }
+            moved.get_result_shape().clone()
+        } else {
+            s.clone()
+        };
+        self.simple_offset_shape.initialize(&base, above + below);
+        self.simple_offset_shape.perform();
+        if !self.simple_offset_shape.is_done() {
+            return;
+        }
+        let solid = self.simple_offset_shape.get_result_shape().clone();
+        let Ok(vp) = occt_gprop::volume_properties(&solid, false, false) else { return };
+        self.shape = if vp.mass() < 0.0 { solid.reversed() } else { solid };
         self.done = true;
     }
 
@@ -133,4 +227,24 @@ impl MakeThickSolid {
         }
         &self.generated
     }
+}
+
+/// The one solid of `s` (a solid, or a compound holding just one), if its shells are closed.
+fn single_closed_solid(s: &Shape) -> Option<Shape> {
+    let mut ex = Explorer::new(s, ShapeEnum::Solid, ShapeEnum::Shape);
+    let solid = ex.more().then(|| ex.current().clone())?;
+    ex.next();
+    if ex.more() {
+        return None;
+    }
+    let mut shells = Explorer::new(&solid, ShapeEnum::Shell, ShapeEnum::Shape);
+    let mut any = false;
+    while shells.more() {
+        if !occt_topo::brep::tool::is_closed(shells.current()) {
+            return None;
+        }
+        any = true;
+        shells.next();
+    }
+    any.then_some(solid)
 }

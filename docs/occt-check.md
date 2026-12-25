@@ -5,22 +5,23 @@ base class, the status list with BRepCheck::Add and BRepCheck::Print, and the ch
 the SameParameter deviation through BRepLib_ValidateEdge), wires, faces, shells and solids. All 37 BRepCheck_Status
 values exist; 24 of them appear in the goldens.
 
-It was checked against OCCT 8.0.2 with five oracles on 1,483 shapes: every shape the occt-prim oracles build (wedges,
-one-axis primitives, prisms), 67 results of OCCT's booleans, fillets, chamfers, sweeps and hollowing, and 74 shapes
+It was checked against OCCT 8.0.2 with five oracles on 1,490 shapes: every shape the occt-prim oracles build (wedges,
+one-axis primitives, prisms), 74 results of OCCT's booleans, fillets, chamfers, sweeps and hollowing, and 74 shapes
 built valid or broken on purpose with BRep_Builder. Each shape goes through a .brep text, so both sides analyse the
 same bits.
 
 | Measure | Result |
 |---|---|
-| Shapes analysed | 1,470 of 1,483 (13 refused as not ported, below) |
-| Analyzer entries (sub-shape, orientation, location) | 50,548: map order, type, orientation and TShape identity equal |
-| Status lists (own and per context) | 137,855, **0 mismatches**; IsValid on every entry equal |
-| Values compared (Tolerance(), edge deviations) | **57,683, all bit-identical (0 ulps)** |
+| Shapes analysed | 1,490 of 1,490 (none refused) |
+| Analyzer entries (sub-shape, orientation, location) | 52,031: map order, type, orientation and TShape identity equal |
+| Status lists (own and per context) | 142,138, **0 mismatches**; IsValid on every entry equal |
+| Values compared (Tolerance(), edge deviations) | **59,524, all bit-identical (0 ulps)** |
 | OCCT throws | 61 Tolerance() exceptions, all agreed; the analyzer itself threw on no shape and recorded no CheckFail |
 | Speed (analyzer with geometry) | Rust 0.68x OCCT's time |
 
-The 13 refused shapes have a free-form pcurve whose sampling polygon turns back, where BRepCheck_Wire needs the
-self-intersection of IntCurve_IntPolyPolyGen (not ported; `Error::NotImplemented`).
+Shapes with a free-form pcurve whose sampling polygon turns back (13 of them were refused before) go through
+BRepCheck_Wire's self-intersection of the pcurve, `occt_int2d::GInter::perform_self` (IntCurve_IntPolyPolyGen's
+one-curve Perform), like OCCT. The tests now fail if any shape is refused.
 
 ## Design notes
 
@@ -130,9 +131,6 @@ None of these was reached by a shape in the goldens except the first, which is e
 - `tool.rs::curve_on_surface`: occt-topo's `brep::tool::curve_on_surface` returns `None` when the computation of a
   pcurve on a plane fails, where OCCT throws; the checked version reruns `curve_on_plane` to surface the error. It
   belongs in **occt-topo** as a fallible variant.
-- `wire.rs::auto_intersection_is_possible`: the first steps of IntCurve_IntPolyPolyGen's self-intersection
-  (IntCurve_ThePolygon2d of twice NbSamples points, AutoIntersectionIsPossible). occt-int2d has the polygon but keeps
-  it private; the full self-intersection belongs there (`GInter::perform_self(C, D, TolConf, Tol)`).
 - `tool.rs::dir_nc`, `dir2d_nc`: unchecked gp_Dir constructors (release-build semantics); candidates for occt-gp.
 
 ## Tests and agreement
@@ -144,11 +142,11 @@ occt-topo, runs `Analyzer::new(&shape, true)` and compares every entry.
 | Golden (oracle) | Shapes | Refused | Entries | Status lists | Tolerances | Deviations | Bit-identical | Worst |
 |---|---|---|---|---|---|---|---|---|
 | check_prim_wedge (`check_prim_wedge.cpp`) | 324 | 0 | 16,902 | 49,060 | 12,472 | 7,488 | 19,960 / 19,960 | 0 ulps |
-| check_prim_oneaxis | 523 | 1 | 8,727 | 20,786 | 5,901 | 3,035 | 8,936 / 8,936 | 0 ulps |
+| check_prim_oneaxis | 523 | 0 | 8,746 | 20,836 | 5,913 | 3,041 | 8,954 / 8,954 | 0 ulps |
 | check_prim_prism | 495 | 0 | 17,121 | 45,957 | 11,817 | 7,835 | 19,652 / 19,652 | 0 ulps |
-| check_occt (booleans, fillets, ...) | 67 | 11 | 5,297 | 15,194 | 3,884 | 2,376 | 6,260 / 6,260 | 0 ulps |
-| check_broken (BRep_Builder) | 74 | 1 | 2,501 | 6,858 | 1,849 | 1,026 | 2,875 / 2,875 | 0 ulps |
-| **Total** | **1,483** | **13** | **50,548** | **137,855** | **35,923** | **21,760** | **57,683 / 57,683** | **0 ulps** |
+| check_occt (booleans, fillets, ...) | 74 | 0 | 6,747 | 19,396 | 5,023 | 3,044 | 8,067 / 8,067 | 0 ulps |
+| check_broken (BRep_Builder) | 74 | 0 | 2,515 | 6,889 | 1,861 | 1,030 | 2,891 / 2,891 | 0 ulps |
+| **Total** | **1,490** | **0** | **52,031** | **142,138** | **37,086** | **22,438** | **59,524 / 59,524** | **0 ulps** |
 
 The prim oracles include occt-prim's oracle files unchanged (`#define fp fp_hook`, `#define main prim_main`) and
 analyse every distinct shape they fingerprint. 258 of the prim shapes are invalid in OCCT (degenerate parameters
@@ -192,9 +190,6 @@ its adaptors are enums.
 
 - **BRepAlgoAPI_Check**: it is BOPAlgo_ArgumentAnalyzer (self-interference through the Boolean operation's
   intersection, small edges, rebuilt faces, continuity); it needs the BOP stack and is not part of this crate.
-- **Free-form self-intersection of a pcurve** (IntCurve_IntPolyPolyGen::Perform(C, D, ...)) when the polygon turns
-  back: `Error::NotImplemented` (13 shapes of 1,483). The common case, a polygon that never turns back, is decided
-  without it (see the private helper).
 - **BRepLib_ValidateEdge's exact method** (GeomLib_CheckCurveOnSurface, `SetExactMethod(true)`):
   `Error::NotImplemented`. The analyzer uses it only when asked (`Analyzer::with_options(.., is_exact = true)`).
 - **Parallel analysis** (OSD_Parallel): sequential only.
@@ -205,13 +200,11 @@ its adaptors are enums.
 
 ## Gaps and follow-ups
 
-1. Port IntCurve_IntPolyPolyGen's self-intersection in occt-int2d and expose it; then remove the NotImplemented in
-   `wire.rs` and rerun the 13 refused shapes.
-2. Move the private helpers above to their crates (LocateExtPC to occt-extrema, ValidateEdge to a BRepLib crate,
+1. Move the private helpers above to their crates (LocateExtPC to occt-extrema, ValidateEdge to a BRepLib crate,
    checked CurveOnSurface to occt-topo, unchecked directions to occt-gp).
-3. Exercise the statuses never reached (list above). CheckFail needs an exception inside a check, which none of the
+2. Exercise the statuses never reached (list above). CheckFail needs an exception inside a check, which none of the
    builder shapes produced; FreeEdge and InvalidMultiConnexity are set by Edge::InContext(shell/solid), which the
    analyzer's Perform never calls in OCCT 8.0.2's sequential order, so they are reachable only by calling the
    results directly.
-4. ValidateEdge's exact method once GeomLib_CheckCurveOnSurface is ported.
-5. Add shapes from OCCT's `data/occ` .brep files, as occt-classify's oracles do.
+3. ValidateEdge's exact method once GeomLib_CheckCurveOnSurface is ported.
+4. Add shapes from OCCT's `data/occ` .brep files, as occt-classify's oracles do.
