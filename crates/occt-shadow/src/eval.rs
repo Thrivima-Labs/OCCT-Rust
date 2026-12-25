@@ -2314,8 +2314,14 @@ fn is_supported_feature_kind(kind: &str) -> bool {
             | "delete_face"
             | "offset_face"
             | "thicken"
+            | "motion_sweep"
     )
 }
+
+/// Feature kinds only occt-rs builds (gc-server's `canary::OCCT_RS_ONLY`): OCCT has no such
+/// operation, so a failure is not a reason to fall back to it. The feature reports the kernel's
+/// message and the rebuild stops there, as gc-features stops a Component at an error it can't pass.
+pub const OCCT_RS_ONLY: &[&str] = &["motion_sweep"];
 
 /// Evaluate a single `part_studio` JSON (`tab_kind`) for live serving in `POST /worker/rebuild`.
 ///
@@ -2410,6 +2416,9 @@ fn eval_studio_for_worker_inner(
     let mut features_status: BTreeMap<String, Value> = BTreeMap::new();
     let empty_map = serde_json::Map::new();
 
+    // Set when an occt-rs-only feature fails: it and every later feature report it, and the
+    // bodies are those before it.
+    let mut stopped_at: Option<String> = None;
     for feat in features {
         let fid = feat
             .get("id")
@@ -2425,6 +2434,18 @@ fn eval_studio_for_worker_inner(
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        if let Some(stop) = &stopped_at {
+            if !suppressed {
+                features_status.insert(
+                    fid,
+                    json!({
+                        "status": "error",
+                        "message": format!("not rebuilt: the rebuild stopped at `{stop}`"),
+                    }),
+                );
+                continue;
+            }
+        }
         if suppressed {
             features_status.insert(
                 fid,
@@ -2447,6 +2468,29 @@ fn eval_studio_for_worker_inner(
         }));
         let fms = (ft0.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
 
+        let occt_rs_only = OCCT_RS_ONLY.contains(&fkind);
+        let failure = match &step_res {
+            Ok(FeatureOutcome::Ok) => None,
+            Ok(FeatureOutcome::Err(m))
+            | Ok(FeatureOutcome::Panic(m))
+            | Ok(FeatureOutcome::Skipped(m)) => Some(m.clone()),
+            Err(payload) => Some(format!("panic: {}", format_panic_payload(&**payload))),
+        };
+        if let (true, Some(msg)) = (occt_rs_only, failure) {
+            // OCCT can't build this kind either, so declining would only trade the kernel's
+            // reason for "not available": report it on the feature instead.
+            state.feature_data.remove(&fid);
+            features_status.insert(
+                fid.clone(),
+                json!({
+                    "status": "error",
+                    "message": msg,
+                    "ms": fms,
+                }),
+            );
+            stopped_at = Some(fid);
+            continue;
+        }
         match step_res {
             Ok(FeatureOutcome::Ok) => {
                 let mut status_obj = json!({
@@ -2734,6 +2778,7 @@ fn eval_feature(
         "delete_face" => eval_delete_face(fid, params, state),
         "offset_face" => eval_offset_face(fid, params, vars, state),
         "thicken" => eval_thicken(fid, params, vars, state),
+        "motion_sweep" => eval_motion_sweep(fid, params, vars, state),
         other => FeatureOutcome::Skipped(format!("unsupported feature kind `{other}`")),
     }
 }
@@ -9068,6 +9113,355 @@ fn eval_thicken(
     apply_body_op(fid, op, solid, fnames, &scope_ids, state)
 }
 
+// ---------------------------------------------------------------- motion sweep
+
+/// An axis param as `occt_gp::Ax1`, reversed when `flip` (a negative angle turns the other way).
+fn motion_axis(
+    params: &serde_json::Map<String, Value>,
+    key: &str,
+    flip: bool,
+    state: &EvalState,
+) -> Result<([f64; 3], [f64; 3]), String> {
+    let r = param_refs(params, key).first().copied().ok_or_else(|| {
+        format!(
+            "motion sweep: pick the {}",
+            if key == "axis2" { "second axis" } else { key }
+        )
+    })?;
+    let (o, d) = state
+        .resolve_axis(r)
+        .map_err(|e| format!("motion sweep {key}: {e}"))?;
+    let n = len3(d);
+    if n.is_nan() || n <= 1e-12 {
+        return Err(format!("motion sweep {key}: the axis has no direction"));
+    }
+    let s = if flip { -1.0 / n } else { 1.0 / n };
+    Ok((o, [d[0] * s, d[1] * s, d[2] * s]))
+}
+
+fn ax1_of((o, d): ([f64; 3], [f64; 3])) -> Result<Ax1, String> {
+    let dir = Dir::new(d[0], d[1], d[2]).map_err(|e| format!("motion sweep axis: {e:?}"))?;
+    Ok(Ax1::new(Pnt::new(o[0], o[1], o[2]), dir))
+}
+
+/// The solid a body fills as it moves (gc-core's `motion_sweep`): slide, turn and screw through
+/// `occt-solidsweep`, two simultaneous turns through `occt-envelope`. The swept solid is then
+/// cut, added, intersected or kept as a new body like any other tool; the moving body is used up
+/// unless `keep_tool`. The kernel's refusal is the feature's message, word for word.
+fn eval_motion_sweep(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let Some(tool_ref) = param_refs(params, "tool").first().copied() else {
+        return FeatureOutcome::Err("motion sweep: pick the moving body".to_string());
+    };
+    let Some(tool_id) = state.resolve_body_ids(tool_ref).into_iter().next() else {
+        if state.ref_references_skipped(tool_ref) {
+            return FeatureOutcome::Skipped(format!(
+                "motion sweep body `{tool_ref}` depends on a skipped feature"
+            ));
+        }
+        return FeatureOutcome::Err(format!(
+            "motion sweep: the body `{tool_ref}` no longer exists"
+        ));
+    };
+    let Some(tool) = state.bodies.get(&tool_id).cloned() else {
+        return FeatureOutcome::Err(format!(
+            "motion sweep: the body `{tool_ref}` no longer exists"
+        ));
+    };
+    let angle = |key: &str| param_angle_rad(params, key, vars, &state.angle_vars);
+    let motion = param_choice(params, "motion", "slide");
+    // A rigid motion over t ∈ [0, t1] (solidsweep), or a compound one over t ∈ [0, 1] (envelope).
+    enum Sweep {
+        Rigid(occt_solidsweep::Motion, f64),
+        Compound(occt_envelope::CompoundMotion),
+    }
+    let sweep: Result<Sweep, String> = (|| match motion {
+        "slide" => {
+            let distance = param_expr(params, "distance", vars)?;
+            if !(distance.is_finite() && distance.abs() > 1e-9) {
+                return Err("motion sweep: the distance must not be zero".to_string());
+            }
+            let (_, d) = motion_axis(params, "direction", false, state)?;
+            let m = occt_solidsweep::Motion::slide(Vec3::new(
+                d[0] * distance,
+                d[1] * distance,
+                d[2] * distance,
+            ));
+            Ok(Sweep::Rigid(m, 1.0))
+        }
+        "turn" | "screw" => {
+            let a = angle("angle")?;
+            if !(a.is_finite() && a.abs() > 1e-12) {
+                return Err("motion sweep: the angle must not be zero".to_string());
+            }
+            let axis = ax1_of(motion_axis(params, "axis", a < 0.0, state)?)?;
+            let m = if motion == "turn" {
+                occt_solidsweep::Motion::turn(axis)
+            } else {
+                let pitch = param_expr(params, "pitch", vars)?;
+                if !(pitch.is_finite() && pitch.abs() > 1e-9) {
+                    return Err("motion sweep: a screw needs a non-zero pitch".to_string());
+                }
+                // A negative angle flips the axis; the advance keeps its sense along the picked
+                // axis, so the lead per turn about the flipped axis flips too.
+                occt_solidsweep::Motion::screw(axis, if a < 0.0 { -pitch } else { pitch })
+            };
+            Ok(Sweep::Rigid(m, a.abs()))
+        }
+        "two_turns" => {
+            let (a1, a2) = (angle("angle")?, angle("angle2")?);
+            let (o1, d1) = motion_axis(params, "axis", false, state)?;
+            let (o2, d2) = motion_axis(params, "axis2", false, state)?;
+            // Seen from the workpiece, which turns by a2·t about the second axis, the body turns
+            // by a1·t about the first and then back by a2·t about the second.
+            Ok(Sweep::Compound(
+                occt_envelope::CompoundMotion::new()
+                    .turn(o1, d1, a1)
+                    .turn(o2, d2, -a2),
+            ))
+        }
+        "path" => Err(
+            "motion sweep along a path: this kernel service has no solid sweep along \
+                       a path yet (slide, turn, screw and two turns are available)"
+                .to_string(),
+        ),
+        other => Err(format!("motion sweep: unknown motion `{other}`")),
+    })();
+    let sweep = match sweep {
+        Ok(s) => s,
+        Err(e) => return FeatureOutcome::Err(e),
+    };
+
+    let keep_tool = param_bool(params, "keep_tool", false);
+    let op = param_choice(params, "operation", "remove");
+    let mut scope_ids: Vec<String> = Vec::new();
+    for r in param_refs(params, "merge_scope") {
+        for id in state.resolve_body_ids(r) {
+            if id != tool_id && !scope_ids.contains(&id) {
+                scope_ids.push(id);
+            }
+        }
+    }
+
+    let swept = match &sweep {
+        Sweep::Rigid(m, t1) => {
+            occt_solidsweep::sweep_solid(&tool, m, 0.0, *t1).map_err(|e| e.to_string())
+        }
+        Sweep::Compound(m) => {
+            occt_envelope::sweep_solid(&tool, m, 0.0, 1.0).map_err(|e| e.to_string())
+        }
+    };
+    let swept = match swept {
+        Ok(s) => ensure_positive_solid(s),
+        Err(why) => {
+            // The whole swept solid is refused (a face sliding within itself, a partial turn
+            // round the tool…), but a cut or an intersection needs it only inside the bodies it
+            // meets: when the motion carries the body wholly through them, the kernel builds that
+            // part exactly from the body's shadow.
+            if let (Sweep::Rigid(m, t1), "remove" | "intersect") = (&sweep, op) {
+                return motion_sweep_within(
+                    fid, op, &tool, &tool_id, m, *t1, keep_tool, &scope_ids, &why, state,
+                );
+            }
+            return FeatureOutcome::Err(why);
+        }
+    };
+    if face_count(&swept) == 0 || !shape_is_valid_brep(&swept) {
+        return FeatureOutcome::Err(
+            "motion sweep: the kernel's swept solid is not a valid solid".to_string(),
+        );
+    }
+    let fnames: Vec<String> = (0..face_count(&swept))
+        .map(|i| format!("{fid}.motion.{i}"))
+        .collect();
+    if !keep_tool {
+        state.remove_body(&tool_id);
+        return apply_body_op(fid, op, swept, fnames, &scope_ids, state);
+    }
+    // The moving body stays, and is never its own target: with no scope given, the targets are
+    // the other bodies the swept solid reaches.
+    if op != "new" && scope_ids.is_empty() {
+        let bb = shape_bbox(&swept);
+        scope_ids = state
+            .body_order
+            .iter()
+            .filter(|id| **id != tool_id)
+            .filter(|id| {
+                state
+                    .bodies
+                    .get(*id)
+                    .is_some_and(|s| bboxes_overlap_tol(shape_bbox(s), bb, 1e-4))
+            })
+            .cloned()
+            .collect();
+        if scope_ids.is_empty() {
+            return match op {
+                "add" => {
+                    state.push_new_body(fid, fid, swept, fnames);
+                    FeatureOutcome::Ok
+                }
+                _ => FeatureOutcome::Err(format!("motion sweep: {op} reaches no other body")),
+            };
+        }
+    }
+    apply_body_op(fid, op, swept, fnames, &scope_ids, state)
+}
+
+/// A box around everything `tool` passes through under `m` over [0, t1]: the tool's box carried
+/// along the motion in small steps, padded by the most a point can stray from a chord in a step.
+fn motion_bbox(tool: &Shape, m: &occt_solidsweep::Motion, t1: f64) -> Option<[f64; 6]> {
+    let b = shape_bbox(tool)?;
+    let corners: Vec<Pnt> = (0..8)
+        .map(|i| {
+            Pnt::new(
+                if i & 1 == 0 { b[0] } else { b[3] },
+                if i & 2 == 0 { b[1] } else { b[4] },
+                if i & 4 == 0 { b[2] } else { b[5] },
+            )
+        })
+        .collect();
+    let steps = 64usize;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for k in 0..=steps {
+        let tr = m.trsf(t1 * k as f64 / steps as f64);
+        for c in &corners {
+            let q = c.transformed(&tr);
+            for (j, v) in [q.x(), q.y(), q.z()].into_iter().enumerate() {
+                lo[j] = lo[j].min(v);
+                hi[j] = hi[j].max(v);
+            }
+        }
+    }
+    // A turn's arcs bulge past their chords by at most r·(1 − cos(Δθ/2)) per step, r the
+    // farthest a corner of the tool's box is from the axis.
+    let pad = 1e-6
+        + match m {
+            occt_solidsweep::Motion::Slide { .. } => 0.0,
+            occt_solidsweep::Motion::Turn { axis }
+            | occt_solidsweep::Motion::Screw { axis, .. } => {
+                let o = axis.location();
+                let d = axis.direction();
+                let (o, d) = ([o.x(), o.y(), o.z()], [d.x(), d.y(), d.z()]);
+                let r = corners
+                    .iter()
+                    .map(|c| {
+                        let v = sub3([c.x(), c.y(), c.z()], o);
+                        len3(sub3(v, scale3(d, dot3(v, d))))
+                    })
+                    .fold(0.0, f64::max);
+                r * (1.0 - (0.5 * t1 / steps as f64).cos()) * 1.01
+            }
+        };
+    Some([
+        lo[0] - pad,
+        lo[1] - pad,
+        lo[2] - pad,
+        hi[0] + pad,
+        hi[1] + pad,
+        hi[2] + pad,
+    ])
+}
+
+/// A cut or an intersection by a rigid motion, built from the part of the sweep inside each body
+/// it meets (`occt_solidsweep::sweep_within`). `refused` is why the whole swept solid was not
+/// built; it is reported with the per-body reason when this route fails too.
+#[allow(clippy::too_many_arguments)]
+fn motion_sweep_within(
+    fid: &str,
+    op: &str,
+    tool: &Shape,
+    tool_id: &str,
+    m: &occt_solidsweep::Motion,
+    t1: f64,
+    keep_tool: bool,
+    scope_ids: &[String],
+    refused: &str,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let reach = motion_bbox(tool, m, t1);
+    let targets: Vec<String> = if scope_ids.is_empty() {
+        state
+            .body_order
+            .iter()
+            .filter(|id| id.as_str() != tool_id)
+            .filter(|id| {
+                state
+                    .bodies
+                    .get(*id)
+                    .is_some_and(|s| bboxes_overlap_tol(shape_bbox(s), reach, 1e-4))
+            })
+            .cloned()
+            .collect()
+    } else {
+        scope_ids.to_vec()
+    };
+    if targets.is_empty() {
+        return FeatureOutcome::Err(format!("motion sweep: {op} reaches no other body"));
+    }
+    let mut results: Vec<(String, Shape, Vec<String>)> = Vec::with_capacity(targets.len());
+    for tid in &targets {
+        let Some(work) = state.bodies.get(tid).cloned() else {
+            continue;
+        };
+        let within = match occt_solidsweep::sweep_within(&work, tool, m, 0.0, t1) {
+            Ok(s) => ensure_positive_solid(s),
+            Err(e) => {
+                return FeatureOutcome::Err(format!(
+                    "{refused}; and inside the bodies it meets: {e}"
+                ))
+            }
+        };
+        if face_count(&within) == 0 || !shape_is_valid_brep(&within) {
+            return FeatureOutcome::Err(format!(
+                "{refused}; and the part inside the bodies it meets is not a valid solid"
+            ));
+        }
+        let wnames: Vec<String> = (0..face_count(&within))
+            .map(|i| format!("{fid}.motion.{i}"))
+            .collect();
+        let names = state.body_face_names.get(tid).cloned().unwrap_or_default();
+        let res = if op == "remove" {
+            state
+                .feature_cuts
+                .entry(fid.to_string())
+                .or_default()
+                .push(within.clone());
+            cut_named_tools(
+                fid,
+                (work, names),
+                vec![(within, wnames)],
+                "BOP Cut (motion sweep)",
+            )
+        } else {
+            common_named_tools(
+                fid,
+                (work, names),
+                vec![(within, wnames)],
+                "BOP Common (motion sweep)",
+            )
+        };
+        match res {
+            Ok((s, n)) => results.push((tid.clone(), s, n)),
+            Err(e) => return FeatureOutcome::Err(e),
+        }
+    }
+    if !keep_tool {
+        state.remove_body(tool_id);
+    }
+    for (tid, s, n) in results {
+        if face_count(&s) == 0 {
+            state.remove_body(&tid);
+        } else {
+            state.set_body(tid, s, n);
+        }
+    }
+    FeatureOutcome::Ok
+}
 fn eval_unify(fid: &str, state: &mut EvalState) -> FeatureOutcome {
     if state.bodies.is_empty() {
         return FeatureOutcome::Skipped("unify has no target body".to_string());
@@ -9266,6 +9660,311 @@ mod tests {
         })
     }
 
+    // ---- motion sweep (occt-rs only)
+
+    fn ms_rect(
+        id: &str,
+        order: &str,
+        plane: &str,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+    ) -> (String, Value) {
+        (
+            id.to_string(),
+            rect_sketch(id, order, plane, x0, y0, x1, y1),
+        )
+    }
+
+    fn ms_circle(id: &str, order: &str, plane: &str, cx: f64, cy: f64, r: f64) -> (String, Value) {
+        (
+            id.to_string(),
+            json!({
+                "id": id, "name": id, "order": order, "kind": "sketch",
+                "params": {
+                    "plane": {"t": "refs", "v": [plane]},
+                    "geometry": {"t": "json", "v": {
+                        "points": [{"id": "c", "x": cx, "y": cy}],
+                        "entities": [{"id": "c1", "type": "circle", "center": "c", "r": r}]
+                    }}
+                }
+            }),
+        )
+    }
+
+    fn ms_extrude(id: &str, order: &str, region: &str, depth: f64) -> (String, Value) {
+        (
+            id.to_string(),
+            json!({
+                "id": id, "name": id, "order": order, "kind": "extrude",
+                "params": {
+                    "depth": {"t": "expr", "v": format!("{depth} mm")},
+                    "operation": {"t": "choice", "v": "new"},
+                    "profiles": {"t": "refs", "v": [region]}
+                }
+            }),
+        )
+    }
+
+    fn ms_kind(feats: Vec<(String, Value)>) -> Value {
+        let mut m = serde_json::Map::new();
+        for (k, v) in feats {
+            m.insert(k, v);
+        }
+        json!({"type": "part_studio", "variables": {}, "features": m})
+    }
+
+    fn ms_sweep(order: &str, tool: &str, motion: Value) -> (String, Value) {
+        let mut params = json!({
+            "tool": {"t": "refs", "v": [format!("feature:{tool}")]},
+            "operation": {"t": "choice", "v": "remove"},
+            "keep_tool": {"t": "bool", "v": false}
+        });
+        for (k, v) in motion.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        (
+            "ms".to_string(),
+            json!({"id": "ms", "name": "Motion sweep", "order": order, "kind": "motion_sweep", "params": params}),
+        )
+    }
+
+    fn body_volume(b: &WorkerBody) -> f64 {
+        occt_gprop::volume_properties(&b.shape, false, false)
+            .unwrap()
+            .mass()
+    }
+
+    /// A plate 40 × 30 × 4 (z from 0 to 4), and a tool standing through it from z = −5 to 10.
+    fn plate_and_tool(tool: (String, Value)) -> Vec<(String, Value)> {
+        vec![
+            ms_rect("sk_plate", "A", "plane:top", 0.0, 0.0, 40.0, 30.0),
+            ms_extrude("plate", "B", "region:sk_plate:l1+l2+l3+l4", 4.0),
+            tool,
+        ]
+    }
+
+    /// A ball of radius `r` centered at `c`: a half disk in the plane through `c` normal to y,
+    /// turned whole about its straight edge (parallel to z).
+    fn ms_ball(order: &str, c: [f64; 3], r: f64) -> Vec<(String, Value)> {
+        vec![
+            (
+                "sk_ball".to_string(),
+                json!({
+                    "id": "sk_ball", "name": "sk_ball", "order": format!("{order}1"), "kind": "sketch",
+                    "params": {
+                        "plane": {"t": "refs", "v": [format!("frame:{},{},{};0,-1,0;1,0,0", c[0], c[1], c[2])]},
+                        "geometry": {"t": "json", "v": {
+                            "points": [
+                                {"id": "c", "x": 0.0, "y": 0.0},
+                                {"id": "s", "x": 0.0, "y": -r},
+                                {"id": "e", "x": 0.0, "y": r}
+                            ],
+                            "entities": [
+                                {"id": "a1", "type": "arc", "center": "c", "start": "s", "end": "e"},
+                                {"id": "l1", "type": "line", "p1": "e", "p2": "s"}
+                            ]
+                        }}
+                    }
+                }),
+            ),
+            (
+                "ball".to_string(),
+                json!({
+                    "id": "ball", "name": "ball", "order": format!("{order}2"), "kind": "revolve",
+                    "params": {
+                        "profiles": {"t": "refs", "v": []},
+                        "axis": {"t": "refs", "v": ["sline:sk_ball:l1"]},
+                        "angle": {"t": "expr", "v": "360 deg"},
+                        "operation": {"t": "choice", "v": "new"}
+                    }
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn motion_sweep_slides_a_box_through_a_plate_and_a_ball_into_one() {
+        // A 10 × 6 box from x = −20 to −10, slid 70 along x right through the 40-long plate: a
+        // slot 40 × 6 through its 4 thickness. The box's sides slide within themselves, so the
+        // whole swept solid is refused and the cut is built inside the plate from the shadow.
+        let mut feats = plate_and_tool(ms_rect(
+            "sk_box",
+            "C",
+            "frame:0,0,-5;0,0,1;1,0,0",
+            -20.0,
+            12.0,
+            -10.0,
+            18.0,
+        ));
+        feats.push(ms_extrude("box", "D", "region:sk_box:l1+l2+l3+l4", 15.0));
+        feats.push(ms_sweep(
+            "E",
+            "box",
+            json!({
+                "motion": {"t": "choice", "v": "slide"},
+                "direction": {"t": "refs", "v": ["axis:x"]},
+                "distance": {"t": "expr", "v": "70 mm"}
+            }),
+        ));
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert!(w.eligible, "{:?}", w.fallback_reason);
+        assert_eq!(
+            w.features_status["ms"]["status"], "ok",
+            "{:?}",
+            w.features_status["ms"]
+        );
+        assert_eq!(w.bodies.len(), 1, "the box is used up");
+        let v = body_volume(&w.bodies[0]);
+        assert!((v - (4800.0 - 40.0 * 6.0 * 4.0)).abs() < 1e-6, "slot: {v}");
+
+        // A ball r = 3 inside a 40 × 30 × 10 block, slid 20 along x: it hollows out a capsule,
+        // a cylinder 20 long and the two half balls, 4/3·πr³ + πr²·20.
+        let mut feats = vec![
+            ms_rect("sk_plate", "A", "plane:top", 0.0, 0.0, 40.0, 30.0),
+            ms_extrude("plate", "B", "region:sk_plate:l1+l2+l3+l4", 10.0),
+        ];
+        feats.extend(ms_ball("C", [10.0, 15.0, 5.0], 3.0));
+        feats.push(ms_sweep(
+            "D",
+            "ball",
+            json!({
+                "motion": {"t": "choice", "v": "slide"},
+                "direction": {"t": "refs", "v": ["axis:x"]},
+                "distance": {"t": "expr", "v": "20 mm"}
+            }),
+        ));
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert!(w.eligible, "{:?}", w.fallback_reason);
+        assert_eq!(
+            w.features_status["ball"]["status"], "ok",
+            "{:?}",
+            w.features_status["ball"]
+        );
+        assert_eq!(
+            w.features_status["ms"]["status"], "ok",
+            "{:?}",
+            w.features_status["ms"]
+        );
+        assert_eq!(w.bodies.len(), 1);
+        let v = body_volume(&w.bodies[0]);
+        let want = 12000.0 - (4.0 / 3.0 * PI * 27.0 + PI * 9.0 * 20.0);
+        assert!((v - want).abs() < 1e-3, "capsule: {v} vs {want}");
+    }
+
+    #[test]
+    fn motion_sweep_turns_a_pin_through_a_block_and_keeps_it() {
+        // A block x, y ∈ [8, 30] (z 0 to 4) and a pin r = 3 standing at (20, 0), turned 90° about
+        // z: it starts and ends clear of the block, so the block loses the annulus 17 < r < 23
+        // where x, y ≥ 8, i.e. ∫ r·(π/2 − 2·asin(8/r)) dr over [17, 23], times 4.
+        let feats = vec![
+            ms_rect("sk_plate", "A", "plane:top", 8.0, 8.0, 30.0, 30.0),
+            ms_extrude("plate", "B", "region:sk_plate:l1+l2+l3+l4", 4.0),
+            ms_circle("sk_pin", "C", "frame:0,0,-5;0,0,1;1,0,0", 20.0, 0.0, 3.0),
+            ms_extrude("pin", "D", "region:sk_pin:c1", 15.0),
+            ms_sweep(
+                "E",
+                "pin",
+                json!({
+                    "motion": {"t": "choice", "v": "turn"},
+                    "axis": {"t": "refs", "v": ["axis:z"]},
+                    "angle": {"t": "expr", "v": "90 deg"},
+                    "keep_tool": {"t": "bool", "v": true}
+                }),
+            ),
+        ];
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert!(w.eligible, "{:?}", w.fallback_reason);
+        assert_eq!(
+            w.features_status["ms"]["status"], "ok",
+            "{:?}",
+            w.features_status["ms"]
+        );
+        assert_eq!(w.bodies.len(), 2, "the pin is kept");
+        // ∫ r·asin(a/r) dr = r²/2·asin(a/r) + a/2·√(r² − a²)
+        let f = |r: f64| r * r / 2.0 * (8.0 / r).asin() + 4.0 * (r * r - 64.0).sqrt();
+        let area = PI / 4.0 * (23.0f64.powi(2) - 17.0f64.powi(2)) - 2.0 * (f(23.0) - f(17.0));
+        let want = 484.0 * 4.0 - area * 4.0;
+        let plate = w.bodies.iter().find(|b| b.id == "plate").expect("plate");
+        assert!(
+            (body_volume(plate) - want).abs() < 1e-6,
+            "{} vs {want}",
+            body_volume(plate)
+        );
+        let pin = w.bodies.iter().find(|b| b.id == "pin").expect("pin");
+        assert!(
+            (body_volume(pin) - 9.0 * PI * 15.0).abs() < 1e-6,
+            "the pin is not cut"
+        );
+    }
+
+    #[test]
+    fn a_failing_motion_sweep_reports_the_kernels_reason_on_the_feature() {
+        let mut feats = plate_and_tool(ms_rect(
+            "sk_box",
+            "C",
+            "frame:0,0,-5;0,0,1;1,0,0",
+            -20.0,
+            12.0,
+            -10.0,
+            18.0,
+        ));
+        feats.push(ms_extrude("box", "D", "region:sk_box:l1+l2+l3+l4", 15.0));
+        feats.push(ms_sweep(
+            "E",
+            "box",
+            json!({
+                "motion": {"t": "choice", "v": "path"},
+                "path": {"t": "refs", "v": []}
+            }),
+        ));
+        feats.push(ms_rect("sk_after", "F", "plane:top", 1.0, 1.0, 2.0, 2.0));
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert!(
+            w.eligible,
+            "an occt-rs-only failure is not a reason to fall back: {:?}",
+            w.fallback_reason
+        );
+        assert_eq!(w.features_status["ms"]["status"], "error");
+        let msg = w.features_status["ms"]["message"].as_str().unwrap();
+        assert!(msg.contains("along a path"), "{msg}");
+        assert_eq!(w.features_status["sk_after"]["status"], "error");
+        assert!(w.features_status["sk_after"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stopped at `ms`"));
+        // the bodies are those before the failing feature
+        assert_eq!(w.bodies.len(), 2);
+
+        // A kernel refusal (a zero slide) comes back word for word.
+        let mut feats = plate_and_tool(ms_rect(
+            "sk_box",
+            "C",
+            "frame:0,0,-5;0,0,1;1,0,0",
+            -20.0,
+            12.0,
+            -10.0,
+            18.0,
+        ));
+        feats.push(ms_extrude("box", "D", "region:sk_box:l1+l2+l3+l4", 15.0));
+        feats.push(ms_sweep(
+            "E",
+            "box",
+            json!({
+                "motion": {"t": "choice", "v": "slide"},
+                "direction": {"t": "refs", "v": ["axis:x"]},
+                "distance": {"t": "expr", "v": "0 mm"}
+            }),
+        ));
+        let w = eval_studio_for_worker(&ms_kind(feats));
+        assert!(w.eligible);
+        assert_eq!(w.features_status["ms"]["status"], "error");
+        assert!(w.features_status["ms"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("distance"));
+    }
     #[test]
     fn annular_region_and_start_end_arc_extrude() {
         let doc = studio_doc(json!({

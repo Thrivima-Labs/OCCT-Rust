@@ -738,6 +738,7 @@ dependencies = [
  "occt-brepfill",
  "occt-check",
  "occt-classify",
+ "occt-envelope",
  "occt-fillet",
  "occt-geom",
  "occt-geomfill",
@@ -750,6 +751,7 @@ dependencies = [
  "occt-sewing",
  "occt-shapediff",
  "occt-shapeupgrade",
+ "occt-solidsweep",
  "occt-topo",
  "serde_json",
 ]

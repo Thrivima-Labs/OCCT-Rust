@@ -20,6 +20,7 @@ occt-brepbuilder = { path = "../occt-brepbuilder" }
 occt-brepfill = { path = "../occt-brepfill" }
 occt-check = { path = "../occt-check" }
 occt-classify = { path = "../occt-classify" }
+occt-envelope = { path = "../occt-envelope" }
 occt-fillet = { path = "../occt-fillet" }
 occt-geom = { path = "../occt-geom" }
 occt-geomfill = { path = "../occt-geomfill" }
@@ -32,6 +33,7 @@ occt-prim = { path = "../occt-prim" }
 occt-sewing = { path = "../occt-sewing" }
 occt-shapediff = { path = "../occt-shapediff" }
 occt-shapeupgrade = { path = "../occt-shapeupgrade" }
+occt-solidsweep = { path = "../occt-solidsweep" }
 occt-topo = { path = "../occt-topo" }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
