@@ -385,3 +385,57 @@ fn raster_sweep_starting_in_its_own_cavity() {
         "Common {vc} + Cut {vr} != block {vb}"
     );
 }
+
+/// The dome's stock, the cutter where a turn starts, and the piece that turn sweeps (as the dome's
+/// first batch of cuts had them, written to 15 digits). The piece's face swept by the boundary of
+/// the cutter's leading face touches the cutter's corner torus along that boundary circle; the
+/// walk's section line between the two runs up to 4.5e-4 across the contact while staying within
+/// 2e-7 of both surfaces, so OCCT's existing-edge test (the line's middle on the circle within a
+/// few tolerances) took it for a new edge. With the circle it bounded a sliver face some 1e-6 mm²
+/// in area that no shell closes: the two tools' fuse came out empty, and the Cut by both kept the
+/// turn's material as a second solid (353414.076, as in OCCT 8.0.2). The strip between the line
+/// and the circle lies on both surfaces within tolerance, so the line is the circle; cutting the
+/// tools one after the other gives 353222.699871.
+#[test]
+fn dome_cutter_and_its_turn_cut_at_once() {
+    let all = occt_topo::brep_tools::read(include_str!("data/dome_cutter_and_its_turn.brep"))
+        .unwrap()
+        .shape;
+    let mut it = occt_topo::topods::Iterator::new(&all, true, true);
+    let stock = it.value().clone();
+    it.next();
+    let mut tools = Vec::new();
+    while it.more() {
+        tools.push(it.value().clone());
+        it.next();
+    }
+    assert_eq!(tools.len(), 2);
+    let solids = |s: &Shape| {
+        let mut n = 0;
+        let mut ex = occt_topo::top_exp::Explorer::find(s, occt_topo::ShapeEnum::Solid);
+        while ex.more() {
+            n += 1;
+            ex.next();
+        }
+        n
+    };
+    let op = occt_bop::Cut::new_multi(vec![stock.clone()], tools.clone());
+    assert!(op.is_done());
+    let out = op.shape().clone();
+    assert!(is_valid(&out), "Cut invalid");
+    assert_eq!(solids(&out), 1);
+    let v = volume(&out);
+    assert!((v - 353_222.699_871).abs() <= 1e-9 * v, "volume {v}");
+    let fused = occt_bop::Fuse::new(tools[0].clone(), tools[1].clone())
+        .shape()
+        .clone();
+    assert!(is_valid(&fused), "Fuse invalid");
+    assert_eq!(solids(&fused), 1);
+    let both = volume(&tools[0]) + volume(&tools[1]);
+    let common = volume(occt_bop::Common::new(tools[0].clone(), tools[1].clone()).shape());
+    assert!(
+        (volume(&fused) - (both - common)).abs() <= 1e-6 * both,
+        "fuse {}",
+        volume(&fused)
+    );
+}

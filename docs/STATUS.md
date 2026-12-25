@@ -311,6 +311,17 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- bopds (PaveFiller MakeBlocks): a section pave block whose ends lie on an existing ON/IN edge (its vertices, or on
+  it within tolerance) is taken for that edge when `IsExistingPaveBlock`'s middle-point test rejects it but the edge,
+  end to end, lies on both faces' surfaces and the strip between the section line and the edge (points a quarter,
+  half and three quarters across, from seven pairs of curve point and nearest edge point) does too, within the
+  section tolerance. Two faces in tangential contact (the boundary circle of a swept cutter's leading face against
+  the cutter's corner torus) give a walked line that strays up to 4.5e-4 across the contact while within 2e-7 of both
+  surfaces; OCCT then adds it as a new edge beside the circle, the pair bound a sliver face no shell closes, and the
+  Fuse of the two tools comes out empty while the Cut of stock by both keeps the swept material as a second solid
+  (OCCT 8.0.2: 353414.076, two solids; occt-rs now 353222.699871, one solid, as cutting one tool after the other;
+  `occt-bop/tests/tangent_tori.rs::dome_cutter_and_its_turn_cut_at_once`). The edge's tolerance becomes its own
+  largest distance from the two surfaces.
 - bopds: `MakePCurveOnFace` on a surface of revolution, when the generic projection's pcurve comes out more than
   1e-3 (and ten times the requested tolerance) away from the edge, also projects through the meridian: each sampled
   point goes to the basis parameter whose (distance from the axis, height) image is nearest, and to the angle about

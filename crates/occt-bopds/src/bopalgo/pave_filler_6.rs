@@ -666,9 +666,12 @@ impl PaveFiller {
                     }
 
                     // Check existing ON/IN pave block
-                    if let Some((pb_out, mut tol_new)) = self.is_existing_pave_block_tree(
-                        &pb, &ic, tol_r3d, &mpb_on_in, &pb_tree, &mpb_common,
-                    ) {
+                    if let Some((pb_out, mut tol_new)) = self
+                        .is_existing_pave_block_tree(&pb, &ic, tol_r3d, &mpb_on_in, &pb_tree, &mpb_common)
+                        .or_else(|| {
+                            self.is_existing_tangent_strip(&pb, &ic, tol_r3d, &mpb_on_in, &pb_tree, &f1, &f2)
+                        })
+                    {
                         let in_f1 = self
                             .ds()
                             .face_info(nf1)
@@ -1100,6 +1103,138 @@ impl PaveFiller {
         found
     }
 
+    /// Departure from OCCT: a section pave block whose ends are on an existing ON/IN edge (its vertices, or on it
+    /// within tolerance), the two running side by side, is that edge when the whole edge lies on both faces'
+    /// surfaces and the strip between them does too, within tolerance: the faces
+    /// touch along it (a tangential contact, such as the leading-face boundary of a swept cutter against the cutter
+    /// itself), so the walk's line and the edge are two drawings of one contact. OCCT's test (the curve's middle on
+    /// the edge within a few tolerances) misses them there, since a curve on two tangent surfaces may stray far
+    /// across the contact while staying within tolerance of both, and the two edges then bound a sliver face that
+    /// the solid builders cannot close. Points of the curve are paired with their nearest points on the edge; the
+    /// strip passes when the points a quarter, half and three quarters across each pair are within the tolerance of
+    /// both faces' surfaces, which two distinct branches of an intersection (crossing, not touching) never are.
+    /// Returns the edge's own largest distance from the two surfaces as its new tolerance.
+    #[allow(clippy::too_many_arguments)]
+    fn is_existing_tangent_strip(
+        &mut self,
+        pb: &PaveBlockHandle,
+        ic: &Curve3d,
+        tol_r3d: f64,
+        mpb_on_in: &IndexedPbSet,
+        pb_tree: &BoxTree,
+        f1: &Face,
+        f2: &Face,
+    ) -> Option<(PaveBlockHandle, f64)> {
+        let (t1, t2) = pb.borrow().range();
+        let (nv11, nv12) = pb.borrow().indices();
+        if nv11 == nv12 {
+            return None;
+        }
+        let c3d = ic.curve()?;
+        let mut bx = BndBox::new();
+        for k in 0..=8 {
+            bx.add_pnt(&c3d.d0(t1 + (t2 - t1) * k as f64 / 8.0).ok()?);
+        }
+        bx.enlarge(tol_r3d);
+        let mut selected = Vec::new();
+        pb_tree.select_box(&BvhBox3::from_bnd(&bx)?, &mut selected);
+        for sel in selected {
+            let cand = mpb_on_in.get(sel as usize).clone();
+            let (nv21, nv22) = cand.borrow().indices();
+            let ne = cand.borrow().edge();
+            if ne < 0 {
+                continue;
+            }
+            let Some(sp) = self.ds().shape(ne).as_edge() else {
+                continue;
+            };
+            // Each end is one of the edge's vertices, or on the edge within its vertex's and the curve's
+            // tolerances (OCCT's own test for the ends).
+            let mut ends_on = true;
+            for (nv, t) in [(nv11, t1), (nv12, t2)] {
+                if nv == nv21 || nv == nv22 {
+                    continue;
+                }
+                let tol_v = self
+                    .ds()
+                    .shape(nv)
+                    .as_vertex()
+                    .map(|v| bt::tolerance_vertex(&v))
+                    .unwrap_or(0.0);
+                let p = c3d.d0(t).ok()?;
+                if !matches!(
+                    self.context.compute_pe(&p, tol_v.max(tol_r3d), &sp),
+                    Ok((0, _, _))
+                ) {
+                    ends_on = false;
+                }
+            }
+            if !ends_on {
+                continue;
+            }
+            let Ok((Some(ce), _, _)) = bt::curve_transformed(&sp) else {
+                continue;
+            };
+            let (Ok(Some(s1)), Ok(Some(s2))) =
+                (bt::surface_transformed(f1), bt::surface_transformed(f2))
+            else {
+                return None;
+            };
+            let tol = tol_r3d.max(bt::tolerance_edge(&sp)) + self.options.fuzzy_value();
+            let dist_to = |p: &Pnt, surf: &occt_geom::HSurface| -> Option<f64> {
+                occt_extrema::ext_ps::ProjectPointOnSurf::new(p, surf)
+                    .ok()
+                    .filter(|pr| pr.nb_points() > 0)
+                    .and_then(|pr| pr.lower_distance().ok())
+            };
+            // The edge, end to end, is on both surfaces: it is itself a contact of the two faces.
+            let (cf, cl) = cand.borrow().range();
+            let mut dev: f64 = 0.0;
+            let mut ok = true;
+            for k in 0..=8 {
+                let e = ce.d0(cf + (cl - cf) * k as f64 / 8.0).ok()?;
+                for surf in [&s1, &s2] {
+                    match dist_to(&e, surf) {
+                        Some(d) if d <= tol => dev = dev.max(d),
+                        _ => ok = false,
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            'samples: for k in 1..8 {
+                let q = c3d.d0(t1 + (t2 - t1) * k as f64 / 8.0).ok()?;
+                let Ok(Some(te)) = self.context.project_point_on_edge(&q, &sp) else {
+                    ok = false;
+                    break;
+                };
+                let e = ce.d0(te).ok()?;
+                let d = Vec3::from_points(&e, &q);
+                // (The surfaces themselves: the strip may lie a little outside one face's parameter box.)
+                for (w, surf) in [
+                    (0.25, &s1),
+                    (0.25, &s2),
+                    (0.5, &s1),
+                    (0.5, &s2),
+                    (0.75, &s1),
+                    (0.75, &s2),
+                ] {
+                    match dist_to(&e.translated(&d.multiplied(w)), surf) {
+                        Some(dist) if dist <= tol => {}
+                        _ => {
+                            ok = false;
+                            break 'samples;
+                        }
+                    }
+                }
+            }
+            if ok {
+                return Some((cand, dev.max(bt::tolerance_edge(&sp))));
+            }
+        }
+        None
+    }
     pub(crate) fn get_stick_vertices_indexed(
         &self,
         nf1: i32,
