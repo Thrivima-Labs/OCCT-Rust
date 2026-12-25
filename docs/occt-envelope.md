@@ -369,13 +369,47 @@ makes two curves; anything else is refused. On reverse the double trace runs who
 tip (β 1e6 to 2e7 at its inner nodes): it is decided at its glue end (β 8e4, d 4e-11 against
 δ 4e-9 and a uniqueness radius 6e-7). Tests: the double trace on reverse, two crossings 1e-5
 apart kept as two, one traced twice taken as one, and crossings 1e-12 apart (too near tangent)
-refused. The refusal is now: "a crossing curve on patch 16 ends inside it (curve
-22 side 0 at (8.0922, 0.1863))". Curve 22 runs from the tip at (θ 1.8311, t 1.0781) to patch
-16's side; its side-1 end is on the glue at u = 8.13617 and its continuation (curve 24, on
-patches 16–21) was traced from a seed, but the two ends do not meet within trim's tolerance.
-Both are placed by continuation next to the tip, where it is ill-conditioned. Next step: place
-the junction from the crossing's own equations on the glue (a 3-unknown Newton with the glue
-fixing one parameter), not from either curve's continuation.
+refused.
+
+*Reverse's junction (round 9).* The next refusal was "a crossing curve on patch 16 ends inside it
+(curve 22 side 0 at (8.0922, 0.1863))": curve 22 runs from the tip at (θ 1.8311, t 1.0781) to the
+glue at u = 8.13617, and the curve it goes on as across the glue (curve 24, patches 16–21) had
+placed that end 5.8e-8 (normalised) away. Both are certified roots: next to the tip the equations
+are ill conditioned (β ≈ 8e4), and the march's tolerance, 1e-12 of the size, leaves β times that
+in the parameters (the point in space is fixed far better). Where a continuation turns out to
+double a curve traced before, the junction is now solved on the glue from the crossing's own
+equations (`ssi::junction`: the three equations and the side's parameter, Newton then polishing
+down to the evaluation noise, accepted when Kantorovich certifies the one root near, β²Lr ≤ 1/4,
+and the point in space is placed to `NODE_ACCURACY`), and both curves take it, carried across the
+glue the way the exit was. On the reverse tumble curve 22's end moves 5.8e-11 and curve 24's
+5.8e-8. (Solving every glue end again this way moved the tumbling cube's ends by up to 6e-11, and
+a continuation's degenerate end then found no accurate solutions: only the junctions that two
+traces disagree on are touched.) Test: on the reverse trace every two curves meeting on a patch
+meet to 1e-13 (they were 5.8e-8 apart).
+
+*Reverse's next obstacle: a run wholly next to a tip.* Reverse now refuses at "a piece of a
+trimming curve on patch 1 cannot be classified anywhere along its length". Curve 28 is a sheet's
+crossing with itself on patch 1 (sheet −1, the outer patch row), 3.7e-3 long, from a swallowtail
+tip at (5.71534, 0.86974) to the glue v = 0.87031 with patch 2 (it goes on as curve 2, patches
+1–2). It hugs the cuspidal edge the whole way: D (the normalised cusp function) is 1e-6 to 1e-5
+along it, and the classification probes 1e-5 to 6.4e-4 (normalised) off it fall on both sides of
+`D = 0`. Every verdict is None for one reason: the normal step is bounded by a quarter of the
+distance to the crossing's other sheet, and for a sheet's crossing with itself that other sheet is
+the same patch, so the foot search (`trim::sheet_distance`, Gauss–Newton from the partner
+pre-image, which is only 1.4e-3 away in u) slides onto the probe's own point and returns 1e-16.
+Two ways on, both tried far enough to know what is left:
+- *Inherit along the crossing.* Side 0 (patch 1's own image) runs into curve 2's side 0 at a
+  point inside patch 1, where exactly two runs end with agreeing tangents: the kept side runs on
+  across the joint, and inheriting curve 2's verdict there classifies it ((−1, true)). Side 1 (the
+  partner image) ends on patch 1's side, where its continuation is on patch 2, so inheriting there
+  needs the glue's map between the two patches' verdicts (classification is per patch now). The
+  working code is kept outside the tree (a5-scratch/trim_inherit.rs), not committed, because it
+  does not settle the run alone.
+- *Measure the other sheet properly.* For a crossing of a patch with itself, the foot must stay
+  on the partner's piece: Gauss–Newton held to a parameter ball round the partner pre-image
+  smaller than half its distance to the probe's, refusing a foot on the ball's rim. That is the
+  general fix (it also covers the side-1 run). With the cusp-aligned chart below it also makes
+  the probes well conditioned: across `b` (off the edge) the sheet is regular.
 
 *Union, intersection, difference* need reverse. Not tried in occt-bop yet.
 

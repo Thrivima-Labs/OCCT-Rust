@@ -519,6 +519,50 @@ mod tests {
                 assert_eq!(ssi::same_curve(&raw, &curves[i], &curves[j]), Ok(false), "curves {i} and {j}");
             }
         }
+        // where two curves meet on a patch (a crossing going on across a glue of its other sheet)
+        // they meet exactly: the junction is solved once, on the glue, and both take it (the
+        // double trace's end and the curve it doubled were placed 5.8e-8 apart, normalised)
+        let images = |c: &ssi::Traced| {
+            let (q0, q1) = (c.q[0], *c.q.last().unwrap());
+            [(c.pa, [q0[0], q0[1]]), (c.pb, [q0[2], q0[3]]), (c.pa, [q1[0], q1[1]]), (c.pb, [q1[2], q1[3]])]
+        };
+        let mut meetings = 0;
+        for i in 0..curves.len() {
+            for j in i + 1..curves.len() {
+                for (p, x) in images(&curves[i]) {
+                    for (r, y) in images(&curves[j]) {
+                        let d = raw.patches[p].domain();
+                        let gap = ((x[0] - y[0]) / (d[1] - d[0])).hypot((x[1] - y[1]) / (d[3] - d[2]));
+                        if p == r && gap < 1e-6 {
+                            assert!(gap < 1e-13, "curves {i} and {j} meet on patch {p} {gap:.1e} apart");
+                            meetings += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(meetings > 0);
+    }
+
+    /// Builds the reverse crossed tumble and prints the result or the refusal (a probe).
+    #[test]
+    #[ignore = "probe"]
+    fn probe_reverse_crossed_tumble() {
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let (l, a) = (45f64.to_radians(), 20f64.to_radians());
+        let (q, u) = ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()]);
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, 1.0);
+        let t0 = std::time::Instant::now();
+        match sweep_canal_report(&tool, &m, -100f64.to_radians(), 100f64.to_radians()) {
+            Ok((s, rep)) => {
+                let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+                let ar = occt_gprop::brep_gprop::surface_properties_eps(&s, 1e-9, false).unwrap().0.mass();
+                eprintln!("reverse: volume {v:.12} area {ar:.12} ({rep:?}) {:.1} s", t0.elapsed().as_secs_f64());
+            }
+            Err(e) => eprintln!("reverse: refused ({e}) {:.1} s", t0.elapsed().as_secs_f64()),
+        }
     }
 
     /// The convergence study behind the crossed tumbles' accuracy (docs/occt-envelope.md): the
