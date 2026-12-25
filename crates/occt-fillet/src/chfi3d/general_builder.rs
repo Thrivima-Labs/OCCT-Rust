@@ -1630,7 +1630,10 @@ fn oblique_convex_end_extension(
                 } else {
                     1.0
                 };
-                let n_end = Vec3::from_dir(pl.position().direction()).scaled(s_ori * vol_sign);
+                // A left-handed plane (a mirrored face's) faces against its axis.
+                let handed = if pl.position().direct() { 1.0 } else { -1.0 };
+                let n_end = Vec3::from_dir(pl.position().direction())
+                    .scaled(handed * s_ori * vol_sign);
                 let denom = dir_out.dot(&n_end);
                 if denom > 0.05 {
                     let s1 = -d1 * w1.dot(&n_end) / denom;
@@ -2203,6 +2206,9 @@ fn safe_concave_embed(
 /// 2. **Oblique outward-splayed end face**: otherwise, if a planar face `f_end` on `current_solid`
 ///    touches `end_pnt` with `dir_out · n_end > 0.05` and requires positive setback extension
 ///    (`max(-d1 * w1·n_end, -d2 * w2·n_end) / (dir_out·n_end) > 1e-4`), returns `(end_pnt, n_end)`.
+/// 3. **End face leaning back over the blend**: otherwise, if such a face needs no extension (the
+///    blend meets its plane before the end vertex), returns `(end_pnt, n_end)` so that the blend is
+///    bounded by that plane, as OCCT's PerformIntersectionAtEnd bounds it by the face.
 #[allow(clippy::too_many_arguments)]
 fn concave_planar_end_clip_plane(
     current_solid: &Shape,
@@ -2275,6 +2281,7 @@ fn concave_planar_end_clip_plane(
     // 2. Check for an oblique outward-splayed planar end face on `current_solid`.
     let vol_sign = if current_vol >= 0.0 { 1.0 } else { -1.0 };
     let mut best: Option<(f64, Vec3)> = None;
+    let mut trim: Option<(f64, Vec3)> = None;
     let mut ex_f = occt_topo::Explorer::find(current_solid, ShapeEnum::Face);
     while ex_f.more() {
         let f_sh = ex_f.current().clone();
@@ -2312,14 +2319,21 @@ fn concave_planar_end_clip_plane(
                 } else {
                     1.0
                 };
-                let n_end = Vec3::from_dir(pl.position().direction()).scaled(s_ori * vol_sign);
+                // A left-handed plane (a mirrored face's) faces against its axis.
+                let handed = if pl.position().direct() { 1.0 } else { -1.0 };
+                let n_end = Vec3::from_dir(pl.position().direction())
+                    .scaled(handed * s_ori * vol_sign);
                 let denom = dir_out.dot(&n_end);
                 if denom > 0.05 {
                     let s1 = -d1 * w1.dot(&n_end) / denom;
                     let s2 = -d2 * w2.dot(&n_end) / denom;
                     let sr = s1.max(s2);
-                    if sr > 1e-4 && best.is_none_or(|(bs, _)| sr > bs) {
-                        best = Some((sr, n_end));
+                    if sr > 1e-4 {
+                        if best.is_none_or(|(bs, _)| sr > bs) {
+                            best = Some((sr, n_end));
+                        }
+                    } else if trim.is_none_or(|(bs, _)| sr > bs) {
+                        trim = Some((sr, n_end));
                     }
                 }
             }
@@ -2330,8 +2344,12 @@ fn concave_planar_end_clip_plane(
         if classify_pnt(clf, &probe) == State::Out {
             return Some((*end_pnt, n_end));
         }
+        return None;
     }
-    None
+    // 3. An end face leaning back over the blend (OCCT's intersection at end,
+    //    ChFi3d_Builder::PerformIntersectionAtEnd): the blend stops where it meets that face's
+    //    plane, short of the end vertex, so the face's plane bounds it.
+    trim.map(|(_, n_end)| (*end_pnt, n_end))
 }
 
 /// Clip a tool solid and its tracked blend faces to the half-space `n_out · (x - pt) <= 0`.
@@ -2342,6 +2360,19 @@ fn clip_tool_by_halfspace(
     n_out: &Vec3,
     span: f64,
 ) -> Result<(Shape, Vec<Shape>)> {
+    let tagged = blend_faces.into_iter().map(|bf| ((), bf)).collect();
+    let (clipped, out) = clip_tagged_tool_by_halfspace(tool, tagged, pt, n_out, span)?;
+    Ok((clipped, out.into_iter().map(|(_, bf)| bf).collect()))
+}
+
+/// [`clip_tool_by_halfspace`] keeping each blend face's tag (its spec) on what is left of it.
+fn clip_tagged_tool_by_halfspace<T: Copy>(
+    tool: Shape,
+    blend_faces: Vec<(T, Shape)>,
+    pt: &Pnt,
+    n_out: &Vec3,
+    span: f64,
+) -> Result<(Shape, Vec<(T, Shape)>)> {
     let n_keep = Dir::from_vec(n_out.reversed())?;
     let axes = Ax2::from_pnt_dir(*pt, n_keep);
     let vx = axes.x_direction();
@@ -2363,12 +2394,12 @@ fn clip_tool_by_halfspace(
     }
     let clipped = unwrap_single_solid(bop.shape().clone())?;
     let mut out_blends = Vec::new();
-    for bf in &blend_faces {
+    for (tag, bf) in &blend_faces {
         let m = bop.modified(bf);
         if !m.is_empty() {
-            out_blends.extend(m.iter().cloned());
+            out_blends.extend(m.iter().map(|x| (*tag, x.clone())));
         } else if !bop.is_deleted(bf) {
-            out_blends.push(bf.clone());
+            out_blends.push((*tag, bf.clone()));
         }
     }
     Ok((clipped, out_blends))
@@ -4425,6 +4456,66 @@ fn plan_execution_steps(prepared: &[PreparedSpec]) -> Vec<ExecutionStep> {
     steps
 }
 
+/// The end clips of an open concave tangent chain: for its first and last segments, where they
+/// are straight `Plane`–`Plane` creases, the plane bounding the blend at the chain's end (see
+/// [`concave_planar_end_clip_plane`]) and how far the tool must run past the end vertex to reach it.
+fn tangent_chain_end_clips(
+    current: &Shape,
+    current_vol: f64,
+    clf: &mut SolidClassifier,
+    prepared: &[PreparedSpec],
+    segs: &[TangentChainSeg],
+) -> [Option<((Pnt, Vec3), f64)>; 2] {
+    let mut out = [None, None];
+    let (Some(first), Some(last)) = (segs.first(), segs.last()) else {
+        return out;
+    };
+    for (slot, seg, at_start) in [(0, first, true), (1, last, false)] {
+        let TangentChainSegKind::Line { p0, p1, u_e, .. } = &seg.kind else {
+            continue;
+        };
+        let spec = &prepared[seg.spec_idx];
+        let (
+            OpParams::Fillet { r1, variable: false, .. },
+            PreparedGeom::PlanarPlanar { n1, n2, f1_fp, f2_fp, is_convex: false, .. },
+        ) = (&spec.op, &spec.geom)
+        else {
+            continue;
+        };
+        let ndot = n1.dot(n2);
+        let (Ok(w1), Ok(w2)) = (
+            n2.subtracted(&n1.scaled(ndot)).normalized(),
+            n1.subtracted(&n2.scaled(ndot)).normalized(),
+        ) else {
+            continue;
+        };
+        let ue_v = Vec3::from_dir(u_e);
+        let (end, dir_out) = if at_start { (p0, ue_v.reversed()) } else { (p1, ue_v) };
+        // The setback on each face, as for a single crease.
+        let tan_h = (0.5 * (PI - ndot.clamp(-1.0, 1.0).acos())).tan();
+        if tan_h <= 1e-12 {
+            continue;
+        }
+        let d = r1 / tan_h;
+        let Some((pt, nc)) = concave_planar_end_clip_plane(
+            current, current_vol, clf, prepared, seg.spec_idx, end, &dir_out, n1, n2, &w1, &w2, d,
+            d, *r1, f1_fp, f2_fp,
+        ) else {
+            continue;
+        };
+        let denom = dir_out.dot(&nc);
+        if denom <= 0.05 {
+            continue;
+        }
+        let s1 = -d * w1.dot(&nc) / denom;
+        let s2 = -d * w2.dot(&nc) / denom;
+        let s12 = -(d * w1.dot(&nc) + d * w2.dot(&nc)) / denom;
+        let ext = s1.max(s2).max(s12).max(0.0) + r1.max(1.0) * 0.5;
+        out[slot] = Some(((pt, nc), ext));
+    }
+    out
+}
+
 /// Build ONE exact piecewise-analytic ring/ribbon tool solid for a planar tangent chain
 /// (mixed straight `Plane`–`Plane` + `Plane`–`Cylinder` arcs) by sewing all segment lateral
 /// faces from `MakePrism` and `MakeRevol`.
@@ -4442,6 +4533,7 @@ fn build_tangent_chain_tool(
     d_wall: f64,
     is_closed: bool,
     segs: &[TangentChainSeg],
+    concave_ext: (f64, f64),
 ) -> Result<(Shape, Vec<(usize, Shape)>)> {
     if !d_plane.is_finite() || !d_wall.is_finite() || d_plane <= 1e-9 || d_wall <= 1e-9 {
         return Err(Error::Domain("fillet/chamfer size must be positive"));
@@ -4573,11 +4665,15 @@ fn build_tangent_chain_tool(
                 let b_in = n_p.added(n_w).normalized()?.reversed();
                 let ext0 = if keep_start_cap && is_convex {
                     safe_convex_end_extension(clf, p0, &ue_v.reversed(), &b_in, setback, *len)
+                } else if keep_start_cap {
+                    concave_ext.0
                 } else {
                     0.0
                 };
                 let ext1 = if keep_end_cap && is_convex {
                     safe_convex_end_extension(clf, p1, &ue_v, &b_in, setback, *len)
+                } else if keep_end_cap {
+                    concave_ext.1
                 } else {
                     0.0
                 };
@@ -5485,7 +5581,14 @@ fn run_general_ops(
                 is_closed,
                 segs,
             } => {
-                let (t, blends) = build_tangent_chain_tool(
+                // Where an open concave chain ends on a face leaning back over it or splayed out
+                // from it, the blend runs on to that face's plane (OCCT's intersection at end).
+                let clips = if !*is_convex && !*is_closed {
+                    tangent_chain_end_clips(&current, vol_before, &mut clf, &prepared, segs)
+                } else {
+                    [None, None]
+                };
+                let (t, mut blends) = build_tangent_chain_tool(
                     &mut clf,
                     *n_p,
                     *wall_dot_plane,
@@ -5495,7 +5598,24 @@ fn run_general_ops(
                     *d_wall,
                     *is_closed,
                     segs,
+                    (
+                        clips[0].map_or(0.0, |(_, ext)| ext),
+                        clips[1].map_or(0.0, |(_, ext)| ext),
+                    ),
                 )?;
+                let mut t = t;
+                let span: f64 = segs
+                    .iter()
+                    .map(|sg| sg.p_start.distance(&sg.p_end) + sg.r_start.max(sg.r_end))
+                    .sum();
+                for ((pt, nc), _) in clips.iter().flatten() {
+                    let (t_cl, b_cl) = clip_tagged_tool_by_halfspace(t, blends, pt, nc, span)?;
+                    t = t_cl;
+                    blends = b_cl;
+                }
+                if shape_volume(&t) < 0.0 {
+                    t = t.reversed();
+                }
                 (t, blends, *is_convex)
             }
             ExecutionStep::RollingBallChain {
