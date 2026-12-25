@@ -323,6 +323,7 @@
 //! `t` is the slide's fraction of `direction`, or the angle in radians for turns and screws.
 
 mod api;
+mod ball_path;
 mod band;
 mod exact;
 mod contact;

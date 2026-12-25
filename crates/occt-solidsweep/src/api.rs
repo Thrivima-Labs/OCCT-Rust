@@ -982,7 +982,10 @@ pub fn sweep_cut_general(
         let (a, b) = f.range(t0, t1);
         return sweep_cut(workpiece, tool, &Motion::from(f.motion), a, b);
     }
-    let swept = sweep_solid_general(tool, motion, t0, t1)?;
+    let swept = match crate::ball_path::try_sweep_within(workpiece, tool, motion, t0, t1) {
+        Some(res) => res?,
+        None => sweep_solid_general(tool, motion, t0, t1)?,
+    };
     let mut op = occt_bop::Cut::new(workpiece.clone(), swept);
     op.build();
     if !op.is_done() {

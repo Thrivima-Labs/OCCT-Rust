@@ -327,6 +327,18 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
     `sweep_cut_general`: 0.44 s, 7.8e-12 against the closed form (the old runner 0.62 s; three
     `sweep_cut`s in sequence 3.8 s, nearly all in the Booleans against the previous cut's slot,
     whose faces touch the next sweep along the joint; the fused pieces 5 s).
+  - **Planar-polyline ball-end mill sweeps (`ball_path.rs`).** `sweep_cut_general` recognizes an
+    upright ball-end mill (hemisphere + coaxial shank cylinder + flat top, verified against its
+    analytic volume) carried along any `RigidMotion` whose `breaks` and `steady_on` split it into
+    consecutive pure slides in one vertical plane advancing monotonically along a horizontal
+    direction, with non-crossing concave miters and a flat top clearing the workpiece inside the
+    shank. It builds the exact elementary B-rep in closed form (lower half-cylinders trimmed by
+    great half-circles or angle-bisector half-ellipses with clamped cubic pcurves, spherical lunes
+    at ends and convex corners, start/end shank half-cylinders, planar side walls, flat stadium top
+    cap), certifies its volume against the closed form to 1e-6, and passes `tolerance::honest` and
+    `valid::check`. `cnc/ball-end-surface-raster` (41 three-axis raster passes): 13.0 s wall (17.6 s
+    CPU on 2 threads), valid single solid, volume and area within 5e-10 of expected. tests:
+    `occt-solidsweep/tests/ball_path.rs`.
 
 ## Open follow-ups across crates
 
@@ -691,6 +703,16 @@ refused. The fillet and chamfer builders work on such a copy when their input is
   faces leave sections in fragments) are left alone. The builders now also merge the filler's errors and warnings into
   their report, as OCCT's `GetReport()->Merge` does. tests/section_ends.rs: a drum's sweep 2e-6 degrees off edge-on
   (OCCT: done, nothing cut), the same prism after `BRepLib::SameParameter` (119.999992985, as OCCT) and the 1e-5 control.
+- intss: `IntPatch_ALine::ComputeVertexParameters` (`aline.rs`) merges two vertices whose curve
+  parameters lie within `PCONFUSION` (`1e-5`) only if their 3D distance is also within
+  `max(v1.tol + v2.tol + tol, 2 * PCONFUSION * avg_speed)`, where `avg_speed` is the line's chord
+  length divided by its parameter span (computed lazily). OCCT checked only the 1D parameter
+  difference; near an `IntAna_Curve` turning point where `|dP/dθ| → ∞` (a cylinder meeting a sphere
+  near a generatrix), two distinct boundary crossings 3–4 µm apart in space lay `6.7e-6 < 1e-5`
+  apart in parameter, so OCCT collapsed them onto one vertex and `LineConstructor` dropped the
+  bridging section curve. Companion to the `ALineToWLine::MakeWLine` departure above; all `occt-intss`
+  golden cases stay bit-identical. tests: `occt-inttools/tests/ff_aline_turning_vertices.rs`,
+  `occt-solidsweep/tests/ball_path.rs` (`overlapping_raster_valley_passes_cut_cleanly`).
 - intss: `ALineToWLine::MakeWLine` treats a vertex as "here" (`prm_tol = 1e-4 (lpar - fpar)` away in the analytic line's
   parameter) only if it is also close in space: within 1e-4 of the line's chord length, sampled at the WLine's point
   count. OCCT tests the parameter alone; where the parameter turns slowly (a cylinder/sphere section running along the
@@ -1005,6 +1027,15 @@ refused. The fillet and chamfer builders work on such a copy when their input is
   cylinder tangent to the ball at its end: 3.2e-3 for 2.9e-4) and left a stray solid in a multi-tool Cut
   (`occt-inttools/tests/ff_sampled_analytic.rs`, `raster_sweeps_cut_at_once_leave_one_solid`); on such lines
   the port now matches OCCT exactly.
+- bopds (bench/a3): `PerformNewVertices` (`pave_filler_3.rs`) propagates each new vertex lying on a pave
+  block that belongs to a common block to the other pave blocks of that common block, leaving `ComputeVE`
+  to check whether the vertex actually lies on each edge. OCCT 8.0.2 puts the vertex on the pair's own pave
+  blocks only: when a third edge meets a common block in its interior (a disc turned about an upright line
+  through its rim, where the turned rim touches the start rim at the axis on the meridian shared with the
+  swept face), the common block splits on one side and comes apart, leaving the flat face with an unsplit
+  2-edge rim, one revolution face with a 4-edge wire doubling back along the meridian, and a
+  `SelfIntersectingWire` when the rim is nudged by 1e-8. Regression test:
+  `occt-bop/tests/common_block_vertex.rs`.
 - gprop: `volume_properties_full` (`vinert_full.rs`, not a port) computes the volume, centre and matrix of
   inertia in one adaptive Gauss–Kronrod pass. `volume_properties_gk` stays bit-identical to OCCT's
   `VolumePropertiesGK`, so the departures are those of the new function against OCCT's rule:

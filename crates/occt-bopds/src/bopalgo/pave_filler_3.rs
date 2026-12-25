@@ -393,6 +393,37 @@ impl PaveFiller {
             }
         }
 
+        // Departure from OCCT 8.0.2: a new vertex lying on a pave block that is in a common block lies on
+        // the other pave blocks of that block too (their edges coincide there), so it is intersected with
+        // them as well; whether it really lies on each is left to ComputeVE. OCCT puts it on the pave
+        // blocks of its own pair only: the common block then splits on one side and comes apart, the
+        // edge on the other side stays whole through the vertex, and the faces built on both come out
+        // with doubled/unsplit meridian edges (a disc turned about a line through its rim: the rim
+        // circle touches the turned rim at the axis, on the meridian it shares with the swept face).
+        let extra: Vec<(PaveBlockHandle, Vec<i32>)> = {
+            let ds = self.ds();
+            let mut out = Vec::new();
+            for (pb, lv) in mpbli.iter() {
+                let Some(cb) = ds.common_block(pb) else {
+                    continue;
+                };
+                for pbo in cb.borrow().pave_blocks() {
+                    if pbo.id() != pb.id() {
+                        out.push((pbo.clone(), lv.clone()));
+                    }
+                }
+            }
+            out
+        };
+        for (pbo, lv) in extra {
+            let l = mpbli.entry_or_insert_with(&pbo, Vec::new);
+            for nv in lv {
+                if !l.contains(&nv) {
+                    l.push(nv);
+                }
+            }
+        }
+
         self.intersect_ve(&mpbli, false);
     }
 
