@@ -83,14 +83,14 @@
 //! * Prisms of polygons under planar motions: reliable (exact arcs and fitted envelope curves).
 //! * Ring tori under any compound motion whose envelope has transversal self-crossings,
 //!   swallowtail tips, and simple conical points: built when every step can be vouched for.
-//! * Blanks of revolution hobbed by a worm ([`hob`]) whose flanks' contact stays finite over the
-//!   blank (worm wheels).
+//! * Blanks of revolution hobbed by a worm: worm wheels ([`hob`]), and helicon and spiroid face
+//!   gears ([`hob_taper`]).
 //! * Convex polyhedra under any compound motion ([`poly`]): the tumbling cube; cutting a blank of
 //!   revolution, where the parts of the tool certified never to reach the blank are not swept:
 //!   the straight bevel and hypoid gears.
-//! * Refused: other tool shapes (non-convex polyhedra, tapered worms), a face sliding in its own
+//! * Refused: other tool shapes (non-convex polyhedra), a face sliding in its own
 //!   plane at an instant on a part that is swept (the whole bevel pinion tooth at mid-mesh),
-//!   hobs whose flanks' contact runs off to infinity over the blank (helicons), small-angle
+//!   hobs whose flanks' two contacts meet inside the blank, small-angle
 //!   crossings not certified in space, conical points too near an end pose or degenerate, and
 //!   ends of crossings whose continuation is not placed to 1e-8 of the size.
 //!
@@ -107,11 +107,13 @@ pub mod canal;
 pub mod chart;
 pub mod fit;
 pub mod hob;
+pub mod hob_taper;
 pub mod motion;
 pub mod patch;
 pub mod planar;
 pub mod poly;
 pub mod ssi;
+mod thread;
 pub mod trim;
 
 pub use api::{recognize, sweep_solid, sweep_solid_with, Tool};
@@ -342,10 +344,30 @@ pub fn sweep_hob(h: &hob::Hob) -> Result<Shape, EnvelopeError> {
     sweep_hob_report(h).map(|x| x.0)
 }
 
+/// Cuts a blank of revolution with the thread of a worm on a cone turning in mesh with it (a
+/// spiroid gear): [`hob_taper::TaperedHob`].
+pub fn sweep_tapered_hob(h: &hob_taper::TaperedHob) -> Result<Shape, EnvelopeError> {
+    sweep_tapered_hob_report(h).map(|x| x.0)
+}
+
+/// [`sweep_tapered_hob`] with what the construction measured.
+pub fn sweep_tapered_hob_report(h: &hob_taper::TaperedHob) -> Result<(Shape, assemble::Report), EnvelopeError> {
+    let (raw, grids, doubts) = hob_taper::raw_shell(h).map_err(EnvelopeError::Unsupported)?;
+    let built = assemble::solid_from_raw(&raw, &grids)?;
+    doubts.none().map_err(EnvelopeError::Topology)?;
+    Ok(built)
+}
+
 /// [`sweep_hob`] with what the construction measured.
 pub fn sweep_hob_report(h: &hob::Hob) -> Result<(Shape, assemble::Report), EnvelopeError> {
-    let (raw, grids) = hob::raw_shell(h).map_err(EnvelopeError::Unsupported)?;
-    assemble::solid_from_raw(&raw, &grids)
+    // where a flank's contact runs off to infinity in the angle round the worm, the chart along the
+    // worm may hold it
+    let (raw, grids, doubts) = hob::raw_shell(h)
+        .or_else(|why| hob_taper::raw_shell(&h.into()).map_err(|other| format!("{why}; charted along the worm: {other}")))
+        .map_err(EnvelopeError::Unsupported)?;
+    let built = assemble::solid_from_raw(&raw, &grids)?;
+    doubts.none().map_err(EnvelopeError::Topology)?;
+    Ok(built)
 }
 
 #[cfg(test)]
