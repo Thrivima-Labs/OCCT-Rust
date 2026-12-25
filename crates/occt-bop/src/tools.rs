@@ -1241,112 +1241,14 @@ pub fn is_split_to_reverse_with_warn(
 // Tolerance correction (BOPTools_AlgoTools_1.cxx)
 // ---------------------------------------------------------------------------
 
-/// `BOPTools_AlgoTools::CorrectTolerances`.
+/// `BOPTools_AlgoTools::CorrectTolerances` (see [`crate::correct_tolerances`]).
 pub fn correct_tolerances(
     shape: &Shape,
     map_to_avoid: &IndexedSet<ShapeKey>,
     max_tol: f64,
     _run_parallel: bool,
 ) {
-    let bb = BRepBuilder;
-    let mut seen_edges: HashSet<ShapeKey> = HashSet::new();
-    let mut exp_e = Explorer::find(shape, ShapeEnum::Edge);
-    while exp_e.more() {
-        let es = exp_e.current().clone();
-        exp_e.next();
-        let ek = ShapeKey(es.clone());
-        if !seen_edges.insert(ek.clone()) || map_to_avoid.contains(&ek) {
-            continue;
-        }
-        if let Some(e) = es.as_edge() {
-            let (c3d_opt, loc_e, _, _) = brep_tool::curve(&e);
-            if let Some(c3d) = c3d_opt {
-                let mut it_v = occt_topo::topods::Iterator::new(&es, false, true);
-                while it_v.more() {
-                    if let Some(v) = it_v.value().as_vertex() {
-                        if !map_to_avoid.contains(&ShapeKey(v.as_shape().clone())) {
-                            if let Ok(t) = brep_tool::parameter(&v, &e) {
-                                if let Ok(mut pc) = c3d.value(t) {
-                                    if !loc_e.is_identity() {
-                                        pc.transform(loc_e.transformation());
-                                    }
-                                    let pv = brep_tool::pnt(&v);
-                                    let d = pv.distance(&pc);
-                                    let tol_v = brep_tool::tolerance_vertex(&v);
-                                    if d > tol_v && d < max_tol {
-                                        let _ = bb.update_vertex_tol(&v, d);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    it_v.next();
-                }
-            }
-        }
-    }
-
-    let mut exp_f = Explorer::find(shape, ShapeEnum::Face);
-    while exp_f.more() {
-        let fs = exp_f.current().clone();
-        exp_f.next();
-        let Some(f) = fs.as_face() else {
-            continue;
-        };
-        let (Some(surf), loc_f) = brep_tool::surface(&f) else {
-            continue;
-        };
-        let is_plane = matches!(surf.as_ref(), Surface::Plane(_));
-        let mut exp_fe = Explorer::find(&fs, ShapeEnum::Edge);
-        while exp_fe.more() {
-            let es = exp_fe.current().clone();
-            exp_fe.next();
-            if map_to_avoid.contains(&ShapeKey(es.clone())) {
-                continue;
-            }
-            if let Some(e) = es.as_edge() {
-                if brep_tool::degenerated(&e) {
-                    continue;
-                }
-                let (c3d_opt, loc_e, t1, t2) = brep_tool::curve(&e);
-                let (c2d_opt, p1, p2, _) = brep_tool::curve_on_surface(&e, &f);
-                if let (Some(c3d), Some(c2d)) = (c3d_opt, c2d_opt) {
-                    let tol_e = brep_tool::tolerance_edge(&e);
-                    let mut max_d = tol_e;
-                    let n = if is_plane
-                        && matches!(c3d.as_ref(), occt_geom::Curve::Line(_))
-                        && matches!(c2d.as_ref(), Curve2d::Line(_))
-                    {
-                        1
-                    } else {
-                        11
-                    };
-                    for k in 0..=n {
-                        let frac = (k as f64) / (n as f64);
-                        let t3 = t1 + (t2 - t1) * frac;
-                        let t2d = p1 + (p2 - p1) * frac;
-                        if let (Ok(mut p3), Ok(uv)) = (c3d.value(t3), c2d.value(t2d)) {
-                            if let Ok(mut ps) = surf.value(uv.x(), uv.y()) {
-                                if !loc_e.is_identity() {
-                                    p3.transform(loc_e.transformation());
-                                }
-                                if !loc_f.is_identity() {
-                                    ps.transform(loc_f.transformation());
-                                }
-                                let d = p3.distance(&ps);
-                                if d > max_d {
-                                    max_d = d;
-                                }
-                            }
-                        }
-                    }
-                    if max_d > tol_e && max_d < max_tol {
-                        let _ = bb.update_edge_tol(&e, max_d);
-                    }
-                }
-            }
-        }
-    }
+    crate::correct_tolerances::correct_tolerances(shape, map_to_avoid, max_tol);
 }
 
 /// `BOPTools_AlgoTools::CorrectShapeTolerances`: enforce `tol(V) >= tol(E) >= tol(F)`.
