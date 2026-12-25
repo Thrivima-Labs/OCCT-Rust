@@ -10,11 +10,12 @@ measured by `occt-gprop` and combined by `occt-bop`.
 ## Public API
 
 ```rust
-// the tool as a solid: a prism of a polygon, or a ring torus (recognised from its faces)
+// the tool as a solid: a prism of a polygon, a ring torus or a convex polyhedron (recognised
+// from its faces; a convex prism under a motion that keeps it in no plane is swept as a polyhedron)
 pub fn sweep_solid(tool: &Shape, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError>;
 pub fn sweep_solid_with(tool: &Shape, motion: &CompoundMotion, t0: f64, t1: f64,
                         work: &Shape, op: Op /* Cut | Common | Fuse */) -> Result<Shape, EnvelopeError>;
-pub fn recognize(tool: &Shape) -> Result<Tool /* Prism(PrismTool) | Torus(CanalTool) */, EnvelopeError>;
+pub fn recognize(tool: &Shape) -> Result<Tool /* Prism(PrismTool) | Torus(CanalTool) | Polyhedron(Polyhedron) */, EnvelopeError>;
 
 // the tool as numbers
 pub fn sweep_prism(tool: &PrismTool, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError>;
@@ -23,6 +24,21 @@ pub fn sweep_prism_with(tool: &PrismTool, motion: &CompoundMotion, t0: f64, t1: 
 pub fn sweep_canal(tool: &canal::CanalTool, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError>;
 pub fn sweep_canal_report(tool: &canal::CanalTool, motion: &CompoundMotion, t0: f64, t1: f64)
     -> Result<(Shape, assemble::Report), EnvelopeError>;
+// a convex polyhedron under any rigid motion
+pub fn sweep_polyhedron(tool: &poly::Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError>;
+pub fn sweep_polyhedron_report(tool: &poly::Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64)
+    -> Result<(Shape, assemble::Report), EnvelopeError>;
+pub struct poly::Polyhedron { vertices: Vec<V3>, faces: Vec<Vec<usize>> /* counter-clockwise from outside */ }
+Polyhedron::from_loops(loops: &[Vec<V3>]) -> Result<Polyhedron, String>  // corners merged, loops turned outward
+Polyhedron::cuboid(lo: V3, hi: V3) -> Polyhedron
+Polyhedron::prism(frame: &planar::Frame, profile: &[P2], z0: f64, z1: f64) -> Result<Polyhedron, String>
+Polyhedron::check(&self) -> Result<(), String>            // closed, convex, faces planar
+// a blank of revolution about z less what a convex polyhedron passes through (gear cutting)
+pub fn cut_revolved_blank(blank: &poly::RevolvedBlank, tool: &poly::Polyhedron, motion: &CompoundMotion,
+                          t0: f64, t1: f64) -> Result<Shape, EnvelopeError>;
+pub fn cut_revolved_blank_report(/* same */) -> Result<(Shape, assemble::Report), EnvelopeError>;
+pub struct poly::RevolvedBlank { profile: Vec<[f64; 2]> /* (ρ, z) polygon, turned about z */ }
+RevolvedBlank::sd(&self, x: V3) -> f64                    // signed distance, negative inside
 // a blank of revolution about z cut by a worm's thread turning in mesh with it, over whole turns
 pub fn sweep_hob(h: &hob::Hob) -> Result<Shape, EnvelopeError>;
 pub fn sweep_hob_report(h: &hob::Hob) -> Result<(Shape, assemble::Report), EnvelopeError>;
@@ -71,7 +87,14 @@ CompoundMotion::speed_bound(&self, x: V3, tmax: f64) -> f64
   the corners' paths (exact arcs), the sides' envelopes (the foot of the perpendicular from the
   instantaneous centre, fitted), the end poses' sides; cut at every crossing, each piece classified by
   the exact membership test, kept loops built into planar faces (several pieces become a compound)
-  and extruded. Workpieces spanned by the tool are combined section by section.
+  and extruded. Workpieces spanned by the tool are combined section by section. Under a steady
+  turn (one turn about a line square to the plane, as `simplified()` leaves coaxial turns) every
+  path and envelope is a circle about the centre, taken by angle as an exact arc. Candidates that
+  run over each other along a stretch (the far corners of a tool symmetric about a line through
+  the centre share a circle) are cut where each one's ends lie on the other (analytic curves that
+  agree along an interval agree as far as both run), and the later one's repeated stretch is
+  dropped; it used to be refused. The steady route of `occt-solidsweep` is not on this branch, so
+  `sweep_solid` keeps steady planar motions on this exact planar route.
 - **Canal** (`canal.rs`): a ring torus is a ball swept round a circle, so its sweep is `Σ ⊕ B_r` with
   `Σ` the surface the spine circle sweeps, `σ(θ, t) = M(t) c(θ)`. The envelope is closed-form: the
   offsets `σ ± r n` and the half-tori at the end poses, glued into a closed *raw boundary* with an exact
@@ -148,11 +171,18 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 | ring torus whose sheets cross at small angles (down to sin ≈ 1e-6) | built when the crossing is certified in space (`near-orthogonal` tumbles) |
 | blank of revolution hobbed by a worm whose flanks' contact stays finite over the blank (worm wheel) | built, matches two kernels to 1e-9 |
 | hob whose flanks' contact runs off to infinity across the blank (helicon) | refused |
-| polyhedra other than prisms under non-planar motions (tumbling cube, prisms under crossed axes), bevel/hypoid/spiroid gears, tapered threads | refused (`Unsupported`) |
+| convex polyhedron, any compound motion (tumbling cube, prisms under crossed axes) | built when every step is vouched for; the tumbling cube passes |
+| convex polyhedron cutting a blank of revolution (`cut_revolved_blank`: bevel and hypoid gears) | built when every step is vouched for; tool parts certified never to reach the blank are not swept; the hypoid passes |
+| a face sliding in its own plane at an instant, on a part that reaches the work (`sweep_polyhedron` of the whole bevel tooth) | refused (`Unsupported`, names the time) |
+| non-convex polyhedra, spiroid gears, tapered threads | refused (`Unsupported`) |
 
 ## Tests
 
-`cargo test --release -p occt-envelope`: 31 pass (worm wheel against the two-kernel mean, coaxial turns, near-orthogonal and the tube ×1.1 tumbles included) — known volumes for prisms turned about a corner and
+`cargo test --release -p occt-envelope`: 44 pass (a centred box turned about an outside axis, one
+turn and coaxial turns, and the same overlap through the general planar route, against the closed
+form; the torus tumble at tube ×1.105, and at ×1.11, ×1.13, ×1.15 on
+the fine scan; the bevel and hypoid gears cut from their blanks; the tumbling cube, directly and through
+`sweep_solid` from a box; a cube slid aslant in closed form; the bevel tooth's refusal; worm wheel against the two-kernel mean, coaxial turns, near-orthogonal and the tube ×1.1 tumbles included) — known volumes for prisms turned about a corner and
 about an outside axis, a plate cut by a turning bar (compound of two solids), a torus slid along its
 axis (volume and area to 1e-8, also through `sweep_solid` from an `occt-prim` torus), the motion's
 second derivative, the sheets' closed-form derivatives, the conical-point layout of the crossed tumble
@@ -174,6 +204,9 @@ two-kernel consensus to 1e-9 (optimised builds only: about 3 minutes unoptimised
 | swept/worm-wheel-hobbed-by-its-worm | pass (volume 8.8e-10, area 1.5e-9 from the two-kernel mean, through STEP) | 7 s |
 | swept/helicon-face-gear-hobbed-by-its-worm | refused (flank contact runs off to infinity across the ring) | 0.1 s |
 | swept/plus-cut-wheel (planar, prism Boolean) | pass | 0.6 s (was 9.7 s) |
+| swept/tumbling-cube | pass (volume 2.6e-10, area 6.0e-10 from the two-kernel consensus, through STEP) | 1.2 s |
+| swept/straight-bevel-gear-cut-by-its-pinion | built (unsettled: volume 11803.804464, area 5510.103282; integrating the membership test along lines gives 11803.81) | 0.7 s |
+| swept/hypoid-gear-cut-by-its-pinion | pass (volume 4.1e-10, area 1.0e-9 from the two-kernel consensus, through STEP) | 3.0 s |
 
 Times come from a shared machine under load (load average 12 to 20 on 16 cores). The tip charts
 and the exact solves on soft crossing segments cost about 0.3 to 1 s per tumbling case. Planar
@@ -188,9 +221,60 @@ tumbling tori were swept by hand instead. Each of the four was run at tube radiu
 ×1.0000001, and at motion range ×0.93 and ×1.07 (the tumble example's `TUBE=` and `SPAN=`), which
 is 20 variants. All 20 now build. The last refusal was a crossing at sin 9.9e-4 (the torus at tube
 ×1.1); it built once small-angle crossings were certified in space, and its volume is smooth in the
-tube radius to 5e-10 (second differences over steps of 5e-4). Tube ×1.09, ×1.105 and ×1.11 (not
-bench numbers) still refuse: a degenerate end of a crossing whose continuation is uncertain to
-1–2.6e-8.
+tube radius to 5e-10 (second differences over steps of 5e-4). Tube ×1.09 and ×1.105 (not bench
+numbers) refused too: a degenerate end of a crossing whose continuation was uncertain to
+1–3e-8. The continuation interpolated five nodes over the short range where they are accurate
+(the crossing's run on that pair of patches starts at a seam, a few thousandths from the end);
+it now fits polynomials in the distance to the end by least squares to nodes three times as
+dense, each weighted by its accuracy in space, and compares degrees 4 and 3. Both build now,
+and a fine scan of the torus tumble over tube ×1.08 … ×1.1075 in steps of 0.0025 (volumes by
+`volume_properties_eps` 1e-9) has volume third differences constant at 6.4e-8 to 1e-9 and area
+third differences at −1.0e-7 to 4e-9: no step in the curve where the trimming changes. Past it
+the margin was thin: ×1.1095, ×1.11, ×1.12 and ×1.13 refused, the end uncertain to 1.0–1.1e-8
+against 1e-8, and ×1.14, ×1.15 refused classifying a piece.
+
+*The blown-up system does not apply there.* These ends are where the envelope's cuspidal edge
+meets the end pose's characteristic, on the G1 glue to the end cap: one patch parameter runs to
+the glue as r², the other as r. The two sheets' tangent planes agree along the whole glue, so the
+first-order blown-up system `(F(m + r e) − F(m − r e)) / r` vanishes at every glue point, not only
+at the end: it does not fix the end, and its nodes' error still grows as 1/r².
+
+*The cause, and the fix.* The crossing's run on that pair of patches starts at a periodic seam a
+few thousandths from the end, so the accurate nodes spanned only a factor 4.4 in distance. Nodes
+now walk on past the run's start, across sides whose formula carries on into the glued patch
+(checked in space to 1e-12 of the size), on the same branch (no jump wider than the stride), out to
+r = 0.05; the fit is degree 5 against degree 4 over 16 times the lowest node's distance (of the
+degree/span pairs tried, the smallest worst uncertainty: 5.1e-10). Ends across ×1.08 … ×1.15 are
+now placed to 6.3e-10 or better, a sixteenth of the 1e-8 allowed.
+
+*×1.14 and ×1.15* refused for another reason: the canal's membership test sampled the path (4000
+times, a margin of 1.25 on the sampled twist), and put a sheet point 7e-10 outside. It is now
+certified: a walk over t stepping by f/V (Lipschitz, V bounding the pulled-back point's speed) or,
+where longer, by a tangent parabola whose bend is bounded by c₂ = V²·max(1/r, 2/s) + A (the
+circle-distance Hessian's eigenvalues are 0, 1/ρ and (s − R)/(ρ s); A bounds the pulled-back
+point's acceleration), capped at s/(2V). Tumbles cost 2.7–3.2 s instead of 1.7 s.
+
+The scan over ×1.08 … ×1.15 in steps of 0.0025 (29 tubes, `volume_properties_eps` 1e-9) all build:
+
+| tube × | volume | area |
+|---|---|---|
+| 1.0800 | 27.691343612899 | 61.643142181335 |
+| 1.0900 | 28.000338389055 | 61.954906206755 |
+| 1.1000 | 28.310894048705 | 62.267494481946 |
+| 1.1050 | 28.466758493911 | 62.424095695923 |
+| 1.1075 | 28.544837593877 | 62.502472731314 |
+| 1.1100 | 28.623014696914 | 62.580900593984 |
+| 1.1125 | 28.701289866497 | 62.659379189490 |
+| 1.1200 | 28.936704407564 | 62.895118472500 |
+| 1.1300 | 29.251967225006 | 63.210142376261 |
+| 1.1400 | 29.568807165581 | 63.525966843592 |
+| 1.1500 | 29.887228219041 | 63.842586686693 |
+
+Volume third differences over the 29 lie in 6.19e-8 … 6.47e-8, area third differences in
+−1.05e-7 … −7.4e-8: one smooth curve, no step where the trimming changes.
+
+`a_tube_past_the_bench_builds_on_its_smooth_curve` locks in ×1.105, and
+`tubes_to_one_fifteen_build_on_the_scan` ×1.11, ×1.13 and ×1.15 against this table.
 
 The sweep found three refusals with general causes, now fixed:
 
@@ -225,7 +309,44 @@ The sweep found three refusals with general causes, now fixed:
   `(−∞, t_c]` and has to be glued to the flank blown up at that point, as the canal's conical
   points are. Spiroid and tapered threads need tapered worms, bevel and hypoid the polyhedral
   sheets below.
-- Polyhedral tools under spatial motions (tumbling cube, a prism under crossed axes, the bevel and
-  hypoid cutters) need face/edge/vertex envelope sheets: on a planar face the characteristic line
-  is linear in the point, so face sheets are ruled between vertex events, edge sheets are the
-  edges' line-swept envelopes and vertex sheets their paths; births need collapsed patch sides.
+- Polyhedral tools (`poly`). Seen from the tool a body point moves at `W = ω_b × p + v_b`; face
+  `j` bounds the swept solid where `g_j = W · n_j = 0`, a segment across it (linear in `p`), an
+  edge where its faces' `g` differ in sign, a vertex where its faces' do. The events are a
+  face's segment passing a corner (`g_j(v, t) = 0`) and an edge's velocity running along it
+  (`g_j g_k' − g_j' g_k = 0` on the edge). Between events the face, edge and vertex sheets are
+  ruled and closed-form; face and edge sheets meet tangentially at contact points, and a segment
+  born at a corner is a patch side collapsed to a point (`RawShell::collapsed`). Sheets born
+  together at a point touch there at a vanishing angle: the SSI ends crossings at such shared
+  corners, takes seeds near them only where the second sheet resolvably changes sides, and
+  classification falls back to longer normal steps where the shortest cannot be told from the
+  other sheet. Membership: `min_t max_j (n_j · M(t)⁻¹x − d_j)`, walked in steps over which some
+  face's tangent parabola (bend bounded by the sampled twist and its rate) proves it stays
+  positive. Sampling missed narrow dips (an edge's two passes close together by its pinch point)
+  and misclassified pieces; Lipschitz steps were 20–40 times slower, since the minima are
+  tangential.
+- Gear cutting (`cut_revolved_blank`). The raw boundary is the blank's shell (hob's quartered
+  revolution patches) and the sheets of the tool's faces, edges and corners that ever reach the
+  blank; membership is "in the blank, outside the swept set" and `RawShell::work_sd` lets trim
+  settle pieces outside the blank without stepping near the sheets that cross them. A part is
+  certified clear (σ = size/64: points sampled to σ, paths stepped by at most 2σ, every sample
+  farther than 2σ + its own spacing from the blank; end poses farther than the spacing), so it is
+  not swept and its events cannot arise. Sides left without a partner lie on clear parts and are
+  free, each checked outside the blank by bisected chords. Faces through the centre of a
+  spherical motion sweep their contact line onto a whole edge at once: the face's sheet hands
+  over to the edge's there.
+- The straight bevel pinion: at t = 0 the motion turns about the line of contact (ω_b ∥ the
+  tooth's end faces' normal), so those faces slide in their own plane. Along that line the face
+  sheet stays regular across t* (a cubic inflection), but the face at t* touches the neighbouring
+  sheets tangentially, so sweeping the whole tooth is still refused. In the gear case these end
+  faces never reach the blank (spherical motion keeps distances from the apex), so the cut leaves
+  them out and builds. A tool whose sliding face does reach the work still needs the face as a
+  sheet of its own at the instant (a planar patch glued to the edge sheets either side).
+- The hypoid pinion now passes through the cut. What it needed, all general: the finest normal
+  step at which all three samples of a trimming piece agree settles it (a longer step reached
+  past a third sheet a hair beside the curve, where two near-parallel edge sheets cross the
+  blank's face); a crossing that runs into a collapsed side ends on it (snapping to a corner of
+  both had run the curve along the side, parameters that do not move in space, which no curve fit
+  follows); and collapsed sides join loops in stretches split where kept pieces end on them. Its
+  degenerate ends are placed to 4.8e-10. No crossing needed a march along a small-angle
+  stretch: the smallest angles (sin down to 1.7e-6) are where two sheets born at one point leave
+  it, which the shared-corner handling above already covers.

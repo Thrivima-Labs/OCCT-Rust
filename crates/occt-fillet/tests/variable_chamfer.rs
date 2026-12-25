@@ -170,3 +170,41 @@ fn other_edges_are_refused() {
     mk.build();
     assert!(!mk.is_done());
 }
+
+#[test]
+fn every_edge_of_a_swept_block() {
+    // A 40 × 20 rectangle swept 10 up: the prism's side faces list their two laterals, then the
+    // caps' edges, not in chain order. Each straight edge chamfered 1 → 3 on one face and 2 → 1
+    // on the other loses L/2 · (a₀b₀ + (a₀Δb + b₀Δa)/2 + ΔaΔb/3) = L · 17/12 whichever way round.
+    use occt_brepbuilder::{make_face, MakeFace, MakePolygon};
+    use occt_gp::{Pln, Vec3};
+    let pts =
+        [(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)].map(|(x, y)| Pnt::new(x, y, 0.0));
+    let poly = MakePolygon::from_points(&pts, true).unwrap();
+    let face = MakeFace::surface_wire(
+        &make_face::plane(&Pln::from_pnt_dir(Pnt::new(0.0, 0.0, 0.0), Dir::DZ)),
+        poly.wire().unwrap(),
+        true,
+    )
+    .unwrap()
+    .face_result()
+    .unwrap()
+    .clone();
+    let block =
+        occt_prim::prism::MakePrism::new(face.as_shape(), &Vec3::new(0.0, 0.0, 10.0), false, true)
+            .unwrap()
+            .shape;
+    assert!((volume(&block) - 8000.0).abs() < 1e-9);
+    for e in edges(&block) {
+        let (a, b) = top_exp::vertices(&e, false);
+        let len = brep_tool::pnt(&a).distance(&brep_tool::pnt(&b));
+        let f = faces_of(&block, &e).remove(0);
+        let s = chamfered(&block, (1.0, 3.0), (2.0, 1.0), &e, &f);
+        let want = 8000.0 - len * 17.0 / 12.0;
+        assert!(
+            (volume(&s) - want).abs() < 1e-9 * 8000.0,
+            "edge of length {len}: {} vs {want}",
+            volume(&s)
+        );
+    }
+}

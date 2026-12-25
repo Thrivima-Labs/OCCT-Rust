@@ -462,6 +462,7 @@ dependencies = [
 name = "occt-gprop"
 version = "0.1.0"
 dependencies = [
+ "occt-bnd",
  "occt-bspl",
  "occt-geom",
  "occt-gp",
@@ -687,6 +688,7 @@ dependencies = [
  "occt-geom",
  "occt-gp",
  "occt-gprop",
+ "occt-projapprox",
  "occt-sewing",
  "occt-shapediff",
  "occt-testkit",

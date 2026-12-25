@@ -4,7 +4,9 @@
 //!
 //! * a prism (two parallel plane polygons joined by plane sides) under a planar motion (every
 //!   turn about a line parallel to the prism's direction, slides square to it): [`crate::planar`];
-//! * a ring torus under any rigid motion: [`crate::canal`] and the 3D trimming pipeline.
+//! * a ring torus under any rigid motion: [`crate::canal`] and the 3D trimming pipeline;
+//! * any other convex solid bounded by planes, or a convex prism under a motion that is not
+//!   planar for it: [`crate::poly`] (face, edge and vertex sheets) and the same pipeline.
 //!
 //! Anything else is refused with [`EnvelopeError::Unsupported`], whose message says what was
 //! found, so a user interface can show it as it is.
@@ -12,7 +14,8 @@
 use crate::canal::{CanalTool, CircleSpine};
 use crate::motion::{cross, dot, norm, sub, unit, CompoundMotion, V3};
 use crate::planar::{Frame, Op, Region, P2};
-use crate::{sweep_canal, sweep_prism, sweep_prism_with, EnvelopeError, PrismTool, PrismWork};
+use crate::poly::Polyhedron;
+use crate::{sweep_canal, sweep_polyhedron, sweep_prism, sweep_prism_with, EnvelopeError, PrismTool, PrismWork};
 use occt_geom::{GeomCurve, Surface};
 use occt_topo::brep::tool as bt;
 use occt_topo::top_exp::{self, Explorer};
@@ -25,6 +28,8 @@ pub enum Tool {
     Prism(PrismTool),
     /// A ring torus: the points within `r` of a circle.
     Torus(CanalTool),
+    /// A convex solid bounded by planes.
+    Polyhedron(Polyhedron),
 }
 
 fn v3(p: occt_gp::Pnt) -> V3 {
@@ -96,9 +101,54 @@ pub fn recognize(tool: &Shape) -> Result<Tool, EnvelopeError> {
     }
     let mut prisms = prisms(&fs)?;
     if prisms.is_empty() {
-        return Err(EnvelopeError::Unsupported("a solid bounded by planes that is not a prism".into()));
+        return polyhedron(&fs).map(Tool::Polyhedron);
     }
     Ok(Tool::Prism(prisms.swap_remove(0)))
+}
+
+/// A solid bounded by planes read as a convex polyhedron: each face's corners in order round
+/// its one loop (straight edges only).
+fn polyhedron(fs: &[Face]) -> Result<Polyhedron, EnvelopeError> {
+    let mut loops = Vec::new();
+    for f in fs {
+        let es = edges(f.as_shape());
+        let mut segs: Vec<(V3, V3)> = Vec::new();
+        for e in &es {
+            let (a, b) = top_exp::vertices(e, true);
+            let (pa, pb) = (v3(bt::pnt(&a)), v3(bt::pnt(&b)));
+            let (c, loc, f0, f1) = bt::curve(e);
+            if let Some(c) = c {
+                let m = c.value(0.5 * (f0 + f1)).map_err(|e| EnvelopeError::Kernel(format!("an edge of the tool: {e:?}")))?;
+                let m = v3(m.transformed(loc.transformation()));
+                let mid = [(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0, (pa[2] + pb[2]) / 2.0];
+                if norm(sub(m, mid)) > 1e-7 * (1.0 + norm(sub(pa, pb))) {
+                    return Err(EnvelopeError::Unsupported("a solid bounded by planes with a curved edge".into()));
+                }
+            }
+            segs.push((pa, pb));
+        }
+        if segs.is_empty() {
+            return Err(EnvelopeError::Unsupported("a face of the tool without edges".into()));
+        }
+        let close = |a: V3, b: V3| norm(sub(a, b)) <= 1e-7 * (1.0 + norm(a));
+        let mut lp = vec![segs[0].0, segs[0].1];
+        let mut used = vec![false; segs.len()];
+        used[0] = true;
+        while lp.len() <= segs.len() {
+            let last = *lp.last().unwrap();
+            let Some(k) = (0..segs.len()).find(|&k| !used[k] && (close(segs[k].0, last) || close(segs[k].1, last))) else { break };
+            used[k] = true;
+            lp.push(if close(segs[k].0, last) { segs[k].1 } else { segs[k].0 });
+        }
+        if used.iter().any(|u| !u) || !close(*lp.last().unwrap(), lp[0]) {
+            return Err(EnvelopeError::Unsupported("a face of the tool with holes or more than one loop (not a convex polyhedron)".into()));
+        }
+        lp.pop();
+        loops.push(lp);
+    }
+    let p = Polyhedron::from_loops(&loops).map_err(EnvelopeError::Unsupported)?;
+    p.check().map_err(|e| EnvelopeError::Unsupported(format!("a solid bounded by planes that is not a prism, and {e}")))?;
+    Ok(p)
 }
 
 /// Every way of reading a solid bounded by planes as a prism (a box reads three ways).
@@ -177,7 +227,14 @@ fn tool_for(tool: &Shape, motion: &CompoundMotion) -> Result<Tool, EnvelopeError
     match recognize(tool)? {
         Tool::Prism(first) => {
             let all = prisms(&faces(tool))?;
-            Ok(Tool::Prism(all.into_iter().find(|p| motion.is_planar(p.frame.normal)).unwrap_or(first)))
+            if let Some(p) = all.into_iter().find(|p| motion.is_planar(p.frame.normal)) {
+                return Ok(Tool::Prism(p));
+            }
+            // no reading as a prism the motion keeps in its plane: a convex one is a polyhedron
+            match Polyhedron::prism(&first.frame, &first.profile, first.z0, first.z1) {
+                Ok(p) if p.check().is_ok() => Ok(Tool::Polyhedron(p)),
+                _ => Ok(Tool::Prism(first)),
+            }
         }
         t => Ok(t),
     }
@@ -196,6 +253,7 @@ pub fn sweep_solid(tool: &Shape, motion: &CompoundMotion, t0: f64, t1: f64) -> R
     match tool_for(tool, motion)? {
         Tool::Prism(p) => sweep_prism(&p, motion, t0, t1),
         Tool::Torus(c) => sweep_canal(&c, motion, t0, t1),
+        Tool::Polyhedron(p) => sweep_polyhedron(&p, motion, t0, t1),
     }
 }
 
@@ -343,5 +401,23 @@ mod tests {
         // a prism under a motion that tips its direction
         let tool = MakeBox::new(1.0, 1.0, 1.0).solid().unwrap().into_shape();
         assert!(matches!(sweep_solid(&tool, &m, 0.0, 1.0), Err(EnvelopeError::Unsupported(_))));
+    }
+
+    /// A box under turns about crossed axes is read as a convex polyhedron (no reading as a
+    /// prism suits the motion) and swept by its face, edge and vertex sheets: brep-bench
+    /// `swept/tumbling-cube`, whose numbers next.BREP and cadrs agree on to 4.6e-10.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn a_box_under_crossed_turns_is_swept_as_a_polyhedron() {
+        let tool = MakeBox::from_pnt(&occt_gp::Pnt::new(2.4, -0.6, 1.4), 1.2, 1.2, 1.2).solid().unwrap().into_shape();
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.25).turn([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], -1.0);
+        assert!(matches!(tool_for(&tool, &m).unwrap(), Tool::Polyhedron(_)));
+        let a = 75f64.to_radians();
+        let s = sweep_solid(&tool, &m, -a, a).unwrap();
+        let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+        let ar = occt_gprop::brep_gprop::surface_properties_eps(&s, 1e-9, false).unwrap().0.mass();
+        let (ev, ea) = (11.099319388249999, 35.165280050899995);
+        assert!((v - ev).abs() < 1e-8 * ev, "volume {v} vs {ev}");
+        assert!((ar - ea).abs() < 1e-8 * ea, "area {ar} vs {ea}");
     }
 }

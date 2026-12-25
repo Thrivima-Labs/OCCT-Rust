@@ -57,7 +57,7 @@ Speed ratios are OCCT time ÷ Rust time where the reports give them that way; se
 
 | Crate | What | Tests | Report |
 |---|---|---|---|
-| occt-envelope | Solids swept by a tool under a compound rigid motion (turns about fixed, possibly skew lines and slides, one parameter) and their Booleans with a workpiece. Prisms of polygons under planar motions (exact section-by-section Booleans); ring tori under any compound motion: closed-form offset sheets of the spine's swept surface, conical points blown up, self-crossings traced exactly, global trimming against the exact swept set, shared-edge B-rep with measured tolerances (surfaces 1e-10, curves 1e-10 of the size); the faces meeting at a swallowtail's tip rebuilt over regular graph charts, so readers of the STEP file (brep-bench's harness/mass) agree with occt-gprop to 1e-9. Entry point `sweep_solid(tool: &Shape, motion: &CompoundMotion, t0, t1)`; refusals are `EnvelopeError` with a message for the user. brep-bench: tumbling-torus half-turn and thin pass, torus and full-turn built (unsettled; agree with leancad to 6e-10), near-orthogonal tumbles built (small-angle crossings certified in space), crossed tumbles refused; worm wheel hobbed by its worm passes (`sweep_hob`, 1e-9 of the two-kernel mean), helicon refused; steady compound motions (coaxial turns) reduced to one step | 31 pass | [occt-envelope.md](occt-envelope.md) |
+| occt-envelope | Solids swept by a tool under a compound rigid motion (turns about fixed, possibly skew lines and slides, one parameter) and their Booleans with a workpiece. Prisms of polygons under planar motions (exact section-by-section Booleans); convex polyhedra and ring tori under any compound motion: closed-form offset sheets of the spine's swept surface, conical points blown up, self-crossings traced exactly, global trimming against the exact swept set, shared-edge B-rep with measured tolerances (surfaces 1e-10, curves 1e-10 of the size); the faces meeting at a swallowtail's tip rebuilt over regular graph charts, so readers of the STEP file (brep-bench's harness/mass) agree with occt-gprop to 1e-9. Entry point `sweep_solid(tool: &Shape, motion: &CompoundMotion, t0, t1)`; refusals are `EnvelopeError` with a message for the user. brep-bench: tumbling-torus half-turn and thin pass, torus and full-turn built (unsettled; agree with leancad to 6e-10), near-orthogonal tumbles built (small-angle crossings certified in space), crossed tumbles refused; worm wheel hobbed by its worm passes (`sweep_hob`, 1e-9 of the two-kernel mean), helicon refused; steady compound motions (coaxial turns) reduced to one step; convex polyhedra under any compound motion (`sweep_polyhedron`: face, edge and vertex sheets, collapsed patch sides, a membership walk certified by tangent parabolas): tumbling cube passes; a blank of revolution cut by one (`cut_revolved_blank`: tool parts certified never to reach the blank are not swept): hypoid passes (4e-10 through STEP), straight bevel built (unsettled); planar candidates overlapping along a stretch (a symmetric tool's corners on one circle) cut and merged, steady turns as exact arcs | 44 pass | [occt-envelope.md](occt-envelope.md) |
 
 ## Running
 
@@ -318,6 +318,37 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- bopds: `MakePCurveOnFace` on a surface of revolution, when the generic projection's pcurve comes out more than
+  1e-3 (and ten times the requested tolerance) away from the edge, also projects through the meridian: each sampled
+  point goes to the basis parameter whose (distance from the axis, height) image is nearest, and to the angle about
+  the axis from that basis point's radial direction; 65 Chebyshev-spaced samples are interpolated, and the closer of
+  the two pcurves is kept. OCCT loses itself near a parallel along which the surface is singular (the basis curve's
+  tangent along the turning direction), e.g. the swung seam circle of a ball-end cutter at its top and bottom:
+  `BOPTools_AlgoTools2D::Make2D` gives 8.0 there for an arc lying on the face, the meridian path 1.1e-5
+  (`tests/pcurve_on_revolution.rs`). In the 5-axis dome's step-1970 pair this replaces OCCT's 9.47 edge/vertex
+  tolerance by 2.05e-2; the result then fails BRepCheck's 2D closure at that vertex (the 0.0198 3D gap of a
+  tangential triple point maps to a 0.04 parametric gap at the singular parallel), which OCCT's 9.47 hid.
+- fillet (rolling ball, custom path): the station solver may carry a bounded B-spline face past its natural
+  parameter range by 4 radii (through the surface's resolution, at most half the range), evaluating the end spans'
+  polynomials, as OCCT's walk carries on past a face boundary before the blend is cut at the face where the edge
+  ends. Before, the solver was clamped to the natural range and the last station of the 3DBenchy hull's stem and
+  transom edges (contacts leaning past the deck cap) found no section; now the three rounds agree with OCCT's to
+  4e-8 in volume and area (`tests/benchy_hull_rounds.rs`).
+- inttools: the coaxial path (`coaxial.rs`) now also takes a surface of revolution whose basis curve leaves the
+  meridian plane (the seam circle of a ball-end cutter, square to its axis, swung about a line across it). Its
+  meridian is the image of the basis curve under p -> (|radial(p)|, h(p)), with the basis parameter; it is fitted by a
+  C1 piecewise cubic Hermite B-spline through exact values and derivatives, every span checked against the exact image
+  at seven interior points to 1/1000 of the tolerance (halved until it passes; refused past 4096 spans or within the
+  tolerance of the axis). Crossings found on the fit are refined by Newton on the exact images (kept only when the gap
+  shrinks, skipped near tangency), the circle is placed through the exact image, and its pcurve on such a face is the
+  exact iso-line v = w with the u origin at the angle of the basis point at w. Fitted meridians that run together (a
+  tangent zone, found on samples before the 2D intersector, which is slow on long coincident fits) go to the walk as
+  before. OCCT walks these pairs: on the five-axis
+  dome a torus face left by one ball-end pass and the swung seam of a later pass meet only along their common bounding
+  parallel, tangentially, and OCCT returns eight curves, five out of tolerance by 0.02 to 21.6 mm (a dozen vertices
+  then merge into one of tolerance 58, and our faithful port gave an empty result). Here: one circle, tolerance
+  2.7e-14. `occt-inttools/tests/ff_coaxial_fitted_meridian.rs` (that face pair), `occt-bop/tests/
+  coaxial_off_plane_meridian.rs` (closed-form volumes of the turned off-plane half disc against the torus it touches).
 - bopds: the pave filler checks, as its last step, that each section edge ends where a section can end
   (`PaveFiller::check_section_ends`, pave_filler_section_ends.rs). A curve where two faces cross runs until it leaves one
   of them, where a boundary edge of that face crosses the other face, so its end is on a split of that edge, on an edge
@@ -443,7 +474,28 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   opposes the face's; the edges lying wholly past it (parallels only) shrink to one degenerated edge at the
   apex, the generatrices crossing it end there, as OCCT builds a face that had a degenerated edge; a face
   whose other edges cross the apex is refused. The degenerated edge is not shared with tangent neighbours.
-  Exact to 1e-15 against the closed form: `occt-offset/tests/engine_arc.rs`.
+  Exact to 1e-15 against the closed form: `occt-offset/tests/engine_arc.rs`. This also lets `MakeThickSolid`
+  shell a ball-tipped cone open past its tip. OCCT 8.0.2 fails there with `BRepOffset_UnknownError`: its open
+  offset shell (the cone's top circle moved onto the other nappe) is dropped by `SelectShells`, and no offset
+  face is left. Checked in `occt-offset/tests/engine_caps.rs`, exact to 1e-15 against the closed form.
+- offset (general engine, `engine/loops.rs`, caps): `BRepOffset_MakeLoops::BuildOnContext` closes the loops of
+  each closing face with `BOPAlgo_BuilderFace`, as `Build`/`BuildFaces` do, in place of `BRepAlgo_Loop`, so there
+  is no vertex substitution (`myVerVerMap`) to replay. `ToContext`'s map, which OCCT walks in hash order, is
+  walked in insertion order; its entries are independent. Same faces as OCCT on every golden of
+  `occt-offset/tests/engine_caps.rs`.
+- brepfill (new operations, no OCCT counterpart): `DevelopableLoft` builds the convex hull of two planar convex
+  sections, each point joined to the points of the other section that share a supporting plane. `ThruSections`
+  (edge to edge) stays OCCT's and unchanged. Each section is first normalised: collinear lines and co-circular
+  arcs are merged, and the caps are rebuilt from the new edges. `LoftWithGuides` uses Coons patches (two sections)
+  or Gordon surfaces (more than two), not `GeomFill_Coons`. Rational sections and guides are approximated as
+  polynomial B-splines within the tolerance, and guides are reparametrized piecewise-affinely (C0). Both are proved
+  against closed forms in `occt-brepfill/tests/{developable_loft,loft_with_guides}.rs`.
+- offset (new operation, no OCCT counterpart): `minkowski_sum` is the exact sum of convex solids bounded by planes,
+  cylinder patches and sphere patches, built from the Gauss-map overlay. It is proved against closed forms in
+  `occt-offset/tests/minkowski.rs`.
+- prim (new primitive, no OCCT counterpart): `MakeEllipsoid` is OCCT's `BRepBuilderAPI_GTransform` of a sphere, so
+  it is exact and has OCCT's topology. It is checked against the volume, inertia and Carlson-integral area in
+  `occt-prim/tests/ellipsoid.rs`.
 - offset (general engine, intersection join, `engine/inter_join.rs`, `inter2d_join.rs`, `extent.rs`): `TrimEdges`
   builds neither `anEdgesOrigins` nor `theETrimEInf` (used only by the planar splitting mode, not ported);
   `ContextIntByInt` and the caps' history are skipped (the engine has no caps); `EnlargeGeometry` keeps only the
@@ -542,3 +594,35 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   cylinder tangent to the ball at its end: 3.2e-3 for 2.9e-4) and left a stray solid in a multi-tool Cut
   (`occt-inttools/tests/ff_sampled_analytic.rs`, `raster_sweeps_cut_at_once_leave_one_solid`); on such lines
   the port now matches OCCT exactly.
+- gprop: `volume_properties_full` (`vinert_full.rs`, not a port) computes the volume, centre and matrix of
+  inertia in one adaptive Gauss–Kronrod pass. `volume_properties_gk` stays bit-identical to OCCT's
+  `VolumePropertiesGK`, so the departures are those of the new function against OCCT's rule:
+  - **one error test for all ten values, each against its own scale.** `BRepGProp_VinertGK` integrates each
+    value in its own pair of adaptive loops, stopping on an error relative to that value. The first moments and
+    products of inertia cancel across a face, so their test never passes and every span runs to the iteration
+    limit. OCCT 8.0.2 takes 57 s for the centre and inertia of a block slotted by a sliding ball, against 47 ms
+    for its volume. Here each error is measured against the face's unsigned integral times the body's size
+    (bounding box) to the moment's order: 44 ms against 22 ms for that block.
+  - **the outer integral is split where the boundary crosses a V knot of the surface**
+    (`GFace::v_knot_crossings`). At a C0 knot the inner integral jumps. OCCT's rule then reports convergence on
+    values up to 1e-3 off, at any tolerance: golden shapes `bsurf_face8`, `bsurf_face11`, `bsurf_natural8`,
+    `bsurf_natural9`, `bsurf_natural11`.
+  - 15 to 21 Kronrod points per piece instead of as few as 5.
+  - **split only at knots of continuity C2 or less, not at every knot** (`GFace::u_pieces`, `t_pieces`).
+    OCCT splits both integrals at every knot of the surface and of the boundary's pcurves, so the cost grows with
+    the knot count whatever the tolerance: a fitted envelope (brep-bench `swept/tumbling-torus-full-turn`, 44
+    degree-7 faces with up to 569 × 277 simple knots) took 53 s. Across a C3 or smoother knot the integrand
+    (first derivatives) stays C2 and the spans follow the tolerance; across a C2 knot it is only C1 and the
+    Kronrod estimate passes values 5e-9 off (golden `bsurf_natural4`), so those stay breaks.
+  - **every face may spend its share of the body's error** (`vinert_full::Budget`): `eps` times the body's
+    rough unsigned integral, over the face count, however small the face's own. A sliver face whose cone is
+    nearly flat otherwise asks for an error below what its integrand can show and runs every span to the
+    iteration limit (three faces of that envelope: 110 s once the knot splits were gone).
+  - B-spline surfaces are evaluated on their own spans, not through the adaptor's one-span cache, which nodes
+    across hundreds of knots rebuild at almost every point.
+  The same integration gives `surface_properties_full` (area, centre and inertia; `surface_properties_eps`,
+  OCCT's adaptive rule, has the per-value loop and took 35 s on that envelope). On it now: volume 1.2 s, surface
+  1.4 s at 1e-9, both within 2.5e-11 of a 1e-11 run; at 1e-7, 0.55 s. Measured against adaptive Gauss at 1e-12
+  on 213 golden shapes, all ten volume values agree within 5.2e-10, in 0.13 s (OCCT's rule: 0.6 s for the
+  volume alone); the surface values on 216 within 1.6e-11. `occt-gprop/tests/full_props.rs`, which also checks
+  that 300 × 150 inserted knots cost what the shape costs (4 ms against 2.5 ms; 19 s split at every knot).

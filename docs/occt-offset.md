@@ -48,6 +48,15 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKOffset/{BRepOffset, BRepOffsetAPI}` cov
   edge) or an edge on the collapse curve with the edge's parametrization, coincident images are shared, and
   such faces are made first so that their neighbours take those edges. Half ball, the puck shrunk by its
   rounds (a cylinder) and a half rod, exact against their closed forms: `tests/engine_collapse.rs`.
+- **Closing faces** (`OffsetEngine::with_closing_faces(..).make_thick_solid()`, `engine/context.rs`):
+  `SetFaces`, `RemoveCorks`, `ToContext` with `BRepOffset_Tool::ExtentFace` (both branches, with
+  `BuildNeighbour`, `SelectEdge`, `ExtentEdge`, `TryProject`, `Tool::Inter2d`), `Inter3d::ContextIntByArc`,
+  `MakeLoops::BuildOnContext`, and `MakeThickSolid`'s assembly (`Quilt`, face-count checks). Arc join only
+  (`ContextIntByInt` is refused). `MakeOffset::make_thick_solid` goes to the engine after its analytic
+  builders. A box and a cylinder shelled open (±), box with a boss or dome against OCCT, and the ball-tipped
+  cone shelled open past its tip against its closed form: `tests/engine_caps.rs`. OCCT's
+  `BRepAlgo_Image::Bind` exception on a second `MakeOffsetShape` after `MakeThickSolid` is a call-order
+  matter (only `Initialize` clears the maps), not a geometry failure.
 - **Loops nested in one face** (`loops.rs::drop_enclosing_areas`): two loops of one sense, one inside the
   other, give the inner face only when the outer loop holds the earlier edge, as
   `TopOpeBRepBuild_WireToFace` (class forced) does in OCCT; BuilderFace alone would give both faces.
@@ -63,6 +72,19 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKOffset/{BRepOffset, BRepOffsetAPI}` cov
   Speed (release, single runs on a loaded machine; bench seconds): cups thickened past their bends
   0.005–0.007 s, the bent flange past its bend 0.006 s, the half ball 0.007 s (whole runner case, STEP write
   included), the puck shrunk by its rounds 0.003 s.
+- **Minkowski sum (`src/minkowski*`, beyond OCCT):** `minkowski_sum(a, b)` handles two convex solids whose faces
+  are planes, circular-cylinder patches and great-circle-bounded sphere patches.
+  - Each boundary feature is a core (a point, segment or polygon) grown by a ball. The sum comes from the overlay
+    of the two Gauss maps, built as a half-edge arrangement of great-circle arcs on the sphere: each overlay
+    vertex, arc or region gives a planar face, a cylinder (or sharp edge) or a sphere patch (or sharp vertex) of
+    radius r_a + r_b.
+  - The construction uses direct topology with exact lines and circles. Coplanar and cosurface neighbours come
+    out as one face.
+  - Refused, with a reason: non-convex inputs, other surface types, curved sharp edges, corners without one core
+    point, and a cylinder whose whole circle of normals no arc of the other body crosses (it would need a seam;
+    `NotImplemented`).
+  - Tests in `tests/minkowski.rs` use Steiner's formula, the zonotope volume and area, and an independent convex
+    hull. The two rounded boxes of brep-bench give 30 planes, 60 cylinders and 32 spheres in 14 ms.
 - **`BRepOffsetAPI_MakeOffset` (`src/api/make_offset.rs`, exported as `MakeWireOffset`)**:
   - OCCT delegates 2D wire offsetting to `BRepFill_OffsetWire` (`MAT2d` / `Bisector`), which is currently deferred in `occt-brepfill`.
   - `occt-offset` implements an exact analytic 2D wire offset engine for closed planar contours of `Line` and `Circle` edges in arbitrary planes, handling CW and CCW winding, inward and outward offsets, `Arc` / `Intersection` / `Tangent` join types, exact line-line / line-circle / circle-circle intersections, iterative collapsed-edge pruning, and full-collapse detection.
@@ -177,7 +199,9 @@ Single-threaded, best of 5 (`oracle/offset_bench.cpp` at `-O2` vs `crates/occt-o
 - **General engine, still missing**: the planar splitting mode of `BRepOffset_MakeOffset_1.cxx` and the
   complete mode of the intersection join; `IsPlanar` linearization (`GeomLib_IsPlanarSurface`) and
   `EnlargeGeometry` of B-spline, Bezier, extrusion and revolution surfaces (`GeomLib::ExtendSurfByLength`);
-  `ExtendPCurve` beyond two-pole curves; `BuildOnContext` (shells with closing faces); per-face offsets;
+  `ExtendPCurve` beyond two-pole curves; closing faces with the intersection join (`ContextIntByInt`) and
+  `ExtentEdge` of free-form edges; `UpdateTolerance`, `CorrectSolid`, `RemoveInternalEdges`,
+  `CorrectConicalFaces` in the engine; per-face offsets;
   circle and thrusections walls with mismatched parameters; collapse onto curves other than a torus's center
   circle or a cylinder's axis; the Tangent join.
 - **Follow-up**: `occt-offset` is not yet wired into root `docs/STATUS.md` or `oracle/Makefile` (owned by the coordinator).

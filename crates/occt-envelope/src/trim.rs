@@ -34,6 +34,9 @@ pub enum GKind {
     /// face holds both pre-images of a crossing of its patch with itself (see
     /// [`crate::assemble`]). Seen by its patch alone, once, and used both ways.
     Iso { patch: usize, axis: usize, at: f64 },
+    /// A collapsed side of `patch` (one point in space), by the fraction along the side. Seen by
+    /// its patch alone; a face along it has a degenerate edge there.
+    Collapsed { patch: usize, side: Side },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -100,6 +103,9 @@ impl<'a> Ctx<'a> {
         for gi in 0..shell.glue.len() {
             g.push(GCurve { kind: GKind::Glue { g: gi }, len: 1.0, closed: false });
         }
+        for &(patch, side) in &shell.collapsed {
+            g.push(GCurve { kind: GKind::Collapsed { patch, side }, len: 1.0, closed: false });
+        }
         Ctx { shell, curves, g }
     }
 
@@ -126,7 +132,7 @@ impl<'a> Ctx<'a> {
                     gl.pb
                 }
             }
-            GKind::Iso { patch, .. } => {
+            GKind::Iso { patch, .. } | GKind::Collapsed { patch, .. } => {
                 if lc.side == 0 {
                     patch
                 } else {
@@ -160,6 +166,7 @@ impl<'a> Ctx<'a> {
                     [d[0] + s * (d[1] - d[0]), at]
                 }
             }
+            GKind::Collapsed { patch, side } => side_point(self.shell.patches[patch].domain(), side, s),
         }
     }
 
@@ -171,7 +178,7 @@ impl<'a> Ctx<'a> {
                 ([q[0], q[1]], [q[2], q[3]])
             }
             GKind::Glue { .. } => (self.uv(LCurve { g, side: 0 }, s), self.uv(LCurve { g, side: 1 }, s)),
-            GKind::Iso { .. } => {
+            GKind::Iso { .. } | GKind::Collapsed { .. } => {
                 let p = self.uv(LCurve { g, side: 0 }, s);
                 (p, p)
             }
@@ -261,7 +268,7 @@ pub fn trim_all(ctx: &Ctx) -> Result<Trimmed, String> {
         *count.entry((gl.pa, gl.a)).or_insert(0) += 1;
         *count.entry((gl.pb, gl.b)).or_insert(0) += 1;
     }
-    for &(k, sd) in &shell.free {
+    for &(k, sd) in shell.free.iter().chain(&shell.collapsed) {
         *count.entry((k, sd)).or_insert(0) += 1;
     }
     for k in 0..shell.patches.len() {
@@ -283,7 +290,7 @@ pub fn trim_all(ctx: &Ctx) -> Result<Trimmed, String> {
         let c = &ctx.g[gi];
         let tol = match c.kind {
             GKind::Pre { .. } => 1e-8,
-            GKind::Glue { .. } | GKind::Iso { .. } => 1e-9,
+            GKind::Glue { .. } | GKind::Iso { .. } | GKind::Collapsed { .. } => 1e-9,
         };
         if c.closed {
             for x in cs.iter_mut() {
@@ -326,7 +333,9 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize,
     let norm2 = |p: P2| [(p[0] - d[0]) / sc[0], (p[1] - d[2]) / sc[1]];
     let lcs = ctx.local(k);
     let pres: Vec<LCurve> = lcs.iter().copied().filter(|lc| matches!(ctx.g[lc.g].kind, GKind::Pre { .. })).collect();
-    let glues: Vec<LCurve> = lcs.iter().copied().filter(|lc| matches!(ctx.g[lc.g].kind, GKind::Glue { .. })).collect();
+    // the patch's sides: glues and collapsed sides
+    let glues: Vec<LCurve> =
+        lcs.iter().copied().filter(|lc| matches!(ctx.g[lc.g].kind, GKind::Glue { .. } | GKind::Collapsed { .. })).collect();
     let isos: Vec<LCurve> = lcs.iter().copied().filter(|lc| matches!(ctx.g[lc.g].kind, GKind::Iso { .. })).collect();
     // a splitting line ends on the patch's sides, and is cut where a crossing curve ends on it
     // (it is laid through the tips of crossings, where their pre-images meet)
@@ -566,6 +575,11 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
         let c = &ctx.g[lc.g];
         let ks = &cuts[lc.g];
         let is_iso = matches!(c.kind, GKind::Iso { .. });
+        // a collapsed side is one point in space: the normal step off it tells nothing, and it
+        // belongs to the boundary exactly where the kept pieces beside it run into it (below)
+        if matches!(c.kind, GKind::Collapsed { .. }) {
+            continue;
+        }
         let mut bounds = Vec::new();
         if c.closed {
             if ks.is_empty() {
@@ -615,6 +629,9 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
             };
             let delta = (1e-5f64).min(1e-3 * len).max(1e-9);
             let mut verdicts = Vec::new();
+            // every sample's verdict at every step, for the finest step that settles the
+            // whole piece alike (below)
+            let mut by_step: Vec<[Option<(i32, bool)>; 4]> = Vec::new();
             for &f in &[0.5, 0.25, 0.75] {
                 let s = a + (b - a) * f;
                 let p = ctx.uv(*lc, s);
@@ -638,6 +655,22 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                 let verdict = |delta: f64| {
                     let left = [p[0] + delta * nl[0] * sc[0], p[1] + delta * nl[1] * sc[1]];
                     let right = [p[0] - delta * nl[0] * sc[0], p[1] - delta * nl[1] * sc[1]];
+                    // a crossing's point off the patch (the curve running along a side, as from
+                    // a corner where sheets start together, and its interpolation bulging past
+                    // it) tells nothing about the piece
+                    let on = |q: P2| q[0] >= d[0] && q[0] <= d[1] && q[1] >= d[2] && q[1] <= d[3];
+                    if partner.is_some() && !on(p) {
+                        return None;
+                    }
+                    // both probes, and their steps along the normal, outside the workpiece:
+                    // neither side bounds the solid
+                    if let Some(wsd) = &ctx.shell.work_sd {
+                        let pk = &*ctx.shell.patches[k];
+                        let clear = |q: P2| on(q) && wsd(pk.eval(q[0], q[1])) > 2.0 * eps;
+                        if clear(left) && clear(right) {
+                            return Some((0, false));
+                        }
+                    }
                     let mut eps = eps;
                     if let Some((pp, puv)) = partner {
                         let sheet = &*ctx.shell.patches[pp];
@@ -664,11 +697,43 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                 // a verdict that changes with the step is ill-conditioned there (next to a
                 // degenerate end the other sheet is within the normal step of the in-plane
                 // one): such a sample is left out, and the others decide
-                let (Some(v), Some(v4)) = (verdict(delta), verdict(4.0 * delta)) else { continue };
-                if v != v4 {
-                    continue;
+                // where the other sheet is nearly tangent to this one (next to a corner where
+                // the two are pinched or born together, or across a sheet only a sliver wide)
+                // the smallest steps may not be told from it: then the steps that can, up to 64
+                // times the first (still well short of the piece's length, and each checked
+                // against the other sheet), decide, if at least two do and all agree; steps that
+                // disagree leave the sample out
+                by_step.push([1.0, 4.0, 16.0, 64.0].map(|m| verdict(m * delta)));
+                let found = {
+                    let mut vs = Vec::new();
+                    for m in [1.0, 4.0, 16.0, 64.0] {
+                        if let Some(v) = verdict(m * delta) {
+                            vs.push(v);
+                        }
+                        // the first two steps decide when both are told apart, as before
+                        if m == 4.0 && vs.len() == 2 {
+                            break;
+                        }
+                    }
+                    (vs.len() >= 2 && vs.iter().all(|v| *v == vs[0])).then(|| vs[0])
+                };
+                if std::env::var("ENVELOPE_DEBUG").is_ok() && found.is_none() {
+                    eprintln!("  unclassified on patch {k}: {:?} side {} s {s} of {a}..{b}: {:?}", ctx.g[lc.g].kind, lc.side, [1.0, 4.0, 16.0, 64.0].map(|m| verdict(m * delta)));
                 }
+                let Some(v) = found else { continue };
                 verdicts.push(v);
+            }
+            // the finest step at which all three samples are told apart and agree settles the
+            // piece: a longer step may reach past a third sheet running close beside the curve
+            // (two near-parallel sheets crossing a workpiece's face a hair apart), where it
+            // disagrees with the finer steps and the samples' own rule leaves them out
+            if by_step.len() == 3 {
+                if let Some(v) = (0..4).find_map(|m| {
+                    let v = by_step[0][m]?;
+                    by_step.iter().all(|b| b[m] == Some(v)).then_some(v)
+                }) {
+                    verdicts = vec![v];
+                }
             }
             if verdicts.is_empty() {
                 return Err(format!("a piece of a trimming curve on patch {k} cannot be classified anywhere along its length"));
@@ -702,6 +767,66 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+    // collapsed sides: kept, the way round that joins them, where kept pieces end at one end
+    // of a stretch of the side and others start at the other (the stretches split where kept
+    // pieces end on the side: a crossing run into a sheet's birth point ends anywhere along it)
+    let close = |a: P2, b: P2| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-7;
+    for lc in &lcs {
+        if !matches!(ctx.g[lc.g].kind, GKind::Collapsed { .. }) {
+            continue;
+        }
+        let len = ctx.g[lc.g].len;
+        let (e0, e1) = (norm2(ctx.uv(*lc, 0.0)), norm2(ctx.uv(*lc, len)));
+        let side_len = (e1[0] - e0[0]).hypot(e1[1] - e0[1]);
+        if side_len <= 0.0 {
+            continue;
+        }
+        // the parameter along the side of a point on it, if it is
+        let along = |q: P2| {
+            let w = ((q[0] - e0[0]) * (e1[0] - e0[0]) + (q[1] - e0[1]) * (e1[1] - e0[1])) / (side_len * side_len);
+            let foot = [e0[0] + w * (e1[0] - e0[0]), e0[1] + w * (e1[1] - e0[1])];
+            (close(foot, q) && (-1e-9..=1.0 + 1e-9).contains(&w)).then(|| w.clamp(0.0, 1.0) * len)
+        };
+        let mut splits = vec![0.0, len];
+        for sub in &kept_subs {
+            for x in [sub.sa, sub.sb] {
+                if let Some(sp) = along(norm2(ctx.uv(sub.lc, x))) {
+                    splits.push(sp);
+                }
+            }
+        }
+        splits.sort_by(|a, b| a.total_cmp(b));
+        splits.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * len.max(1e-300));
+        // added stretches join the kept pieces too: repeat until nothing more joins
+        let mut used = vec![false; splits.len() - 1];
+        loop {
+            let mut grew = false;
+            for w in 0..splits.len() - 1 {
+                if used[w] {
+                    continue;
+                }
+                let (sa, sb) = (splits[w], splits[w + 1]);
+                let (pa, pb) = (norm2(ctx.uv(*lc, sa)), norm2(ctx.uv(*lc, sb)));
+                let ends_at = |e: P2| kept_subs.iter().find(|s| close(norm2(ctx.uv(s.lc, s.sb)), e)).map(|s| s.sense);
+                let starts_at = |e: P2| kept_subs.iter().any(|s| close(norm2(ctx.uv(s.lc, s.sa)), e));
+                let add = if let (Some(sense), true) = (ends_at(pa), starts_at(pb)) {
+                    Some(Sub { lc: *lc, sa, sb, sense })
+                } else if let (Some(sense), true) = (ends_at(pb), starts_at(pa)) {
+                    Some(Sub { lc: *lc, sa: sb, sb: sa, sense })
+                } else {
+                    None
+                };
+                if let Some(sub) = add {
+                    kept_subs.push(sub);
+                    used[w] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
             }
         }
     }
