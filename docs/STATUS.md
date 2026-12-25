@@ -458,9 +458,7 @@ its triangles instead of its STEP file, 76 of brep-bench's 705 cases failed; fou
   lost one pcurve of a seam. It is now the whole of OCCT's, and the grown Reuleaux and Meissner bodies use it: each of
   their torus patches had one pcurve a period away from the rest of its wire.
 
-Still open, 7 of the 76 (`int-scratch/meshbad.sh` in the benchmark notes): fillet/variable-radius-to-a-point (a face of
-the solid in memory has no wire the mesher can use, and its volume is off; its STEP file is right),
-scale/micron-cylinders-crossed (its integrated volume, not its triangles), singular/block-partitioned-by-saddle-and-plane
+Still open, 6 of the 76 (`int-scratch/meshbad.sh` in the benchmark notes): scale/micron-cylinders-crossed (its integrated volume, not its triangles), singular/block-partitioned-by-saddle-and-plane
 (a partition: more than two faces on an edge), tangent/thin-lens (half a micron thick, against the smallest deflection
 of 2e-7), and three that take over a minute at the deflection that would do: tangent/pole-cap-a-ten-thousandth-high (the
 sphere's grid has as many columns beside the pole as on the equator, as in OCCT), sweep/helical-pipe-forty-turns
