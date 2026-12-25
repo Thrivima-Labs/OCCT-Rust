@@ -264,3 +264,19 @@ Next: wire cross-crate follow-ups that unlock the remaining gaps (e.g., `occt-cl
   (`SetOffsetOnFace`), which changes a bore's radius. The solid is taken as the filled solid (defeaturing) less
   the region the wall's surface encloses; that is checked by recutting in place before the move, and a wall that
   fails it (a blind bore, an outer face) is refused. `occt-offset/tests/move_cavity.rs`.
+- gprop: `volume_properties_full` (`vinert_full.rs`, not a port) computes the volume, centre and matrix of
+  inertia in one adaptive Gauss–Kronrod pass. `volume_properties_gk` stays bit-identical to OCCT's
+  `VolumePropertiesGK`, so the departures are those of the new function against OCCT's rule:
+  - **one error test for all ten values, each against its own scale.** `BRepGProp_VinertGK` integrates each
+    value in its own pair of adaptive loops, stopping on an error relative to that value. The first moments and
+    products of inertia cancel across a face, so their test never passes and every span runs to the iteration
+    limit. OCCT 8.0.2 takes 57 s for the centre and inertia of a block slotted by a sliding ball, against 47 ms
+    for its volume. Here each error is measured against the face's unsigned integral times the body's size
+    (bounding box) to the moment's order: 44 ms against 22 ms for that block.
+  - **the outer integral is split where the boundary crosses a V knot of the surface**
+    (`GFace::v_knot_crossings`). At a C0 knot the inner integral jumps. OCCT's rule then reports convergence on
+    values up to 1e-3 off, at any tolerance: golden shapes `bsurf_face8`, `bsurf_face11`, `bsurf_natural8`,
+    `bsurf_natural9`, `bsurf_natural11`.
+  - 15 to 21 Kronrod points per knot span instead of as few as 5.
+  Measured against adaptive Gauss at 1e-12 on 213 golden shapes, all ten values agree within 5.2e-10, in 0.08 s;
+  OCCT's rule takes 0.6 s for the volume alone. `occt-gprop/tests/full_props.rs`.
