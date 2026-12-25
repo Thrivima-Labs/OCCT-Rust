@@ -34,7 +34,7 @@ use occt_geom::{BezierCurve, Circle, Curve, CurveType, GeomSurface, Line, Plane,
 use occt_gp::{
     elslib, precision, Ax1, Ax2, Ax2d, Ax3, Circ, Dir, Dir2d, Lin, Lin2d, Pln, Pnt, Pnt2d, Vec3,
 };
-use occt_gprop::brep_gprop;
+use occt_gprop::VolumeMemo;
 use occt_prim::api::MakeBox;
 use occt_prim::prism::MakePrism;
 use occt_prim::MakeRevol;
@@ -326,10 +326,44 @@ struct PreparedSpec {
     geom: PreparedGeom,
 }
 
-/// Compute signed volume of a closed shape.
+thread_local! {
+    /// The face shares of the solids measured while `run_general_ops` runs: each step changes a
+    /// few faces of the solid and keeps the rest, which need not be integrated again.
+    static VOLUMES: std::cell::RefCell<Option<VolumeMemo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps a `VOLUMES` memo while it lives, unless an outer one already does.
+struct VolumesInScope(bool);
+
+impl VolumesInScope {
+    fn enter() -> VolumesInScope {
+        VOLUMES.with(|m| {
+            let mut m = m.borrow_mut();
+            let fresh = m.is_none();
+            if fresh {
+                *m = Some(VolumeMemo::new(occt_gp::gp::ORIGIN));
+            }
+            VolumesInScope(fresh)
+        })
+    }
+}
+
+impl Drop for VolumesInScope {
+    fn drop(&mut self) {
+        if self.0 {
+            VOLUMES.with(|m| *m.borrow_mut() = None);
+        }
+    }
+}
+
+/// The signed volume of a closed shape, its faces integrated about the origin (`VolumeMemo`):
+/// the same number with or without a memo in scope.
 fn shape_volume(s: &Shape) -> f64 {
-    brep_gprop::volume_properties(s, false, false)
-        .map(|g| g.mass())
+    VOLUMES
+        .with(|m| match m.borrow_mut().as_mut() {
+            Some(memo) => memo.volume(s),
+            None => VolumeMemo::new(occt_gp::gp::ORIGIN).volume(s),
+        })
         .unwrap_or(0.0)
 }
 
@@ -5509,6 +5543,7 @@ fn run_general_ops(
     input: &Shape,
     raw_specs: Vec<(Edge, OpParams)>,
 ) -> Result<(Shape, FilletHistory)> {
+    let _volumes = VolumesInScope::enter();
     let mut prepared = prepare_specs(input, raw_specs)?;
     for sp in &prepared {
         if matches!(sp.op, OpParams::Chamfer { section: Some(_), .. })
