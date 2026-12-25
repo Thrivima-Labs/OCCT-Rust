@@ -101,7 +101,17 @@ fn main() {
         return;
     }
     let t = std::time::Instant::now();
-    match sweep_polyhedron_report(&tool, &m, t0, t1) {
+    // CUT=1: the bench's blank of revolution less the sweep (the gear cases)
+    let res = if std::env::var("CUT").is_ok() {
+        let r5 = 5f64.sqrt();
+        let s = 15.0 * r5;
+        let at = |s: f64, u: f64| [(2.0 * s - u) / r5, (s + 2.0 * u) / r5];
+        let blank = occt_envelope::poly::RevolvedBlank { profile: vec![at(s, -2.0), at(s, 6.0), at(s - 10.0, 6.0), at(s - 10.0, -2.0 * (s - 10.0) / s)] };
+        occt_envelope::cut_revolved_blank_report(&blank, &tool, &m, t0, t1)
+    } else {
+        sweep_polyhedron_report(&tool, &m, t0, t1)
+    };
+    match res {
         Ok((s, rep)) => {
             let el = t.elapsed();
             let fast = std::env::var("FAST").is_ok();

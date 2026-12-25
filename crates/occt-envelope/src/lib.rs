@@ -14,7 +14,9 @@
 //! * [`sweep_prism`] / [`sweep_prism_with`], [`sweep_canal`] / [`sweep_canal_report`] and
 //!   [`sweep_polyhedron`] / [`sweep_polyhedron_report`] ([`poly::Polyhedron`]) take the tool as
 //!   numbers; [`sweep_hob`] / [`sweep_hob_report`] cut a blank of revolution with a worm's
-//!   thread turning in mesh with it ([`hob::Hob`]).
+//!   thread turning in mesh with it ([`hob::Hob`]); [`cut_revolved_blank`] /
+//!   [`cut_revolved_blank_report`] cut one ([`poly::RevolvedBlank`]) with a convex polyhedron
+//!   under any compound motion (bevel and hypoid gears cut by a pinion's tooth).
 //! * The motion is plain data: [`CompoundMotion::new`]`().turn(origin, axis, rate).slide(v)…`,
 //!   applied in order, every step driven by the same `t` (a gear pair is two turns whose rates are
 //!   in the gear ratio). Any rigid motion given as a placement and velocity at `t` fits the same
@@ -83,13 +85,14 @@
 //!   swallowtail tips, and simple conical points: built when every step can be vouched for.
 //! * Blanks of revolution hobbed by a worm ([`hob`]) whose flanks' contact stays finite over the
 //!   blank (worm wheels).
-//! * Convex polyhedra under any compound motion ([`poly`]): the tumbling cube.
+//! * Convex polyhedra under any compound motion ([`poly`]): the tumbling cube; cutting a blank of
+//!   revolution, where the parts of the tool certified never to reach the blank are not swept:
+//!   the straight bevel and hypoid gears.
 //! * Refused: other tool shapes (non-convex polyhedra, tapered worms), a face sliding in its own
-//!   plane at an instant (a bevel pinion's tooth centred on the line of contact, at mid-mesh),
-//!   polyhedral sheets that run along each other (a hypoid tooth sliding along its length: their
-//!   crossings cannot be classified), hobs whose flanks' contact runs off to infinity over the
-//!   blank (helicons), small-angle crossings not certified in space, conical points too near an
-//!   end pose or degenerate, and ends of crossings whose continuation is not accurate to 1e-6.
+//!   plane at an instant on a part that is swept (the whole bevel pinion tooth at mid-mesh),
+//!   hobs whose flanks' contact runs off to infinity over the blank (helicons), small-angle
+//!   crossings not certified in space, conical points too near an end pose or degenerate, and
+//!   ends of crossings whose continuation is not placed to 1e-8 of the size.
 //!
 //! Diagnostics: `ENVELOPE_DEBUG=1` prints the trace, trim and fit steps with timings;
 //! `ENVELOPE_CHECK=n` compares every patch's trimmed faces with the oracle on an n×n grid.
@@ -289,6 +292,37 @@ pub fn sweep_polyhedron_report(
     assemble::solid_from_raw(&raw, &grids)
 }
 
+/// A blank of revolution about z less everything a convex polyhedron passes through under
+/// `motion` over `[t0, t1]`: a gear blank cut by its mate's tooth as a generating cutter cuts.
+/// Only the tool's parts that ever reach the blank are swept (their sheets, and the blank's
+/// shell, make the raw boundary; see [`poly::raw_shell_cut`]), so a face that never reaches it
+/// may do anything there, sliding in its own plane included.
+pub fn cut_revolved_blank(
+    blank: &poly::RevolvedBlank,
+    tool: &poly::Polyhedron,
+    motion: &CompoundMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<Shape, EnvelopeError> {
+    cut_revolved_blank_report(blank, tool, motion, t0, t1).map(|x| x.0)
+}
+
+/// [`cut_revolved_blank`] with what the construction measured.
+pub fn cut_revolved_blank_report(
+    blank: &poly::RevolvedBlank,
+    tool: &poly::Polyhedron,
+    motion: &CompoundMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<(Shape, assemble::Report), EnvelopeError> {
+    let motion = &motion.simplified();
+    if motion.steps.is_empty() {
+        return Err(EnvelopeError::Unsupported("the motion's steps cancel: the tool does not move".into()));
+    }
+    let (raw, grids) = poly::raw_shell_cut(blank, tool, motion, t0, t1).map_err(EnvelopeError::Unsupported)?;
+    assemble::solid_from_raw(&raw, &grids)
+}
+
 /// A blank of revolution about z less everything a cylindrical worm's thread passes through as
 /// the worm turns `t` about its axis (along x) and the blank `t / teeth` about z, over whole
 /// turns of the blank: a worm wheel or face gear cut by its worm as a hob cuts (see [`hob`]).
@@ -440,6 +474,93 @@ mod tests {
         let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
         let ev = 28.466758493911;
         assert!((v - ev).abs() < 1e-9 * ev, "volume {v} vs {ev} ({rep:?})");
+    }
+
+    /// Past ×1.1075 the tumbling torus refused: ×1.1095 … ×1.13 at a degenerate end whose nodes
+    /// spanned a factor of only 4.4 in distance (the crossing's run starts at a seam; nodes now
+    /// walk on across it into the glued patch), ×1.14 and ×1.15 at a sheet point the sampled
+    /// canal membership test put 7e-10 outside (now a certified walk). Each tube lies on the
+    /// fine scan over ×1.08 … ×1.15 in steps of 0.0025 (docs/occt-envelope.md).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn tubes_to_one_fifteen_build_on_the_scan() {
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.25).turn([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], -1.0);
+        let a = 75f64.to_radians();
+        for (k, ev) in [(1.11, 28.623014696914), (1.13, 29.251967225006), (1.15, 29.887228219041)] {
+            let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.5 * k };
+            let (s, rep) = sweep_canal_report(&tool, &m, -a, a).unwrap_or_else(|e| panic!("tube ×{k}: {e}"));
+            let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+            assert!((v - ev).abs() < 1e-9 * ev, "tube ×{k}: volume {v} vs {ev} ({rep:?})");
+        }
+    }
+
+    /// The swept area of the rectangle x ∈ [x0, x1], y ∈ [y0, y1] (0 ∈ [y0, y1], x0 > 0) turned
+    /// by θ ∈ (0, π) about the origin. A circle of radius r meets it in one arc, or past x1 and
+    /// short of the nearer far corner (radius R_s, |y| = y_s) in two, round the far corners, a gap
+    /// 2·acos(x1/r) apart (less than θ here). The turn spreads them by θ into one arc, so the
+    /// area is A + θ(R² − x0²)/2 plus the gaps, ∫ 2r·acos(x1/r) dr from x1 to R_s, which is
+    /// R_s² atan(y_s/x1) − x1·y_s.
+    fn turned_rectangle_area(x0: f64, x1: f64, y0: f64, y1: f64, th: f64) -> f64 {
+        let big = x1 * x1 + y0.abs().max(y1.abs()).powi(2);
+        let ys = y0.abs().min(y1.abs());
+        let gap = (x1 * x1 + ys * ys) * (ys / x1).atan() - x1 * ys;
+        (x1 - x0) * (y1 - y0) + 0.5 * th * (big - x0 * x0) + gap
+    }
+
+    /// A box centred on the x axis turned about z (a1's Thrivima repro): its far corners
+    /// (22, ±2) run on one circle, their paths overlapping along a stretch, which the trimming
+    /// refused ("two candidate curves run over each other in part"). Under a steady turn the
+    /// paths and envelopes are now circles by angle (exact arcs), and the overlap is cut at the
+    /// curves' ends with the repeated stretch dropped. Coaxial turns simplify to the same turn.
+    #[test]
+    fn a_centred_box_turned_about_an_axis_outside_it() {
+        let tool = occt_prim::api::MakeBox::from_corners(&occt_gp::Pnt::new(18.0, -2.0, -5.0), &occt_gp::Pnt::new(22.0, 2.0, 10.0))
+            .solid()
+            .unwrap()
+            .as_shape()
+            .clone();
+        let z = [0.0, 0.0, 1.0];
+        let deg = PI / 180.0;
+        let expect = 15.0 * (16.0 + 41.0 * PI + 488.0 * (2.0f64 / 22.0).atan() - 44.0);
+        assert!((15.0 * turned_rectangle_area(18.0, 22.0, -2.0, 2.0, 0.5 * PI) - expect).abs() < 1e-9 * expect);
+        for m in [
+            CompoundMotion::new().turn([0.0; 3], z, 90.0 * deg),
+            CompoundMotion::new().turn([0.0; 3], z, 120.0 * deg).turn([0.0; 3], z, -30.0 * deg),
+        ] {
+            let s = sweep_solid(&tool, &m, 0.0, 1.0).unwrap();
+            let v = volume_properties(&s, false, false).unwrap().mass();
+            assert!((v - expect).abs() < 1e-9 * expect, "{v} vs {expect} ({:?})", m.steps);
+        }
+        // off the axis of symmetry: the corners' paths are distinct circles
+        let tool = occt_prim::api::MakeBox::from_corners(&occt_gp::Pnt::new(18.0, -1.0, -5.0), &occt_gp::Pnt::new(22.0, 3.0, 10.0))
+            .solid()
+            .unwrap()
+            .as_shape()
+            .clone();
+        let s = sweep_solid(&tool, &CompoundMotion::new().turn([0.0; 3], z, 90.0 * deg), 0.0, 1.0).unwrap();
+        let v = volume_properties(&s, false, false).unwrap().mass();
+        let e = 15.0 * turned_rectangle_area(18.0, 22.0, -1.0, 3.0, 0.5 * PI);
+        assert!((v - e).abs() < 1e-9 * e, "{v} vs {e}");
+    }
+
+    /// The same overlap through the general planar route (coaxial turns kept as two steps, so the
+    /// corners' paths are curves in t): each path is cut where the other's ends lie on it.
+    #[test]
+    fn corner_paths_overlapping_along_a_stretch_under_unsimplified_turns() {
+        let z = [0.0, 0.0, 1.0];
+        let deg = PI / 180.0;
+        for (y0, k) in [(-2.0, 1.0), (-2.0, 0.5), (-1.5, 1.0)] {
+            let th = 90.0 * deg * k;
+            let m = planar::Motion2 {
+                motion: CompoundMotion::new().turn([0.0; 3], z, th + 0.5).turn([0.0; 3], z, -0.5),
+                frame: z_frame(),
+            };
+            let profile = [[18.0, y0], [22.0, y0], [22.0, y0 + 4.0], [18.0, y0 + 4.0]];
+            let b = planar::swept_region(&m, &profile, 0.0, 1.0, None).unwrap();
+            let a: f64 = b.loops.iter().map(|l| b.loop_area(l)).sum();
+            let e = turned_rectangle_area(18.0, 22.0, y0, y0 + 4.0, th);
+            assert!((a - e).abs() < 1e-9 * e, "y0 {y0} θ {th}: {a} vs {e}");
+        }
     }
 
     #[test]

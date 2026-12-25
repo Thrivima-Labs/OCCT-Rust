@@ -629,6 +629,9 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
             };
             let delta = (1e-5f64).min(1e-3 * len).max(1e-9);
             let mut verdicts = Vec::new();
+            // every sample's verdict at every step, for the finest step that settles the
+            // whole piece alike (below)
+            let mut by_step: Vec<[Option<(i32, bool)>; 4]> = Vec::new();
             for &f in &[0.5, 0.25, 0.75] {
                 let s = a + (b - a) * f;
                 let p = ctx.uv(*lc, s);
@@ -658,6 +661,15 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                     let on = |q: P2| q[0] >= d[0] && q[0] <= d[1] && q[1] >= d[2] && q[1] <= d[3];
                     if partner.is_some() && !on(p) {
                         return None;
+                    }
+                    // both probes, and their steps along the normal, outside the workpiece:
+                    // neither side bounds the solid
+                    if let Some(wsd) = &ctx.shell.work_sd {
+                        let pk = &*ctx.shell.patches[k];
+                        let clear = |q: P2| on(q) && wsd(pk.eval(q[0], q[1])) > 2.0 * eps;
+                        if clear(left) && clear(right) {
+                            return Some((0, false));
+                        }
                     }
                     let mut eps = eps;
                     if let Some((pp, puv)) = partner {
@@ -691,6 +703,7 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                 // times the first (still well short of the piece's length, and each checked
                 // against the other sheet), decide, if at least two do and all agree; steps that
                 // disagree leave the sample out
+                by_step.push([1.0, 4.0, 16.0, 64.0].map(|m| verdict(m * delta)));
                 let found = {
                     let mut vs = Vec::new();
                     for m in [1.0, 4.0, 16.0, 64.0] {
@@ -709,6 +722,18 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                 }
                 let Some(v) = found else { continue };
                 verdicts.push(v);
+            }
+            // the finest step at which all three samples are told apart and agree settles the
+            // piece: a longer step may reach past a third sheet running close beside the curve
+            // (two near-parallel sheets crossing a workpiece's face a hair apart), where it
+            // disagrees with the finer steps and the samples' own rule leaves them out
+            if by_step.len() == 3 {
+                if let Some(v) = (0..4).find_map(|m| {
+                    let v = by_step[0][m]?;
+                    by_step.iter().all(|b| b[m] == Some(v)).then_some(v)
+                }) {
+                    verdicts = vec![v];
+                }
             }
             if verdicts.is_empty() {
                 return Err(format!("a piece of a trimming curve on patch {k} cannot be classified anywhere along its length"));
@@ -746,20 +771,63 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
         }
     }
     // collapsed sides: kept, the way round that joins them, where kept pieces end at one end
-    // and others start at the other
+    // of a stretch of the side and others start at the other (the stretches split where kept
+    // pieces end on the side: a crossing run into a sheet's birth point ends anywhere along it)
+    let close = |a: P2, b: P2| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-7;
     for lc in &lcs {
         if !matches!(ctx.g[lc.g].kind, GKind::Collapsed { .. }) {
             continue;
         }
         let len = ctx.g[lc.g].len;
         let (e0, e1) = (norm2(ctx.uv(*lc, 0.0)), norm2(ctx.uv(*lc, len)));
-        let close = |a: P2, b: P2| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-7;
-        let ends_at = |e: P2| kept_subs.iter().find(|s| close(norm2(ctx.uv(s.lc, s.sb)), e)).map(|s| s.sense);
-        let starts_at = |e: P2| kept_subs.iter().find(|s| close(norm2(ctx.uv(s.lc, s.sa)), e)).map(|s| s.sense);
-        if let (Some(sense), Some(_)) = (ends_at(e0), starts_at(e1)) {
-            kept_subs.push(Sub { lc: *lc, sa: 0.0, sb: len, sense });
-        } else if let (Some(sense), Some(_)) = (ends_at(e1), starts_at(e0)) {
-            kept_subs.push(Sub { lc: *lc, sa: len, sb: 0.0, sense });
+        let side_len = (e1[0] - e0[0]).hypot(e1[1] - e0[1]);
+        if side_len <= 0.0 {
+            continue;
+        }
+        // the parameter along the side of a point on it, if it is
+        let along = |q: P2| {
+            let w = ((q[0] - e0[0]) * (e1[0] - e0[0]) + (q[1] - e0[1]) * (e1[1] - e0[1])) / (side_len * side_len);
+            let foot = [e0[0] + w * (e1[0] - e0[0]), e0[1] + w * (e1[1] - e0[1])];
+            (close(foot, q) && (-1e-9..=1.0 + 1e-9).contains(&w)).then(|| w.clamp(0.0, 1.0) * len)
+        };
+        let mut splits = vec![0.0, len];
+        for sub in &kept_subs {
+            for x in [sub.sa, sub.sb] {
+                if let Some(sp) = along(norm2(ctx.uv(sub.lc, x))) {
+                    splits.push(sp);
+                }
+            }
+        }
+        splits.sort_by(|a, b| a.total_cmp(b));
+        splits.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * len.max(1e-300));
+        // added stretches join the kept pieces too: repeat until nothing more joins
+        let mut used = vec![false; splits.len() - 1];
+        loop {
+            let mut grew = false;
+            for w in 0..splits.len() - 1 {
+                if used[w] {
+                    continue;
+                }
+                let (sa, sb) = (splits[w], splits[w + 1]);
+                let (pa, pb) = (norm2(ctx.uv(*lc, sa)), norm2(ctx.uv(*lc, sb)));
+                let ends_at = |e: P2| kept_subs.iter().find(|s| close(norm2(ctx.uv(s.lc, s.sb)), e)).map(|s| s.sense);
+                let starts_at = |e: P2| kept_subs.iter().any(|s| close(norm2(ctx.uv(s.lc, s.sa)), e));
+                let add = if let (Some(sense), true) = (ends_at(pa), starts_at(pb)) {
+                    Some(Sub { lc: *lc, sa, sb, sense })
+                } else if let (Some(sense), true) = (ends_at(pb), starts_at(pa)) {
+                    Some(Sub { lc: *lc, sa: sb, sb: sa, sense })
+                } else {
+                    None
+                };
+                if let Some(sub) = add {
+                    kept_subs.push(sub);
+                    used[w] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
         }
     }
     // chain into loops

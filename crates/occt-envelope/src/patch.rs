@@ -93,6 +93,10 @@ pub struct RawShell<'a> {
     /// nothing, closed by themselves. A trimmed face that runs along one has a degenerate edge
     /// there.
     pub collapsed: Vec<(usize, Side)>,
+    /// Where the solid is a workpiece less a sweep: the workpiece's signed distance (negative
+    /// inside, 1-Lipschitz). Nothing farther outside it than a classification's step can bound
+    /// the solid, so pieces there are settled without stepping near the sheets that cross them.
+    pub work_sd: Option<Box<dyn Fn(V3) -> f64 + Sync + 'a>>,
 }
 
 /// A triangulation of the raw boundary with glued vertices shared.
