@@ -114,6 +114,18 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
   brep-bench's ring slid flat short of its hole is built (25 faces, 1.6e-8 against the closed form, 0.36 s);
   it was refused before (free edges). The path grid is met in three fixed runs, so its setup no longer grows
   with the cores (ring pushed in past its fold took 2.5 s CPU at 16 threads against 0.8 s at one).
+  Meet curves that close on themselves are refused (a hollow ball or closed hollow box slid by less than its
+  cavity's width); open tools meet along curves that end on contours or edges.
+- **Kept curved faces in the general route (round 5):** a cylinder about the line a screw turns about and slides
+  along (any rise: the growing lead) or a surface of revolution about the line of a pure turn, recognised exactly
+  from the surface and `RigidMotion::fixed_axis` (new in occt-motion: VariableScrew, steady turns and screws), sweeps
+  a region of its own surface: built from the free edges in its parameters with the angle unwound, cut into faces
+  under a turn wide (`band`), refused where its turns overlap; its edges with leading faces add their circulation
+  to the flux. Closed form: brep-bench's growing-lead thread tool screwed one turn 9.6e-9 (1.5 s). The full case
+  (3.75 turns) builds its swept solid (7.7e-9 against the flux) but the cut is still refused (a shell of the
+  Boolean does not close), and the containment check takes 14 s there: not done. Also the general route's
+  refinement no longer creeps one interval a round where the error sits just under the tolerance (that case took
+  about 130 rounds, now 10; the spline cases are unchanged).
   Closed forms: ring slid in its plane past its hole 2.0e-8 (volume) and 2.5e-8 (area); tube slid past its bore
   7.6e-10; ring pushed past its fold (cut, against two kernels) 2.2e-9; ball on the screw axis (capsule) 9.6e-8.
   Ball screwed round a tight helix 1.0e-8 (upright) and 1.9e-9 (tilted), stem swung partway (cut) 8.1e-9, both
