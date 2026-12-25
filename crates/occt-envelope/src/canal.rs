@@ -636,7 +636,7 @@ pub fn raw_shell(
     // sample t finely enough that the tool moves under r/8 between samples
     let samples = ((8.0 * path / tool.r).ceil() as usize).clamp(2000, 400_000);
     let (patches, glue, grids) = layout(&c, &blows, base(size))?;
-    Ok((RawShell { patches, glue, inside: Box::new(move |x| swept_sd(&c, x, samples)), size, free: Vec::new() }, grids))
+    Ok((RawShell { patches, glue, inside: Box::new(move |x| swept_sd(&c, x, samples)), size, free: Vec::new(), collapsed: Vec::new() }, grids))
 }
 
 #[cfg(test)]

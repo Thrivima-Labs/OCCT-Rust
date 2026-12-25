@@ -479,6 +479,7 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report)
     // two near cuts into one vertex
     let mut pool = VertexPool { pts: Vec::new(), tol: 1e-8 * size };
     let mut edges: HashMap<(usize, usize), EdgeRec> = HashMap::new();
+    let mut degenerate: HashMap<(usize, usize), Edge> = HashMap::new();
     let mut faces: Vec<(Face, HSurface, bool)> = Vec::new();
     for (fi, df) in tr.faces.iter().enumerate() {
         let fit = fits[fi].as_ref().unwrap();
@@ -490,6 +491,31 @@ fn build(ctx: &Ctx, tr: &Trimmed, charts: &[Option<Graph>], report: &mut Report)
                 let (i, lo, hi) = piece(e)?;
                 let forward = e.sb > e.sa;
                 let key = (e.g, i);
+                if let crate::trim::GKind::Collapsed { patch, .. } = tr.curves[e.g].kind {
+                    // a side that is one point: a degenerate edge, with its pcurve on this face
+                    // alone (no other face sees a collapsed side)
+                    if charts[fi].is_some() {
+                        return Err(EnvelopeError::Topology("a face at a swallowtail's tip runs along a collapsed side".into()));
+                    }
+                    if degenerate.contains_key(&key) {
+                        return Err(EnvelopeError::Topology("a collapsed side bounds two faces".into()));
+                    }
+                    let lc = LCurve { g: e.g, side: 0 };
+                    let at = |w: f64| ctx.uv(lc, lo + (hi - lo) * w);
+                    let mid = at(0.5);
+                    let v = pool.get(shell.patches[patch].eval(mid[0], mid[1]));
+                    let pc = fit_escalating::<2>(&at, 0.5 * etol).map_err(approx)?;
+                    let edge = Builder.make_edge(None, 1e-7);
+                    Builder.add(edge.as_shape(), &v.as_shape().oriented(Orientation::Forward)).map_err(kernel("degenerate edge"))?;
+                    Builder.add(edge.as_shape(), &v.as_shape().oriented(Orientation::Reversed)).map_err(kernel("degenerate edge"))?;
+                    Builder.update_edge_pcurve(&edge, Some(pcurve_of(&pc)?), Some(&surf), &Location::default(), 1e-7).map_err(kernel("degenerate edge"))?;
+                    Builder.degenerated(&edge, true).map_err(kernel("degenerate edge"))?;
+                    Builder.range(&edge, 0.0, 1.0, false).map_err(kernel("degenerate edge"))?;
+                    let o = if forward { Orientation::Forward } else { Orientation::Reversed };
+                    Builder.add(wire.as_shape(), &edge.as_shape().oriented(o)).map_err(kernel("wire"))?;
+                    degenerate.insert(key, edge);
+                    continue;
+                }
                 if let std::collections::hash_map::Entry::Vacant(slot) = edges.entry(key) {
                     // the 3D curve, and each view's pcurve with its error measured in space on its
                     // patch (next to a degenerate end the crossing's parameters are known to

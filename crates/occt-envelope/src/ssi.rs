@@ -41,6 +41,65 @@ pub(crate) struct Pair<'a> {
 }
 
 impl Pair<'_> {
+    /// Whether patch `b` crosses patch `a` at `q`: the signed distance from `a`'s points a
+    /// little way round `q` (along both parameters, both ways) to `b`. `Some(true)` when two of
+    /// them resolvably differ in sign, `Some(false)` when all resolvable ones agree (at least
+    /// two), `None` when it cannot be told.
+    pub fn changes_side(&self, q: &[f64; 4]) -> Option<bool> {
+        let (pa, pb) = (&*self.shell.patches[self.pa], &*self.shell.patches[self.pb]);
+        let (da, db) = (self.da(), self.db());
+        let tol = 1e-10 * self.shell.size;
+        let mut signs = Vec::new();
+        for (axis, sgn) in [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)] {
+            let mut ua = [q[0], q[1]];
+            let (lo, hi) = (da[2 * axis], da[2 * axis + 1]);
+            ua[axis] += sgn * 0.02 * (hi - lo);
+            if ua[axis] < lo || ua[axis] > hi {
+                continue;
+            }
+            let y = pa.eval(ua[0], ua[1]);
+            // the foot on b by Gauss–Newton from b's point of the seed
+            let mut ub = [q[2], q[3]];
+            let mut ok = false;
+            for _ in 0..40 {
+                let (bu, bv) = derivs(pb, ub[0], ub[1]);
+                let r = sub(y, pb.eval(ub[0], ub[1]));
+                let (a, b, c) = (dot(bu, bu), dot(bu, bv), dot(bv, bv));
+                let det = a * c - b * b;
+                if det.is_nan() || det <= 0.0 {
+                    break;
+                }
+                let (ru, rv) = (dot(bu, r), dot(bv, r));
+                let (du, dv) = ((c * ru - b * rv) / det, (a * rv - b * ru) / det);
+                ub = [ub[0] + du, ub[1] + dv];
+                if (du / (db[1] - db[0])).abs() + (dv / (db[3] - db[2])).abs() < 1e-14 {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok || ub[0] < db[0] || ub[0] > db[1] || ub[1] < db[2] || ub[1] > db[3] {
+                continue;
+            }
+            let (bu, bv) = derivs(pb, ub[0], ub[1]);
+            let n = cross(bu, bv);
+            let ln = norm(n);
+            if ln.is_nan() || ln <= 0.0 {
+                continue;
+            }
+            let dist = dot(sub(y, pb.eval(ub[0], ub[1])), n) / ln;
+            if dist.abs() > tol {
+                signs.push(dist > 0.0);
+            }
+        }
+        if signs.iter().any(|&x| x) && signs.iter().any(|&x| !x) {
+            Some(true)
+        } else if signs.len() >= 2 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     fn da(&self) -> [f64; 4] {
         self.shell.patches[self.pa].domain()
     }
@@ -501,6 +560,30 @@ pub(crate) fn fold_gap(shell: &RawShell, pa: usize, a: &[f64], pb: usize, b: &[f
             }
         }
     }
+    // a corner of each at one point in space (sheets that start or end together there: an
+    // edge's sweep pinched where its velocity runs along it, say), measured to both corners
+    if pa != pb {
+        const CORNERS: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        for ca in CORNERS {
+            let ga = (na[0] - ca[0]).abs() + (na[1] - ca[1]).abs();
+            // only near ones matter to the callers (whose thresholds are 0.05 and below), and
+            // each costs two evaluations
+            if ga >= best.0.min(0.1) {
+                continue;
+            }
+            for cb in CORNERS {
+                let gap = ga + (nb[0] - cb[0]).abs() + (nb[1] - cb[1]).abs();
+                if gap >= best.0.min(0.1) {
+                    continue;
+                }
+                let (x, y) = (denorm(da, ca), denorm(db, cb));
+                let (xa, xb) = (shell.patches[pa].eval(x[0], x[1]), shell.patches[pb].eval(y[0], y[1]));
+                if norm(sub(xa, xb)) <= 1e-9 * shell.size {
+                    best = (gap, [x[0], x[1], y[0], y[1]]);
+                }
+            }
+        }
+    }
     best
 }
 
@@ -552,6 +635,72 @@ pub(crate) fn fold_near(shell: &RawShell, pa: usize, a: &[f64], pb: usize, b: &[
         best = best.min(fold_gap(shell, pa, a, p2, &y).0);
     }
     best
+}
+
+/// Whether `x` lies within 1e-6 of the size, in space, of a glue between patches `pa` and `pb`
+/// (or of a collapsed side of each at one point).
+fn near_shared_glue(shell: &RawShell, pa: usize, pb: usize, x: V3) -> bool {
+    let tol = 1e-6 * shell.size;
+    let side_at = |p: usize, s: Side, f: f64| shell.patches[p].eval(side_point2(shell.patches[p].domain(), s, f)[0], side_point2(shell.patches[p].domain(), s, f)[1]);
+    // the distance from x to a side: sampled, then golden section round the nearest sample
+    let dist_to_side = |p: usize, s: Side| {
+        let n = 64;
+        let d = |f: f64| norm(sub(side_at(p, s, f), x));
+        let (mut best, mut at) = (f64::INFINITY, 0.0);
+        for i in 0..=n {
+            let f = i as f64 / n as f64;
+            if d(f) < best {
+                (best, at) = (d(f), f);
+            }
+        }
+        let (mut a, mut b) = ((at - 1.0 / n as f64).max(0.0), (at + 1.0 / n as f64).min(1.0));
+        let gr = 0.5 * (5f64.sqrt() - 1.0);
+        for _ in 0..60 {
+            let (c, e) = (b - gr * (b - a), a + gr * (b - a));
+            if d(c) < d(e) {
+                b = e;
+            } else {
+                a = c;
+            }
+        }
+        best.min(d(0.5 * (a + b)))
+    };
+    let glued = shell.glue.iter().any(|g| ((g.pa == pa && g.pb == pb) || (g.pa == pb && g.pb == pa)) && dist_to_side(g.pa, g.a) <= tol);
+    if glued {
+        return true;
+    }
+    shell.collapsed.iter().filter(|c| c.0 == pa).any(|&(p1, s1)| {
+        let c1 = side_at(p1, s1, 0.5);
+        norm(sub(c1, x)) <= tol && shell.collapsed.iter().any(|&(p2, s2)| p2 == pb && norm(sub(side_at(p2, s2, 0.5), c1)) <= tol)
+    })
+}
+
+/// Whether patches `pa` and `pb` have a boundary point in common within `r` of `x`: a corner
+/// (or a collapsed side) of each at one point, where sheets that start or end together meet.
+fn near_shared_corner(shell: &RawShell, pa: usize, pb: usize, x: V3, r: f64) -> bool {
+    let points = |p: usize| {
+        let d = shell.patches[p].domain();
+        let mut v: Vec<V3> = [[d[0], d[2]], [d[1], d[2]], [d[0], d[3]], [d[1], d[3]]].iter().map(|c| shell.patches[p].eval(c[0], c[1])).collect();
+        for &(_, s) in shell.collapsed.iter().filter(|c| c.0 == p) {
+            let (u, w) = match s {
+                Side::U0 => (d[0], 0.5 * (d[2] + d[3])),
+                Side::U1 => (d[1], 0.5 * (d[2] + d[3])),
+                Side::V0 => (0.5 * (d[0] + d[1]), d[2]),
+                Side::V1 => (0.5 * (d[0] + d[1]), d[3]),
+            };
+            v.push(shell.patches[p].eval(u, w));
+        }
+        v
+    };
+    let tol = 1e-9 * shell.size;
+    let pb_points = points(pb);
+    points(pa).into_iter().any(|ca| norm(sub(ca, x)) <= r && pb_points.iter().any(|&cb| norm(sub(cb, ca)) <= tol))
+}
+
+/// Whether `uv` lies on a collapsed side of patch `p` (to 1e-9 of its domain).
+fn on_collapsed(shell: &RawShell, p: usize, uv: [f64; 2]) -> bool {
+    let d = shell.patches[p].domain();
+    on_side(d, uv[0], uv[1], 1e-9).iter().any(|(sd, _)| shell.collapsed.contains(&(p, *sd)))
 }
 
 /// Every crossing curve of the raw boundary.
@@ -658,6 +807,12 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
         if same_point(shell, &shell.glue, pa, [q[0], q[1]], pb, [q[2], q[3]], 1e-6) {
             continue;
         }
+        // two patches that join tangentially along a glue meet everywhere near it to the
+        // solver's tolerance; where a parametrisation is compressed (next to a collapsed side)
+        // that region is far from the glue in parameters but not in space
+        if near_shared_glue(shell, pa, pb, pair.fa(&q)) {
+            continue;
+        }
         if spent.contains(&(pa, pb, pkey(pa, pb, &q))) {
             continue;
         }
@@ -668,6 +823,14 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
         if sin < FOLD_SIN && fold_near(shell, pa, &q[..2], pb, &q[2..]) < 0.05 {
             continue;
         }
+        // sheets born (or ending) together at a point (a face's contact segment and the edge
+        // pieces beside it, at a vertex) run within the solver's tolerance of each other next to it, a sliver
+        // that thickens with the square of the distance: there they solve anywhere without
+        // crossing. A seed next to such a point, at a small angle, is taken for a crossing only
+        // if the second sheet resolvably changes sides round it
+        if sin < FOLD_SIN && pair.changes_side(&q) != Some(true) && near_shared_corner(shell, pa, pb, pair.fa(&q), 1e-3 * size) {
+            continue;
+        }
         // anywhere else a small angle is traced like any other, from a start solved down to
         // the evaluation noise; the march certifies every node's place in space
         let q = if sin < FOLD_SIN {
@@ -676,8 +839,8 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
             if pair.space_sensitivity(&q, tq) * (res + eta) > NODE_ACCURACY * size {
                 let x = pair.fa(&q);
                 return Err(format!(
-                    "patches {pa} and {pb} meet at too small an angle (sin {sin:.1e}) to place their crossing to {NODE_ACCURACY:.0e} of the size near ({:.4}, {:.4}, {:.4})",
-                    x[0], x[1], x[2]
+                    "patches {pa} and {pb} meet at too small an angle (sin {sin:.1e}) to place their crossing to {NODE_ACCURACY:.0e} of the size near ({:.4}, {:.4}, {:.4}) (parameters {:?})",
+                    x[0], x[1], x[2], q
                 ));
             }
             q
@@ -732,43 +895,80 @@ pub fn trace_all(shell: &RawShell, mesh: &Mesh) -> Result<Vec<Traced>, String> {
             if same_point(shell, &shell.glue, pa, [end[0], end[1]], pb, [end[2], end[3]], 1e-7) {
                 continue; // a degenerate end: nothing goes on
             }
-            for which in 0..2 {
-                let (p, uv) = if which == 0 { (pa, [end[0], end[1]]) } else { (pb, [end[2], end[3]]) };
+            // the patches glued beyond the end, on either patch's side through it
+            let across = |p: usize, uv: [f64; 2]| -> Vec<(usize, [f64; 2])> {
                 let d = shell.patches[p].domain();
+                let mut out = Vec::new();
                 for (sd, f) in on_side(d, uv[0], uv[1], 1e-9) {
                     let Some(g) = shell.glue.iter().find(|g| (g.pa == p && g.a == sd) || (g.pb == p && g.b == sd)) else {
                         continue;
                     };
                     let (p2, s2) = if g.pa == p && g.a == sd { (g.pb, g.b) } else { (g.pa, g.a) };
                     let f2 = if g.flip { 1.0 - f } else { f };
-                    let uv2 = side_point2(shell.patches[p2].domain(), s2, f2);
-                    let q2 = if which == 0 { [uv2[0], uv2[1], end[2], end[3]] } else { [end[0], end[1], uv2[0], uv2[1]] };
-                    let (na, nb) = if which == 0 { (p2, pb) } else { (pa, p2) };
-                    // already traced?
-                    let known = curves.iter().any(|c| {
-                        let ends = [c.q[0], *c.q.last().unwrap()];
-                        ends.iter().any(|e| {
-                            let m = |x: &[f64; 4], y: &[f64; 4]| (0..4).all(|k| (x[k] - y[k]).abs() <= 1e-8 * (1.0 + y[k].abs()));
-                            (c.pa == na && c.pb == nb && m(e, &q2))
-                                || (c.pa == nb && c.pb == na && m(&[e[2], e[3], e[0], e[1]], &q2))
-                        })
-                    });
-                    if known {
-                        continue;
+                    out.push((p2, side_point2(shell.patches[p2].domain(), s2, f2)));
+                }
+                out
+            };
+            let (beyond_a, beyond_b) = (across(pa, [end[0], end[1]]), across(pb, [end[2], end[3]]));
+            let mut starts: Vec<(usize, usize, [f64; 4])> = Vec::new();
+            for &(p2, uv2) in &beyond_a {
+                starts.push((p2, pb, [uv2[0], uv2[1], end[2], end[3]]));
+            }
+            for &(p2, uv2) in &beyond_b {
+                starts.push((pa, p2, [end[0], end[1], uv2[0], uv2[1]]));
+            }
+            // an end on a side of both (two sheets ending together at a slab's end, say) goes on
+            // across both glues at once
+            for &(a2, uva) in &beyond_a {
+                for &(b2, uvb) in &beyond_b {
+                    starts.push((a2, b2, [uva[0], uva[1], uvb[0], uvb[1]]));
+                }
+            }
+            for (na, nb, q2) in starts {
+                // already traced? Then its end and this exit are one point, solved twice: the
+                // end is put on the exit exactly, so that the two curves meet on the patch they
+                // share (on a sliver of a patch the two solutions differ visibly in its
+                // normalised parameters)
+                let m = |x: &[f64; 4], y: &[f64; 4]| (0..4).all(|k| (x[k] - y[k]).abs() <= 1e-8 * (1.0 + y[k].abs()));
+                let mut known = false;
+                for c in curves.iter_mut() {
+                    let last = c.q.len() - 1;
+                    for idx in [0, last] {
+                        let e = c.q[idx];
+                        if c.pa == na && c.pb == nb && m(&e, &q2) {
+                            c.q[idx] = q2;
+                            known = true;
+                        } else if c.pa == nb && c.pb == na && m(&[e[2], e[3], e[0], e[1]], &q2) {
+                            c.q[idx] = [q2[2], q2[3], q2[0], q2[1]];
+                            known = true;
+                        }
                     }
-                    let pair = Pair { shell, pa: na, pb: nb };
-                    if same_point(shell, &shell.glue, na, [q2[0], q2[1]], nb, [q2[2], q2[3]], 1e-7) {
-                        continue;
-                    }
-                    // a small angle here is certified by the march, and a fold's end next to
-                    // the glue is ended there by it
-                    if pair.tangent(&q2).is_none() {
-                        continue;
-                    }
-                    let c = march(&pair, q2, mean)?;
-                    if c.length() > 1e-9 {
-                        curves.push(c);
-                    }
+                }
+                if known {
+                    continue;
+                }
+                let pair = Pair { shell, pa: na, pb: nb };
+                if same_point(shell, &shell.glue, na, [q2[0], q2[1]], nb, [q2[2], q2[3]], 1e-7) {
+                    continue;
+                }
+                // at a collapsed side (one point in space) the crossing ends: every point of the
+                // side solves it there, and nothing goes on along it
+                if on_collapsed(shell, na, [q2[0], q2[1]]) || on_collapsed(shell, nb, [q2[2], q2[3]]) {
+                    continue;
+                }
+                // a small angle here is certified by the march, and a fold's end next to
+                // the glue is ended there by it
+                let Some((_, _, sin)) = pair.tangent(&q2) else {
+                    continue;
+                };
+                // at a corner of both where they touch (sheets pinched or born together there)
+                // the crossing ends: nothing goes on
+                if sin < FOLD_SIN && fold_gap(shell, na, &q2[..2], nb, &q2[2..]).0 < 1e-6 {
+                    continue;
+                }
+                let c = march(&pair, q2, mean)?;
+                if c.length() > 1e-9 {
+                    curves.push(c);
                 }
             }
         }
@@ -906,8 +1106,8 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
             let mut accepted = None;
             // the step in the normalised parameters: from the step in space, capped where the
             // curve barely moves in space (by a cuspidal edge, where it turns back in space)
-            let dlmax = 0.02;
-            for _ in 0..30 {
+            let mut dlmax = 0.02;
+            for _ in 0..60 {
                 let dl = (h / speed).min(dlmax);
                 let mut pred = cur;
                 for k in 0..4 {
@@ -933,8 +1133,8 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
                                 if unc > NODE_ACCURACY * size {
                                     let x = pair.fa(&nq);
                                     return Err(format!(
-                                        "patches {} and {} meet at too small an angle (sin {sin:.1e}) to place their crossing to {NODE_ACCURACY:.0e} of the size near ({:.4}, {:.4}, {:.4})",
-                                        pair.pa, pair.pb, x[0], x[1], x[2]
+                                        "patches {} and {} meet at too small an angle (sin {sin:.1e}) to place their crossing to {NODE_ACCURACY:.0e} of the size near ({:.4}, {:.4}, {:.4}) (parameters {:?})",
+                                        pair.pa, pair.pb, x[0], x[1], x[2], nq
                                     ));
                                 }
                             }
@@ -945,8 +1145,10 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
                         }
                     }
                 }
+                // where the curve barely moves in space the cap sets the step: halve both
                 h *= 0.5;
-                if h < 1e-9 * size {
+                dlmax *= 0.5;
+                if h < 1e-9 * size && dl < 1e-9 {
                     break;
                 }
             }
@@ -1000,10 +1202,31 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
             }
             // left a domain: solve the end on the side crossed
             if !pair.inside(&nq, 0.0) {
-                let end = exit_point(pair, &cur, &nq, tol).ok_or_else(|| {
+                let end = exit_point(pair, &cur, &nq, tol).or_else(|| corner_end(pair, &cur, &nq)).ok_or_else(|| {
                     let x = pair.fa(&cur);
+                    if std::env::var("ENVELOPE_DEBUG").is_ok() {
+                        eprintln!("no end: from {cur:?} to {nq:?} domains {:?} {:?}", pair.da(), pair.db());
+                    }
                     format!("cannot end the crossing of patches {} and {} on a side near ({:.4}, {:.4}, {:.4})", pair.pa, pair.pb, x[0], x[1], x[2])
                 })?;
+                // leaving next to a corner of both that is one point in space, where the two
+                // touch (the sheets pinched or born together there): the side's solution is as
+                // ill-placed as the angle is small, and the crossing ends on the corner, placed
+                // like a fold's end
+                if let Some((_, _, sin)) = pair.tangent(&end) {
+                    if sin < FOLD_SIN && pair.pa != pair.pb {
+                        let (gap, snap) = fold_gap(pair.shell, pair.pa, &end[..2], pair.pb, &end[2..]);
+                        let (lo, hi) = ([pair.da()[0], pair.da()[2], pair.db()[0], pair.db()[2]], [pair.da()[1], pair.da()[3], pair.db()[1], pair.db()[3]]);
+                        if gap < 0.05 && (0..4).all(|k| snap[k] == lo[k] || snap[k] == hi[k]) {
+                            if norm(sub(pair.fa(&end), pair.fa(&cur))) > 1e-9 * size {
+                                pts.push(end);
+                            }
+                            fix = Some(EndFix::Fold(snap));
+                            ended = true;
+                            break;
+                        }
+                    }
+                }
                 // ending on a glue between the two patches themselves: every point of the glue
                 // solves the crossing's equations there, so the end is where the curve, coming
                 // from its well-posed part, reaches the glue
@@ -1047,6 +1270,9 @@ fn march(pair: &Pair, q: [f64; 4], mesh_step: f64) -> Result<Traced, String> {
             return Err("a crossing curve neither closes nor ends".into());
         }
         let is_closed = closed;
+        if std::env::var("ENVELOPE_DEBUG").is_ok() {
+            eprintln!("half {}-{} dir {dir}: {} points, first {:?} last {:?} closed {closed} fix {}", pair.pa, pair.pb, pts.len(), pts[0], pts.last().unwrap(), fix.is_some());
+        }
         halves.push((pts, closed, fix));
         if is_closed {
             break;
@@ -1186,7 +1412,23 @@ fn fold_end(pair: &Pair, pts: &[[f64; 4]], snap: &[f64; 4]) -> Result<(usize, Ve
             return degenerate_end(pair, pts, Degenerate::Diagonal { c, sgn }).map(|x| x.1);
         }
     }
-    glue_end(pair, pts, snap)
+    let (keep, mut tail) = glue_end(pair, pts, snap)?;
+    // at a corner of both patches that is one point in space the pre-images meet exactly there:
+    // the continuation found it to its accuracy in one patch's parameters, and the end is the
+    // corner itself in both
+    let (lo, hi) = ([pair.da()[0], pair.da()[2], pair.db()[0], pair.db()[2]], [pair.da()[1], pair.da()[3], pair.db()[1], pair.db()[3]]);
+    let corner = pair.pa != pair.pb && (0..4).all(|k| snap[k] == lo[k] || snap[k] == hi[k]);
+    if corner {
+        if let Some(last) = tail.last_mut() {
+            let size = pair.shell.size;
+            let off = norm(sub(pair.fa(&last.0), pair.fa(snap))).max(norm(sub(pair.fb(&last.0), pair.fb(snap))));
+            if off > END_UNCERTAINTY * size {
+                return Err(format!("the end of a crossing at a corner of both patches is uncertain ({:.1e} of the size)", off / size));
+            }
+            last.0 = *snap;
+        }
+    }
+    Ok((keep, tail))
 }
 
 /// Where a crossing curve's equations hold identically: a glue between the two patches (`c`
@@ -1356,12 +1598,39 @@ fn degenerate_end(pair: &Pair, pts: &[[f64; 4]], kind: Degenerate) -> Result<(f6
     if std::env::var("ENVELOPE_DEBUG").is_ok() {
         eprintln!("   end candidate: uncertainty {unc:.2e} gap {gap:.2e}");
     }
-    // the continued curve must itself reach the locus: its two pre-images meet there
-    if gap > 1e-6 {
+    // the continued curve must itself reach the locus: its two pre-images meet there (in the
+    // parameters, or, on a patch only a sliver wide, to the edges' tolerance in space)
+    let off = norm(sub(pair.fa(&q), pair.fa(&snap))).max(norm(sub(pair.fb(&q), pair.fb(&snap)))) / size;
+    if gap > 1e-6 && off > END_UNCERTAINTY {
         return Err(format!("a crossing's degenerate end does not close up ({gap:.1e})"));
     }
     tail.push((snap, true));
-    Ok((unc.max(gap), (keep, tail)))
+    Ok((unc.max(gap.min(off)), (keep, tail)))
+}
+
+/// Where a crossing runs into a point at which corners of both patches meet (sheets that start
+/// together at an event: there they are tangent, and no side of either solves the end): that
+/// common corner, if the step that left the domain heads to within its own length of it.
+fn corner_end(pair: &Pair, inq: &[f64; 4], outq: &[f64; 4]) -> Option<[f64; 4]> {
+    let (a, b) = (pair.da(), pair.db());
+    let size = pair.shell.size;
+    let x_in = pair.fa(inq);
+    let step = norm(sub(pair.fa(outq), x_in)).max(norm(sub(pair.fb(outq), pair.fb(inq))));
+    let mut best: Option<(f64, [f64; 4])> = None;
+    for ca in [[a[0], a[2]], [a[1], a[2]], [a[0], a[3]], [a[1], a[3]]] {
+        let xa = pair.shell.patches[pair.pa].eval(ca[0], ca[1]);
+        if norm(sub(xa, x_in)) > 2.0 * step + 1e-9 * size {
+            continue;
+        }
+        for cb in [[b[0], b[2]], [b[1], b[2]], [b[0], b[3]], [b[1], b[3]]] {
+            let xb = pair.shell.patches[pair.pb].eval(cb[0], cb[1]);
+            let gap = norm(sub(xa, xb));
+            if gap <= 1e-9 * size && best.is_none_or(|bb| norm(sub(xa, x_in)) < bb.0) {
+                best = Some((norm(sub(xa, x_in)), [ca[0], ca[1], cb[0], cb[1]]));
+            }
+        }
+    }
+    best.map(|b| b.1)
 }
 
 fn exit_point(pair: &Pair, inq: &[f64; 4], outq: &[f64; 4], tol: f64) -> Option<[f64; 4]> {
@@ -1376,9 +1645,10 @@ fn exit_point(pair: &Pair, inq: &[f64; 4], outq: &[f64; 4], tol: f64) -> Option<
             if d == 0.0 {
                 continue;
             }
-            let f = (edge - inq[k]) / d;
+            // a start a rounding beyond the side (a march begun on it) leaves at once
+            let f = ((edge - inq[k]) / d).max(0.0);
             let crossing_out = (edge == lo && outq[k] < lo) || (edge == hi && outq[k] > hi);
-            if crossing_out && (0.0..=1.0).contains(&f) && best.is_none_or(|bb| f < bb.0) {
+            if crossing_out && f <= 1.0 && best.is_none_or(|bb| f < bb.0) {
                 best = Some((f, k, edge));
             }
         }
