@@ -4044,6 +4044,7 @@ fn solve_surface_chord_point(
     nplan: &Vec3,
     w_init: &Vec3,
     dist: f64,
+    extend_bounds: bool,
 ) -> Result<(Pnt, Vec3)> {
     // Fast exact path for Plane
     if let Surface::Plane(pl) = surf {
@@ -4053,56 +4054,85 @@ fn solve_surface_chord_point(
         return Ok((p, n));
     }
 
-    let (u_lo, u_hi, v_lo, v_hi) = solver_surface_bounds(surf, dist * 3.0);
+    let (u_lo, u_hi, v_lo, v_hi) = solver_surface_bounds(surf, if extend_bounds { dist * 3.0 } else { 0.0 });
     let (du0, dv0) = surface_tangent_step(surf, u_e, v_e, &w_init.scaled(dist));
     let mut u = (u_e + du0).clamp(u_lo, u_hi);
     let mut v = (v_e + dv0).clamp(v_lo, v_hi);
 
-    for _ in 0..30 {
-        let d1 = surf.d1(u, v)?;
-        let diff = Vec3::from_points(e_pt, &d1.p);
-        let f1 = diff.dot(nplan);
-        let f2 = diff.square_magnitude() - dist * dist;
-        if f1.abs() < 1e-11 && f2.abs() < 1e-10 * dist.max(1.0) {
-            let n = d1.d1u.crossed(&d1.d1v).normalized()?;
-            return Ok((d1.p, n));
-        }
-        let j11 = d1.d1u.dot(nplan);
-        let j12 = d1.d1v.dot(nplan);
-        let j21 = 2.0 * diff.dot(&d1.d1u);
-        let j22 = 2.0 * diff.dot(&d1.d1v);
-        let det = j11 * j22 - j12 * j21;
-        if det.abs() < 1e-18 {
-            break;
-        }
-        let du = -(j22 * f1 - j12 * f2) / det;
-        let dv = -(-j21 * f1 + j11 * f2) / det;
-        let err0 = f1.abs() + f2.abs() / dist.max(1.0);
-        let mut alpha = 1.0;
-        let mut accepted = false;
-        for _ in 0..8 {
-            let un = (u + alpha * du).clamp(u_lo, u_hi);
-            let vn = (v + alpha * dv).clamp(v_lo, v_hi);
-            if let Ok(pn) = surf.d0(un, vn) {
-                let dn = Vec3::from_points(e_pt, &pn);
-                let e1 = dn.dot(nplan).abs() + (dn.square_magnitude() - dist * dist).abs() / dist.max(1.0);
-                if e1 < err0 || alpha < 1e-2 {
-                    u = un;
-                    v = vn;
-                    accepted = true;
-                    break;
-                }
+    if !extend_bounds {
+        for _ in 0..25 {
+            let d1 = surf.d1(u, v)?;
+            let diff = Vec3::from_points(e_pt, &d1.p);
+            let f1 = diff.dot(nplan);
+            let f2 = diff.square_magnitude() - dist * dist;
+            if f1.abs() < 1e-11 && f2.abs() < 1e-10 * dist.max(1.0) && diff.dot(w_init) > 0.0 {
+                let n = d1.d1u.crossed(&d1.d1v).normalized()?;
+                return Ok((d1.p, n));
             }
-            alpha *= 0.5;
+            let j11 = d1.d1u.dot(nplan);
+            let j12 = d1.d1v.dot(nplan);
+            let j21 = 2.0 * diff.dot(&d1.d1u);
+            let j22 = 2.0 * diff.dot(&d1.d1v);
+            let det = j11 * j22 - j12 * j21;
+            if det.abs() < 1e-18 {
+                break;
+            }
+            let du = -(j22 * f1 - j12 * f2) / det;
+            let dv = -(-j21 * f1 + j11 * f2) / det;
+            u = (u + du).clamp(u_lo, u_hi);
+            v = (v + dv).clamp(v_lo, v_hi);
         }
-        if !accepted {
-            break;
+    } else {
+        for _ in 0..30 {
+            let d1 = surf.d1(u, v)?;
+            let diff = Vec3::from_points(e_pt, &d1.p);
+            let f1 = diff.dot(nplan);
+            let f2 = diff.square_magnitude() - dist * dist;
+            if f1.abs() < 1e-11 && f2.abs() < 1e-10 * dist.max(1.0) && diff.dot(w_init) > 0.0 {
+                let n = d1.d1u.crossed(&d1.d1v).normalized()?;
+                return Ok((d1.p, n));
+            }
+            let j11 = d1.d1u.dot(nplan);
+            let j12 = d1.d1v.dot(nplan);
+            let j21 = 2.0 * diff.dot(&d1.d1u);
+            let j22 = 2.0 * diff.dot(&d1.d1v);
+            let det = j11 * j22 - j12 * j21;
+            if det.abs() < 1e-18 {
+                break;
+            }
+            let du = -(j22 * f1 - j12 * f2) / det;
+            let dv = -(-j21 * f1 + j11 * f2) / det;
+            let err0 = f1.abs() + f2.abs() / dist.max(1.0);
+            let mut alpha = 1.0;
+            let mut accepted = false;
+            for _ in 0..8 {
+                let un = (u + alpha * du).clamp(u_lo, u_hi);
+                let vn = (v + alpha * dv).clamp(v_lo, v_hi);
+                if let Ok(pn) = surf.d0(un, vn) {
+                    let dn = Vec3::from_points(e_pt, &pn);
+                    let e1 = dn.dot(nplan).abs()
+                        + (dn.square_magnitude() - dist * dist).abs() / dist.max(1.0);
+                    if e1 < err0 || alpha < 1e-2 {
+                        u = un;
+                        v = vn;
+                        accepted = true;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
         }
     }
 
     let d1 = surf.d1(u, v)?;
     let diff = Vec3::from_points(e_pt, &d1.p);
-    if diff.dot(nplan).abs() < 1e-5 && (diff.magnitude() - dist).abs() < 1e-4 * dist.max(1.0) {
+    if diff.dot(nplan).abs() < 1e-5
+        && (diff.magnitude() - dist).abs() < 1e-4 * dist.max(1.0)
+        && diff.dot(w_init) > 0.0
+    {
         let n = d1.d1u.crossed(&d1.d1v).normalized()?;
         Ok((d1.p, n))
     } else {
@@ -4290,8 +4320,8 @@ fn sample_chamfer_sections_ext(
             )
         };
 
-        let (p1, n1_raw) = solve_surface_chord_point(s1_arc, u1e, v1e, &e_pt, &nplan, &w1, d1)?;
-        let (p2, n2_raw) = solve_surface_chord_point(s2_arc, u2e, v2e, &e_pt, &nplan, &w2, d2)?;
+        let (p1, n1_raw) = solve_surface_chord_point(s1_arc, u1e, v1e, &e_pt, &nplan, &w1, d1, !is_closed)?;
+        let (p2, n2_raw) = solve_surface_chord_point(s2_arc, u2e, v2e, &e_pt, &nplan, &w2, d2, !is_closed)?;
 
         let n1_3d = n1_raw.scaled(s1_out);
         let n2_3d = n2_raw.scaled(s2_out);
@@ -4329,7 +4359,7 @@ fn sample_chamfer_sections_ext(
         let (Some(s2_arc), _) = brep_tool::surface(&seg.f2) else {
             return Err(Error::Construction("missing surface on chamfer face 2"));
         };
-        let (Some(c_arc), _, _, _) = brep_tool::curve(&seg.edge) else {
+        let (Some(c_arc), _, c_u0, c_u1) = brep_tool::curve(&seg.edge) else {
             return Err(Error::Construction("missing 3D curve on chamfer edge"));
         };
 
@@ -4337,7 +4367,15 @@ fn sample_chamfer_sections_ext(
         let i_end = if !is_closed && seg_idx == n_chain - 1 { n_seg } else { n_seg - 1 };
         for i in 0..=i_end {
             let frac_seg = i as f64 / n_seg as f64;
-            let t = param_at_arc_frac(&seg_arc_tables[seg_idx], frac_seg);
+            let t = if is_closed {
+                if seg.reversed {
+                    c_u1 - frac_seg * (c_u1 - c_u0)
+                } else {
+                    c_u0 + frac_seg * (c_u1 - c_u0)
+                }
+            } else {
+                param_at_arc_frac(&seg_arc_tables[seg_idx], frac_seg)
+            };
             let d1_e = c_arc.d1(t)?;
             let e_pt = d1_e.p;
             let mut nplan = d1_e.d1.normalized()?;

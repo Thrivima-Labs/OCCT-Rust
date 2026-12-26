@@ -3448,10 +3448,34 @@ fn try_build_concave_plane_cyl_fillet(
         if !in_ok || !out_ok {
             return Ok(None);
         }
+        // Ensure the expanded contact circle `r_cyl + r` stays strictly inside `pf` (does not
+        // reach or ride over `pf`'s outer rim!). If it reaches/crosses the rim, fall back to
+        // `general_builder` / `corner_network` which handles face-riding and face-swallowing.
+        let rim_eps = (r * 0.05).clamp(1e-3, 0.1);
+        for k in 0..8 {
+            let ang = k as f64 * (PI * 0.25);
+            let radial = Vec3::from_dir(&xdir)
+                .scaled(ang.cos())
+                .added(&Vec3::from_dir(&ydir).scaled(ang.sin()));
+            let p_below = center
+                .translated(&radial.scaled(r_cyl + r + rim_eps))
+                .translated(&Vec3::from_dir(&bdir).scaled(-eps));
+            let inside_pf = clf.perform(&p_below, TOL).is_ok()
+                && !clf.rejected()
+                && clf.state() == occt_topo::top_abs::State::In;
+            if !inside_pf {
+                return Ok(None);
+            }
+        }
     }
 
-    if r <= 0.0 || r >= boss_h {
-        return Err(Error::RadiusTooBig("concave fillet radius exceeds boss height"));
+    if r <= 0.0 {
+        return Err(Error::Domain("fillet radius must be positive"));
+    }
+    if r >= boss_h - 1e-6 {
+        // Boss height is consumed or ridden over (e.g. smooth top round): let general_builder /
+        // corner_network handle riding over the boss rim or report RadiusTooBig cleanly.
+        return Ok(None);
     }
 
     // Build exact concave quarter-torus face by direct face replacement:
@@ -3583,6 +3607,7 @@ fn try_build_concave_plane_cyl_fillet(
 
     // Also update the cylinder's top cap disk face to share `e_top`.
     let mut new_faces = Vec::new();
+    let mut found_top_cap = false;
     for f in shape_faces(input) {
         if f.as_shape().is_same(pf.as_shape()) {
             new_faces.push(pf_new.clone());
@@ -3614,6 +3639,7 @@ fn try_build_concave_plane_cyl_fillet(
                         .clone();
                     let _ = attach_exact_pcurve(&mb.bb, &e_top, &f_top, |p| pln_uv(&pln_top, p), 64);
                     new_faces.push(f_top);
+                    found_top_cap = true;
                     continue;
                 }
             }
@@ -3622,9 +3648,17 @@ fn try_build_concave_plane_cyl_fillet(
             new_faces.push(f);
         }
     }
+    if !found_top_cap {
+        return Ok(None);
+    }
     new_faces.push(f_tor.clone());
 
     let solid = faces_to_solid(&new_faces)?;
+    if let Ok(ana) = occt_check::Analyzer::new(solid.as_shape(), true) {
+        if !ana.is_valid(solid.as_shape()).unwrap_or(false) {
+            return Ok(None);
+        }
+    }
     let mut hist = FilletHistory::default();
     hist.record_generated(spec.edge.as_shape(), f_tor.as_shape().clone());
     hist.record_modified(pf.as_shape(), pf_new.as_shape().clone());
