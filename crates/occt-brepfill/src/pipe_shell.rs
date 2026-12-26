@@ -265,6 +265,7 @@ pub struct PipeShell {
     my_force_approx_c1: bool,
     my_law: Option<LawFunc>,
     my_location: Option<LocationLaw>,
+    my_loc_kind: Option<LocationLawKind>,
     my_section: Option<Box<dyn SectionLaw>>,
     my_trihedron: TrihedronKind,
     my_transition: TransitionStyle,
@@ -303,6 +304,7 @@ impl PipeShell {
             my_force_approx_c1: false,
             my_law: None,
             my_location: None,
+            my_loc_kind: None,
             my_section: None,
             my_trihedron: TrihedronKind::CorrectedFrenet,
             my_transition: TransitionStyle::Modified,
@@ -325,16 +327,16 @@ impl PipeShell {
             LocationLawKind::CorrectedFrenet { with_trihedron: false }
         };
         self.my_location = Some(LocationLaw::edge_3d_law(&self.my_spine, &kind)?);
+        self.my_loc_kind = Some(kind);
         self.my_section = None;
         Ok(())
     }
 
     pub fn set_discrete(&mut self) -> Result<()> {
         self.my_trihedron = TrihedronKind::DiscreteTrihedron;
-        self.my_location = Some(LocationLaw::edge_3d_law(
-            &self.my_spine,
-            &LocationLawKind::DiscreteTrihedron,
-        )?);
+        let kind = LocationLawKind::DiscreteTrihedron;
+        self.my_location = Some(LocationLaw::edge_3d_law(&self.my_spine, &kind)?);
+        self.my_loc_kind = Some(kind);
         self.my_section = None;
         Ok(())
     }
@@ -343,10 +345,9 @@ impl PipeShell {
         self.my_trihedron = TrihedronKind::Fixed;
         let v1 = occt_gp::Vec3::from_xyz(axe.direction().xyz());
         let v2 = occt_gp::Vec3::from_xyz(axe.x_direction().xyz());
-        self.my_location = Some(LocationLaw::edge_3d_law(
-            &self.my_spine,
-            &LocationLawKind::Fixed(*axe),
-        )?);
+        let kind = LocationLawKind::Fixed(*axe);
+        self.my_location = Some(LocationLaw::edge_3d_law(&self.my_spine, &kind)?);
+        self.my_loc_kind = Some(kind);
         let _ = (v1, v2);
         self.my_section = None;
         Ok(())
@@ -354,10 +355,9 @@ impl PipeShell {
 
     pub fn set_constant_binormal(&mut self, binormal: &Dir) -> Result<()> {
         self.my_trihedron = TrihedronKind::ConstantNormal;
-        self.my_location = Some(LocationLaw::edge_3d_law(
-            &self.my_spine,
-            &LocationLawKind::ConstantBiNormal(*binormal),
-        )?);
+        let kind = LocationLawKind::ConstantBiNormal(*binormal);
+        self.my_location = Some(LocationLaw::edge_3d_law(&self.my_spine, &kind)?);
+        self.my_loc_kind = Some(kind);
         self.my_section = None;
         Ok(())
     }
@@ -366,10 +366,9 @@ impl PipeShell {
     /// uniform twist `twist` (radians) evenly in arc length from start to end.
     pub fn set_rotation_minimizing_twist(&mut self, twist: f64) -> Result<()> {
         self.my_trihedron = TrihedronKind::CorrectedFrenet;
-        self.my_location = Some(LocationLaw::edge_3d_law(
-            &self.my_spine,
-            &LocationLawKind::RmfTwist(twist),
-        )?);
+        let kind = LocationLawKind::RmfTwist(twist);
+        self.my_location = Some(LocationLaw::edge_3d_law(&self.my_spine, &kind)?);
+        self.my_loc_kind = Some(kind);
         if twist.abs() > std::f64::consts::PI {
             let needed = ((twist.abs() / std::f64::consts::PI).ceil() as i32 * 2).min(4096);
             if needed > self.my_max_segments {
@@ -378,6 +377,108 @@ impl PipeShell {
         }
         self.my_section = None;
         Ok(())
+    }
+
+    /// Creates a fresh `PipeShell` with the same spine, location law, tolerances, and approximation
+    /// settings, ready to sweep an additional profile loop (e.g. a hole wire of a face profile).
+    pub(crate) fn clone_config(&self) -> Result<Self> {
+        let mut p = Self::new(&self.my_spine);
+        p.my_tol3d = self.my_tol3d;
+        p.my_bound_tol = self.my_bound_tol;
+        p.my_tol_angular = self.my_tol_angular;
+        p.my_tol_custom = self.my_tol_custom;
+        p.angmin = self.angmin;
+        p.angmax = self.angmax;
+        p.my_max_degree = self.my_max_degree;
+        p.my_max_segments = self.my_max_segments;
+        p.my_force_approx_c1 = self.my_force_approx_c1;
+        p.my_trihedron = self.my_trihedron;
+        p.my_transition = self.my_transition;
+        p.my_is_build_history = false;
+        if let Some(ref kind) = self.my_loc_kind {
+            p.my_location = Some(LocationLaw::edge_3d_law(&p.my_spine, kind)?);
+            p.my_loc_kind = Some(kind.clone());
+        }
+        Ok(p)
+    }
+
+    pub(crate) fn make_solid_with_holes(&mut self, holes: &mut [PipeShell]) -> Result<bool> {
+        if self.my_shape.is_null() {
+            return Err(Error::NotDone("PipeShell is not built"));
+        }
+        if self.my_first.is_null() || self.my_last.is_null() {
+            return Ok(false);
+        }
+        if !self.my_first.closed() || !self.my_last.closed() {
+            return Ok(false);
+        }
+        let mut hole_first_wires = Vec::with_capacity(holes.len());
+        let mut hole_last_wires = Vec::with_capacity(holes.len());
+        for h in holes.iter() {
+            if h.my_first.is_null() || h.my_last.is_null() || !h.my_first.closed() || !h.my_last.closed() {
+                return Ok(false);
+            }
+            hole_first_wires.push(topods::wire(&h.my_first)?);
+            hole_last_wires.push(topods::wire(&h.my_last)?);
+        }
+        let outer_first = topods::wire(&self.my_first)?;
+        let outer_last = topods::wire(&self.my_last)?;
+        let (_, first_base) = make_face_wire(&outer_first, true)?;
+        let (_, last_base) = make_face_wire(&outer_last, true)?;
+        let (Some(first_base), Some(last_base)) = (first_base, last_base) else {
+            return Ok(false);
+        };
+        let (Some(first_surf), _) = tool::surface(&first_base) else {
+            return Ok(false);
+        };
+        let (Some(last_surf), _) = tool::surface(&last_base) else {
+            return Ok(false);
+        };
+        let mut first_face = occt_brepbuilder::MakeFace::planar_profile(
+            &first_surf,
+            &outer_first,
+            &hole_first_wires,
+        )?
+        .into_shape();
+        let mut last_face = occt_brepbuilder::MakeFace::planar_profile(
+            &last_surf,
+            &outer_last,
+            &hole_last_wires,
+        )?
+        .into_shape();
+        if !is_same_oriented(&first_face, &self.my_shape) {
+            first_face = first_face.reversed();
+        }
+        if !is_same_oriented(&last_face, &self.my_shape) {
+            last_face = last_face.reversed();
+        }
+        let bs = Builder;
+        let combined = bs.make_shell().into_shape();
+        let mut fex = Explorer::find(&self.my_shape, ShapeEnum::Face);
+        while fex.more() {
+            bs.add(&combined, fex.current())?;
+            fex.next();
+        }
+        bs.add(&combined, &first_face)?;
+        bs.add(&combined, &last_face)?;
+        for h in holes.iter() {
+            let rev = !is_same_oriented(&first_face, &h.my_shape);
+            let mut hfex = Explorer::find(&h.my_shape, ShapeEnum::Face);
+            while hfex.more() {
+                let f = if rev {
+                    hfex.current().reversed()
+                } else {
+                    hfex.current().clone()
+                };
+                bs.add(&combined, &f)?;
+                hfex.next();
+            }
+        }
+        combined.set_closed(true);
+        self.my_first = first_face;
+        self.my_last = last_face;
+        self.my_shape = orient_closed_solid_shell(&combined)?;
+        Ok(true)
     }
 
     pub fn set_spine_support(&mut self, spine_support: &Shape) -> Result<bool> {

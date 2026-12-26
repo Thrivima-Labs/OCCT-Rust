@@ -274,6 +274,33 @@ impl Sewing {
     pub fn sewed_shape(&self) -> &Shape {
         &self.sewed_shape
     }
+
+    /// Returns all shells from `sewed_shape()`. If `sewed_shape()` is a single closed face
+    /// (which OCCT unwraps out of its 1-face shell, e.g. a single spherical or toroidal face)
+    /// with no free edges, wraps that face in a shell so callers can build a solid uniformly.
+    pub fn sewed_shells(&self) -> Result<Vec<occt_topo::Shell>> {
+        let mut shells = Vec::new();
+        let mut sex = occt_topo::Explorer::find(&self.sewed_shape, ShapeEnum::Shell);
+        while sex.more() {
+            shells.push(occt_topo::Shell::from_shape_unchecked(sex.current().clone()));
+            sex.next();
+        }
+        if shells.is_empty() && self.nb_free_edges() == 0 {
+            let mut faces = Vec::new();
+            let mut fex = occt_topo::Explorer::find(&self.sewed_shape, ShapeEnum::Face);
+            while fex.more() {
+                faces.push(fex.current().clone());
+                fex.next();
+            }
+            if faces.len() == 1 {
+                let b = occt_topo::Builder;
+                let sh = b.make_shell();
+                b.add(sh.as_shape(), &faces[0])?;
+                shells.push(sh);
+            }
+        }
+        Ok(shells)
+    }
     pub fn nb_free_edges(&self) -> i32 {
         self.free_edges.extent() as i32
     }

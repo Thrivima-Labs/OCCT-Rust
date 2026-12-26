@@ -9,7 +9,9 @@
 use occt_geomfill::law::LawFunc;
 use occt_geomfill::trihedron::PipeError;
 use occt_gp::{Ax2, Dir};
-use occt_topo::topods::{Shape, Vertex, Wire};
+use occt_topo::top_abs::ShapeEnum;
+use occt_topo::top_exp::Explorer;
+use occt_topo::topods::{self, Shape, Vertex, Wire};
 
 use crate::enums::{BRepPipeError, TransitionMode, TypeOfContact};
 use crate::pipe_shell::PipeShell;
@@ -18,6 +20,8 @@ use crate::{Error, Result};
 /// Port of OCCT 8.0.2 `BRepOffsetAPI_MakePipeShell`.
 pub struct MakePipeShell {
     my_pipe: PipeShell,
+    my_hole_wires: Vec<(Wire, bool, bool)>,
+    my_hole_pipes: Vec<PipeShell>,
     my_shape: Shape,
     my_done: bool,
 }
@@ -26,6 +30,8 @@ impl MakePipeShell {
     pub fn new(spine: &Wire) -> Self {
         let mut s = Self {
             my_pipe: PipeShell::new(spine),
+            my_hole_wires: Vec::new(),
+            my_hole_pipes: Vec::new(),
             my_shape: Shape::default(),
             my_done: false,
         };
@@ -68,6 +74,23 @@ impl MakePipeShell {
     }
 
     pub fn add(&mut self, profile: &Shape, with_contact: bool, with_correction: bool) -> Result<()> {
+        if profile.shape_type() == ShapeEnum::Face {
+            let face = topods::face(profile)?;
+            let outer = occt_brepbuilder::tools::outer_wire(&face)?;
+            let mut holes = Vec::new();
+            let mut wex = Explorer::find(profile, ShapeEnum::Wire);
+            while wex.more() {
+                let w = Wire::from_shape_unchecked(wex.current().clone());
+                if !w.as_shape().is_same(outer.as_shape()) {
+                    holes.push((w, with_contact, with_correction));
+                }
+                wex.next();
+            }
+            self.my_hole_wires = holes;
+            return self
+                .my_pipe
+                .add(outer.as_shape(), with_contact, with_correction);
+        }
         self.my_pipe.add(profile, with_contact, with_correction)
     }
 
@@ -148,6 +171,18 @@ impl MakePipeShell {
 
     pub fn build(&mut self) -> Result<()> {
         let ok = self.my_pipe.build()?;
+        self.my_hole_pipes.clear();
+        if ok && !self.my_hole_wires.is_empty() {
+            for (hw, wc, wcorr) in &self.my_hole_wires {
+                let mut hp = self.my_pipe.clone_config()?;
+                hp.add(hw.as_shape(), *wc, *wcorr)?;
+                if !hp.build()? {
+                    self.my_done = false;
+                    return Ok(());
+                }
+                self.my_hole_pipes.push(hp);
+            }
+        }
         if ok {
             self.my_shape = self.my_pipe.shape().clone();
             self.my_done = true;
@@ -161,7 +196,11 @@ impl MakePipeShell {
         if !self.my_done {
             return Err(Error::NotDone("BRepOffsetAPI_MakePipeShell::MakeSolid"));
         }
-        let ok = self.my_pipe.make_solid()?;
+        let ok = if self.my_hole_pipes.is_empty() {
+            self.my_pipe.make_solid()?
+        } else {
+            self.my_pipe.make_solid_with_holes(&mut self.my_hole_pipes)?
+        };
         if ok {
             self.my_shape = self.my_pipe.shape().clone();
         }
