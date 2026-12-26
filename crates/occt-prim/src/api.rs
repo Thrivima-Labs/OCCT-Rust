@@ -291,6 +291,16 @@ impl MakeOneAxis {
     pub fn torus_axes(axes: Ax2, r1: f64, r2: f64) -> MakeOneAxis {
         MakeOneAxis { prim: OneAxis::torus(axes, r1, r2) }
     }
+    /// Non-self-intersecting ring or horn torus (`major >= minor > 0`).
+    pub fn ring_torus_axes(axes: Ax2, major: f64, minor: f64) -> Result<MakeOneAxis> {
+        let tol = occt_gp::precision::confusion();
+        if !(major.is_finite() && minor.is_finite() && minor > tol && major >= minor - tol) {
+            return Err(crate::error::Error::Domain(
+                "BRepPrim_Torus: requires major >= minor > 0",
+            ));
+        }
+        Ok(Self::torus_axes(axes, major, minor))
+    }
     /// MakeTorus(Axes, R1, R2, angle)
     pub fn torus_axes_angle(axes: Ax2, r1: f64, r2: f64, angle: f64) -> Result<MakeOneAxis> {
         Self::with_angle(OneAxis::torus(axes, r1, r2), angle)

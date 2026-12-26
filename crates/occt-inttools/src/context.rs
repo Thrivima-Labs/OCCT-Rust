@@ -324,6 +324,12 @@ impl Context {
         };
 
         let conf = precision::confusion();
+        // Far from the origin, f64 coordinates of `p` have ULP ~ 2.2e-16 * |p|,
+        // which can exceed the default 1e-12 parameter-bounds tolerance and cause
+        // `select_best_pels` to reject a true boundary projection in favor of an
+        // antipodal extremum. Scale the bounds tolerance proportionally when |p| > 1e3.
+        let pm = p.xyz().modulus();
+        let scale_tol = if pm > 1.0e3 { 1.0e-14 * pm } else { 0.0 };
         let cache = self.face_proj_map.change_from_index(idx);
         match cache {
             FaceProjCache::Plane {
@@ -336,7 +342,7 @@ impl Context {
             } => {
                 let mut ext = ExtPElS::new();
                 ext.perform_plane(p, pln, conf);
-                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, *tol, false, false)
+                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, (*tol).max(scale_tol), false, false)
             }
             FaceProjCache::Cylinder {
                 cyl,
@@ -348,7 +354,7 @@ impl Context {
             } => {
                 let mut ext = ExtPElS::new();
                 ext.perform_cylinder(p, cyl, conf)?;
-                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, *tol, true, false)
+                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, (*tol).max(scale_tol), true, false)
             }
             FaceProjCache::Cone {
                 cone,
@@ -360,7 +366,7 @@ impl Context {
             } => {
                 let mut ext = ExtPElS::new();
                 ext.perform_cone(p, cone, conf)?;
-                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, *tol, true, false)
+                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, (*tol).max(scale_tol), true, false)
             }
             FaceProjCache::Sphere {
                 sph,
@@ -372,7 +378,7 @@ impl Context {
             } => {
                 let mut ext = ExtPElS::new();
                 ext.perform_sphere(p, sph, conf)?;
-                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, *tol, true, false)
+                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, (*tol).max(scale_tol), true, false)
             }
             FaceProjCache::Torus {
                 tor,
@@ -384,7 +390,7 @@ impl Context {
             } => {
                 let mut ext = ExtPElS::new();
                 ext.perform_torus(p, tor, conf)?;
-                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, *tol, true, true)
+                select_best_pels(&ext, *uinf, *usup, *vinf, *vsup, (*tol).max(scale_tol), true, true)
             }
             FaceProjCache::General(ext) => {
                 ext.perform(p)?;

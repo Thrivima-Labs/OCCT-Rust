@@ -30,6 +30,74 @@ use crate::section_placement::SectionPlacement;
 use crate::sweep::{RailMap, ShapeGrid, Sweep, TapeMap};
 use crate::{Error, Result};
 
+/// Reject sweeps where a profile extends strictly past the center of curvature of any circular arc
+/// spine segment (which causes the swept volume to cross itself around the bend axis).
+fn check_bend_self_intersection(loc: &mut LocationLaw, profile: &Shape, trsf: &Trsf) -> Result<()> {
+    use occt_gp::Vec3;
+    let nb_law = loc.nb_law();
+    for i in 1..=nb_law {
+        let edge = loc.edge(i)?;
+        let Ok((Some(c3d), fpar, _lpar)) = tool::curve_transformed(&edge) else {
+            continue;
+        };
+        let Curve::Circle(circ) = &*c3d else {
+            continue;
+        };
+        let radius = circ.radius();
+        let center = *circ.location();
+        let (first, _) = loc.law(i)?.get_domain();
+        let Some((m, v)) = loc.law_mut(i)?.d0(first)? else {
+            continue;
+        };
+        let Ok(mut placement) = trsf_from_mat_vec(&m, &v) else {
+            continue;
+        };
+        placement.multiply(trsf);
+        let Ok(spine_pt) = c3d.value(fpar) else {
+            continue;
+        };
+        let to_center = Vec3::from_points(&spine_pt, &center);
+        let mag = to_center.magnitude();
+        if mag <= 1e-12 {
+            continue;
+        }
+        let inward = to_center.multiplied(1.0 / mag);
+
+        let mut ex = Explorer::find(profile, ShapeEnum::Edge);
+        while ex.more() {
+            let pe = Edge::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            if tool::degenerated(&pe) {
+                continue;
+            }
+            let Ok((Some(pc), pf, pl)) = tool::curve_transformed(&pe) else {
+                continue;
+            };
+            // Check exact analytical bound for full/partial circle profile edges as well as dense samples.
+            if let Curve::Circle(pcirc) = &*pc {
+                let p_center = pcirc.location().transformed(&placement);
+                let p_rad = pcirc.radius();
+                let center_proj = Vec3::from_points(&spine_pt, &p_center).dot(&inward);
+                if (pl - pf).abs() >= 2.0 * std::f64::consts::PI - 1e-9 && center_proj + p_rad > radius + 1e-6 {
+                    return Err(Error::Failure("BRepFill_Pipe: profile extends past bend radius"));
+                }
+            }
+            const NSAMP: usize = 64;
+            for k in 0..=NSAMP {
+                let t = pf + (pl - pf) * (k as f64 / NSAMP as f64);
+                if let Ok(pt) = pc.value(t) {
+                    let pt_w = pt.transformed(&placement);
+                    let proj = Vec3::from_points(&spine_pt, &pt_w).dot(&inward);
+                    if proj > radius + 1e-6 {
+                        return Err(Error::Failure("BRepFill_Pipe: profile extends past bend radius"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn update_map(key: &Shape, value: &Shape, map: &mut HashMap<ShapeKey, Vec<Shape>>) -> bool {
     let list = map.entry(shape_key(key)).or_default();
     let found = list.iter().any(|s| s.is_same(value));
@@ -219,6 +287,9 @@ impl Pipe {
 
         let place = SectionPlacement::new(&mut loc, profile, false, false)?;
         self.my_trsf = *place.transformation();
+
+        // Reject sweeps where the profile extends past the center of curvature of a circular arc bend.
+        check_bend_self_intersection(&mut loc, &self.my_profile, &self.my_trsf)?;
 
         let loc2 = Location::new(&self.my_trsf);
         let loc1 = profile.location().clone();

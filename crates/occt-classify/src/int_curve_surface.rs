@@ -115,12 +115,32 @@ impl LineSurfInter {
                 me.append_int_ana(line, s, &ana)?;
             }
             SurfaceType::Cylinder => {
-                let ana = IntConicQuad::lin_quadric(line, &Quadric::from_cylinder(&s.cylinder()?));
-                me.append_int_ana(line, s, &ana)?;
+                let cyl = s.cylinder()?;
+                let loc = cyl.location();
+                if loc.x().abs().max(loc.y().abs()).max(loc.z().abs()) > 1.0e3 {
+                    let shift = Vec3::new(-loc.x(), -loc.y(), -loc.z());
+                    let l_loc = line.translated(&shift);
+                    let cyl_loc = cyl.translated(&shift);
+                    let ana = IntConicQuad::lin_quadric(&l_loc, &Quadric::from_cylinder(&cyl_loc));
+                    me.append_int_ana_shifted(line, s, &ana)?;
+                } else {
+                    let ana = IntConicQuad::lin_quadric(line, &Quadric::from_cylinder(&cyl));
+                    me.append_int_ana(line, s, &ana)?;
+                }
             }
             SurfaceType::Sphere => {
-                let ana = IntConicQuad::lin_quadric(line, &Quadric::from_sphere(&s.sphere()?));
-                me.append_int_ana(line, s, &ana)?;
+                let sph = s.sphere()?;
+                let loc = sph.location();
+                if loc.x().abs().max(loc.y().abs()).max(loc.z().abs()) > 1.0e3 {
+                    let shift = Vec3::new(-loc.x(), -loc.y(), -loc.z());
+                    let l_loc = line.translated(&shift);
+                    let sph_loc = sph.translated(&shift);
+                    let ana = IntConicQuad::lin_quadric(&l_loc, &Quadric::from_sphere(&sph_loc));
+                    me.append_int_ana_shifted(line, s, &ana)?;
+                } else {
+                    let ana = IntConicQuad::lin_quadric(line, &Quadric::from_sphere(&sph));
+                    me.append_int_ana(line, s, &ana)?;
+                }
             }
             SurfaceType::Torus => {
                 let it = IntLinTorus::new(line, &s.torus()?);
@@ -144,8 +164,17 @@ impl LineSurfInter {
                 let correction = 1.0e5 * precision::angular();
                 let cn = s.cone()?;
                 if cn.semi_angle().abs() < PI / 2.0 - correction {
-                    let ana = IntConicQuad::lin_quadric(line, &Quadric::from_cone(&cn));
-                    me.append_int_ana(line, s, &ana)?;
+                    let loc = cn.location();
+                    if loc.x().abs().max(loc.y().abs()).max(loc.z().abs()) > 1.0e3 {
+                        let shift = Vec3::new(-loc.x(), -loc.y(), -loc.z());
+                        let l_loc = line.translated(&shift);
+                        let cn_loc = cn.translated(&shift);
+                        let ana = IntConicQuad::lin_quadric(&l_loc, &Quadric::from_cone(&cn_loc));
+                        me.append_int_ana_shifted(line, s, &ana)?;
+                    } else {
+                        let ana = IntConicQuad::lin_quadric(line, &Quadric::from_cone(&cn));
+                        me.append_int_ana(line, s, &ana)?;
+                    }
                 } else {
                     let poly = SurfacePolyhedron::build(s)?;
                     return poly.intersect_line(line, s, -REAL_LAST, REAL_LAST);
@@ -176,16 +205,27 @@ impl LineSurfInter {
                 ))
             }
         };
-        me.append_int_ana_conic(c, s, &ana)?;
+        me.append_int_ana_conic(c, s, &ana, false)?;
         Ok(me)
     }
 
     /// AppendIntAna with ProcessIntAna.
     fn append_int_ana(&mut self, line: &Lin, s: &BRepAdaptorSurface, ana: &IntConicQuad) -> Result<()> {
-        self.append_int_ana_conic(Conic::Line(line), s, ana)
+        self.append_int_ana_conic(Conic::Line(line), s, ana, false)
     }
 
-    fn append_int_ana_conic(&mut self, c: Conic<'_>, s: &BRepAdaptorSurface, ana: &IntConicQuad) -> Result<()> {
+    /// AppendIntAna when `ana` was solved in a translated local frame: reconstruct global 3D points via `line(w)`.
+    fn append_int_ana_shifted(&mut self, line: &Lin, s: &BRepAdaptorSurface, ana: &IntConicQuad) -> Result<()> {
+        self.append_int_ana_conic(Conic::Line(line), s, ana, true)
+    }
+
+    fn append_int_ana_conic(
+        &mut self,
+        c: Conic<'_>,
+        s: &BRepAdaptorSurface,
+        ana: &IntConicQuad,
+        shifted: bool,
+    ) -> Result<()> {
         if !ana.is_done() {
             return Ok(());
         }
@@ -195,8 +235,8 @@ impl LineSurfInter {
         }
         let mut pts = Vec::new();
         for i in 1..=ana.nb_points()? {
-            let p = *ana.point(i)?;
             let w = ana.param_on_conic(i)?;
+            let p = if shifted { c.value(w) } else { *ana.point(i)? };
             let (u, v) = params_on_quadric(s, &p)?;
             if let Some(pt) = compute_append_point_conic(c, w, s, u, v)? {
                 pts.push(pt);

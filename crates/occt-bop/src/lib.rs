@@ -21,6 +21,7 @@ pub mod brepalgoapi;
 pub mod correct_tolerances;
 pub mod error;
 pub mod history;
+pub mod interference;
 pub mod shape_ext;
 pub mod tools;
 

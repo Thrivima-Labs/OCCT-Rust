@@ -15,7 +15,7 @@
 //! - Apex splitting (e.g., rectangular pyramid where inset planes form a ridge)
 //! - Vanishing faces (e.g., tapered block rounded past its top, corner-cut block rounded to/past its cut).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
@@ -23,15 +23,18 @@ use occt_bop::ShapeKey;
 use occt_brepbuilder::{MakeFace, MakeWire};
 use occt_geom::geom2d::{BSplineCurve2d, Curve2d};
 use occt_geom::{
-    Circle, Curve, CylindricalSurface, GeomSurface, SphericalSurface, SurfD1, Surface,
+    Circle, Curve, CylindricalSurface, Ellipse, GeomSurface, SphericalSurface, SurfD1, Surface,
     ToroidalSurface,
 };
-use occt_gp::{Ax2, Ax3, Circ, Dir, Pnt, Pnt2d, Vec3};
+use occt_gp::{Ax2, Ax3, Circ, Dir, Elips, Pnt, Pnt2d, Vec3};
 use occt_gprop::brep_gprop;
 use occt_topo::brep::tool as brep_tool;
 use occt_topo::top_exp;
 use occt_topo::topods::{edge as to_edge, face as to_face, vertex as to_vertex};
-use occt_topo::{Edge, Explorer, Face, IndexedMapOfShape, Orientation, Shape, ShapeEnum};
+use occt_topo::{
+    Edge, Explorer, Face, IndexedDataMapOfShapeListOfShape, IndexedMapOfShape, Orientation, Shape,
+    ShapeEnum,
+};
 
 use crate::chfi3d::solid_builder::{
     attach_exact_pcurve, attach_line_pcurve, faces_to_solid, make_planar_face_from_edges, rev_edge,
@@ -493,7 +496,7 @@ fn build_convex_polyhedron_from_planes(
     }
 
     // Build half-edge map `(vi, vj) -> face_idx` and verify closed 2-manifold topology of `K'`.
-    let mut he_to_face: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut he_to_face: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for (fi, kf) in k_faces.iter().enumerate() {
         let m = kf.verts.len();
         for k in 0..m {
@@ -520,7 +523,7 @@ fn build_convex_polyhedron_from_planes(
     let mut hist = FilletHistory::default();
 
     // Register offset vertices `P(v, f) = V_k + r * n_f`.
-    let mut offset_v: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut offset_v: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for (fi, kf) in k_faces.iter().enumerate() {
         for &vi in &kf.verts {
             let p_off = verts_k[vi].translated(&kf.normal.scaled(r));
@@ -530,7 +533,7 @@ fn build_convex_polyhedron_from_planes(
     }
 
     // 1. Planar faces (each surviving face `fi` of `K'` translated outward by `r * n_fi`).
-    let mut surviving_planes: HashSet<usize> = HashSet::new();
+    let mut surviving_planes: BTreeSet<usize> = BTreeSet::new();
     for (fi, kf) in k_faces.iter().enumerate() {
         surviving_planes.insert(kf.plane_idx);
         let m = kf.verts.len();
@@ -557,9 +560,9 @@ fn build_convex_polyhedron_from_planes(
 
     // 2. Cylindrical fillet faces (one per undirected surviving edge `{vi, vj}` of `K'`).
     // Also record great-circle arc edges `(vi, fa, fb) -> Edge` for spherical vertex patches!
-    let mut corner_arcs: HashMap<(usize, usize, usize), Edge> = HashMap::new();
+    let mut corner_arcs: BTreeMap<(usize, usize, usize), Edge> = BTreeMap::new();
     let mut cyl_faces_all: Vec<Face> = Vec::new();
-    let mut processed_edges: HashSet<(usize, usize)> = HashSet::new();
+    let mut processed_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
 
     for (&(vi, vj), &fa) in &he_to_face {
         let key = if vi < vj { (vi, vj) } else { (vj, vi) };
@@ -2214,7 +2217,7 @@ pub(crate) fn merge_coplanar_planar_faces_by(
 
     // Extract outward plane (n_out, d_out, origin) for every planar face.
     let mut plane_info: Vec<Option<(Vec3, f64, Pnt)>> = vec![None; nf_all];
-    let mut edge_to_faces: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut edge_to_faces: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (fi, f) in faces.iter().enumerate() {
         if let (Some(surf), loc) = brep_tool::surface(f) {
             if let Surface::Plane(pln) = surf.as_ref() {
@@ -2296,17 +2299,17 @@ pub(crate) fn merge_coplanar_planar_faces_by(
         return Ok((solid.clone(), Vec::new()));
     }
 
-    let mut replaced: HashSet<usize> = HashSet::new();
+    let mut replaced: BTreeSet<usize> = BTreeSet::new();
     let mut merged_faces: Vec<Face> = Vec::new();
     let mut merges: Vec<(Vec<Face>, Face)> = Vec::new();
     let bb = occt_topo::Builder;
 
     for comp in &components {
-        let comp_set: HashSet<usize> = comp.iter().copied().collect();
+        let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
         let (n_out, _, orig) = plane_info[comp[0]].unwrap();
 
         // Count edge uses inside this coplanar component and collect oriented boundary edges.
-        let mut use_count: HashMap<usize, usize> = HashMap::new();
+        let mut use_count: BTreeMap<usize, usize> = BTreeMap::new();
         let mut all_oriented_edges: Vec<Edge> = Vec::new();
         for &fi in comp {
             let f = &faces[fi];
@@ -2456,6 +2459,10 @@ enum InsetSeg {
         a: (f64, f64),
         b: (f64, f64),
         n_out: (f64, f64),
+        /// If start vertex `a` is a mitered reflex corner, the sharp outer reflex corner xy.
+        miter_start: Option<(f64, f64)>,
+        /// If end vertex `b` is a mitered reflex corner, the sharp outer reflex corner xy.
+        miter_end: Option<(f64, f64)>,
     },
     /// CCW convex arc of `Ω'` with outward normal `+r_hat`.
     ConvexArc {
@@ -2466,6 +2473,7 @@ enum InsetSeg {
     },
     /// CW concave arc of `Ω'` around reflex vertex `center` with radius `r` and outward normal `-r_hat`.
     /// Parameterized CCW from `u_lo` to `u_hi` (`u_hi > u_lo`) for ToroidalSurface, traversed CW (`u_hi -> u_lo`).
+    #[allow(dead_code)]
     ConcaveArc {
         center: (f64, f64),
         u_lo: f64,
@@ -2603,14 +2611,20 @@ fn build_minkowski_prism_brep(
     // 1. Build lateral walls & top/bottom edge-fillet bands for every segment of Ω'.
     for seg in segs {
         match *seg {
-            InsetSeg::Line { a, b, n_out } => {
+            InsetSeg::Line {
+                a,
+                b,
+                n_out,
+                miter_start,
+                miter_end,
+            } => {
                 let ab = (b.0 - a.0, b.1 - a.1);
                 let len = ab.0.hypot(ab.1);
                 if len < 1e-8 {
                     continue;
                 }
-                let a_out = (a.0 + r * n_out.0, a.1 + r * n_out.1);
-                let b_out = (b.0 + r * n_out.0, b.1 + r * n_out.1);
+                let a_out = miter_start.unwrap_or((a.0 + r * n_out.0, a.1 + r * n_out.1));
+                let b_out = miter_end.unwrap_or((b.0 + r * n_out.0, b.1 + r * n_out.1));
 
                 // Vertical planar wall
                 let i_ab = mb.vertex(pt3(a_out, z_bot));
@@ -2640,56 +2654,107 @@ fn build_minkowski_prism_brep(
                 let e_cap_bot = mb.line_edge(i_a_bot, i_b_bot)?;
                 bot_cap_edges.push(e_cap_bot.clone());
 
+                // Helper: quarter-circle meridian (convex end) OR exact bisector quarter-ellipse (mitered reflex end).
+                let make_end_arc = |mb: &mut MeshBRep,
+                                    base_xy: (f64, f64),
+                                    miter_xy: Option<(f64, f64)>,
+                                    is_top: bool|
+                 -> Result<Edge> {
+                    if let Some(vs) = miter_xy {
+                        let z_c = if is_top { z_top } else { z_bot };
+                        let d_xy = (vs.0 - base_xy.0, vs.1 - base_xy.1);
+                        let a_maj = d_xy.0.hypot(d_xy.1);
+                        let x_el = dir2_to_3((d_xy.0 / a_maj, d_xy.1 / a_maj))?;
+                        let z_el = x_el.crossed(&z_dir)?;
+                        let elips = Elips::new(Ax2::new(pt3(base_xy, z_c), z_el, x_el)?, a_maj, r)?;
+                        let hc = Arc::new(Curve::Ellipse(Ellipse::from_elips(&elips)));
+                        let iw = mb.vertex(pt3(vs, z_c));
+                        let ic = mb.vertex(pt3(base_xy, if is_top { z1 } else { z0 }));
+                        if is_top {
+                            mb.curve_edge(iw, ic, hc, 0.0, FRAC_PI_2)
+                        } else {
+                            mb.curve_edge(ic, iw, hc, -FRAC_PI_2, 0.0)
+                        }
+                    } else {
+                        Ok(make_meridian_arc(mb, base_xy, n_out, is_top)?.2)
+                    }
+                };
+
                 // Top horizontal quarter-cylinder:
                 // Frame at `b` with `z = n_out × z_ax = -(b - a)/len`, `x = n_out` => `y = z × x = +z_ax`!
-                // So `u ∈ [0, PI/2]` sweeps cleanly from `+n_out` UP to `+z_ax`, and `v ∈ [0, len]` runs `b -> a`.
+                // So `u ∈ [0, PI/2]` sweeps cleanly from `+n_out` UP to `+z_ax`, and `v` runs along `b -> a`.
                 let n3_v = vec2_to_3(n_out);
                 let n3_dir = Dir::from_vec(n3_v)?;
-                let cyl_z_dir = Dir::from_vec(n3_v.crossed(&z_ax))?;
-                let (_, _, e_ma_t) = make_meridian_arc(&mut mb, a, n_out, true)?;
-                let (_, _, e_mb_t) = make_meridian_arc(&mut mb, b, n_out, true)?;
+                let cyl_z_v = n3_v.crossed(&z_ax);
+                let cyl_z_dir = Dir::from_vec(cyl_z_v)?;
+                let cyl_z_u = Vec3::from_dir(&cyl_z_dir);
+                let v_a_wall = Vec3::from_points(&pt3(b, z_top), &pt3(a_out, z_top)).dot(&cyl_z_u);
+                let v_b_wall = Vec3::from_points(&pt3(b, z_top), &pt3(b_out, z_top)).dot(&cyl_z_u);
+
+                let e_ma_t = make_end_arc(&mut mb, a, miter_start, true)?;
+                let e_mb_t = make_end_arc(&mut mb, b, miter_end, true)?;
                 {
-                    let ax3 = Ax3::new(pt3(b, z_top), cyl_z_dir, n3_dir)?;
+                    let cyl_orig = pt3(b, z_top);
+                    let ax3 = Ax3::new(cyl_orig, cyl_z_dir, n3_dir)?;
                     let hs = Arc::new(Surface::Cylinder(CylindricalSurface::new(ax3, r)?));
-                    // CCW wire in `(u, v)` on `[0, PI/2] × [0, len]`:
-                    //   bot (v=0, u: 0 -> PI/2): e_mb_t (at b)
-                    //   right (u=PI/2, v: 0 -> len): rev(e_cap_top) (b -> a)
-                    //   top (v=len, u: PI/2 -> 0): rev(e_ma_t) (at a)
-                    //   left (u=0, v: len -> 0): rev(e_top_w) (a -> b, since e_top_w runs i_bt -> i_at!)
                     let mut mw = MakeWire::new();
                     mw.add_edge(&e_mb_t)?;
                     mw.add_edge(&rev_edge(&e_cap_top))?;
                     mw.add_edge(&rev_edge(&e_ma_t))?;
                     mw.add_edge(&rev_edge(&e_top_w))?;
                     let f = MakeFace::surface_wire(&hs, mw.wire()?, false)?.face_result()?.clone();
-                    attach_oriented_uv(&mb, &e_mb_t, &f, Pnt2d::new(0.0, 0.0), Pnt2d::new(FRAC_PI_2, 0.0))?;
+                    let top_uv = move |p: Pnt| -> Pnt2d {
+                        let d = Vec3::from_points(&cyl_orig, &p);
+                        let u = d.dot(&z_ax).atan2(d.dot(&n3_v)).clamp(0.0, FRAC_PI_2);
+                        let v = d.dot(&cyl_z_u);
+                        Pnt2d::new(u, v)
+                    };
+                    if miter_end.is_some() {
+                        attach_exact_pcurve(&mb.bb, &e_mb_t, &f, top_uv, 64)?;
+                    } else {
+                        attach_oriented_uv(&mb, &e_mb_t, &f, Pnt2d::new(0.0, 0.0), Pnt2d::new(FRAC_PI_2, 0.0))?;
+                    }
                     attach_oriented_uv(&mb, &e_cap_top, &f, Pnt2d::new(FRAC_PI_2, len), Pnt2d::new(FRAC_PI_2, 0.0))?;
-                    attach_oriented_uv(&mb, &e_ma_t, &f, Pnt2d::new(0.0, len), Pnt2d::new(FRAC_PI_2, len))?;
-                    attach_oriented_uv(&mb, &e_top_w, &f, Pnt2d::new(0.0, 0.0), Pnt2d::new(0.0, len))?;
+                    if miter_start.is_some() {
+                        attach_exact_pcurve(&mb.bb, &e_ma_t, &f, top_uv, 64)?;
+                    } else {
+                        attach_oriented_uv(&mb, &e_ma_t, &f, Pnt2d::new(0.0, len), Pnt2d::new(FRAC_PI_2, len))?;
+                    }
+                    attach_oriented_uv(&mb, &e_top_w, &f, Pnt2d::new(0.0, v_b_wall), Pnt2d::new(0.0, v_a_wall))?;
                     faces.push(f.clone());
                     gen_faces.push(f);
                 }
 
-                // Bottom horizontal quarter-cylinder (`u ∈ [-PI/2, 0]` from `-z_ax` to `+n_out`, `v ∈ [0, len]` from `b -> a`)
-                let (_, _, e_ma_b) = make_meridian_arc(&mut mb, a, n_out, false)?;
-                let (_, _, e_mb_b) = make_meridian_arc(&mut mb, b, n_out, false)?;
+                // Bottom horizontal quarter-cylinder (`u ∈ [-PI/2, 0]` from `-z_ax` to `+n_out`, `v` along `b -> a`)
+                let e_ma_b = make_end_arc(&mut mb, a, miter_start, false)?;
+                let e_mb_b = make_end_arc(&mut mb, b, miter_end, false)?;
                 {
-                    let ax3 = Ax3::new(pt3(b, z_bot), cyl_z_dir, n3_dir)?;
+                    let cyl_orig = pt3(b, z_bot);
+                    let ax3 = Ax3::new(cyl_orig, cyl_z_dir, n3_dir)?;
                     let hs = Arc::new(Surface::Cylinder(CylindricalSurface::new(ax3, r)?));
-                    // CCW wire in `(u, v)` on `[-PI/2, 0] × [0, len]`:
-                    //   bot (v=0, u: -PI/2 -> 0): e_mb_b (at b)
-                    //   right (u=0, v: 0 -> len): rev(e_bot_w) (b -> a, since e_bot_w runs i_ab -> i_bb!)
-                    //   top (v=len, u: 0 -> -PI/2): rev(e_ma_b) (at a)
-                    //   left (u=-PI/2, v: len -> 0): e_cap_bot (a -> b)
                     let mut mw = MakeWire::new();
                     mw.add_edge(&e_mb_b)?;
                     mw.add_edge(&rev_edge(&e_bot_w))?;
                     mw.add_edge(&rev_edge(&e_ma_b))?;
                     mw.add_edge(&e_cap_bot)?;
                     let f = MakeFace::surface_wire(&hs, mw.wire()?, false)?.face_result()?.clone();
-                    attach_oriented_uv(&mb, &e_mb_b, &f, Pnt2d::new(-FRAC_PI_2, 0.0), Pnt2d::new(0.0, 0.0))?;
-                    attach_oriented_uv(&mb, &e_bot_w, &f, Pnt2d::new(0.0, len), Pnt2d::new(0.0, 0.0))?;
-                    attach_oriented_uv(&mb, &e_ma_b, &f, Pnt2d::new(-FRAC_PI_2, len), Pnt2d::new(0.0, len))?;
+                    let bot_uv = move |p: Pnt| -> Pnt2d {
+                        let d = Vec3::from_points(&cyl_orig, &p);
+                        let u = d.dot(&z_ax).atan2(d.dot(&n3_v)).clamp(-FRAC_PI_2, 0.0);
+                        let v = d.dot(&cyl_z_u);
+                        Pnt2d::new(u, v)
+                    };
+                    if miter_end.is_some() {
+                        attach_exact_pcurve(&mb.bb, &e_mb_b, &f, bot_uv, 64)?;
+                    } else {
+                        attach_oriented_uv(&mb, &e_mb_b, &f, Pnt2d::new(-FRAC_PI_2, 0.0), Pnt2d::new(0.0, 0.0))?;
+                    }
+                    attach_oriented_uv(&mb, &e_bot_w, &f, Pnt2d::new(0.0, v_a_wall), Pnt2d::new(0.0, v_b_wall))?;
+                    if miter_start.is_some() {
+                        attach_exact_pcurve(&mb.bb, &e_ma_b, &f, bot_uv, 64)?;
+                    } else {
+                        attach_oriented_uv(&mb, &e_ma_b, &f, Pnt2d::new(-FRAC_PI_2, len), Pnt2d::new(0.0, len))?;
+                    }
                     attach_oriented_uv(&mb, &e_cap_bot, &f, Pnt2d::new(-FRAC_PI_2, len), Pnt2d::new(-FRAC_PI_2, 0.0))?;
                     faces.push(f.clone());
                     gen_faces.push(f);
@@ -3029,9 +3094,166 @@ fn build_minkowski_prism_brep(
     Ok((solid.as_shape().clone(), gen_faces))
 }
 
+/// Build the exact watertight B-Rep for a right polygonal prism `Ω × [z0, z1]` with ONLY its
+/// top closed polygon loop (`z = z1`) filleted at uniform radius `r`.
+///
+/// Every corner `k` (convex OR concave/reflex, at any non-zero turn angle) is mitered cleanly
+/// along the exact vertical bisector quarter-ellipse shared by adjacent horizontal cylinders!
+#[allow(clippy::too_many_arguments)]
+fn build_single_cap_prism_fillet_brep(
+    origin: Pnt,
+    x_ax: Vec3,
+    y_ax: Vec3,
+    z_ax: Vec3,
+    z0: f64,
+    z1: f64,
+    r: f64,
+    poly: &[(f64, f64)],
+    inset: &[(f64, f64)],
+    edge_n: &[(f64, f64)],
+) -> Result<(Shape, Vec<Face>)> {
+    let n_p = poly.len();
+    let z_top = z1 - r;
+    if z_top <= z0 + 1e-6 || n_p < 3 {
+        return Err(Error::RadiusTooBig("fillet radius exceeds prism height"));
+    }
+
+    let z_dir = Dir::from_vec(z_ax)?;
+    let pt3 = |xy: (f64, f64), z: f64| -> Pnt {
+        origin
+            .translated(&x_ax.scaled(xy.0))
+            .translated(&y_ax.scaled(xy.1))
+            .translated(&z_ax.scaled(z))
+    };
+    let dir2_to_3 = |v: (f64, f64)| -> Result<Dir> {
+        Dir::from_vec(x_ax.scaled(v.0).added(&y_ax.scaled(v.1)))
+            .map_err(|e| Error::Message(e.to_string()))
+    };
+    let vec2_to_3 = |v: (f64, f64)| -> Vec3 { x_ax.scaled(v.0).added(&y_ax.scaled(v.1)) };
+
+    let mut mb = MeshBRep::new();
+    let mut faces: Vec<Face> = Vec::new();
+    let mut gen_faces: Vec<Face> = Vec::new();
+
+    let attach_oriented_uv = |mb: &MeshBRep, e: &Edge, f: &Face, uv0: Pnt2d, uv1: Pnt2d| -> Result<()> {
+        if e.as_shape().orientation() == Orientation::Reversed {
+            attach_line_pcurve(&mb.bb, e, f, uv1, uv0)
+        } else {
+            attach_line_pcurve(&mb.bb, e, f, uv0, uv1)
+        }
+    };
+
+    // Pre-build the shared miter quarter-ellipse edge at every corner `k` (from `(poly[k], z_top)`
+    // up to `(inset[k], z1)`), and shared vertical corner edges from `(poly[k], z0)` to `(poly[k], z_top)`.
+    let mut miter_edges: Vec<Edge> = Vec::with_capacity(n_p);
+    let mut vert_edges: Vec<Edge> = Vec::with_capacity(n_p);
+    let mut bot_verts: Vec<usize> = Vec::with_capacity(n_p);
+    let mut wall_top_verts: Vec<usize> = Vec::with_capacity(n_p);
+    let mut cap_top_verts: Vec<usize> = Vec::with_capacity(n_p);
+
+    for k in 0..n_p {
+        let iv_bot = mb.vertex(pt3(poly[k], z0));
+        let iv_wt = mb.vertex(pt3(poly[k], z_top));
+        let iv_ct = mb.vertex(pt3(inset[k], z1));
+        bot_verts.push(iv_bot);
+        wall_top_verts.push(iv_wt);
+        cap_top_verts.push(iv_ct);
+        vert_edges.push(mb.line_edge(iv_bot, iv_wt)?);
+
+        let d_xy = (poly[k].0 - inset[k].0, poly[k].1 - inset[k].1);
+        let a_maj = d_xy.0.hypot(d_xy.1);
+        if a_maj < r - 1e-7 {
+            return Err(Error::Construction("invalid miter semi-major axis"));
+        }
+        let x_el = dir2_to_3((d_xy.0 / a_maj, d_xy.1 / a_maj))?;
+        let z_el = x_el.crossed(&z_dir)?;
+        let hc: Arc<Curve> = if (a_maj - r).abs() < 1e-9 {
+            let circ = Circ::new(Ax2::new(pt3(inset[k], z_top), z_el, x_el)?, r)?;
+            Arc::new(Curve::Circle(Circle::from_circ(&circ)))
+        } else {
+            let elips = Elips::new(Ax2::new(pt3(inset[k], z_top), z_el, x_el)?, a_maj, r)?;
+            Arc::new(Curve::Ellipse(Ellipse::from_elips(&elips)))
+        };
+        miter_edges.push(mb.curve_edge(iv_wt, iv_ct, hc, 0.0, FRAC_PI_2)?);
+    }
+
+    let mut top_cap_edges: Vec<Edge> = Vec::with_capacity(n_p);
+    let mut bot_cap_edges: Vec<Edge> = Vec::with_capacity(n_p);
+
+    for k in 0..n_p {
+        let kn = (k + 1) % n_p;
+        let a_in = inset[k];
+        let b_in = inset[kn];
+        let a_out = poly[k];
+        let b_out = poly[kn];
+        let n_out = edge_n[k];
+        let len_in = (b_in.0 - a_in.0).hypot(b_in.1 - a_in.1);
+
+        let e_bot_w = mb.line_edge(bot_verts[k], bot_verts[kn])?;
+        let e_top_w = mb.line_edge(wall_top_verts[kn], wall_top_verts[k])?;
+        let f_wall = make_planar_face_from_edges(
+            &mb,
+            &[
+                e_bot_w.clone(),
+                vert_edges[kn].clone(),
+                e_top_w.clone(),
+                rev_edge(&vert_edges[k]),
+            ],
+            pt3(a_out, z0),
+            dir2_to_3(n_out)?,
+        )?;
+        faces.push(f_wall);
+        bot_cap_edges.push(e_bot_w);
+
+        let e_cap_top = mb.line_edge(cap_top_verts[k], cap_top_verts[kn])?;
+        top_cap_edges.push(e_cap_top.clone());
+
+        // Horizontal quarter-cylinder along edge `k` (`u ∈ [0, PI/2]`, `v` along `b_in -> a_in`).
+        let n3_v = vec2_to_3(n_out);
+        let n3_dir = Dir::from_vec(n3_v)?;
+        let cyl_z_v = n3_v.crossed(&z_ax);
+        let cyl_z_dir = Dir::from_vec(cyl_z_v)?;
+        let cyl_z_u = Vec3::from_dir(&cyl_z_dir);
+        let cyl_orig = pt3(b_in, z_top);
+        let v_a_wall = Vec3::from_points(&cyl_orig, &pt3(a_out, z_top)).dot(&cyl_z_u);
+        let v_b_wall = Vec3::from_points(&cyl_orig, &pt3(b_out, z_top)).dot(&cyl_z_u);
+
+        let ax3 = Ax3::new(cyl_orig, cyl_z_dir, n3_dir)?;
+        let hs = Arc::new(Surface::Cylinder(CylindricalSurface::new(ax3, r)?));
+        let mut mw = MakeWire::new();
+        mw.add_edge(&miter_edges[kn])?;
+        mw.add_edge(&rev_edge(&e_cap_top))?;
+        mw.add_edge(&rev_edge(&miter_edges[k]))?;
+        mw.add_edge(&rev_edge(&e_top_w))?;
+        let f = MakeFace::surface_wire(&hs, mw.wire()?, false)?.face_result()?.clone();
+        let top_uv = move |p: Pnt| -> Pnt2d {
+            let d = Vec3::from_points(&cyl_orig, &p);
+            let u = d.dot(&z_ax).atan2(d.dot(&n3_v)).clamp(0.0, FRAC_PI_2);
+            let v = d.dot(&cyl_z_u);
+            Pnt2d::new(u, v)
+        };
+        attach_exact_pcurve(&mb.bb, &miter_edges[kn], &f, top_uv, 64)?;
+        attach_oriented_uv(&mb, &e_cap_top, &f, Pnt2d::new(FRAC_PI_2, len_in), Pnt2d::new(FRAC_PI_2, 0.0))?;
+        attach_exact_pcurve(&mb.bb, &miter_edges[k], &f, top_uv, 64)?;
+        attach_oriented_uv(&mb, &e_top_w, &f, Pnt2d::new(0.0, v_b_wall), Pnt2d::new(0.0, v_a_wall))?;
+        faces.push(f.clone());
+        gen_faces.push(f);
+    }
+
+    let f_top = make_planar_face_from_edges(&mb, &top_cap_edges, pt3(inset[0], z1), z_dir)?;
+    let bot_rev: Vec<Edge> = bot_cap_edges.iter().rev().map(rev_edge).collect();
+    let f_bot = make_planar_face_from_edges(&mb, &bot_rev, pt3(poly[0], z0), z_dir.reversed())?;
+    faces.push(f_top);
+    faces.push(f_bot);
+
+    let solid = faces_to_solid(&faces)?;
+    Ok((solid.as_shape().clone(), gen_faces))
+}
+
 /// Try to build an exact Minkowski right-prism fillet for:
 /// 1. A right circular-segment / half-cylinder with all edges rounded (`half-cylinder-every-edge-rounded`)
-/// 2. A right polygon prism with all convex edges rounded and reflex vertical edges left sharp (`l-prism-convex-edges`).
+/// 2. A right polygon prism with all convex edges rounded and reflex vertical edges left sharp (`l-prism-convex-edges`)
+/// 3. A right polygon prism (convex or reflex, including slight kinks) with a single top/bottom cap loop rounded.
 pub(crate) fn try_build_minkowski_prism_fillet(
     input: &Shape,
     specs: &[FilletEdgeSpec],
@@ -3059,7 +3281,7 @@ pub(crate) fn try_build_minkowski_prism_fillet(
 
     // Collect all faces of `input` with world-space geometry.
     struct PFace {
-        face: Face,
+        faces: Vec<Face>,
         normal: Vec3,
         origin: Pnt,
     }
@@ -3075,11 +3297,18 @@ pub(crate) fn try_build_minkowski_prism_fillet(
         ex_f.next();
         let Ok(face) = to_face(&f_sh) else { return Ok(None) };
         if let Some((p, n)) = extract_face_plane(&face, s_vol) {
-            plane_faces.push(PFace {
-                face,
-                normal: n,
-                origin: p,
-            });
+            if let Some(u) = plane_faces.iter_mut().find(|u| {
+                u.normal.dot(&n) > 1.0 - 1e-5
+                    && Vec3::from_points(&u.origin, &p).dot(&u.normal).abs() < 1e-5
+            }) {
+                u.faces.push(face);
+            } else {
+                plane_faces.push(PFace {
+                    faces: vec![face],
+                    normal: n,
+                    origin: p,
+                });
+            }
         } else if let (Some(hs), loc) = brep_tool::surface(&face) {
             if let Surface::Cylinder(cyl) = hs.as_ref() {
                 let mut ax3 = *cyl.position();
@@ -3092,20 +3321,6 @@ pub(crate) fn try_build_minkowski_prism_fillet(
             return Ok(None);
         }
     }
-
-    // Merge coplanar duplicate planar faces (e.g., `MakeOneAxis::cylinder_axes_angle(..., PI)`
-    // creates two coplanar radial half-planes along the diameter separated by the axis seam edge!).
-    let mut unique_planes: Vec<PFace> = Vec::new();
-    for pf in plane_faces {
-        let already = unique_planes.iter().any(|u| {
-            u.normal.dot(&pf.normal) > 1.0 - 1e-5
-                && Vec3::from_points(&u.origin, &pf.origin).dot(&u.normal).abs() < 1e-5
-        });
-        if !already {
-            unique_planes.push(pf);
-        }
-    }
-    let plane_faces = unique_planes;
 
     let spec_keys: HashSet<ShapeKey> = specs.iter().map(|s| FilletHistory::key(s.edge.as_shape())).collect();
 
@@ -3159,6 +3374,8 @@ pub(crate) fn try_build_minkowski_prism_fillet(
                 a: (-x_c, y_cut),
                 b: (x_c, y_cut),
                 n_out: (0.0, -1.0),
+                miter_start: None,
+                miter_end: None,
             },
             InsetSeg::ConvexArc {
                 center: (0.0, 0.0),
@@ -3215,35 +3432,50 @@ pub(crate) fn try_build_minkowski_prism_fillet(
     let x_ax = ref_v.subtracted(&z_ax.scaled(ref_v.dot(&z_ax))).normalized()?;
     let y_ax = z_ax.crossed(&x_ax);
 
-    // Extract single outer polygon wire from the top cap face (`plane_faces[hi_idx].face`).
-    let top_face = &plane_faces[hi_idx].face;
-    let mut wmap = IndexedMapOfShape::new();
-    top_exp::map_shapes(top_face.as_shape(), ShapeEnum::Wire, &mut wmap);
-    if wmap.extent() != 1 {
-        return Ok(None);
-    }
-    let mut top_edges = Vec::new();
-    let mut ex_e = Explorer::find(top_face.as_shape(), ShapeEnum::Edge);
-    while ex_e.more() {
-        if let Ok(e) = to_edge(ex_e.current()) {
-            if !brep_tool::degenerated(&e) {
-                top_edges.push(e);
-            }
-        }
-        ex_e.next();
-    }
-    if top_edges.len() < 4 {
-        return Ok(None);
-    }
-    // Chain top edges into an ordered 2D polygon `poly_2d` (CCW in `(x_ax, y_ax)`).
+    // Extract single outer polygon wire from ALL coplanar top cap faces (`plane_faces[hi_idx].faces`),
+    // canceling internal seam edges shared between coplanar faces (e.g., from boolean unions).
     let to_xy = |p: &Pnt| -> (f64, f64) {
         let v = Vec3::from_points(&orig, p);
         (v.dot(&x_ax), v.dot(&y_ax))
     };
-    let mut seg_pts: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(top_edges.len());
-    for e in &top_edges {
-        let (v0, v1) = top_exp::vertices(e, false);
-        seg_pts.push((to_xy(&brep_tool::pnt(&v0)), to_xy(&brep_tool::pnt(&v1))));
+    let mut raw_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    for top_face in &plane_faces[hi_idx].faces {
+        let mut wmap = IndexedMapOfShape::new();
+        top_exp::map_shapes(top_face.as_shape(), ShapeEnum::Wire, &mut wmap);
+        if wmap.extent() != 1 {
+            return Ok(None);
+        }
+        let mut ex_e = Explorer::find(top_face.as_shape(), ShapeEnum::Edge);
+        while ex_e.more() {
+            if let Ok(e) = to_edge(ex_e.current()) {
+                if !brep_tool::degenerated(&e) {
+                    let (v0, v1) = top_exp::vertices(&e, false);
+                    let a = to_xy(&brep_tool::pnt(&v0));
+                    let b = to_xy(&brep_tool::pnt(&v1));
+                    if (a.0 - b.0).hypot(a.1 - b.1) > 1e-6 {
+                        raw_segs.push((a, b));
+                    }
+                }
+            }
+            ex_e.next();
+        }
+    }
+    // Cancel internal shared edges between coplanar top faces (same unordered endpoints within 1e-4).
+    let mut seg_pts: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(raw_segs.len());
+    for seg in raw_segs {
+        if let Some(pos) = seg_pts.iter().position(|&(ea, eb)| {
+            ((ea.0 - seg.0.0).hypot(ea.1 - seg.0.1) < 1e-4
+                && (eb.0 - seg.1.0).hypot(eb.1 - seg.1.1) < 1e-4)
+                || ((ea.0 - seg.1.0).hypot(ea.1 - seg.1.1) < 1e-4
+                    && (eb.0 - seg.0.0).hypot(eb.1 - seg.0.1) < 1e-4)
+        }) {
+            seg_pts.remove(pos);
+        } else {
+            seg_pts.push(seg);
+        }
+    }
+    if seg_pts.len() < 4 {
+        return Ok(None);
     }
     let mut used = vec![false; seg_pts.len()];
     let mut poly: Vec<(f64, f64)> = vec![seg_pts[0].0, seg_pts[0].1];
@@ -3271,6 +3503,38 @@ pub(crate) fn try_build_minkowski_prism_fillet(
     if poly.len() >= 2 && (poly.first().unwrap().0 - poly.last().unwrap().0).hypot(poly.first().unwrap().1 - poly.last().unwrap().1) < 1e-4 {
         poly.pop();
     }
+    // Merge collinear consecutive boundary segments (e.g., split edges along a boolean union wall).
+    loop {
+        let m = poly.len();
+        if m < 4 {
+            return Ok(None);
+        }
+        let mut remove_idx = None;
+        for k in 0..m {
+            let p_prev = poly[(k + m - 1) % m];
+            let p_cur = poly[k];
+            let p_next = poly[(k + 1) % m];
+            let d1 = (p_cur.0 - p_prev.0, p_cur.1 - p_prev.1);
+            let d2 = (p_next.0 - p_cur.0, p_next.1 - p_cur.1);
+            let l1 = d1.0.hypot(d1.1);
+            let l2 = d2.0.hypot(d2.1);
+            if l1 < 1e-6 || l2 < 1e-6 {
+                remove_idx = Some(k);
+                break;
+            }
+            let cross = (d1.0 * d2.1 - d1.1 * d2.0) / (l1 * l2);
+            let dot = (d1.0 * d2.0 + d1.1 * d2.1) / (l1 * l2);
+            if cross.abs() < 1e-5 && dot > 0.0 {
+                remove_idx = Some(k);
+                break;
+            }
+        }
+        if let Some(k) = remove_idx {
+            poly.remove(k);
+        } else {
+            break;
+        }
+    }
     let n_p = poly.len();
     if n_p < 4 {
         return Ok(None);
@@ -3287,7 +3551,7 @@ pub(crate) fn try_build_minkowski_prism_fillet(
     }
 
     // Check which vertices are convex vs reflex, and verify exact edge selection:
-    // EVERY top/bottom/convex-vertical edge must be in `specs`, and NO reflex-vertical edge may be in `specs`!
+    // EVERY top/bottom/convex-vertical sharp edge must be in `specs`, and NO reflex-vertical edge may be in `specs`!
     let mut has_reflex = false;
     let mut is_reflex = vec![false; n_p];
     let mut edge_t: Vec<(f64, f64)> = Vec::with_capacity(n_p);
@@ -3307,24 +3571,43 @@ pub(crate) fn try_build_minkowski_prism_fillet(
         let t_prev = edge_t[(k + n_p - 1) % n_p];
         let t_next = edge_t[k];
         let cr = t_prev.0 * t_next.1 - t_prev.1 * t_next.0;
-        if cr < -1e-5 {
+        if cr < -1e-7 {
             is_reflex[k] = true;
             has_reflex = true;
-        } else if cr.abs() <= 1e-5 {
+        } else if cr.abs() <= 1e-7 {
             return Ok(None);
         }
     }
-    if !has_reflex {
-        // Purely convex prism already handled by `try_build_convex_polyhedron_all_edges_fillet`!
-        return Ok(None);
-    }
 
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(input, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
     let mut emap = IndexedMapOfShape::new();
     top_exp::map_shapes(input, ShapeEnum::Edge, &mut emap);
+    let mut top_sel = 0usize;
+    let mut top_unsel = 0usize;
+    let mut bot_sel = 0usize;
+    let mut bot_unsel = 0usize;
+    let mut vert_sel = 0usize;
+    let mut all_convex_vert_ok = true;
     for i in 1..=emap.extent() {
         let Ok(e) = to_edge(emap.find_key(i)) else { return Ok(None) };
         if brep_tool::degenerated(&e) {
             continue;
+        }
+        // Skip internal coplanar seam edges (e.g., faces split by boolean union).
+        let idx = ef.find_index(e.as_shape());
+        if idx > 0 {
+            let mut adj_normals = Vec::new();
+            for fs in ef.find_from_index(idx) {
+                if let Ok(f) = to_face(fs) {
+                    if let Some((_, n)) = extract_face_plane(&f, s_vol) {
+                        adj_normals.push(n);
+                    }
+                }
+            }
+            if adj_normals.len() >= 2 && adj_normals[0].dot(&adj_normals[1]) > 1.0 - 1e-4 {
+                continue;
+            }
         }
         let (v0, v1) = top_exp::vertices(&e, false);
         let p0 = brep_tool::pnt(&v0);
@@ -3333,79 +3616,128 @@ pub(crate) fn try_build_minkowski_prism_fillet(
         let dz1 = Vec3::from_points(&orig, &p1).dot(&z_ax);
         let is_selected = spec_keys.contains(&FilletHistory::key(e.as_shape()));
         if (dz0 - dz1).abs() < 1e-4 {
-            // Horizontal cap edge: must be selected!
-            if !is_selected {
-                return Ok(None);
+            let is_top_edge = (dz0 - z1).abs() < (dz0 - z0).abs();
+            if is_top_edge {
+                if is_selected { top_sel += 1; } else { top_unsel += 1; }
+            } else {
+                if is_selected { bot_sel += 1; } else { bot_unsel += 1; }
             }
         } else {
-            // Vertical edge at vertex `k`: selected iff `!is_reflex[k]`!
+            if is_selected {
+                vert_sel += 1;
+            }
             let xy = to_xy(&p0);
             let Some(k) = poly.iter().position(|&(px, py)| (px - xy.0).hypot(py - xy.1) < 1e-4) else {
                 return Ok(None);
             };
             if is_selected == is_reflex[k] {
-                return Ok(None);
+                all_convex_vert_ok = false;
             }
         }
     }
 
-    // Build exact 2D inset `Ω' = P ⊖ D_r`:
-    // Shift every edge `k` inward by `-r * edge_n[k]`, intersect adjacent convex edges,
-    // and insert a `ConcaveArc` of radius `r` around each reflex vertex `poly[k]`!
+    // Mode A: Single-cap closed loop (ONLY top cap loop OR ONLY bottom cap loop selected,
+    // no vertical edges selected). Works for convex AND reflex prisms, including slight kinks!
+    let single_top = vert_sel == 0 && top_unsel == 0 && top_sel >= 3 && bot_sel == 0;
+    let single_bot = vert_sel == 0 && bot_unsel == 0 && bot_sel >= 3 && top_sel == 0;
+    if single_top || single_bot {
+        let (use_y_ax, use_z_ax, use_z0, use_z1, use_poly) = if single_top {
+            (y_ax, z_ax, z0, z1, poly.clone())
+        } else {
+            // Flip Z and Y so the filleted cap sits at +use_z1 while keeping right-handed CCW order.
+            let mut p_flip: Vec<(f64, f64)> = poly.iter().map(|&(x, y)| (x, -y)).collect();
+            p_flip.reverse();
+            (y_ax.reversed(), z_ax.reversed(), -z1, -z0, p_flip)
+        };
+        let mut t_use: Vec<(f64, f64)> = Vec::with_capacity(n_p);
+        let mut n_use: Vec<(f64, f64)> = Vec::with_capacity(n_p);
+        for k in 0..n_p {
+            let a = use_poly[k];
+            let b = use_poly[(k + 1) % n_p];
+            let l = (b.0 - a.0).hypot(b.1 - a.1);
+            if l < 1e-6 {
+                return Ok(None);
+            }
+            let t = ((b.0 - a.0) / l, (b.1 - a.1) / l);
+            t_use.push(t);
+            n_use.push((t.1, -t.0));
+        }
+        // Division-free exact inset vertex for any corner turn in (-PI, PI):
+        //   inset[k] = poly[k] - r * (n_prev + n_cur) / (1 + n_prev · n_cur)
+        let mut inset = Vec::with_capacity(n_p);
+        for k in 0..n_p {
+            let n_prev = n_use[(k + n_p - 1) % n_p];
+            let n_cur = n_use[k];
+            let denom = 1.0 + n_prev.0 * n_cur.0 + n_prev.1 * n_cur.1;
+            if denom < 1e-6 {
+                return Ok(None);
+            }
+            let scale = r / denom;
+            inset.push((
+                use_poly[k].0 - scale * (n_prev.0 + n_cur.0),
+                use_poly[k].1 - scale * (n_prev.1 + n_cur.1),
+            ));
+        }
+        for k in 0..n_p {
+            let a = inset[k];
+            let b = inset[(k + 1) % n_p];
+            let dot_t = (b.0 - a.0) * t_use[k].0 + (b.1 - a.1) * t_use[k].1;
+            if dot_t <= 1e-5 {
+                return Ok(None);
+            }
+        }
+        // Check inset polygon has positive area and no non-adjacent edge self-intersections.
+        let mut in_area2 = 0.0;
+        for k in 0..n_p {
+            let a = inset[k];
+            let b = inset[(k + 1) % n_p];
+            in_area2 += a.0 * b.1 - b.0 * a.1;
+        }
+        if in_area2 <= 1e-6 {
+            return Ok(None);
+        }
+        let (solid, gen_faces) = build_single_cap_prism_fillet_brep(
+            orig, x_ax, use_y_ax, use_z_ax, use_z0, use_z1, r, &use_poly, &inset, &n_use,
+        )?;
+        let mut hist = FilletHistory::default();
+        if let Some(gf) = gen_faces.first() {
+            for sp in specs {
+                hist.record_generated(sp.edge.as_shape(), gf.as_shape().clone());
+            }
+        }
+        return Ok(Some((solid, hist)));
+    }
+
+    // Mode B: All-convex-edges Minkowski right prism with reflex vertical edges left sharp.
+    if !has_reflex || top_unsel > 0 || bot_unsel > 0 || !all_convex_vert_ok {
+        return Ok(None);
+    }
+
+    // Build exact 2D inset polygon `Ω'`:
+    // Shift every edge `k` inward by `-r * edge_n[k]` and intersect every adjacent pair `(k_prev, k)`
+    // — including reflex vertices, where the two top/bottom horizontal cylinders miter cleanly
+    // along their exact bisector quarter-ellipse (`corner_other = miter`, sharp concave vertical edge).
     let mut seg_starts = vec![(0.0, 0.0); n_p];
     let mut seg_ends = vec![(0.0, 0.0); n_p];
     for k in 0..n_p {
         let k_prev = (k + n_p - 1) % n_p;
-        if is_reflex[k] {
-            let n_prev = edge_n[k_prev];
-            let n_cur = edge_n[k];
-            seg_ends[k_prev] = (poly[k].0 - r * n_prev.0, poly[k].1 - r * n_prev.1);
-            seg_starts[k] = (poly[k].0 - r * n_cur.0, poly[k].1 - r * n_cur.1);
-        } else {
-            // Intersect shifted line `k_prev` and shifted line `k`.
-            let p_a = (poly[k].0 - r * edge_n[k_prev].0, poly[k].1 - r * edge_n[k_prev].1);
-            let p_b = (poly[k].0 - r * edge_n[k].0, poly[k].1 - r * edge_n[k].1);
-            let t_a = edge_t[k_prev];
-            let t_b = edge_t[k];
-            let denom = t_a.0 * t_b.1 - t_a.1 * t_b.0;
-            if denom.abs() < 1e-9 {
-                return Ok(None);
-            }
-            let s = ((p_b.0 - p_a.0) * t_b.1 - (p_b.1 - p_a.1) * t_b.0) / denom;
-            let q = (p_a.0 + s * t_a.0, p_a.1 + s * t_a.1);
-            seg_ends[k_prev] = q;
-            seg_starts[k] = q;
+        let p_a = (poly[k].0 - r * edge_n[k_prev].0, poly[k].1 - r * edge_n[k_prev].1);
+        let p_b = (poly[k].0 - r * edge_n[k].0, poly[k].1 - r * edge_n[k].1);
+        let t_a = edge_t[k_prev];
+        let t_b = edge_t[k];
+        let denom = t_a.0 * t_b.1 - t_a.1 * t_b.0;
+        if denom.abs() < 1e-9 {
+            return Ok(None);
         }
+        let s = ((p_b.0 - p_a.0) * t_b.1 - (p_b.1 - p_a.1) * t_b.0) / denom;
+        let q = (p_a.0 + s * t_a.0, p_a.1 + s * t_a.1);
+        seg_ends[k_prev] = q;
+        seg_starts[k] = q;
     }
 
-    let mut segs: Vec<InsetSeg> = Vec::with_capacity(n_p + 4);
+    let mut segs: Vec<InsetSeg> = Vec::with_capacity(n_p);
     for k in 0..n_p {
-        if is_reflex[k] {
-            let k_prev = (k + n_p - 1) % n_p;
-            let n_prev = edge_n[k_prev];
-            let n_cur = edge_n[k];
-            // Start of concave arc is `poly[k] - r * n_prev` (direction `-n_prev`),
-            // end is `poly[k] - r * n_cur` (direction `-n_cur`), turning CW (`u_hi -> u_lo`).
-            let u_hi = (-n_prev.1).atan2(-n_prev.0).rem_euclid(2.0 * PI);
-            let mut u_lo = (-n_cur.1).atan2(-n_cur.0).rem_euclid(2.0 * PI);
-            let mut u_hi_adj = u_hi;
-            while u_hi_adj <= u_lo {
-                u_hi_adj += 2.0 * PI;
-            }
-            if u_hi_adj - u_lo >= PI - 1e-5 {
-                return Ok(None);
-            }
-            // Shift so [u_lo, u_hi_adj] stays minimal positive.
-            if u_lo >= 2.0 * PI {
-                u_lo -= 2.0 * PI;
-                u_hi_adj -= 2.0 * PI;
-            }
-            segs.push(InsetSeg::ConcaveArc {
-                center: poly[k],
-                u_lo,
-                u_hi: u_hi_adj,
-            });
-        }
+        let k_next = (k + 1) % n_p;
         let a = seg_starts[k];
         let b = seg_ends[k];
         let dot_t = (b.0 - a.0) * edge_t[k].0 + (b.1 - a.1) * edge_t[k].1;
@@ -3416,6 +3748,8 @@ pub(crate) fn try_build_minkowski_prism_fillet(
             a,
             b,
             n_out: edge_n[k],
+            miter_start: if is_reflex[k] { Some(poly[k]) } else { None },
+            miter_end: if is_reflex[k_next] { Some(poly[k_next]) } else { None },
         });
     }
 

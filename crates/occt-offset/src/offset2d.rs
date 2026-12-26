@@ -1053,6 +1053,43 @@ pub(crate) fn offset_ccw_loop(
         }
 
         if any_disconnected {
+            // If an edge no longer intersects its neighbor (e.g. a moved spherical/cylindrical face
+            // pulled away from a flat cap that now lies outside the offset surface), try pruning
+            // the unreachable edge when its two neighbors intersect each other cleanly.
+            if n >= 3 {
+                let mut prune_idx: Option<usize> = None;
+                for i in 0..n {
+                    let j = (i + 1) % n;
+                    if joins[i].is_none()
+                        && work[i].prim.end().dist(work[j].prim.start()) > tol.max(1e-4)
+                        && (matches!(current[i].prim, Prim::Arc { .. })
+                            || matches!(current[j].prim, Prim::Arc { .. }))
+                        && intersect_prims_infinite(current[i].prim, current[j].prim).is_empty()
+                    {
+                        let j_next = (j + 1) % n;
+                        let i_prev = (i + n - 1) % n;
+                        let j_bridge =
+                            !intersect_prims_infinite(current[i].prim, current[j_next].prim)
+                                .is_empty();
+                        let i_bridge =
+                            !intersect_prims_infinite(current[i_prev].prim, current[j].prim)
+                                .is_empty();
+                        if j_bridge && (!i_bridge || current[j].offset.abs() <= current[i].offset.abs()) {
+                            prune_idx = Some(j);
+                            break;
+                        } else if i_bridge {
+                            prune_idx = Some(i);
+                            break;
+                        }
+                    }
+                }
+                if let Some(rem) = prune_idx {
+                    let next_idx = (rem + 1) % current.len();
+                    current[next_idx].collapsed_before = true;
+                    current.remove(rem);
+                    continue;
+                }
+            }
             break;
         }
 
@@ -1269,23 +1306,28 @@ fn offset_ccw_arrangement(
                 }
             }
 
-            // Check distance to every kept original primitive.
-            let mut valid = true;
-            for it in items {
-                if it.is_closing {
-                    continue;
-                }
-                let req = it.offset.abs();
-                if req > dist_tol {
-                    let d = point_to_prim_dist(mid, it.prim);
-                    if d + dist_tol * 2.0 < req {
-                        valid = false;
-                        break;
+            // Check distance to every kept original primitive when all kept edges move
+            // strictly in the same direction (uniform inward/outward offset). For selective
+            // per-face moves (e.g. pushing a slot wall across to merge with the opposite wall),
+            // stationary neighbor edges extend across the moved edge's original position.
+            if all_inward_kept || all_outward_kept {
+                let mut valid = true;
+                for it in items {
+                    if it.is_closing {
+                        continue;
+                    }
+                    let req = it.offset.abs();
+                    if req > dist_tol {
+                        let d = point_to_prim_dist(mid, it.prim);
+                        if d + dist_tol * 2.0 < req {
+                            valid = false;
+                            break;
+                        }
                     }
                 }
-            }
-            if !valid {
-                continue;
+                if !valid {
+                    continue;
+                }
             }
 
             // For closing edges, check that midpoint lies on ref_contour and isn't inside kept wall margin.

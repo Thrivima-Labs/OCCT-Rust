@@ -428,10 +428,27 @@ impl OneAxis {
                 let m = self.meridian.clone().ok_or(Error::Construction("BRepPrim_Revolution: no meridian"))?;
                 Surface::Revolution(SurfaceOfRevolution::new(m, self.axes.axis()))
             }
-            Kind::Cylinder { radius } => Surface::Cylinder(CylindricalSurface::new(a3, radius)?),
+            Kind::Cylinder { radius } => {
+                if radius < CONFUSION
+                    || (!self.vmax_infinite() && !self.vmin_infinite() && (self.vmax - self.vmin).abs() < CONFUSION)
+                {
+                    return Err(Error::Domain("BRepPrim_Cylinder: degenerate radius or height"));
+                }
+                Surface::Cylinder(CylindricalSurface::new(a3, radius)?)
+            }
             Kind::Cone { half_angle, radius } => Surface::Cone(ConicalSurface::new(a3, half_angle, radius)?),
-            Kind::Sphere { radius } => Surface::Sphere(SphericalSurface::new(a3, radius)?),
-            Kind::Torus { major, minor } => Surface::Torus(ToroidalSurface::new(a3, major, minor)?),
+            Kind::Sphere { radius } => {
+                if radius < CONFUSION {
+                    return Err(Error::Domain("BRepPrim_Sphere: degenerate radius"));
+                }
+                Surface::Sphere(SphericalSurface::new(a3, radius)?)
+            }
+            Kind::Torus { major, minor } => {
+                if major < CONFUSION || minor < CONFUSION {
+                    return Err(Error::Domain("BRepPrim_Torus: degenerate major or minor radius"));
+                }
+                Surface::Torus(ToroidalSurface::new(a3, major, minor)?)
+            }
         };
         Ok(self.builder.builder().make_face(Some(Arc::new(s)), CONFUSION))
     }

@@ -38,6 +38,7 @@ pub enum LocationLawKind {
     Frenet,
     CorrectedFrenet { with_trihedron: bool },
     DiscreteTrihedron,
+    RmfTwist(f64),
     Fixed(Ax2),
     ConstantBiNormal(Dir),
     Darboux { pcurve: HCurve2d, surface: HSurface },
@@ -67,6 +68,11 @@ impl LocationLawKind {
             }
             LocationLawKind::DiscreteTrihedron => {
                 let tl: Box<dyn TrihedronLaw> = Box::new(DiscreteTrihedron::new());
+                Ok(Box::new(CurveAndTrihedron::new(tl)))
+            }
+            LocationLawKind::RmfTwist(twist) => {
+                let tl: Box<dyn TrihedronLaw> =
+                    Box::new(crate::rmf_twist::RmfTwistTrihedron::new(*twist));
                 Ok(Box::new(CurveAndTrihedron::new(tl)))
             }
             LocationLawKind::Fixed(ax2) => {

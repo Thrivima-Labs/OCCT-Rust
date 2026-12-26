@@ -8,7 +8,7 @@
 //! 4. General mixed analytic solids via offset-surface enlargement +
 //!    `occt-bop` general fuse & `BuilderSolid` cell extraction.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 
@@ -127,6 +127,9 @@ pub(crate) fn face_outward_plane(f: &Face) -> Option<(Vec3, Pnt)> {
     match unwrap_surface(surf.as_ref()) {
         Surface::Plane(pl) => {
             let mut n = Vec3::from_dir(pl.position().direction());
+            if !pl.position().direct() {
+                n.reverse();
+            }
             if f.orientation() == Orientation::Reversed {
                 n.reverse();
             }
@@ -315,7 +318,7 @@ fn wrap_shell_as_solid_measured(sewed: &Shape) -> std::result::Result<(Shape, Op
         }
         Ok((solid_tmp.as_shape().clone(), None))
     } else {
-        Ok((sewed.clone(), None))
+        Err(OffsetError::UnknownError)
     }
 }
 
@@ -338,14 +341,22 @@ pub(crate) struct PrismInfo {
 }
 
 pub(crate) fn detect_prism(shape: &Shape, tol: f64) -> Option<PrismInfo> {
+    detect_prism_all(shape, tol).into_iter().next()
+}
+
+pub(crate) fn detect_prism_all(shape: &Shape, tol: f64) -> Vec<PrismInfo> {
+    let mut results: Vec<PrismInfo> = Vec::new();
     let mut faces: Vec<Face> = Vec::new();
     let mut exp = Explorer::find(shape, ShapeEnum::Face);
     while exp.more() {
-        faces.push(Face::try_from(exp.current().clone()).ok()?);
+        let Ok(f) = Face::try_from(exp.current().clone()) else {
+            return results;
+        };
+        faces.push(f);
         exp.next();
     }
     if faces.len() < 3 {
-        return None;
+        return results;
     }
 
     // Collect candidate extrusion directions from unique planar face normals.
@@ -358,7 +369,7 @@ pub(crate) fn detect_prism(shape: &Shape, tol: f64) -> Option<PrismInfo> {
         }
     }
     if cand_dirs.is_empty() {
-        return None;
+        return results;
     }
 
     let z_tol = tol.max(1e-4);
@@ -544,7 +555,7 @@ pub(crate) fn detect_prism(shape: &Shape, tol: f64) -> Option<PrismInfo> {
             .map(|(_, items)| PrismLoop { items })
             .collect();
 
-        return Some(PrismInfo {
+        results.push(PrismInfo {
             frame,
             height: z_max - z_min,
             bottom_face,
@@ -554,7 +565,7 @@ pub(crate) fn detect_prism(shape: &Shape, tol: f64) -> Option<PrismInfo> {
         });
     }
 
-    None
+    results
 }
 
 /// Build a clean, Location-free, outward-oriented extruded `Solid` directly
@@ -682,7 +693,10 @@ fn build_extruded_solid_analytic(
                     let cyl =
                         CylindricalSurface::new(ax3, radius).map_err(|_| OffsetError::UnknownError)?;
                     let surf: Arc<Surface> = Arc::new(Surface::Cylinder(cyl));
-                    let (u0, u1, reverse_face) = if sweep >= 0.0 {
+                    let is_full_circle = (sweep.abs() - TAU).abs() < 1e-6;
+                    let (u0, u1, reverse_face) = if is_full_circle {
+                        (0.0, TAU, sweep < 0.0)
+                    } else if sweep >= 0.0 {
                         // Convex arc: outward normal = +radial (Forward cylinder).
                         let ua = crate::offset2d::wrap_ccw_pos(a0);
                         (ua, ua + sweep, false)
@@ -713,7 +727,7 @@ fn build_extruded_solid_analytic(
 }
 
 /// Extrude `(outer_loops, hole_loops)` over `[z0, z1]` into one or more valid solids.
-fn extrude_loops_to_solids(
+pub(crate) fn extrude_loops_to_solids(
     outer_loops: &[Vec<Prim>],
     hole_loops: &[Vec<Prim>],
     frame: &PlaneFrame,
@@ -754,8 +768,32 @@ fn extrude_loops_to_solids(
 
         // Subtract any holes that merged with the outer wall or another hole via 3D Cut.
         for h in &cut_holes {
-            let h_solid =
-                build_extruded_solid_analytic(h, &[], frame, z0 - 1.0, z1 + 1.0, tol)?;
+            let h_solid = if h.len() == 1 {
+                if let Prim::Arc {
+                    center,
+                    radius,
+                    sweep,
+                    ..
+                } = h[0]
+                {
+                    if (sweep.abs() - TAU).abs() < 1e-6 {
+                        let zdir = frame.normal_dir().ok_or(OffsetError::UnknownError)?;
+                        let xdir = frame.x_dir().ok_or(OffsetError::UnknownError)?;
+                        let ax2 = Ax2::new(frame.unproject(center, z0 - 1.0), zdir, xdir)
+                            .map_err(|_| OffsetError::UnknownError)?;
+                        occt_prim::api::MakeOneAxis::cylinder_axes(ax2, radius, (z1 - z0) + 2.0)
+                            .solid()
+                            .map_err(|_| OffsetError::UnknownError)?
+                            .into_shape()
+                    } else {
+                        build_extruded_solid_analytic(h, &[], frame, z0 - 1.0, z1 + 1.0, tol)?
+                    }
+                } else {
+                    build_extruded_solid_analytic(h, &[], frame, z0 - 1.0, z1 + 1.0, tol)?
+                }
+            } else {
+                build_extruded_solid_analytic(h, &[], frame, z0 - 1.0, z1 + 1.0, tol)?
+            };
             let mut cut = Cut::new(part, h_solid);
             cut.build();
             if cut.is_done() && !cut.has_errors() && !cut.shape().is_null() {
@@ -1237,6 +1275,9 @@ pub(crate) fn offset_prism(
     }
 
     let solids = extrude_loops_to_solids(&outer_loops, &hole_loops, &info.frame, z0, z1, tol)?;
+    if solids.is_empty() {
+        return Err(OffsetError::UnknownError);
+    }
     if solids.len() == 1 {
         Ok(solids.into_iter().next().unwrap())
     } else {
@@ -2538,7 +2579,7 @@ fn faces_ccw_round_vertex(
     start: usize,
     f_list: &[usize],
     face_vids: &[Vec<usize>],
-    edge_to_face: &HashMap<(usize, usize), usize>,
+    edge_to_face: &BTreeMap<(usize, usize), usize>,
 ) -> Option<Vec<usize>> {
     let mut ordered = Vec::with_capacity(f_list.len());
     let mut f = start;
@@ -2737,7 +2778,7 @@ pub(crate) fn offset_convex_polyhedron_arc(
     };
 
     // Build canonical shared vertices V(vi, fi) = uniq_verts[vi] + r * n_fi.
-    let mut vert_map: HashMap<(usize, usize), Vertex> = HashMap::new();
+    let mut vert_map: BTreeMap<(usize, usize), Vertex> = BTreeMap::new();
     for (fi, ids) in face_vids.iter().enumerate() {
         let shift = polys[fi].0.multiplied(r);
         for &vi in ids {
@@ -2748,8 +2789,8 @@ pub(crate) fn offset_convex_polyhedron_arc(
     }
 
     // Build canonical shared straight edges E_line(vi, vj, fi): V(vi, fi) -> V(vj, fi).
-    let mut edge_to_face: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut line_edges: HashMap<(usize, usize, usize), Edge> = HashMap::new();
+    let mut edge_to_face: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut line_edges: BTreeMap<(usize, usize, usize), Edge> = BTreeMap::new();
     for (fi, ids) in face_vids.iter().enumerate() {
         let m = ids.len();
         for i in 0..m {
@@ -2769,7 +2810,7 @@ pub(crate) fn offset_convex_polyhedron_arc(
     }
 
     // Build canonical shared circular arc edges E_arc(vi, fi, fj) for fi < fj: V(vi, fi) -> V(vi, fj).
-    let mut arc_edges: HashMap<(usize, usize, usize), Edge> = HashMap::new();
+    let mut arc_edges: BTreeMap<(usize, usize, usize), Edge> = BTreeMap::new();
     let mut make_arc = |vi: usize, fa: usize, fb: usize| -> std::result::Result<Edge, OffsetError> {
         let (f_lo, f_hi, flip) = if fa < fb {
             (fa, fb, false)

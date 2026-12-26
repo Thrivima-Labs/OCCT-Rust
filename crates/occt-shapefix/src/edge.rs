@@ -193,7 +193,12 @@ impl ShapeFixEdge {
                 bt::tolerance_vertex(&v2)
             };
             self.projector.init_analysis(sas, preci);
-            let Some(proj) = self.projector.perform(&c3d, first, last, tol_first, tol_last) else {
+            let proj_opt = if is_seam {
+                self.projector.perform(&c3d, first, last, tol_first, tol_last)
+            } else {
+                self.projector.perform_refined(&c3d, first, last, tol_first, tol_last)
+            };
+            let Some(proj) = proj_opt else {
                 self.status |= encode_status(Status::Fail2);
                 self.status |= encode_status(Status::Done1);
                 return true;

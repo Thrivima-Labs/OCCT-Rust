@@ -12,6 +12,7 @@ use crate::shape_ext::ShapeKey;
 pub struct ToolsProvider {
     pub(crate) builder: Builder,
     pub(crate) tools: Vec<Shape>,
+    tools_fence: HashSet<ShapeKey>,
 }
 
 impl Default for ToolsProvider {
@@ -25,22 +26,25 @@ impl ToolsProvider {
         Self {
             builder: Builder::new(),
             tools: Vec::new(),
+            tools_fence: HashSet::new(),
         }
     }
 
     pub fn clear(&mut self) {
         self.builder.clear();
         self.tools.clear();
+        self.tools_fence.clear();
     }
 
     pub fn add_tool(&mut self, shape: Shape) {
-        if self.builder.map_fence.insert(ShapeKey(shape.clone())) {
+        if self.tools_fence.insert(ShapeKey(shape.clone())) {
             self.tools.push(shape);
         }
     }
 
     pub fn set_tools(&mut self, shapes: Vec<Shape>) {
         self.tools.clear();
+        self.tools_fence.clear();
         for s in shapes {
             self.add_tool(s);
         }
