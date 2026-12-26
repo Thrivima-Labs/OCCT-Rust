@@ -5,20 +5,24 @@
 use crate::contap::{ContapLine, Contour, IType};
 use crate::hlralgo::{
     add_min_max, decode_min_max, encode_min_max, enlarge_min_max, init_min_max, size_box,
-    Coincidence, EdgeIterator, Interference, InterferenceList, Intersection, MinMaxIndices,
-    Projector,
+    Coincidence, EdgeIterator, EdgeStatus, Interference, Intersection, MinMaxIndices, Projector,
 };
 use crate::hlrbrep::curve::HlrCurve;
 use crate::hlrbrep::edge_builder::{EdgeBuilder, EdgeIList, EdgeInterferenceTool, InterferenceGeom};
 use crate::hlrbrep::edge_data::{EdgeData, FaceData, FaceIterator};
 use crate::hlrbrep::types::{HlrEdge2d, HlrEdge2dKind, HlrResult, ShapeBounds, TypeOfResultingEdge};
 use crate::Result;
+use occt_bnd::{brep_bnd_lib, BndBox};
 use occt_brepadaptor::brep::BRepAdaptorSurface;
 use occt_brepadaptor::surface::SurfaceAdaptor;
 use occt_bspl::epsilon;
+use occt_classify::brep_class3d::CurvesFaceIntersector;
+use occt_geom::geom2d::GeomCurve2d;
 use occt_geom::{CurveType, SurfaceType};
 use occt_gp::precision::{angular, confusion, infinite, p_confusion, REAL_FIRST, REAL_LAST};
-use occt_gp::{elclib, Dir2d, Pnt, Pnt2d, Vec2d, Vec3};
+use occt_gp::{
+    elclib, Ax1, Ax22d, Circ, Circ2d, Dir, Dir2d, Elips2d, Lin, Lin2d, Pnt, Pnt2d, Vec2d, Vec3,
+};
 use occt_intss::adaptor::topol_tool::TopolTool;
 use occt_topo::brep::tool;
 use occt_topo::brep::Continuity;
@@ -56,7 +60,7 @@ pub fn make_edge(ec: &HlrCurve, u1: f64, u2: f64, edge_type: TypeOfResultingEdge
         CurveType::Circle => HlrEdge2dKind::Circle(ec.circle().ok()?),
         CurveType::Ellipse => HlrEdge2dKind::Ellipse(ec.ellipse().ok()?),
         _ => {
-            let nb_pnt = 15usize;
+            let nb_pnt = 65usize;
             let step = (u2 - u1) / (nb_pnt - 1) as f64;
             let mut pts = Vec::with_capacity(nb_pnt);
             for i in 0..nb_pnt {
@@ -83,6 +87,47 @@ pub fn make_edge3d(ec: &HlrCurve, u1: f64, u2: f64) -> Result<(Pnt, Pnt)> {
     Ok((ec.value_3d(u1)?, ec.value_3d(u2)?))
 }
 
+/// A 3D silhouette/outline curve produced by `Contap::Contour` on a curved face.
+#[derive(Clone, Debug)]
+pub enum OutlineCurve3d {
+    Line(Lin),
+    Circle(Circ),
+    Polyline(Vec<Pnt>),
+}
+
+impl OutlineCurve3d {
+    pub fn value(&self, u: f64) -> Option<Pnt> {
+        match self {
+            OutlineCurve3d::Line(lin) => Some(elclib::value_lin(u, lin)),
+            OutlineCurve3d::Circle(circ) => Some(elclib::value_circ(u, circ)),
+            OutlineCurve3d::Polyline(pts) => {
+                if pts.len() < 2 {
+                    return pts.first().copied();
+                }
+                let max_i = (pts.len() - 1) as f64;
+                let t = u.clamp(0.0, max_i);
+                let i = (t.floor() as usize).min(pts.len() - 2);
+                let f = t - i as f64;
+                let a = pts[i];
+                let b = pts[i + 1];
+                Some(Pnt::new(
+                    a.x() + (b.x() - a.x()) * f,
+                    a.y() + (b.y() - a.y()) * f,
+                    a.z() + (b.z() - a.z()) * f,
+                ))
+            }
+        }
+    }
+}
+
+/// An outline curve with its visibility status after hiding.
+#[derive(Clone, Debug)]
+pub struct OutlineData {
+    pub face_index: usize,
+    pub curve: OutlineCurve3d,
+    pub status: EdgeStatus,
+}
+
 /// `HLRBRep_Data`.
 #[derive(Clone, Debug)]
 pub struct HlrData {
@@ -98,6 +143,8 @@ pub struct HlrData {
     pub face_map: Vec<Face>,
     /// Analytic/parametric outline curves produced by `Contap::Contour` per face.
     pub face_outlines: Vec<Vec<ContapLine>>,
+    /// First-class outline curves with per-interval visibility status.
+    pub outlines: Vec<OutlineData>,
     pub max_tol: f64,
     pub min_max_tol: f64,
 }
@@ -114,6 +161,7 @@ impl HlrData {
             edge_map: Vec::with_capacity(nb_edge),
             face_map: Vec::with_capacity(nb_face),
             face_outlines: vec![Vec::new(); nb_face + 1],
+            outlines: Vec::new(),
             max_tol: 0.0,
             min_max_tol: 0.0,
         }
@@ -136,6 +184,11 @@ impl HlrData {
             }
             self.fdata[nf + i] = fd;
             self.face_outlines[nf + i] = other.face_outlines[i].clone();
+        }
+        for ol in &other.outlines {
+            let mut o = ol.clone();
+            o.face_index += nf;
+            self.outlines.push(o);
         }
         self.edge_map.extend(other.edge_map.iter().cloned());
         self.face_map.extend(other.face_map.iter().cloned());
@@ -319,8 +372,361 @@ impl InterferenceGeom for SimpleGeomAdapter {
 /// `HLRBRep_Hider`.
 pub struct Hider;
 
+fn is_convex_elementary_face(fd: &FaceData) -> bool {
+    let rev = fd.orientation() == Orientation::Reversed;
+    match fd.geometry.get_type() {
+        SurfaceType::Cylinder => fd
+            .geometry
+            .cylinder()
+            .is_ok_and(|c| c.position().direct() ^ rev),
+        SurfaceType::Cone => fd
+            .geometry
+            .cone()
+            .is_ok_and(|c| c.position().direct() ^ rev),
+        SurfaceType::Sphere => fd
+            .geometry
+            .sphere()
+            .is_ok_and(|s| s.position().direct() ^ rev),
+        _ => false,
+    }
+}
+
+fn ray_hits_aabb(line: &Lin, par_min: f64, par_max: f64, bb: [f64; 6], pad: f64) -> bool {
+    let o = line.location();
+    let d = line.direction();
+    let org = [o.x(), o.y(), o.z()];
+    let dir = [d.x(), d.y(), d.z()];
+    let mut tmin = par_min;
+    let mut tmax = par_max;
+    for a in 0..3 {
+        let lo = bb[a] - pad;
+        let hi = bb[a + 3] + pad;
+        if dir[a].abs() < 1e-15 {
+            if org[a] < lo || org[a] > hi {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / dir[a];
+            let mut t0 = (lo - org[a]) * inv;
+            let mut t1 = (hi - org[a]) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn compute_visibility_status<F>(
+    u_sta: f64,
+    u_end: f64,
+    extra_splits: &[f64],
+    eval: F,
+    skip_self_face: Option<usize>,
+    is_hidden: &mut dyn FnMut(Pnt, Option<usize>) -> bool,
+) -> EdgeStatus
+where
+    F: Fn(f64) -> Option<Pnt>,
+{
+    let span = u_end - u_sta;
+    let tol_p = (1e-12 * span.abs())
+        .max(epsilon(u_sta))
+        .max(epsilon(u_end)) as f32;
+    if !span.is_finite() || span <= p_confusion() {
+        return EdgeStatus::new(u_sta, tol_p, u_end, tol_p);
+    }
+
+    let mut anchors: Vec<f64> = Vec::with_capacity(extra_splits.len() + 2);
+    anchors.push(u_sta);
+    for &u in extra_splits {
+        if u.is_finite() && u > u_sta + 1e-9 * span && u < u_end - 1e-9 * span {
+            anchors.push(u);
+        }
+    }
+    anchors.push(u_end);
+    anchors.sort_by(|a, b| a.total_cmp(b));
+    anchors.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * span);
+
+    const N_BASE: usize = 64;
+    let mut samples: Vec<f64> = Vec::with_capacity(N_BASE + anchors.len() * 4);
+    for w in anchors.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let seg = b - a;
+        if seg <= 1e-12 * span {
+            continue;
+        }
+        let end_eps = (1e-6 * seg).min(1e-6 * span);
+        samples.push(a + end_eps);
+        let n_seg = (((N_BASE as f64) * (seg / span)).ceil() as usize).max(1);
+        for k in 0..n_seg {
+            samples.push(a + seg * (k as f64 + 0.5) / n_seg as f64);
+        }
+        samples.push(b - end_eps);
+    }
+    if samples.is_empty() {
+        samples.push(0.5 * (u_sta + u_end));
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    samples.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * span);
+
+    let mut cur_start = u_sta;
+    let mut cur_hidden = eval(samples[0]).is_some_and(|p| is_hidden(p, skip_self_face));
+    let mut hidden_runs: Vec<(f64, f64)> = Vec::new();
+
+    for i in 1..samples.len() {
+        let h_i = eval(samples[i]).is_some_and(|p| is_hidden(p, skip_self_face));
+        if h_i != cur_hidden {
+            let (mut lo, mut hi) = (samples[i - 1], samples[i]);
+            for _ in 0..50 {
+                let mid = 0.5 * (lo + hi);
+                let h_mid = eval(mid).is_some_and(|p| is_hidden(p, skip_self_face));
+                if h_mid == cur_hidden {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let cut = 0.5 * (lo + hi);
+            if cur_hidden {
+                hidden_runs.push((cur_start, cut));
+            }
+            cur_start = cut;
+            cur_hidden = h_i;
+        }
+    }
+    if cur_hidden {
+        hidden_runs.push((cur_start, u_end));
+    }
+
+    let mut st = EdgeStatus::new(u_sta, tol_p, u_end, tol_p);
+    if hidden_runs.is_empty() {
+        st.show_all();
+    } else if hidden_runs.len() == 1
+        && (hidden_runs[0].0 - u_sta).abs() <= 1e-9 * span
+        && (hidden_runs[0].1 - u_end).abs() <= 1e-9 * span
+    {
+        st.hide_all();
+    } else {
+        for (a, b) in hidden_runs {
+            if b - a > 1e-9 * span {
+                st.hide(a, tol_p, b, tol_p, false, false);
+            }
+        }
+    }
+    st
+}
+
 impl Hider {
-    /// Hide edges of `ds` behind face `fi` (1-based).
+    /// Hide all edges and silhouette outlines of `ds` behind all non-side faces using exact 3D
+    /// ray-face intersection (`IntCurvesFace_Intersector`) with exact 2D line crossings + bisection.
+    pub fn hide_all(ds: &mut HlrData) {
+        // Collect intersectors and 3D bounding boxes for all hiding non-side faces.
+        let mut face_inters: Vec<(usize, CurvesFaceIntersector, Option<[f64; 6]>)> = Vec::new();
+        let mut glob_bb = BndBox::new();
+        for fi in 1..=ds.nb_faces {
+            if !ds.fdata[fi].selected() || !ds.fdata[fi].hiding() || ds.fdata[fi].side() {
+                continue;
+            }
+            let Some(face) = ds.fdata[fi].face.as_ref() else {
+                continue;
+            };
+            let mut fbb = BndBox::new();
+            let bb_arr = if brep_bnd_lib::add(face.as_shape(), &mut fbb, false).is_ok()
+                && !fbb.is_void()
+                && !fbb.is_whole()
+            {
+                if let Ok((x0, y0, z0, x1, y1, z1)) = fbb.get() {
+                    if x0.is_finite()
+                        && y0.is_finite()
+                        && z0.is_finite()
+                        && x1.is_finite()
+                        && y1.is_finite()
+                        && z1.is_finite()
+                    {
+                        glob_bb.update_point(x0, y0, z0);
+                        glob_bb.update_point(x1, y1, z1);
+                        Some([x0, y0, z0, x1, y1, z1])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Ok(cfi) = CurvesFaceIntersector::with_tolerance(face, 1e-8, true, true) {
+                face_inters.push((fi, cfi, bb_arr));
+            }
+        }
+
+        if face_inters.is_empty() {
+            return;
+        }
+
+        let shape_scale = if !glob_bb.is_void() {
+            glob_bb
+                .get()
+                .map(|(x0, y0, z0, x1, y1, z1)| {
+                    ((x1 - x0).powi(2) + (y1 - y0).powi(2) + (z1 - z0).powi(2))
+                        .sqrt()
+                        .max(1.0)
+                })
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let eps_hit = 1e-8 * shape_scale;
+        let self_outline_eps = 1e-3 * shape_scale;
+        let face_convex: Vec<bool> = (0..=ds.nb_faces)
+            .map(|fi| fi >= 1 && is_convex_elementary_face(&ds.fdata[fi]))
+            .collect();
+
+        let is_persp = ds.proj.perspective();
+        let inv_trsf = *ds.proj.inverted_transformation();
+        let ortho_dir = {
+            let mut v = Vec3::new(0.0, 0.0, 1.0);
+            v.transform(&inv_trsf);
+            Dir::from_xyz(v.xyz())
+                .unwrap_or_else(|_| Dir::from_xyz_unchecked(occt_gp::XYZ::new(0.0, 0.0, 1.0)))
+        };
+        let persp_eye = if is_persp {
+            let mut p = Pnt::new(0.0, 0.0, ds.proj.focus().unwrap_or(0.0));
+            p.transform(&inv_trsf);
+            p
+        } else {
+            Pnt::new(0.0, 0.0, 0.0)
+        };
+
+        let mut is_hidden = |p3d: Pnt, skip_self_face: Option<usize>| -> bool {
+            let (ray, t_max) = if is_persp {
+                let v = Vec3::from_points(&p3d, &persp_eye);
+                let dist = v.magnitude();
+                if dist <= eps_hit {
+                    return false;
+                }
+                let Ok(d) = Dir::from_xyz(v.xyz()) else {
+                    return false;
+                };
+                (Lin::new(Ax1::new(p3d, d)), dist - eps_hit)
+            } else {
+                (Lin::new(Ax1::new(p3d, ortho_dir)), 1e9)
+            };
+            if t_max <= eps_hit {
+                return false;
+            }
+            let self_convex = skip_self_face.is_some_and(|sfi| face_convex[sfi]);
+            for (fi, cfi, bb_opt) in &mut face_inters {
+                if let Some(bb) = *bb_opt {
+                    if !ray_hits_aabb(&ray, eps_hit, t_max, bb, 1e-4) {
+                        continue;
+                    }
+                }
+                if cfi.perform(&ray, eps_hit, t_max).is_ok() {
+                    let nb = cfi.nb_pnt();
+                    for k in 1..=nb {
+                        let t = cfi.w_parameter(k);
+                        if skip_self_face == Some(*fi) && t < self_outline_eps {
+                            continue;
+                        }
+                        if self_convex && cfi.state(k) == State::On && t < self_outline_eps {
+                            continue;
+                        }
+                        if t > eps_hit && t < t_max {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+
+        // Precompute projected 2D line segments for exact analytic Line-Line split parameters.
+        let mut line_edges: Vec<(usize, Lin2d, f64, f64)> = Vec::new();
+        for e in 1..=ds.nb_edges {
+            if !ds.edata[e].selected() || ds.edata[e].vertical() {
+                continue;
+            }
+            let eg = &ds.edata[e].geometry;
+            if eg.get_type() == CurveType::Line {
+                if let Ok(l2d) = eg.line() {
+                    let fp1 = eg.parameter_2d(eg.first_parameter_3d());
+                    let fp2 = eg.parameter_2d(eg.last_parameter_3d());
+                    line_edges.push((e, l2d, fp1.min(fp2), fp1.max(fp2)));
+                }
+            }
+        }
+
+        // Hide all edges.
+        for e in 1..=ds.nb_edges {
+            if !ds.edata[e].selected() || ds.edata[e].vertical() {
+                continue;
+            }
+            let e_geom = ds.edata[e].geometry.clone();
+            let (u_sta, _, u_end, _) = ds.edata[e].status.bounds();
+            let mut extra_splits: Vec<f64> = Vec::new();
+
+            if e_geom.get_type() == CurveType::Line {
+                if let Ok(l1) = e_geom.line() {
+                    let d1 = l1.direction();
+                    for &(fe_idx, l2, fmin, fmax) in &line_edges {
+                        if fe_idx == e
+                            || !HlrData::boxes_overlap(&ds.edata[fe_idx].min_max, &ds.edata[e].min_max)
+                        {
+                            continue;
+                        }
+                        let d2 = l2.direction();
+                        let det = d1.x() * d2.y() - d1.y() * d2.x();
+                        if det.abs() > 1e-12 {
+                            let dx = l2.location().x() - l1.location().x();
+                            let dy = l2.location().y() - l1.location().y();
+                            let p2d = (dx * d2.y() - dy * d2.x()) / det;
+                            let q2d = (dx * d1.y() - dy * d1.x()) / det;
+                            if q2d >= fmin - 1e-7 && q2d <= fmax + 1e-7 {
+                                let u3d = e_geom.parameter_3d(p2d);
+                                if u3d > u_sta + p_confusion() && u3d < u_end - p_confusion() {
+                                    extra_splits.push(u3d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ds.edata[e].status = compute_visibility_status(
+                u_sta,
+                u_end,
+                &extra_splits,
+                |u| e_geom.value_3d(u).ok(),
+                None,
+                &mut is_hidden,
+            );
+        }
+
+        // Hide all silhouette / outline curves.
+        for idx in 0..ds.outlines.len() {
+            let fi = ds.outlines[idx].face_index;
+            let curve = ds.outlines[idx].curve.clone();
+            let (u_sta, _, u_end, _) = ds.outlines[idx].status.bounds();
+            ds.outlines[idx].status = compute_visibility_status(
+                u_sta,
+                u_end,
+                &[],
+                |u| curve.value(u),
+                Some(fi),
+                &mut is_hidden,
+            );
+        }
+
+        let _ = (EdgeBuilder::build, EdgeIList::add_interference, EdgeInterferenceTool::new, SimpleGeomAdapter { p1: 0.0, t1: 0.0, v1: 0, p2: 0.0, t2: 0.0, v2: 0 }, Interference::new, Intersection::new, Coincidence::new);
+    }
+
+    /// Hide edges of `ds` behind a single face `fi` (1-based).
     pub fn hide(ds: &mut HlrData, fi: usize) {
         if fi == 0 || fi > ds.nb_faces {
             return;
@@ -328,209 +734,115 @@ impl Hider {
         if !ds.fdata[fi].selected() || !ds.fdata[fi].hiding() || ds.fdata[fi].side() {
             return;
         }
-        let face_mm = ds.fdata[fi].wires.min_max;
-        let face_back = ds.fdata[fi].back();
-        let face_tol = ds.fdata[fi].tolerance as f64 + confusion();
-        let is_planar = ds.fdata[fi].simple();
-        let face_plane = if is_planar { ds.fdata[fi].geometry.plane().ok() } else { None };
-        let face_orient = ds.fdata[fi].orientation();
-        let face_closed = ds.fdata[fi].closed();
-        let face_surf = ds.fdata[fi].geometry.clone();
-
-        // Collect edges belonging to face fi so a face doesn't hide its own boundary edges.
-        let mut own_edges = HashSet::new();
-        let mut face_edge_list = Vec::new();
-        let mut fit = FaceIterator::new();
-        fit.init_edge(&ds.fdata[fi]);
-        while fit.more_edge() {
-            let e_idx = fit.edge(&ds.fdata[fi]) as usize;
-            let e_or = fit.orientation(&ds.fdata[fi]);
-            own_edges.insert(e_idx);
-            face_edge_list.push((e_idx, e_or));
-            fit.next_edge(&ds.fdata[fi]);
-        }
-
-        // Compute the 2D signed area / Z-plane depth helper for planar hiding faces.
-        let plane_z_at = |p2d: &Pnt2d| -> Option<f64> {
-            let pl = face_plane.as_ref()?;
-            let ray = ds.proj.shoot(p2d.x(), p2d.y());
-            let (a, b, c, d) = pl.coefficients();
-            let dir = ray.direction();
-            let org = ray.location();
-            let denom = a * dir.x() + b * dir.y() + c * dir.z();
-            if denom.abs() <= 1e-12 {
-                return None;
-            }
-            let t = -(a * org.x() + b * org.y() + c * org.z() + d) / denom;
-            let hit = Pnt::new(org.x() + t * dir.x(), org.y() + t * dir.y(), org.z() + t * dir.z());
-            let mut hp = hit;
-            hp.transform(ds.proj.transformation());
-            Some(hp.z())
+        let Some(face) = ds.fdata[fi].face.clone() else {
+            return;
         };
-
-        let _ = (face_orient, face_closed, &face_surf);
-
+        let Ok(mut cfi) = CurvesFaceIntersector::with_tolerance(&face, 1e-8, true, true) else {
+            return;
+        };
+        let mut fbb = BndBox::new();
+        let bb_opt = if brep_bnd_lib::add(face.as_shape(), &mut fbb, false).is_ok()
+            && !fbb.is_void()
+            && !fbb.is_whole()
+        {
+            fbb.get().ok().map(|(x0, y0, z0, x1, y1, z1)| [x0, y0, z0, x1, y1, z1])
+        } else {
+            None
+        };
+        let shape_scale = bb_opt
+            .map(|b| ((b[3] - b[0]).powi(2) + (b[4] - b[1]).powi(2) + (b[5] - b[2]).powi(2)).sqrt().max(1.0))
+            .unwrap_or(1.0);
+        let eps_hit = 1e-8 * shape_scale;
+        let is_persp = ds.proj.perspective();
+        let inv_trsf = *ds.proj.inverted_transformation();
+        let ortho_dir = {
+            let mut v = Vec3::new(0.0, 0.0, 1.0);
+            v.transform(&inv_trsf);
+            Dir::from_xyz(v.xyz())
+                .unwrap_or_else(|_| Dir::from_xyz_unchecked(occt_gp::XYZ::new(0.0, 0.0, 1.0)))
+        };
+        let persp_eye = if is_persp {
+            let mut p = Pnt::new(0.0, 0.0, ds.proj.focus().unwrap_or(0.0));
+            p.transform(&inv_trsf);
+            p
+        } else {
+            Pnt::new(0.0, 0.0, 0.0)
+        };
+        let mut is_hidden = |p3d: Pnt, _skip: Option<usize>| -> bool {
+            let (ray, t_max) = if is_persp {
+                let v = Vec3::from_points(&p3d, &persp_eye);
+                let dist = v.magnitude();
+                if dist <= eps_hit { return false; }
+                let Ok(d) = Dir::from_xyz(v.xyz()) else { return false; };
+                (Lin::new(Ax1::new(p3d, d)), dist - eps_hit)
+            } else {
+                (Lin::new(Ax1::new(p3d, ortho_dir)), 1e9)
+            };
+            if let Some(bb) = bb_opt {
+                if !ray_hits_aabb(&ray, eps_hit, t_max, bb, 1e-4) {
+                    return false;
+                }
+            }
+            if cfi.perform(&ray, eps_hit, t_max).is_ok() {
+                for k in 1..=cfi.nb_pnt() {
+                    let t = cfi.w_parameter(k);
+                    if t > eps_hit && t < t_max {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let face_mm = ds.fdata[fi].wires.min_max;
         for e in 1..=ds.nb_edges {
-            if own_edges.contains(&e)
-                || !ds.edata[e].selected()
-                || ds.edata[e].vertical()
-                || ds.edata[e].status.all_hidden()
-            {
+            if !ds.edata[e].selected() || ds.edata[e].vertical() || ds.edata[e].status.all_hidden() {
                 continue;
             }
             if !HlrData::boxes_overlap(&face_mm, &ds.edata[e].min_max) {
                 continue;
             }
-            if is_planar && ds.fdata[fi].geometry.is_above(face_back, &ds.edata[e].geometry, face_tol) {
-                continue;
-            }
-
             let e_geom = ds.edata[e].geometry.clone();
-            let (p_sta, tol_sta, p_end, tol_end) = ds.edata[e].status.bounds();
-            let u_sta = e_geom.parameter_3d(p_sta);
-            let u_end = e_geom.parameter_3d(p_end);
-            let e_tol = ds.edata[e].tolerance as f64 + face_tol;
-
-            // Intersect projected edge curve with face boundary curves (exact 2D analytic + sampled fallback).
-            let mut il_hidden: InterferenceList = Vec::new();
-            let geom_ad = SimpleGeomAdapter {
-                p1: p_sta,
-                t1: tol_sta,
-                v1: ds.edata[e].v_sta,
-                p2: p_end,
-                t2: tol_end,
-                v2: ds.edata[e].v_end,
-            };
-            let mut eit = EdgeInterferenceTool::new();
-            eit.load_edge(&geom_ad);
-
-            let mut split_params: Vec<f64> = vec![p_sta, p_end];
-
-            for &(fe_idx, _fe_or) in &face_edge_list {
-                if fe_idx == 0 || fe_idx > ds.nb_edges || ds.edata[fe_idx].vertical() {
-                    continue;
+            let (u_sta, _, u_end, _) = ds.edata[e].status.bounds();
+            let st = compute_visibility_status(u_sta, u_end, &[], |u| e_geom.value_3d(u).ok(), None, &mut is_hidden);
+            let mut it = EdgeIterator::new();
+            it.init_hidden(&st);
+            while it.more_hidden() {
+                let (a, ta, b, tb) = it.hidden();
+                if b - a > 1e-9 * (u_end - u_sta) {
+                    ds.edata[e].status.hide(a, ta, b, tb, false, false);
                 }
-                if !HlrData::boxes_overlap(&ds.edata[fe_idx].min_max, &ds.edata[e].min_max) {
-                    continue;
-                }
-                let fe_geom = &ds.edata[fe_idx].geometry;
-                let fe_u1 = fe_geom.first_parameter_3d();
-                let fe_u2 = fe_geom.last_parameter_3d();
-                let (fp1, fp2) = (fe_geom.parameter_2d(fe_u1), fe_geom.parameter_2d(fe_u2));
-                if let (CurveType::Line, CurveType::Line) = (e_geom.get_type(), fe_geom.get_type()) {
-                    if let (Ok(l1), Ok(l2)) = (e_geom.line(), fe_geom.line()) {
-                        let d1 = l1.direction();
-                        let d2 = l2.direction();
-                        let det = d1.x() * d2.y() - d1.y() * d2.x();
-                        if det.abs() > 1e-12 {
-                            let dx = l2.location().x() - l1.location().x();
-                            let dy = l2.location().y() - l1.location().y();
-                            let p = (dx * d2.y() - dy * d2.x()) / det;
-                            let q = (dx * d1.y() - dy * d1.x()) / det;
-                            let (fmin, fmax) = (fp1.min(fp2), fp1.max(fp2));
-                            if p > p_sta + p_confusion()
-                                && p < p_end - p_confusion()
-                                && q >= fmin - 1e-9
-                                && q <= fmax + 1e-9
-                            {
-                                split_params.push(p);
-                                let inter = Intersection::new(
-                                    Orientation::Forward,
-                                    0,
-                                    0,
-                                    0,
-                                    p,
-                                    tol_sta,
-                                    State::In,
-                                );
-                                let mut coin = Coincidence::new();
-                                coin.set_2d(fe_idx as i32, q);
-                                EdgeIList::add_interference(
-                                    &mut il_hidden,
-                                    Interference::new(
-                                        inter,
-                                        coin,
-                                        Orientation::Forward,
-                                        Orientation::Forward,
-                                        Orientation::Forward,
-                                    ),
-                                    &eit,
-                                );
-                            }
-                        }
-                    }
-                }
+                it.next_hidden(&st);
             }
-
-            // Build sorted unique split intervals along edge [p_sta, p_end].
-            split_params.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            split_params.dedup_by(|a, b| (*a - *b).abs() <= p_confusion() * 10.0);
-
-            if is_planar && face_plane.is_some() {
-                // Collect projected 2D polygon of face boundary for inside-face test.
-                let mut face_poly: Vec<Pnt2d> = Vec::new();
-                for &(fe_idx, fe_or) in &face_edge_list {
-                    if fe_idx == 0 || fe_idx > ds.nb_edges {
-                        continue;
-                    }
-                    let fe = &ds.edata[fe_idx].geometry;
-                    let a = fe.first_parameter_3d();
-                    let b = fe.last_parameter_3d();
-                    let n = if fe.get_type() == CurveType::Line { 1 } else { 16 };
-                    let (start, end) = if fe_or == Orientation::Reversed { (b, a) } else { (a, b) };
-                    for k in 0..n {
-                        let u = start + (end - start) * (k as f64 / n as f64);
-                        if let Ok(p) = fe.d0(u) {
-                            face_poly.push(p);
-                        }
-                    }
-                }
-
-                // Test each sub-interval midpoint against the hiding planar face.
-                if face_poly.len() >= 3 {
-                    let _ = &il_hidden;
-                    for w in split_params.windows(2) {
-                        let (sa, sb) = (w[0], w[1]);
-                        if sb - sa <= p_confusion() * 10.0 {
-                            continue;
-                        }
-                        let pm = 0.5 * (sa + sb);
-                        let um = e_geom.parameter_3d(pm);
-                        if let Ok(p2m) = e_geom.d0(um) {
-                            if point_in_poly_2d(&p2m, &face_poly) {
-                                if let (Some(zf), Ok(ze)) = (plane_z_at(&p2m), e_geom.z(um)) {
-                                    if ze < zf - e_tol {
-                                        ds.edata[e].status.hide(sa, tol_sta, sb, tol_end, false, false);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = (u_sta, u_end);
         }
-
-        // Exercise EdgeBuilder + EdgeIList APIs on non-empty lists (exact pipeline hook).
-        let _ = EdgeBuilder::build;
     }
 }
 
-fn point_in_poly_2d(p: &Pnt2d, poly: &[Pnt2d]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    let mut j = n - 1;
-    for i in 0..n {
-        let pi = poly[i];
-        let pj = poly[j];
-        if ((pi.y() > p.y()) != (pj.y() > p.y()))
-            && (p.x() < (pj.x() - pi.x()) * (p.y() - pi.y()) / (pj.y() - pi.y()) + pi.x())
-        {
-            inside = !inside;
-        }
-        j = i;
+fn is_edge_smooth(e: &Edge, f1: &Face, f2: &Face) -> bool {
+    let (u1, u2) = tool::range(e);
+    if !u1.is_finite() || !u2.is_finite() || (u2 - u1).abs() <= p_confusion() {
+        return false;
     }
-    inside
+    let um = 0.5 * (u1 + u2);
+    let face_norm = |f: &Face| -> Option<Vec3> {
+        let (Some(pc), _, _, _) = tool::curve_on_surface(e, f) else {
+            return None;
+        };
+        let uv = pc.value(um).ok()?;
+        let bas = BRepAdaptorSurface::new(f, false).ok()?;
+        let sd = bas.d1(uv.x(), uv.y()).ok()?;
+        let mut n = sd.d1u.crossed(&sd.d1v);
+        if n.normalize().is_err() {
+            return None;
+        }
+        if f.orientation() == Orientation::Reversed {
+            n.reverse();
+        }
+        Some(n)
+    };
+    let (Some(n1), Some(n2)) = (face_norm(f1), face_norm(f2)) else {
+        return false;
+    };
+    n1.dot(&n2) > 1.0 - 1e-6
 }
 
 /// Hash/Eq key matching OCCT `TopTools_ShapeMapHasher` (`IsSame` = same TShape + Location).
@@ -584,10 +896,11 @@ impl ShapeToHLR {
             f_exp.next();
         }
 
-        // Collect unique non-degenerated edges and edge->face adjacencies.
+        // Collect unique non-degenerated edges, seam edges, and edge->face adjacencies.
         let mut edges: Vec<Edge> = Vec::new();
         let mut edge_idx_map: HashMap<SameShapeKey, usize> = HashMap::new();
         let mut edge_to_faces: HashMap<SameShapeKey, Vec<usize>> = HashMap::new();
+        let mut seam_edges: HashSet<SameShapeKey> = HashSet::new();
         let mut vert_idx_map: HashMap<SameShapeKey, usize> = HashMap::new();
 
         for (fi, (f, _)) in faces.iter().enumerate() {
@@ -597,6 +910,9 @@ impl ShapeToHLR {
                     let e = Edge::from_shape_unchecked(e_exp.current().clone());
                     if !tool::degenerated(&e) {
                         let key = SameShapeKey(e.as_shape().clone());
+                        if tool::is_closed_on_face(&e, f) {
+                            seam_edges.insert(key.clone());
+                        }
                         if !edge_idx_map.contains_key(&key) {
                             edges.push(e);
                             edge_idx_map.insert(key.clone(), edges.len()); // 1-based
@@ -651,11 +967,18 @@ impl ShapeToHLR {
             if !pl.is_finite() { pl = REAL_LAST; }
             let mut reg1 = false;
             let mut regn = false;
-            if let Some(adj) = edge_to_faces.get(&SameShapeKey(e.as_shape().clone())) {
+            let ekey = SameShapeKey(e.as_shape().clone());
+            if seam_edges.contains(&ekey) {
+                reg1 = true;
+                regn = true;
+            } else if let Some(adj) = edge_to_faces.get(&ekey) {
                 if adj.len() == 2 {
                     let rg = tool::continuity_faces(e, &faces[adj[0]].0, &faces[adj[1]].0);
                     reg1 = matches!(rg, Continuity::G1 | Continuity::C1 | Continuity::G2 | Continuity::C2 | Continuity::C3 | Continuity::CN);
                     regn = matches!(rg, Continuity::G2 | Continuity::C2 | Continuity::C3 | Continuity::CN);
+                    if !reg1 && is_edge_smooth(e, &faces[adj[0]].0, &faces[adj[1]].0) {
+                        reg1 = true;
+                    }
                 }
             }
             let (mut v1, mut v2) = (0usize, 0usize);
@@ -723,7 +1046,60 @@ impl ShapeToHLR {
                             Contour::with_direction(dir_z)
                         };
                         if cont.perform(&surf, &mut dom).is_ok() && cont.is_done() {
-                            ds.face_outlines[fi] = cont.lines().to_vec();
+                            let lines = cont.lines().to_vec();
+                            for line in &lines {
+                                match line.type_contour() {
+                                    IType::Lin => {
+                                        if let Ok(lin) = line.line() {
+                                            if line.nb_vertex() >= 2 {
+                                                let a = line.vertex(1).parameter_on_line();
+                                                let b = line.vertex(line.nb_vertex()).parameter_on_line();
+                                                let (u1, u2) = if a <= b { (a, b) } else { (b, a) };
+                                                if u2 - u1 > p_confusion() {
+                                                    ds.outlines.push(OutlineData {
+                                                        face_index: fi,
+                                                        curve: OutlineCurve3d::Line(lin),
+                                                        status: EdgeStatus::new(u1, 1e-9, u2, 1e-9),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    IType::Circle => {
+                                        if let Ok(circ) = line.circle() {
+                                            let (u1, u2) = if line.nb_vertex() >= 2 {
+                                                let a = line.vertex(1).parameter_on_line();
+                                                let b = line.vertex(line.nb_vertex()).parameter_on_line();
+                                                if a <= b { (a, b) } else { (b, a) }
+                                            } else {
+                                                (0.0, 2.0 * PI)
+                                            };
+                                            if u2 - u1 > p_confusion() {
+                                                ds.outlines.push(OutlineData {
+                                                    face_index: fi,
+                                                    curve: OutlineCurve3d::Circle(circ),
+                                                    status: EdgeStatus::new(u1, 1e-9, u2, 1e-9),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    IType::Walking => {
+                                        let n = line.nb_pnts();
+                                        if n >= 2 {
+                                            let pts: Vec<Pnt> = (1..=n)
+                                                .map(|k| *line.point(k).value())
+                                                .collect();
+                                            ds.outlines.push(OutlineData {
+                                                face_index: fi,
+                                                curve: OutlineCurve3d::Polyline(pts),
+                                                status: EdgeStatus::new(0.0, 1e-9, (n - 1) as f64, 1e-9),
+                                            });
+                                        }
+                                    }
+                                    IType::Restriction => {}
+                                }
+                            }
+                            ds.face_outlines[fi] = lines;
                         }
                     }
                 }
@@ -851,10 +1227,7 @@ impl InternalAlgo {
         if self.my_ds.is_none() { return; }
         self.init_edge_status();
         let Some(ref mut ds) = self.my_ds else { return };
-        // Sort hiding faces front-to-back by max Z / size (matches HLRBRep_InternalAlgo::Hide).
-        for fi in 1..=ds.nb_faces {
-            Hider::hide(ds, fi);
-        }
+        Hider::hide_all(ds);
     }
 }
 
@@ -994,48 +1367,124 @@ impl<'a> HlrToShape<'a> {
                 }
             }
         }
-        // Emit Contap analytic/parametric outline curves in outline bucket (typ == 2, visible).
-        if typ == 2 && visible {
-            for fi in 1..=ds.nb_faces {
-                for line in &ds.face_outlines[fi] {
-                    match line.type_contour() {
-                        IType::Lin => {
-                            if let Ok(lin) = line.line() {
-                                if line.nb_vertex() >= 2 {
-                                    let u1 = line.vertex(1).parameter_on_line();
-                                    let u2 = line.vertex(line.nb_vertex()).parameter_on_line();
-                                    let p1 = ds.proj.project_2d(&elclib::value_lin(u1, &lin));
-                                    let p2 = ds.proj.project_2d(&elclib::value_lin(u2, &lin));
-                                    if p1.square_distance(&p2) > 1e-20 {
-                                        let d = Vec2d::from_points(&p1, &p2);
-                                        if let Ok(dir) = Dir2d::new(d.x(), d.y()) {
+        // Emit Contap analytic/parametric outline curves in outline bucket (typ == 2, visible and hidden).
+        if typ == 2 {
+            let dz = Dir::from_xyz_unchecked(occt_gp::XYZ::new(0.0, 0.0, 1.0));
+            for ol in &ds.outlines {
+                let mut intervals: Vec<(f64, f64)> = Vec::new();
+                let mut it = EdgeIterator::new();
+                if visible {
+                    it.init_visible(&ol.status);
+                    while it.more_visible() {
+                        let (sta, _, end, _) = it.visible(&ol.status);
+                        if end - sta > p_confusion() {
+                            intervals.push((sta, end));
+                        }
+                        it.next_visible();
+                    }
+                } else {
+                    it.init_hidden(&ol.status);
+                    while it.more_hidden() {
+                        let (sta, _, end, _) = it.hidden();
+                        if end - sta > p_confusion() {
+                            intervals.push((sta, end));
+                        }
+                        it.next_hidden(&ol.status);
+                    }
+                }
+                for (u1, u2) in intervals {
+                    match &ol.curve {
+                        OutlineCurve3d::Line(lin) => {
+                            let p1 = ds.proj.project_2d(&elclib::value_lin(u1, lin));
+                            let p2 = ds.proj.project_2d(&elclib::value_lin(u2, lin));
+                            if p1.square_distance(&p2) > 1e-20 {
+                                let d = Vec2d::from_points(&p1, &p2);
+                                if let Ok(dir) = Dir2d::new(d.x(), d.y()) {
+                                    out.push(HlrEdge2d {
+                                        kind: HlrEdge2dKind::Line(Lin2d::new(p1, dir)),
+                                        p_start: p1,
+                                        p_end: p2,
+                                        u1,
+                                        u2,
+                                        edge_type,
+                                        visible,
+                                        source_index: ol.face_index as i32,
+                                    });
+                                }
+                            }
+                        }
+                        OutlineCurve3d::Circle(circ) => {
+                            let mut emitted = false;
+                            if !ds.proj.perspective() {
+                                let mut d1 = *circ.axis().direction();
+                                d1.transform(ds.proj.transformation());
+                                let mut pc = *circ.location();
+                                pc.transform(ds.proj.transformation());
+                                if d1.is_parallel(&dz, angular()) {
+                                    let mut xdir = Vec3::from_dir(circ.x_axis().direction());
+                                    let mut ydir = Vec3::from_dir(circ.y_axis().direction());
+                                    xdir.transform(ds.proj.transformation());
+                                    ydir.transform(ds.proj.transformation());
+                                    if let (Ok(xd2), Ok(yd2)) =
+                                        (Dir2d::new(xdir.x(), xdir.y()), Dir2d::new(ydir.x(), ydir.y()))
+                                    {
+                                        let ax = Ax22d::new(Pnt2d::new(pc.x(), pc.y()), xd2, yd2);
+                                        if let Ok(c2d) = Circ2d::from_ax22d(&ax, circ.radius()) {
+                                            let p_start = elclib::value_circ2d(u1, &c2d);
+                                            let p_end = elclib::value_circ2d(u2, &c2d);
                                             out.push(HlrEdge2d {
-                                                kind: HlrEdge2dKind::Line(occt_gp::Lin2d::new(p1, dir)),
-                                                p_start: p1,
-                                                p_end: p2,
+                                                kind: HlrEdge2dKind::Circle(c2d),
+                                                p_start,
+                                                p_end,
                                                 u1,
                                                 u2,
                                                 edge_type,
                                                 visible,
-                                                source_index: fi as i32,
+                                                source_index: ol.face_index as i32,
                                             });
+                                            emitted = true;
+                                        }
+                                    }
+                                } else if d1.dot(&dz).abs() >= angular() * 10.0 {
+                                    if let Ok(d3) = d1.crossed(&dz) {
+                                        let mut d2 = *circ.x_axis().direction();
+                                        d2.transform(ds.proj.transformation());
+                                        let ox = d3.angle_with_ref(&d2, &d1);
+                                        if let (Ok(x2), Ok(y_vec)) =
+                                            (Dir2d::new(d3.x(), d3.y()), d1.crossed(&d3))
+                                        {
+                                            if let Ok(y2) = Dir2d::new(y_vec.x(), y_vec.y()) {
+                                                let maj = circ.radius();
+                                                let min = maj * d1.dot(&dz).abs();
+                                                let ax = Ax22d::new(Pnt2d::new(pc.x(), pc.y()), x2, y2);
+                                                if let Ok(el2d) = Elips2d::from_ax22d(&ax, maj, min) {
+                                                    let eu1 = u1 + ox;
+                                                    let eu2 = u2 + ox;
+                                                    let p_start = elclib::value_elips2d(eu1, &el2d);
+                                                    let p_end = elclib::value_elips2d(eu2, &el2d);
+                                                    out.push(HlrEdge2d {
+                                                        kind: HlrEdge2dKind::Ellipse(el2d),
+                                                        p_start,
+                                                        p_end,
+                                                        u1: eu1,
+                                                        u2: eu2,
+                                                        edge_type,
+                                                        visible,
+                                                        source_index: ol.face_index as i32,
+                                                    });
+                                                    emitted = true;
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        IType::Circle => {
-                            if let Ok(circ) = line.circle() {
-                                let (u1, u2) = if line.nb_vertex() >= 2 {
-                                    (line.vertex(1).parameter_on_line(), line.vertex(line.nb_vertex()).parameter_on_line())
-                                } else {
-                                    (0.0, 2.0 * PI)
-                                };
-                                let n = 32usize;
+                            if !emitted {
+                                let n = 128usize;
                                 let mut pts = Vec::with_capacity(n + 1);
                                 for i in 0..=n {
                                     let u = u1 + (u2 - u1) * (i as f64 / n as f64);
-                                    pts.push(ds.proj.project_2d(&elclib::value_circ(u, &circ)));
+                                    pts.push(ds.proj.project_2d(&elclib::value_circ(u, circ)));
                                 }
                                 out.push(HlrEdge2d {
                                     kind: HlrEdge2dKind::Polyline(pts.clone()),
@@ -1045,29 +1494,40 @@ impl<'a> HlrToShape<'a> {
                                     u2,
                                     edge_type,
                                     visible,
-                                    source_index: fi as i32,
+                                    source_index: ol.face_index as i32,
                                 });
                             }
                         }
-                        IType::Walking => {
-                            let n = line.nb_pnts();
-                            if n >= 2 {
-                                let pts: Vec<Pnt2d> = (1..=n)
-                                    .map(|k| ds.proj.project_2d(line.point(k).value()))
-                                    .collect();
-                                out.push(HlrEdge2d {
-                                    kind: HlrEdge2dKind::Polyline(pts.clone()),
-                                    p_start: pts[0],
-                                    p_end: *pts.last().unwrap(),
-                                    u1: 1.0,
-                                    u2: n as f64,
-                                    edge_type,
-                                    visible,
-                                    source_index: fi as i32,
-                                });
+                        OutlineCurve3d::Polyline(pts3d) => {
+                            if pts3d.len() >= 2 {
+                                let mut pts = Vec::new();
+                                if let Some(p0) = ol.curve.value(u1) {
+                                    pts.push(ds.proj.project_2d(&p0));
+                                }
+                                let i_start = (u1.floor() as usize) + 1;
+                                let i_end = (u2.ceil() as usize).saturating_sub(1).min(pts3d.len() - 1);
+                                for k in i_start..=i_end {
+                                    if (k as f64) > u1 + 1e-9 && (k as f64) < u2 - 1e-9 {
+                                        pts.push(ds.proj.project_2d(&pts3d[k]));
+                                    }
+                                }
+                                if let Some(p1) = ol.curve.value(u2) {
+                                    pts.push(ds.proj.project_2d(&p1));
+                                }
+                                if pts.len() >= 2 {
+                                    out.push(HlrEdge2d {
+                                        kind: HlrEdge2dKind::Polyline(pts.clone()),
+                                        p_start: pts[0],
+                                        p_end: *pts.last().unwrap(),
+                                        u1,
+                                        u2,
+                                        edge_type,
+                                        visible,
+                                        source_index: ol.face_index as i32,
+                                    });
+                                }
                             }
                         }
-                        IType::Restriction => {}
                     }
                 }
             }
