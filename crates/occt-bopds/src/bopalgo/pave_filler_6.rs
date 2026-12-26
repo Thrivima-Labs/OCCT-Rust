@@ -50,6 +50,7 @@ fn tolerance_ff(bas1: &BRepAdaptorSurface, bas2: &BRepAdaptorSurface) -> f64 {
                 | SurfaceType::Cone
                 | SurfaceType::Sphere
                 | SurfaceType::Torus
+                | SurfaceType::SurfaceOfExtrusion
         )
     };
     let t1 = bas1.get_type();

@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use occt_geom::geom2d::{Curve2d, HCurve2d, Line2d, TrimmedCurve2d};
 use occt_geom::{
-    Curve, GeomAdaptorSurface, GeomCurve, HCurve, Line, Surface as GeomSurf, SurfaceType,
-    TrimmedCurve,
+    Curve, GeomAdaptorSurface, GeomCurve, GeomSurface, HCurve, Line, Surface as GeomSurf,
+    SurfaceType, TrimmedCurve,
 };
 use occt_gp::{precision, Ax1, Ax2d, Dir, Dir2d, Pnt, Pnt2d};
 
@@ -615,4 +615,227 @@ pub(crate) fn intersect(
     }
 
     Ok(Some(curves))
+}
+
+/// Exact 2D-projected intersection of a curve (e.g. a BSpline/Bezier edge) against a
+/// `Surface::LinearExtrusion` face.
+///
+/// Any 3D point `C_e(t)` lies on `S(u, v) = C_s(u) + v * D` iff `proj_D(C_e(t)) == proj_D(C_s(u))`
+/// and `v = height_D(C_e(t)) - height_D(C_s(u))` lies within the face's UV domain. Solving the 2D
+/// crossing with the same 1e-13 Newton solver as `parallel_extrusion::intersect` guarantees that
+/// Edge-Face vertices agree with Face-Face parallel-extrusion curves to 1e-12 even at very shallow
+/// (`1e-5` rad) crossing angles.
+///
+/// Returns `Ok(None)` when the curve is parallel to `D`, coincident/partially-coincident with the
+/// extrusion profile, or passes within `10 * tol` without a clean crossing (so the caller falls
+/// back to general `BeanFaceIntersector`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn intersect_edge_extrusion(
+    c_edge: &HCurve,
+    t_range: (f64, f64),
+    face: &occt_topo::Face,
+    hs: &GeomAdaptorSurface,
+    b_surf: (f64, f64, f64, f64),
+    tol: f64,
+    ctx: &mut crate::context::Context,
+) -> Result<Option<Vec<f64>>> {
+    let Some(gs) = hs.surface() else {
+        return Ok(None);
+    };
+    let GeomSurf::LinearExtrusion(ext) = gs.as_ref() else {
+        return Ok(None);
+    };
+
+    let (tf, tl) = t_range;
+    let (uf, ul, vf, vl) = b_surf;
+    if !(tf.is_finite()
+        && tl.is_finite()
+        && uf.is_finite()
+        && ul.is_finite()
+        && vf.is_finite()
+        && vl.is_finite())
+        || tl <= tf
+        || ul <= uf
+    {
+        return Ok(None);
+    }
+
+    let d_extr = v3(ext.direction().coord());
+    let c_surf = ext.basis_curve();
+    let pe = if c_edge.is_periodic() {
+        c_edge.period().ok()
+    } else {
+        None
+    };
+    let ps = if c_surf.is_periodic() {
+        c_surf.period().ok()
+    } else {
+        None
+    };
+
+    let o = v3(c_surf.value(0.5 * (uf + ul))?.coord());
+    let frame = ProjFrame::new(o, d_extr);
+
+    let segs_e = sample_curve_2d(c_edge, &frame, tf, tl)?;
+    let segs_s = sample_curve_2d(c_surf, &frame, uf, ul)?;
+
+    // Reject if the projected edge is degenerate (edge parallel to extrusion direction).
+    let mut e_span = 0.0f64;
+    for s in &segs_e {
+        e_span += (s.p1[0] - s.p0[0]).hypot(s.p1[1] - s.p0[1]);
+    }
+    if e_span <= 10.0 * tol {
+        return Ok(None);
+    }
+
+    let pad = tol.max(1e-7);
+
+    // Check if the entire edge projects onto the extrusion profile (coincident -> fallback).
+    let mut all_coincident = true;
+    let check_step = (segs_e.len() / 32).max(1);
+    for se in segs_e.iter().step_by(check_step) {
+        let pt = se.p0;
+        let mut best = f64::MAX;
+        for ss in &segs_s {
+            if pt[0] < ss.min_x - pad
+                || pt[0] > ss.max_x + pad
+                || pt[1] < ss.min_y - pad
+                || pt[1] > ss.max_y + pad
+            {
+                continue;
+            }
+            let d = dist_to_curve_near(c_surf, &frame, pt, 0.5 * (ss.u0 + ss.u1), uf, ul, ps)?;
+            best = best.min(d);
+            if best <= tol {
+                break;
+            }
+        }
+        if best > tol {
+            all_coincident = false;
+            break;
+        }
+    }
+    if all_coincident {
+        return Ok(None);
+    }
+
+    let mut order_s: Vec<usize> = (0..segs_s.len()).collect();
+    order_s.sort_by(|&i, &j| segs_s[i].min_x.total_cmp(&segs_s[j].min_x));
+
+    let mut max_step_e = 0.0f64;
+    let mut max_step_s = 0.0f64;
+    for s in &segs_e {
+        max_step_e = max_step_e.max(s.u1 - s.u0);
+    }
+    for s in &segs_s {
+        max_step_s = max_step_s.max(s.u1 - s.u0);
+    }
+
+    let mut roots: Vec<(f64, f64, f64)> = Vec::new();
+    let mut had_close_unsolved = false;
+
+    for se in &segs_e {
+        let a_min_x = se.min_x - pad;
+        let a_max_x = se.max_x + pad;
+        let a_min_y = se.min_y - pad;
+        let a_max_y = se.max_y + pad;
+        for &j in &order_s {
+            let ss = &segs_s[j];
+            if ss.min_x > a_max_x {
+                break;
+            }
+            if ss.max_x < a_min_x || ss.max_y < a_min_y || ss.min_y > a_max_y {
+                continue;
+            }
+            let Some((ue_seed, us_seed)) = seg_seg_seed(se, ss, pad) else {
+                continue;
+            };
+            if let Some((ue_r, us_r, sin_th)) = refine_crossing(
+                c_edge,
+                c_surf,
+                &frame,
+                ue_seed,
+                us_seed,
+                tf,
+                tl,
+                uf,
+                ul,
+                pe,
+                ps,
+                (se.u1 - se.u0).max(max_step_e) * 2.0,
+                (ss.u1 - ss.u0).max(max_step_s) * 2.0,
+            )? {
+                let dup_tol_e = 1e-5 * (tl - tf).max(1.0);
+                let dup_tol_s = 1e-5 * (ul - uf).max(1.0);
+                let is_dup = roots.iter().any(|&(re, rs, _)| {
+                    param_dist(re, ue_r, pe) < dup_tol_e && param_dist(rs, us_r, ps) < dup_tol_s
+                });
+                if !is_dup {
+                    roots.push((ue_r, us_r, sin_th));
+                }
+            } else {
+                // Check if this pair actually touches within tolerance without crossing (tangent graze).
+                let p_e = eval_2d(c_edge, &frame, ue_seed.clamp(tf, tl))?;
+                let d_near = dist_to_curve_near(c_surf, &frame, p_e, us_seed, uf, ul, ps)?;
+                if d_near <= 2.0 * tol {
+                    had_close_unsolved = true;
+                }
+            }
+        }
+    }
+
+    if roots.is_empty() {
+        if had_close_unsolved {
+            return Ok(None);
+        }
+        return Ok(Some(Vec::new()));
+    }
+
+    // Reject partial coincidence along an interval.
+    let probe_step = 1e-2 * (tl - tf) / (segs_e.len().max(16) as f64) * 16.0;
+    for &(ue_r, us_r, sin_th) in &roots {
+        if sin_th < 1e-10 {
+            let mut both_close = true;
+            for sgn in [-1.0, 1.0] {
+                let up = wrap_param(ue_r + sgn * probe_step, tf, tl, pe);
+                if pe.is_none() && (up < tf || up > tl) {
+                    both_close = false;
+                    break;
+                }
+                let pt = eval_2d(c_edge, &frame, up.clamp(tf, tl))?;
+                let d = dist_to_curve_near(c_surf, &frame, pt, us_r, uf, ul, ps)?;
+                if d > tol {
+                    both_close = false;
+                    break;
+                }
+            }
+            if both_close {
+                return Ok(None);
+            }
+        }
+    }
+
+    // Filter roots to those whose 3D point lies in/on the face.
+    let mut out = Vec::with_capacity(roots.len());
+    for (ue_r, us_r, _) in roots {
+        let pt_e = v3(c_edge.value(ue_r)?.coord());
+        let pt_s = v3(c_surf.value(us_r)?.coord());
+        let v_s = frame.height(pt_e) - frame.height(pt_s);
+        let v_lo = vf.min(vl) - tol;
+        let v_hi = vf.max(vl) + tol;
+        if v_s < v_lo || v_s > v_hi {
+            continue;
+        }
+        let v_clamped = v_s.clamp(vf.min(vl), vf.max(vl));
+        let p_surf = ext.value(us_r, v_clamped)?;
+        let p_edge = c_edge.value(ue_r)?;
+        if p_edge.distance(&p_surf) > tol.max(1e-6) {
+            continue;
+        }
+        if ctx.is_point_in_on_face(face, &Pnt2d::new(us_r, v_clamped))? {
+            out.push(ue_r);
+        }
+    }
+    out.sort_by(|a, b| a.total_cmp(b));
+    Ok(Some(out))
 }

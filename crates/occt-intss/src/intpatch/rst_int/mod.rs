@@ -470,12 +470,13 @@ pub fn put_vertex_on_line(
         }
 
         let mut bp_lin = *p_lin.bounding();
+        let (plin_xmin, plin_ymin, plin_xmax, _plin_ymax) =
+            bp_lin.get().map_err(|_| Error::Construction("Bnd_Box2d::Get: void box"))?;
         let mut offset_v = 0.0;
         let mut offset_u = 0.0;
         let nb_echant: i32 = match arc.get_type() {
             CurveType::Line => {
-                let (axmin, aymin, _axmax, _aymax) =
-                    bp_lin.get().map_err(|_| Error::Construction("Bnd_Box2d::Get: void box"))?;
+                let (axmin, aymin) = (plin_xmin, plin_ymin);
                 let a_lin = arc.line()?;
                 let a_loc = *a_lin.location();
                 let a_dir = *a_lin.direction();
@@ -519,6 +520,24 @@ pub fn put_vertex_on_line(
         let mut indice_offset_bi_periodic = 0;
         let mut indice_offset_periodic = 0;
         let (a_ref_ou, a_ref_ov) = (offset_u, offset_v);
+        let period_u = PI + PI;
+        let mut extra_u_offsets: Vec<f64> = Vec::new();
+        if surface_is_periodic && !surface_is_bi_periodic {
+            if let Ok((bxmin, _, bxmax, _)) = brise.bounding().get() {
+                if plin_xmin < bxmin + a_ref_ou - period_u || plin_xmax > bxmax + a_ref_ou + period_u {
+                    let k_lo = ((plin_xmin - bxmax - a_ref_ou) / period_u).floor() as i32;
+                    let k_hi = ((plin_xmax - bxmin - a_ref_ou) / period_u).ceil() as i32;
+                    if k_hi - k_lo <= 256 {
+                        for k in k_lo..=k_hi {
+                            if (-1..=1).contains(&k) {
+                                continue;
+                            }
+                            extra_u_offsets.push(a_ref_ou + (k as f64) * period_u);
+                        }
+                    }
+                }
+            }
+        }
 
         loop {
             if indice_offset_bi_periodic == 1 {
@@ -526,11 +545,17 @@ pub fn put_vertex_on_line(
             } else if indice_offset_bi_periodic == 2 {
                 offset_v = a_ref_ov + PI + PI;
             }
+            let max_periodic_idx = 2 + extra_u_offsets.len() as i32;
             loop {
                 if indice_offset_periodic == 1 {
                     offset_u = a_ref_ou - PI - PI;
                 } else if indice_offset_periodic == 2 {
                     offset_u = a_ref_ou + PI + PI;
+                } else if indice_offset_periodic >= 3 {
+                    let extra_i = (indice_offset_periodic - 3) as usize;
+                    if let Some(&ou) = extra_u_offsets.get(extra_i) {
+                        offset_u = ou;
+                    }
                 }
                 brise.set_offset(offset_u, offset_v);
 
@@ -836,9 +861,8 @@ pub fn put_vertex_on_line(
                         }
                     }
                 }
-
                 indice_offset_periodic += 1;
-                if !(surface_is_periodic && indice_offset_periodic <= 2) {
+                if !(surface_is_periodic && indice_offset_periodic <= max_periodic_idx) {
                     break;
                 }
             }

@@ -478,41 +478,60 @@ fn validate_single_wire(pln: &Plane, edges: &[EdgeRep]) -> Result<()> {
                     let at_j_start = dist(p, ej.start_pt()) <= CONTACT_TOL;
                     let at_j_end = dist(p, ej.end_pt()) <= CONTACT_TOL;
                     if adjacent_fwd && at_i_end && at_j_start {
-                        // Check if ej retraces back onto ei just past the vertex (scale-invariant for tiny edges).
+                        // Check if ej retraces back onto ei past the vertex. Require BOTH near (0.02)
+                        // and further-out (0.15) samples to lie on the partner edge so a smooth
+                        // zero-angle tangent cusp (e.g. a line meeting a circle tangentially, where
+                        // separation grows quadratically as dy^2/(2R)) is not falsely rejected.
                         let v_shared = ei.end_pt();
-                        let dt_i = 0.02 * (ei.last - ei.first);
-                        let dt_j = 0.02 * (ej.last - ej.first);
-                        let ti_near = if ei.reversed { ei.first + dt_i } else { ei.last - dt_i };
-                        let tj_near = if ej.reversed { ej.last - dt_j } else { ej.first + dt_j };
-                        let pi_near = ei.eval(pln, ti_near)?;
-                        let pj_near = ej.eval(pln, tj_near)?;
-                        let sep_i = dist(pi_near, v_shared);
-                        let sep_j = dist(pj_near, v_shared);
-                        let (d_ji, _) = point_to_edge_dist(pln, pj_near, ei)?;
-                        let (d_ij, _) = point_to_edge_dist(pln, pi_near, ej)?;
-                        if (sep_j > 0.0 && d_ji <= CONTACT_TOL.min(0.1 * sep_j))
-                            || (sep_i > 0.0 && d_ij <= CONTACT_TOL.min(0.1 * sep_i))
-                        {
-                            return Err(Error::Construction("MakeFace: retracing edges in wire"));
+                        let check_retrace = |frac: f64| -> Result<(bool, bool)> {
+                            let dt_i = frac * (ei.last - ei.first);
+                            let dt_j = frac * (ej.last - ej.first);
+                            let ti = if ei.reversed { ei.first + dt_i } else { ei.last - dt_i };
+                            let tj = if ej.reversed { ej.last - dt_j } else { ej.first + dt_j };
+                            let pi = ei.eval(pln, ti)?;
+                            let pj = ej.eval(pln, tj)?;
+                            let sep_i = dist(pi, v_shared);
+                            let sep_j = dist(pj, v_shared);
+                            let (d_ji, _) = point_to_edge_dist(pln, pj, ei)?;
+                            let (d_ij, _) = point_to_edge_dist(pln, pi, ej)?;
+                            Ok((
+                                sep_j > 0.0 && d_ji <= CONTACT_TOL.min(0.1 * sep_j),
+                                sep_i > 0.0 && d_ij <= CONTACT_TOL.min(0.1 * sep_i),
+                            ))
+                        };
+                        let (j_near, i_near) = check_retrace(0.02)?;
+                        if j_near || i_near {
+                            let (j_far, i_far) = check_retrace(0.15)?;
+                            if (j_near && j_far) || (i_near && i_far) {
+                                return Err(Error::Construction("MakeFace: retracing edges in wire"));
+                            }
                         }
                         continue;
                     }
                     if adjacent_bwd && at_j_end && at_i_start {
                         let v_shared = ei.start_pt();
-                        let dt_i = 0.02 * (ei.last - ei.first);
-                        let dt_j = 0.02 * (ej.last - ej.first);
-                        let ti_near = if ei.reversed { ei.last - dt_i } else { ei.first + dt_i };
-                        let tj_near = if ej.reversed { ej.first + dt_j } else { ej.last - dt_j };
-                        let pi_near = ei.eval(pln, ti_near)?;
-                        let pj_near = ej.eval(pln, tj_near)?;
-                        let sep_i = dist(pi_near, v_shared);
-                        let sep_j = dist(pj_near, v_shared);
-                        let (d_ji, _) = point_to_edge_dist(pln, pj_near, ei)?;
-                        let (d_ij, _) = point_to_edge_dist(pln, pi_near, ej)?;
-                        if (sep_j > 0.0 && d_ji <= CONTACT_TOL.min(0.1 * sep_j))
-                            || (sep_i > 0.0 && d_ij <= CONTACT_TOL.min(0.1 * sep_i))
-                        {
-                            return Err(Error::Construction("MakeFace: retracing edges in wire"));
+                        let check_retrace = |frac: f64| -> Result<(bool, bool)> {
+                            let dt_i = frac * (ei.last - ei.first);
+                            let dt_j = frac * (ej.last - ej.first);
+                            let ti = if ei.reversed { ei.last - dt_i } else { ei.first + dt_i };
+                            let tj = if ej.reversed { ej.first + dt_j } else { ej.last - dt_j };
+                            let pi = ei.eval(pln, ti)?;
+                            let pj = ej.eval(pln, tj)?;
+                            let sep_i = dist(pi, v_shared);
+                            let sep_j = dist(pj, v_shared);
+                            let (d_ji, _) = point_to_edge_dist(pln, pj, ei)?;
+                            let (d_ij, _) = point_to_edge_dist(pln, pi, ej)?;
+                            Ok((
+                                sep_j > 0.0 && d_ji <= CONTACT_TOL.min(0.1 * sep_j),
+                                sep_i > 0.0 && d_ij <= CONTACT_TOL.min(0.1 * sep_i),
+                            ))
+                        };
+                        let (j_near, i_near) = check_retrace(0.02)?;
+                        if j_near || i_near {
+                            let (j_far, i_far) = check_retrace(0.15)?;
+                            if (j_near && j_far) || (i_near && i_far) {
+                                return Err(Error::Construction("MakeFace: retracing edges in wire"));
+                            }
                         }
                         continue;
                     }

@@ -204,8 +204,11 @@ impl FaceMesher {
             let mut wires_pts: Vec<Option<Vec<Pnt2d>>> = vec![None; nb_wires];
             for (wi, wire_slot) in wires_pts.iter_mut().enumerate().take(nb_wires) {
                 let w = &face.wires[wi];
+                let is_internal_wire =
+                    !w.edges.is_empty() && w.edges.iter().all(|&(_, ori)| ori == Orientation::Internal);
                 if w.is_set(STATUS_SELF_INTERSECTING_WIRE)
                     || (w.is_set(STATUS_OPEN_WIRE) && wi != 0)
+                    || is_internal_wire
                 {
                     continue;
                 }
@@ -381,10 +384,21 @@ impl FaceMesher {
         let mut max_sq_defl = -1.0_f64;
         let mut all_degen = false;
         let mut inserted = true;
+        let mut normal_cache: Vec<Option<(i32, Option<occt_gp::Dir>)>> = Vec::new();
+        let mut cur_grid_cap: usize = 4096;
+        const MAX_OPT_NODES: usize = 160_000;
 
         for _pass in 1..=11 {
-            if !inserted || all_degen {
+            if !inserted || all_degen || self.nodes_map.len() >= MAX_OPT_NODES {
                 break;
+            }
+            if self.nodes_map.len() > cur_grid_cap {
+                let side = ((self.nodes_map.len() as f64).sqrt().ceil() as i32).clamp(32, 256);
+                mesher.circles.regrid(side, side);
+                cur_grid_cap = (side as usize) * (side as usize) * 4;
+            }
+            if normal_cache.len() <= mesher.mesh_data.nb_nodes() {
+                normal_cache.resize(mesher.mesh_data.nb_nodes() + 1, None);
             }
             max_sq_defl = -1.0;
             all_degen = true;
@@ -535,8 +549,12 @@ impl FaceMesher {
                                 || p3[j].square_distance(&mp3) < sq_min_size;
                             if !reject_min {
                                 if let Some(ref gs) = geom_surf {
-                                    let (r1, n1) = norm_estim(gs, &Pnt2d::from_xy(p2[i]), precision::confusion());
-                                    let (r2, n2) = norm_estim(gs, &Pnt2d::from_xy(p2[j]), precision::confusion());
+                                    let (r1, n1) = *normal_cache[nidx[i]].get_or_insert_with(|| {
+                                        norm_estim(gs, &Pnt2d::from_xy(p2[i]), precision::confusion())
+                                    });
+                                    let (r2, n2) = *normal_cache[nidx[j]].get_or_insert_with(|| {
+                                        norm_estim(gs, &Pnt2d::from_xy(p2[j]), precision::confusion())
+                                    });
                                     if r1 == 0 && r2 == 0 {
                                         if let (Some(d1), Some(d2)) = (n1, n2) {
                                             if d1.angle(&d2) > params.angle_interior {
