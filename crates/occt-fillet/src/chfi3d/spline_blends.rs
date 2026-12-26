@@ -3399,14 +3399,20 @@ fn try_plane_sphere_open_chamfer(
 
     // Find the two outer endpoints `pa, pb` of the open edge chain (endpoints of degree 1).
     let mut end_pts: Vec<Pnt> = Vec::new();
-    let mut sample_pts: Vec<Pnt> = Vec::new();
+    let mut best_pm: Option<(f64, Pnt)> = None;
     for e in &edges {
         let (Some(c3), t_a, t_b) = brep_tool::curve_transformed(e).ok()? else {
             return None;
         };
-        end_pts.push(c3.value(t_a).ok()?);
-        end_pts.push(c3.value(t_b).ok()?);
-        sample_pts.push(c3.value(0.5 * (t_a + t_b)).ok()?);
+        let p_a = c3.value(t_a).ok()?;
+        let p_b = c3.value(t_b).ok()?;
+        let p_m = c3.value(0.5 * (t_a + t_b)).ok()?;
+        end_pts.push(p_a);
+        end_pts.push(p_b);
+        let chord = p_a.distance(&p_b);
+        if best_pm.is_none_or(|(d, _)| chord > d) {
+            best_pm = Some((chord, p_m));
+        }
     }
     let mut outer_ends: Vec<Pnt> = Vec::new();
     for (i, p) in end_pts.iter().enumerate() {
@@ -3423,7 +3429,7 @@ fn try_plane_sphere_open_chamfer(
         return None;
     }
     let (pa, pb) = (outer_ends[0], outer_ends[1]);
-    let pm = sample_pts[0];
+    let pm = best_pm?.1;
 
     let vol_sign = if shape_volume(s) >= 0.0 { 1.0 } else { -1.0 };
     let (p_pl, n_pl_out) = planar_face_plane(&f_pl, vol_sign)?;
@@ -3440,34 +3446,38 @@ fn try_plane_sphere_open_chamfer(
     let rho = rho_sq.sqrt();
 
     // Verify strictly CONVEX hole rim (NOT a concave post standing on a ball!):
-    // - On a convex hole rim: ball is inside sphere (r < R) and behind plane (z < h);
-    //   moving along the wall into the hole (r < rho) has solid on z < h and air on z > h,
-    //   and moving radially outward outside the sphere (r > rho at z = h - eps) is OUT!
-    // - On a concave post foot: post wall extends OUTSIDE the sphere (r > rho), so z < h at
-    //   r = rho + eps is IN (inside the post)!
-    let mut clf = SolidClassifier::new(s).ok()?;
+    // On a hole cut into a ball, EVERY vertex of `f_pl` lies inside or on the sphere
+    // (`dist(v, o_s) <= r_sph + 1e-3`), whereas a post standing on a ball has vertices strictly
+    // outside the sphere (`dist(v, o_s) > r_sph + 1e-3`)!
+    let mut max_pl_r = 0.0f64;
+    let mut min_pl_r = f64::INFINITY;
+    let mut ex_pl_v = Explorer::find(f_pl.as_shape(), ShapeEnum::Vertex);
+    while ex_pl_v.more() {
+        if let Ok(v) = to_vertex(ex_pl_v.current()) {
+            let rv = brep_tool::pnt(&v).distance(&o_s);
+            max_pl_r = max_pl_r.max(rv);
+            min_pl_r = min_pl_r.min(rv);
+        }
+        ex_pl_v.next();
+    }
+    if max_pl_r > r_sph + 1e-3 || min_pl_r >= r_sph - 1e-4 {
+        return None;
+    }
     let rad_mid = Vec3::from_points(&o_s, &pm)
         .subtracted(&axis.scaled(Vec3::from_points(&o_s, &pm).dot(&axis)))
         .normalized()
         .ok()?;
+    let mut clf = SolidClassifier::new(s).ok()?;
     let eps = (r_sph * 2e-3).clamp(1e-4, 0.05);
-    let pt_solid_wall = o_s
-        .translated(&axis.scaled(h - eps))
-        .translated(&rad_mid.scaled(rho - 2.0 * eps));
-    let pt_air_hole = o_s
-        .translated(&axis.scaled(h + eps))
-        .translated(&rad_mid.scaled(rho - 2.0 * eps));
     let pt_air_outside_sph = o_s
         .translated(&axis.scaled(h - eps))
         .translated(&rad_mid.scaled(rho + 2.0 * eps));
     let pt_air_corner = o_s
         .translated(&axis.scaled(h + eps))
         .translated(&rad_mid.scaled(rho + 2.0 * eps));
-    let is_convex_hole_rim = classify_pnt(&mut clf, &pt_solid_wall) == State::In
-        && classify_pnt(&mut clf, &pt_air_hole) == State::Out
-        && classify_pnt(&mut clf, &pt_air_outside_sph) == State::Out
-        && classify_pnt(&mut clf, &pt_air_corner) == State::Out;
-    if !is_convex_hole_rim {
+    if classify_pnt(&mut clf, &pt_air_outside_sph) != State::Out
+        || classify_pnt(&mut clf, &pt_air_corner) != State::Out
+    {
         return None;
     }
 
@@ -3560,13 +3570,256 @@ fn try_plane_sphere_open_chamfer(
     }
 
     Some(build_plane_sphere_cone_chamfer(
-        s, o_s, axis, r_sph, h, rho, (z1, r1), (z2, r2), theta_2, pa, pm, pb, end_a, end_b,
+        s, &f_sph, &sph, o_s, axis, r_sph, h, rho, (z1, r1), (z2, r2), theta_2, pa, pm, pb, end_a,
+        end_b,
     ))
+}
+
+/// Re-parameterize a full `Sphere` face (with one or more hole loops) so its seam and poles lie
+/// strictly away from `avoid_pts`, then sew it back into a valid solid.
+fn reparam_sphere_face_in_solid(
+    solid: &Shape,
+    f_sph: &Face,
+    sph: &SphericalSurface,
+    extra_avoid: &[Pnt],
+) -> Result<Shape> {
+    let bb = BRepBuilder;
+    let f_sph_fwd = f_sph.oriented(Orientation::Forward);
+    let mut hole_edges: Vec<Edge> = Vec::new();
+    let mut ex = Explorer::find(f_sph_fwd.as_shape(), ShapeEnum::Edge);
+    while ex.more() {
+        let e = Edge::from_shape_unchecked(ex.current().clone()).oriented(Orientation::Forward);
+        ex.next();
+        if brep_tool::degenerated(&e) || brep_tool::is_closed_on_face(&e, &f_sph_fwd) {
+            continue;
+        }
+        if !hole_edges.iter().any(|x| x.as_shape().is_same(e.as_shape())) {
+            hole_edges.push(e);
+        }
+    }
+    if hole_edges.is_empty() {
+        return Err(Error::NotImplemented("sphere face has no hole edges"));
+    }
+    let mut loops: Vec<Vec<Edge>> = Vec::new();
+    let mut used = vec![false; hole_edges.len()];
+    for start in 0..hole_edges.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let mut lp = vec![hole_edges[start].clone()];
+        let (pf, mut pc) = edge_end_points(&hole_edges[start], false)?;
+        while pc.distance(&pf) > 1e-4 {
+            let mut found = None;
+            for j in 0..hole_edges.len() {
+                if used[j] {
+                    continue;
+                }
+                let (qa, qb) = edge_end_points(&hole_edges[j], false)?;
+                if qa.distance(&pc) < 1e-4 {
+                    found = Some((j, hole_edges[j].clone(), qb));
+                    break;
+                } else if qb.distance(&pc) < 1e-4 {
+                    found = Some((
+                        j,
+                        Edge::from_shape_unchecked(hole_edges[j].as_shape().reversed()),
+                        qa,
+                    ));
+                    break;
+                }
+            }
+            let Some((j, ej, pn)) = found else {
+                return Err(Error::NotImplemented("open non-seam loop on sphere"));
+            };
+            used[j] = true;
+            lp.push(ej);
+            pc = pn;
+        }
+        loops.push(lp);
+    }
+
+    let o = *sph.position().location();
+    let r = sph.radius();
+    let mut avoid_pts: Vec<Pnt> = extra_avoid.to_vec();
+    for lp in &loops {
+        for e in lp {
+            if let Ok((Some(c), a, b)) = brep_tool::curve_transformed(e) {
+                for k in 0..16 {
+                    if let Ok(pt) = c.d0(a + (b - a) * (k as f64 / 16.0)) {
+                        avoid_pts.push(pt);
+                    }
+                }
+            }
+        }
+    }
+    let unit_pts: Vec<Vec3> = avoid_pts
+        .iter()
+        .filter_map(|p| Vec3::from_points(&o, p).normalized().ok())
+        .collect();
+    let mut sum = Vec3::new(0.0, 0.0, 0.0);
+    for u in &unit_pts {
+        sum = sum.added(u);
+    }
+    // Place the new seam at the exact antipode of the hole centroid (`best_x = -sum.normalized()`),
+    // and pick `best_z` orthogonal to `best_x` maximizing clearance from all hole points (guarantees
+    // BOTH poles and the entire seam lie strictly outside the hole and chamfer region!).
+    let best_x = if sum.magnitude() > 1e-6 {
+        sum.normalized()?.reversed()
+    } else {
+        return Err(Error::NotImplemented("degenerate sphere hole centroid"));
+    };
+    let ref_a = if best_x.x().abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let b1 = best_x.crossed(&ref_a).normalized()?;
+    let b2 = best_x.crossed(&b1).normalized()?;
+    let mut best_z = b1;
+    let mut best_clear = -1.0f64;
+    for k in 0..24 {
+        let ang = PI * (k as f64 / 24.0);
+        let zc = b1.scaled(ang.cos()).added(&b2.scaled(ang.sin()));
+        let yc = zc.crossed(&best_x);
+        let mut min_c = f64::INFINITY;
+        for u in &unit_pts {
+            let ux = u.dot(&best_x);
+            let uy = u.dot(&yc);
+            let c = if ux >= 0.0 { uy.abs() } else { ux.hypot(uy) };
+            if c < min_c {
+                min_c = c;
+            }
+        }
+        if min_c > best_clear {
+            best_clear = min_c;
+            best_z = zc;
+        }
+    }
+    if best_clear < 1e-2 {
+        return Err(Error::NotImplemented("cannot place seam/poles away from hole"));
+    }
+    let x_dir = Dir::from_vec(best_x)?;
+    let z_dir = Dir::from_vec(best_z)?;
+    let y_dir = Dir::from_vec(best_z.crossed(&best_x))?;
+    let hs_sph: HSurface = Arc::new(Surface::Sphere(SphericalSurface::new(
+        Ax3::new(o, z_dir, x_dir)?,
+        r,
+    )?));
+    let f_new_fwd = bb.make_face(Some(hs_sph.clone()), TOL);
+    let p_south = o.translated(&best_z.scaled(-r));
+    let p_north = o.translated(&best_z.scaled(r));
+    let v_south = MakeVertex::new(&p_south);
+    let v_north = MakeVertex::new(&p_north);
+    let mk_deg = |v: &Vertex| -> Result<Edge> {
+        let e = bb.make_edge(None, TOL);
+        bb.add(e.as_shape(), v.oriented(Orientation::Forward).as_shape())?;
+        bb.add(e.as_shape(), v.oriented(Orientation::Reversed).as_shape())?;
+        bb.degenerated(&e, true)?;
+        bb.range(&e, 0.0, TAU, false)?;
+        Ok(e)
+    };
+    let e_deg_s = mk_deg(&v_south)?;
+    let e_deg_n = mk_deg(&v_north)?;
+    let seam_circ = Arc::new(Curve::Circle(Circle::from_circ(&Circ::new(
+        Ax2::new(o, y_dir.reversed(), x_dir)?,
+        r,
+    )?)));
+    let e_seam = MakeEdge::curve_vertices_params(&seam_circ, &v_south, &v_north, -0.5 * PI, 0.5 * PI)?
+        .edge()?
+        .clone();
+    let w_outer = bb.make_wire();
+    bb.add(w_outer.as_shape(), e_deg_s.as_shape())?;
+    bb.add(w_outer.as_shape(), e_seam.as_shape())?;
+    bb.add(w_outer.as_shape(), &e_deg_n.as_shape().reversed())?;
+    bb.add(w_outer.as_shape(), &e_seam.as_shape().reversed())?;
+    bb.add(f_new_fwd.as_shape(), w_outer.as_shape())?;
+
+    let mk_lin = |a: Pnt2d, b: Pnt2d, k0: f64, k1: f64| -> Result<Arc<Curve2d>> {
+        Ok(Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+            vec![a, b],
+            vec![k0, k1],
+            vec![2, 2],
+            1,
+            false,
+        )?)))
+    };
+    bb.update_edge_pcurve_face(
+        &e_deg_s,
+        Some(mk_lin(Pnt2d::new(0.0, -0.5 * PI), Pnt2d::new(TAU, -0.5 * PI), 0.0, TAU)?),
+        &f_new_fwd,
+        TOL,
+    )?;
+    bb.range_face(&e_deg_s, &f_new_fwd, 0.0, TAU)?;
+    bb.update_edge_pcurve_face(
+        &e_deg_n,
+        Some(mk_lin(Pnt2d::new(0.0, 0.5 * PI), Pnt2d::new(TAU, 0.5 * PI), 0.0, TAU)?),
+        &f_new_fwd,
+        TOL,
+    )?;
+    bb.range_face(&e_deg_n, &f_new_fwd, 0.0, TAU)?;
+    let (sr0, sr1) = brep_tool::range(&e_seam);
+    bb.update_edge_pcurves_face(
+        &e_seam,
+        Some(mk_lin(Pnt2d::new(TAU, -0.5 * PI), Pnt2d::new(TAU, 0.5 * PI), sr0, sr1)?),
+        Some(mk_lin(Pnt2d::new(0.0, -0.5 * PI), Pnt2d::new(0.0, 0.5 * PI), sr0, sr1)?),
+        &f_new_fwd,
+        TOL,
+    )?;
+    bb.range_face(&e_seam, &f_new_fwd, sr0, sr1)?;
+    bb.same_parameter(&e_seam, true)?;
+    bb.same_range(&e_seam, true)?;
+
+    for lp in &loops {
+        let mut u_hint = Some(PI);
+        for e in lp {
+            let eu = e.oriented(Orientation::Forward);
+            let (uv0, uv1) = attach_unwrapped_pcurve_on_face(&bb, &eu, &f_new_fwd, hs_sph.as_ref(), u_hint, None)?;
+            u_hint = Some(if e.as_shape().orientation() == Orientation::Reversed {
+                uv0.x()
+            } else {
+                uv1.x()
+            });
+        }
+        let area = wire_uv_signed_area(lp, &f_new_fwd);
+        let mut mw = MakeWire::new();
+        if area < 0.0 {
+            for e in lp {
+                mw.add_edge(e)?;
+            }
+        } else {
+            for e in lp.iter().rev() {
+                mw.add_edge(&Edge::from_shape_unchecked(e.as_shape().reversed()))?;
+            }
+        }
+        bb.add(f_new_fwd.as_shape(), mw.wire()?.as_shape())?;
+    }
+    let f_new = if f_sph.as_shape().orientation() == Orientation::Reversed {
+        Face::from_shape_unchecked(f_new_fwd.as_shape().reversed())
+    } else {
+        f_new_fwd
+    };
+    let mut faces: Vec<Face> = collect_faces(solid)
+        .into_iter()
+        .filter(|f| !f.as_shape().is_same(f_sph.as_shape()))
+        .map(|f| {
+            if f.as_shape().orientation() == Orientation::Internal
+                || f.as_shape().orientation() == Orientation::External
+            {
+                f.oriented(Orientation::Forward)
+            } else {
+                f
+            }
+        })
+        .collect();
+    faces.push(f_new);
+    sew_faces_to_solid(&faces)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_plane_sphere_cone_chamfer(
     solid: &Shape,
+    f_sph: &Face,
+    sph: &SphericalSurface,
     o_s: Pnt,
     axis: Vec3,
     r_sph: f64,
@@ -3644,15 +3897,30 @@ fn build_plane_sphere_cone_chamfer(
 
     // Clip tool by both exact end-wall half-spaces.
     let clip_span = (r_sph + ext) * 2.5;
-    tool = clip_solid_by_halfspace(tool, &end_a.0, &end_a.1, clip_span)?;
-    tool = clip_solid_by_halfspace(tool, &end_b.0, &end_b.1, clip_span)?;
+    tool = clip_solid_by_halfspace(tool, &end_a.0, &end_a.1, clip_span)
+        .map_err(|e| Error::Message(format!("plane_sphere clip_a: {e}")))?;
+    tool = clip_solid_by_halfspace(tool, &end_b.0, &end_b.1, clip_span)
+        .map_err(|e| Error::Message(format!("plane_sphere clip_b: {e}")))?;
 
     let v_before = shape_volume(solid);
-    let cut = Cut::new(solid.clone(), tool);
-    if !cut.is_done() || cut.has_errors() || cut.shape().is_null() {
-        return Err(Error::NotDone("plane-sphere cone chamfer cut failed"));
-    }
-    let res = unwrap_single_solid(cut.shape().clone())?;
+    let try_cut = |base: &Shape| -> Result<Shape> {
+        let cut = Cut::new(base.clone(), tool.clone());
+        if !cut.is_done() || cut.has_errors() || cut.shape().is_null() {
+            return Err(Error::NotDone("plane-sphere cone chamfer cut failed"));
+        }
+        unwrap_single_solid(cut.shape().clone())
+    };
+    let res = match try_cut(solid) {
+        Ok(r) => r,
+        Err(_) => {
+            // If the chamfer cone crosses the sphere's pole/seam, re-parameterize the sphere
+            // face away from the hole & chamfer region and retry the exact analytic Cut!
+            let extra = [pa, pm, pb, q1, q2];
+            let rot_solid = reparam_sphere_face_in_solid(solid, f_sph, sph, &extra)?;
+            try_cut(&rot_solid)
+                .map_err(|e| Error::Message(format!("plane_sphere rot cut: {e}")))?
+        }
+    };
     let v_after = shape_volume(&res);
     if v_after >= v_before - 1e-12 {
         return Err(Error::NotDone(
@@ -3903,7 +4171,10 @@ fn try_chamfer_ending_at_fillet_cylinder(
         if Vec3::from_points(&pf, &pm).dot(&n_clip) > 0.0 {
             n_clip = n_clip.reversed();
         }
-        if n_clip.dot(&u_to_cyl) < -0.5 {
+        let dot = n_clip.dot(&u_to_cyl);
+        // Only clip when the far wall is non-perpendicular (skew); when perpendicular (`dot ≈ -1`),
+        // starting the prism directly at `p_far` (`ext_far = 0`) is already exact!
+        if dot < -0.5 && dot > -0.9999 {
             far_plane = Some((pf, n_clip));
             break;
         }
@@ -3945,7 +4216,7 @@ fn build_chamfer_trimmed_by_cylinder(
 
     let q1 = p_start.translated(&w1.scaled(d1));
     let q2 = p_start.translated(&w2.scaled(d2));
-    let pts: Vec<Pnt> = if is_convex {
+    let mut pts: Vec<Pnt> = if is_convex {
         // Convex cutter extends strictly OUTSIDE f1 and f2!
         let out = d1.max(d2) * 0.5;
         let b2 = q2.translated(&n2.scaled(out));
@@ -3953,72 +4224,92 @@ fn build_chamfer_trimmed_by_cylinder(
         let b1 = q1.translated(&n1.scaled(out));
         vec![q1, q2, b2, b0, b1]
     } else {
-        // Concave fill embeds slightly INSIDE f1 and f2!
-        let emb = (d1.min(d2) * 0.15).clamp(1e-3, 0.2);
-        let b2 = q2.translated(&n2.scaled(-emb));
-        let b0 = p_start
-            .translated(&n1.scaled(-emb))
-            .translated(&n2.scaled(-emb));
-        let b1 = q1.translated(&n1.scaled(-emb));
-        vec![q1, q2, b2, b0, b1]
+        // Concave fill: exact triangular wedge `[p_start, q1, q2]` sitting flush on f1 & f2 so
+        // `Cut(tool, cyl_solid)` has zero below-plane overhang under the tangent fillet cylinder!
+        vec![p_start, q1, q2]
+    };
+    // Ensure polygon normal aligns with `+u_to_cyl` so `MakePrism` creates a Forward solid!
+    {
+        let e01 = Vec3::from_points(&pts[0], &pts[1]);
+        let e02 = Vec3::from_points(&pts[0], &pts[2]);
+        if e01.crossed(&e02).dot(&u_to_cyl) < 0.0 {
+            pts.reverse();
+        }
+    }
+
+    let make_prism_seg = |seg_origin: Pnt, seg_len: f64| -> Result<Shape> {
+        let shift = Vec3::from_points(&p_start, &seg_origin);
+        let seg_pts: Vec<Pnt> = pts.iter().map(|p| p.translated(&shift)).collect();
+        let mut mw = MakeWire::new();
+        for i in 0..seg_pts.len() {
+            let e = MakeEdge::from_points(&seg_pts[i], &seg_pts[(i + 1) % seg_pts.len()])?
+                .edge()?
+                .clone();
+            mw.add_edge(&e)?;
+        }
+        let w_prof = mw.wire()?.clone();
+        let pl_ax3 = Ax3::from_pnt_dir(seg_origin, Dir::from_vec(u_to_cyl)?);
+        let pl_surf: HSurface = Arc::new(Surface::Plane(Plane::new(pl_ax3)));
+        let f_prof = MakeFace::surface_wire(&pl_surf, &w_prof, true)?
+            .face_result()?
+            .clone();
+        let mut pr = MakePrism::new(f_prof.as_shape(), &u_to_cyl.scaled(seg_len), true, true)
+            .map_err(|e| Error::Message(e.to_string()))?
+            .shape
+            .clone();
+        if shape_volume(&pr) < 0.0 {
+            pr = pr.reversed();
+        }
+        Ok(pr)
     };
 
-    let mut mw = MakeWire::new();
-    for i in 0..pts.len() {
-        let e = MakeEdge::from_points(&pts[i], &pts[(i + 1) % pts.len()])?
-            .edge()?
-            .clone();
-        mw.add_edge(&e)?;
-    }
-    let w_prof = mw.wire()?.clone();
-    let pl_ax3 = Ax3::from_pnt_dir(p_start, Dir::from_vec(u_to_cyl)?);
-    let pl_surf: HSurface = Arc::new(Surface::Plane(Plane::new(pl_ax3)));
-    let f_prof = MakeFace::surface_wire(&pl_surf, &w_prof, true)?
-        .face_result()?
-        .clone();
-    let mut tool = MakePrism::new(f_prof.as_shape(), &u_to_cyl.scaled(total_len), true, true)
-        .map_err(|e| Error::Message(e.to_string()))?
-        .shape
-        .clone();
-    if shape_volume(&tool) < 0.0 {
-        tool = tool.reversed();
-    }
-
-    // Clip far end by `far_plane` if present.
-    if let Some((pf, nf)) = far_plane {
-        tool = clip_solid_by_halfspace(tool, &pf, &nf, total_len + r_cyl + 5.0)?;
-    }
-
-    // Subtract the exact fillet cylinder rod from `tool`!
-    // Center the cylinder rod at the projection of `p_far + len * u_to_cyl` onto the cylinder axis.
+    // Build exact fillet cylinder rod for trimming the chamfer near the fillet corner.
+    // Orient cylinder seam away from both `n1` and `n2` so it never lies on the tangent contact!
     let p_cyl = p_far.translated(&u_to_cyl.scaled(len));
     let proj_t = Vec3::from_points(&cyl_loc, &p_cyl).dot(&cyl_ax);
     let c_mid = cyl_loc.translated(&cyl_ax.scaled(proj_t));
     let h_half = (d1.max(d2) * 4.0 + r_cyl * 2.0).max(5.0);
     let c_bot = c_mid.translated(&cyl_ax.scaled(-h_half));
-    let cyl_solid = MakeOneAxis::cylinder_axes(
-        Ax2::from_pnt_dir(c_bot, Dir::from_vec(cyl_ax)?),
-        r_cyl,
-        2.0 * h_half,
-    )
-    .solid()
-    .map_err(|e| Error::Message(e.to_string()))?
-    .into_shape();
-
-    let cut_tool = Cut::new(tool, cyl_solid);
-    if !cut_tool.is_done() || cut_tool.has_errors() || cut_tool.shape().is_null() {
-        return Err(Error::NotDone("failed to trim chamfer tool by fillet cylinder"));
-    }
-    let tool = unwrap_single_solid(cut_tool.shape().clone())?;
+    let cyl_ax2 = {
+        let diag = n1.added(&n2);
+        let perp = diag.subtracted(&cyl_ax.scaled(diag.dot(&cyl_ax)));
+        if let Ok(xd) = perp.normalized() {
+            Ax2::new(c_bot, Dir::from_vec(cyl_ax)?, Dir::from_vec(xd)?)?
+        } else {
+            Ax2::from_pnt_dir(c_bot, Dir::from_vec(cyl_ax)?)
+        }
+    };
+    let cyl_solid = MakeOneAxis::cylinder_axes(cyl_ax2, r_cyl, 2.0 * h_half)
+        .solid()
+        .map_err(|e| Error::Message(e.to_string()))?
+        .into_shape();
 
     let v_before = shape_volume(solid);
     let res = if is_convex {
+        let mut tool = make_prism_seg(p_start, total_len)?;
+        if let Some((pf, nf)) = far_plane {
+            tool = clip_solid_by_halfspace(tool, &pf, &nf, total_len + r_cyl + 5.0)?;
+        }
+        let cut_tool = Cut::new(tool, cyl_solid);
+        if !cut_tool.is_done() || cut_tool.has_errors() || cut_tool.shape().is_null() {
+            return Err(Error::NotDone("failed to trim chamfer tool by fillet cylinder"));
+        }
+        let tool = unwrap_single_solid(cut_tool.shape().clone())?;
         let bop = Cut::new(solid.clone(), tool);
         if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
             return Err(Error::NotDone("convex chamfer-beside-fillet cut failed"));
         }
         unwrap_single_solid(bop.shape().clone())?
     } else {
+        let mut tool = make_prism_seg(p_start, total_len)?;
+        if let Some((pf, nf)) = far_plane {
+            tool = clip_solid_by_halfspace(tool, &pf, &nf, total_len + r_cyl + 5.0)?;
+        }
+        let cut_tool = Cut::new(tool, cyl_solid);
+        if !cut_tool.is_done() || cut_tool.has_errors() || cut_tool.shape().is_null() {
+            return Err(Error::NotDone("failed to trim chamfer tool by fillet cylinder"));
+        }
+        let tool = unwrap_single_solid(cut_tool.shape().clone())?;
         let bop = Fuse::new(solid.clone(), tool);
         if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
             return Err(Error::NotDone("concave chamfer-beside-fillet fuse failed"));
@@ -7121,7 +7412,7 @@ fn build_closed_loop_direct_blend(
     let mut untouched_hole_edges: Vec<Edge> = Vec::new();
     let mut ex_he = Explorer::find(f_hole_fwd.as_shape(), ShapeEnum::Edge);
     while ex_he.more() {
-        let e = Edge::from_shape_unchecked(ex_he.current().clone());
+        let e = Edge::from_shape_unchecked(ex_he.current().clone()).oriented(Orientation::Forward);
         ex_he.next();
         if brep_tool::degenerated(&e)
             || brep_tool::is_closed_on_face(&e, &f_hole_fwd)
