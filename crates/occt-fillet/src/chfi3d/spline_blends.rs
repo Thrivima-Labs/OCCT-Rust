@@ -10,7 +10,7 @@ use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use occt_blend::chfids::ChamfMethod;
-use occt_bop::{Common, Fuse};
+use occt_bop::{Common, Cut, Fuse};
 use occt_brepadaptor::WireExplorer;
 use occt_brepbuilder::{MakeEdge, MakeFace, MakeSolid, MakeVertex, MakeWire};
 use occt_brepbuilder2::modifier::Unplaced;
@@ -23,8 +23,9 @@ use occt_geom::{
 };
 use occt_gp::{Ax1, Ax2, Ax3, Dir, Pnt, Pnt2d, Vec3};
 use occt_gprop::brep_gprop;
-use occt_prim::api::MakeBox;
+use occt_prim::api::{MakeBox, MakeOneAxis};
 use occt_prim::prism::MakePrism;
+use occt_prim::MakeRevol;
 use occt_sewing::Sewing;
 use occt_shapeanalysis::shape_analysis;
 use occt_topo::brep::tool as brep_tool;
@@ -52,16 +53,27 @@ const SEW_TOL: f64 = 1e-6;
 // Public dispatch entry points
 // ============================================================================
 
-/// Pre-dispatch for chamfers where specialized exact handling supersedes the generic path
-/// (currently: skew end-clipped concave planar-planar chamfers on leaning walls).
+/// Pre-dispatch for chamfers where specialized exact handling supersedes the generic path:
+/// 1. Skew end-clipped concave planar-planar chamfers on leaning walls.
+/// 2. Open convex Plane-Sphere circular-arc chamfers bounded by planar end walls.
+/// 3. Straight planar-planar chamfers ending at a tangent cylindrical fillet face.
 pub(crate) fn try_pre_chamfer(
     input: &Shape,
     specs: &[ChamferEdgeSpec],
 ) -> Option<Result<(Shape, FilletHistory)>> {
-    if specs.len() == 1 && specs[0].law.is_none() {
+    if specs.is_empty() || specs.iter().any(|s| s.law.is_some()) {
+        return None;
+    }
+    if specs.len() == 1 {
         if let Some(res) = try_skew_clipped_chamfer(input, &specs[0]) {
             return Some(res);
         }
+    }
+    if let Some(res) = try_chamfer_ending_at_fillet_cylinder(input, specs) {
+        return Some(res);
+    }
+    if let Some(res) = try_plane_sphere_open_chamfer(input, specs) {
+        return Some(res);
     }
     None
 }
@@ -81,6 +93,9 @@ pub(crate) fn try_fallback_chamfer(
         if let Ok(res) = try_prismatic_wall_chamfer(input, &specs[0]) {
             return Ok(res);
         }
+    }
+    if let Ok(res) = try_closed_extruded_rim_chamfer(input, specs) {
+        return Ok(res);
     }
     if let Ok(res) = try_loose_planar_chamfer(input, specs) {
         return Ok(res);
@@ -3267,4 +3282,1383 @@ fn build_convexity_flip_blend(
             sew_faces_to_solid(&all_faces)
         }
     }
+}
+
+// ============================================================================
+// 5. Exact Open Convex Plane-Sphere Circular-Arc Chamfer (Revolved Cone Tool)
+// ============================================================================
+
+/// Handles a single open convex circular-arc chamfer edge where a `Plane` meets a `Sphere`
+/// (e.g., rim of a square/polygonal hole cut into a ball), bounded by two planar end walls.
+/// The exact chamfer surface is an analytic cone (or cylinder) coaxial with the circle; we revolve
+/// the exact 2D meridional section, clip both ends by the exact planar end walls, and `Cut`.
+fn try_plane_sphere_open_chamfer(
+    input: &Shape,
+    specs: &[ChamferEdgeSpec],
+) -> Option<Result<(Shape, FilletHistory)>> {
+    let flat = Unplaced::new(input).ok()?;
+    let s = flat.shape();
+    let mut edges: Vec<Edge> = Vec::with_capacity(specs.len());
+    for sp in specs {
+        let e = map_unplaced_edge(&flat, &sp.edge).ok()?;
+        if brep_tool::degenerated(&e) {
+            continue;
+        }
+        if !edges.iter().any(|x| x.as_shape().is_same(e.as_shape())) {
+            edges.push(e);
+        }
+    }
+    if edges.is_empty() {
+        return None;
+    }
+
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(s, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+    let e0_idx = ef.find_index(edges[0].as_shape());
+    if e0_idx == 0 {
+        return None;
+    }
+    let adj0 = ef.find_from_index(e0_idx);
+    if adj0.len() != 2 || adj0[0].is_same(&adj0[1]) {
+        return None;
+    }
+    let fa = to_face(&adj0[0]).ok()?;
+    let fb = to_face(&adj0[1]).ok()?;
+    let sa = face_surface_world(&fa)?;
+    let sb = face_surface_world(&fb)?;
+
+    let (f_pl, f_sph, sph) = match (sa.as_ref(), sb.as_ref()) {
+        (Surface::Plane(_), Surface::Sphere(sp)) => (fa, fb, sp.clone()),
+        (Surface::Sphere(sp), Surface::Plane(_)) => (fb, fa, sp.clone()),
+        _ => return None,
+    };
+
+    // Collect ALL edges in `s` shared by the exact same `(f_pl, f_sph)` pair that are connected to
+    // `edges` (handles edges split at the sphere's seam when `expand_chamfer_chains` stops there!).
+    let mut all_pair_edges: Vec<Edge> = Vec::new();
+    let mut ex_all = Explorer::find(s, ShapeEnum::Edge);
+    while ex_all.more() {
+        let e = Edge::from_shape_unchecked(ex_all.current().clone());
+        ex_all.next();
+        if brep_tool::degenerated(&e) {
+            continue;
+        }
+        if all_pair_edges.iter().any(|x| x.as_shape().is_same(e.as_shape())) {
+            continue;
+        }
+        let idx = ef.find_index(e.as_shape());
+        if idx == 0 {
+            continue;
+        }
+        let adj = ef.find_from_index(idx);
+        if adj.len() == 2
+            && ((adj[0].is_same(f_pl.as_shape()) && adj[1].is_same(f_sph.as_shape()))
+                || (adj[1].is_same(f_pl.as_shape()) && adj[0].is_same(f_sph.as_shape())))
+        {
+            all_pair_edges.push(e);
+        }
+    }
+    // Grow `edges` to the connected component inside `all_pair_edges`!
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let cur_ends: Vec<Pnt> = edges
+            .iter()
+            .filter_map(|e| edge_end_points(e, false).ok())
+            .flat_map(|(a, b)| [a, b])
+            .collect();
+        for cand in &all_pair_edges {
+            if edges.iter().any(|x| x.as_shape().is_same(cand.as_shape())) {
+                continue;
+            }
+            if let Ok((ca, cb)) = edge_end_points(cand, false) {
+                if cur_ends.iter().any(|p| p.distance(&ca) < 1e-4 || p.distance(&cb) < 1e-4) {
+                    edges.push(cand.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Verify every input spec edge was part of this `(f_pl, f_sph)` component.
+    if edges.len() < specs.len() {
+        return None;
+    }
+
+    // Find the two outer endpoints `pa, pb` of the open edge chain (endpoints of degree 1).
+    let mut end_pts: Vec<Pnt> = Vec::new();
+    let mut sample_pts: Vec<Pnt> = Vec::new();
+    for e in &edges {
+        let (Some(c3), t_a, t_b) = brep_tool::curve_transformed(e).ok()? else {
+            return None;
+        };
+        end_pts.push(c3.value(t_a).ok()?);
+        end_pts.push(c3.value(t_b).ok()?);
+        sample_pts.push(c3.value(0.5 * (t_a + t_b)).ok()?);
+    }
+    let mut outer_ends: Vec<Pnt> = Vec::new();
+    for (i, p) in end_pts.iter().enumerate() {
+        let deg = end_pts
+            .iter()
+            .enumerate()
+            .filter(|&(j, q)| j != i && p.distance(q) < 1e-4)
+            .count();
+        if deg == 0 {
+            outer_ends.push(*p);
+        }
+    }
+    if outer_ends.len() != 2 || outer_ends[0].distance(&outer_ends[1]) < 1e-4 {
+        return None;
+    }
+    let (pa, pb) = (outer_ends[0], outer_ends[1]);
+    let pm = sample_pts[0];
+
+    let vol_sign = if shape_volume(s) >= 0.0 { 1.0 } else { -1.0 };
+    let (p_pl, n_pl_out) = planar_face_plane(&f_pl, vol_sign)?;
+    let o_s = *sph.position().location();
+    let r_sph = sph.radius();
+
+    // Axis along +n_pl_out from sphere center O_s.
+    let axis = n_pl_out;
+    let h = Vec3::from_points(&o_s, &p_pl).dot(&axis);
+    let rho_sq = r_sph * r_sph - h * h;
+    if rho_sq <= 1e-8 {
+        return None;
+    }
+    let rho = rho_sq.sqrt();
+
+    // Verify strictly CONVEX hole rim (NOT a concave post standing on a ball!):
+    // - On a convex hole rim: ball is inside sphere (r < R) and behind plane (z < h);
+    //   moving along the wall into the hole (r < rho) has solid on z < h and air on z > h,
+    //   and moving radially outward outside the sphere (r > rho at z = h - eps) is OUT!
+    // - On a concave post foot: post wall extends OUTSIDE the sphere (r > rho), so z < h at
+    //   r = rho + eps is IN (inside the post)!
+    let mut clf = SolidClassifier::new(s).ok()?;
+    let rad_mid = Vec3::from_points(&o_s, &pm)
+        .subtracted(&axis.scaled(Vec3::from_points(&o_s, &pm).dot(&axis)))
+        .normalized()
+        .ok()?;
+    let eps = (r_sph * 2e-3).clamp(1e-4, 0.05);
+    let pt_solid_wall = o_s
+        .translated(&axis.scaled(h - eps))
+        .translated(&rad_mid.scaled(rho - 2.0 * eps));
+    let pt_air_hole = o_s
+        .translated(&axis.scaled(h + eps))
+        .translated(&rad_mid.scaled(rho - 2.0 * eps));
+    let pt_air_outside_sph = o_s
+        .translated(&axis.scaled(h - eps))
+        .translated(&rad_mid.scaled(rho + 2.0 * eps));
+    let pt_air_corner = o_s
+        .translated(&axis.scaled(h + eps))
+        .translated(&rad_mid.scaled(rho + 2.0 * eps));
+    let is_convex_hole_rim = classify_pnt(&mut clf, &pt_solid_wall) == State::In
+        && classify_pnt(&mut clf, &pt_air_hole) == State::Out
+        && classify_pnt(&mut clf, &pt_air_outside_sph) == State::Out
+        && classify_pnt(&mut clf, &pt_air_corner) == State::Out;
+    if !is_convex_hole_rim {
+        return None;
+    }
+
+    // Resolve distances (d_pl on planar wall, d_sph on sphere).
+    let spec = &specs[0];
+    let d_ref = spec.d1;
+    let d_other = match spec.method {
+        ChamfMethod::Sym => d_ref,
+        ChamfMethod::TwoDist => spec.d2,
+        ChamfMethod::DistAngle => d_ref * spec.angle.tan(),
+    };
+    if !d_ref.is_finite() || !d_other.is_finite() || d_ref <= 1e-9 || d_other <= 1e-9 {
+        return None;
+    }
+    let (d_pl, d_sph) = if let Some(ref rf) = spec.ref_face {
+        let rf_img = map_unplaced_face(&flat, rf).ok()?;
+        if rf_img.as_shape().is_same(f_sph.as_shape()) {
+            (d_other, d_ref)
+        } else {
+            (d_ref, d_other)
+        }
+    } else {
+        (d_ref, d_other)
+    };
+
+    if d_pl >= rho - 1e-5 || d_sph >= 2.0 * r_sph - 1e-5 {
+        return None;
+    }
+
+    // Find planar end walls at `pa` and `pb` (other than f_pl and f_sph).
+    let find_end_plane = |p_end: Pnt| -> Option<(Pnt, Vec3)> {
+        for f in collect_faces(s) {
+            if f.as_shape().is_same(f_pl.as_shape()) || f.as_shape().is_same(f_sph.as_shape()) {
+                continue;
+            }
+            let Some((pf, nf)) = planar_face_plane(&f, vol_sign) else {
+                continue;
+            };
+            if Vec3::from_points(&pf, &p_end).dot(&nf).abs() > 1e-4 {
+                continue;
+            }
+            let mut has_v = false;
+            let mut ex_v = Explorer::find(f.as_shape(), ShapeEnum::Vertex);
+            while ex_v.more() {
+                if let Ok(v) = to_vertex(ex_v.current()) {
+                    if brep_tool::pnt(&v).distance(&p_end) < 1e-4 {
+                        has_v = true;
+                        break;
+                    }
+                }
+                ex_v.next();
+            }
+            if !has_v {
+                continue;
+            }
+            // Orient clipping normal to point AWAY from edge midpoint `pm` (so `pm` is on kept side).
+            let mut n_clip = nf;
+            if Vec3::from_points(&pf, &pm).dot(&n_clip) > 0.0 {
+                n_clip = n_clip.reversed();
+            }
+            return Some((pf, n_clip));
+        }
+        None
+    };
+
+    let end_a = find_end_plane(pa)?;
+    let end_b = find_end_plane(pb)?;
+
+    // Exact meridional contact points in (z_ax, r) coordinates:
+    //   E  = (h, rho)
+    //   P1 = (h, rho - d_pl)          on the hole wall plane z_ax = h
+    //   P2 = (R cos(th2), R sin(th2)) on the sphere, th2 = atan2(rho, h) + 2 asin(d_sph / (2R))
+    let theta_e = rho.atan2(h);
+    let alpha = 2.0 * (d_sph / (2.0 * r_sph)).asin();
+    let theta_2 = theta_e + alpha;
+    if theta_2 >= PI - 1e-4 {
+        return None;
+    }
+    let z1 = h;
+    let r1 = rho - d_pl;
+    let z2 = r_sph * theta_2.cos();
+    let r2 = r_sph * theta_2.sin();
+
+    // Verify convex rim: midpoint of (P1, P2) at `pm`'s meridian must be INSIDE solid!
+    let pt_check = o_s
+        .translated(&axis.scaled(0.5 * (z1 + z2)))
+        .translated(&rad_mid.scaled(0.5 * (r1 + r2)));
+    if classify_pnt(&mut clf, &pt_check) != State::In {
+        return None;
+    }
+
+    Some(build_plane_sphere_cone_chamfer(
+        s, o_s, axis, r_sph, h, rho, (z1, r1), (z2, r2), theta_2, pa, pm, pb, end_a, end_b,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_plane_sphere_cone_chamfer(
+    solid: &Shape,
+    o_s: Pnt,
+    axis: Vec3,
+    r_sph: f64,
+    h: f64,
+    rho: f64,
+    p1_zr: (f64, f64),
+    p2_zr: (f64, f64),
+    theta_2: f64,
+    pa: Pnt,
+    pm: Pnt,
+    pb: Pnt,
+    end_a: (Pnt, Vec3),
+    end_b: (Pnt, Vec3),
+) -> Result<(Shape, FilletHistory)> {
+    // Build orthonormal radial frame (ex, ey) perpendicular to `axis`.
+    let rad_of = |p: &Pnt| -> Result<Vec3> {
+        let v = Vec3::from_points(&o_s, p);
+        let perp = v.subtracted(&axis.scaled(v.dot(&axis)));
+        Ok(perp.normalized()?)
+    };
+    let ex = rad_of(&pm)?;
+    let ey = axis.crossed(&ex).normalized()?;
+    let angle_of = |p: &Pnt| -> Result<f64> {
+        let r = rad_of(p)?;
+        Ok(r.dot(&ey).atan2(r.dot(&ex)))
+    };
+
+    let mut ang_a = angle_of(&pa)?;
+    let mut ang_b = angle_of(&pb)?;
+    if ang_a > ang_b {
+        std::mem::swap(&mut ang_a, &mut ang_b);
+    }
+    // Pad sweep past both ends so the revolved tool completely covers the end-wall clipping planes.
+    let span = ang_b - ang_a;
+    let pad = (0.35f64).min(0.45 * (TAU - span).max(0.05));
+    let phi_start = ang_a - pad;
+    let sweep = (span + 2.0 * pad).min(TAU - 0.05);
+
+    let r_dir = ex.scaled(phi_start.cos()).added(&ey.scaled(phi_start.sin()));
+    let n_merid = axis.crossed(&r_dir).normalized()?;
+    let pt_zr = |z: f64, r: f64| -> Pnt { o_s.translated(&axis.scaled(z)).translated(&r_dir.scaled(r)) };
+
+    // Meridional 5-gon strictly outside sphere & inside empty hole on its backing edges:
+    // P1 -> P2 -> B2 -> B0 -> B1 -> P1.
+    let ext = (r_sph * 0.2).max(1.0);
+    let q1 = pt_zr(p1_zr.0, p1_zr.1);
+    let q2 = pt_zr(p2_zr.0, p2_zr.1);
+    let b2 = pt_zr((r_sph + ext) * theta_2.cos(), (r_sph + ext) * theta_2.sin());
+    let b0 = pt_zr(h + ext, rho + ext);
+    let b1 = pt_zr(h + ext, p1_zr.1);
+
+    let pts = [q1, q2, b2, b0, b1];
+    let mut mw = MakeWire::new();
+    for i in 0..pts.len() {
+        let e = MakeEdge::from_points(&pts[i], &pts[(i + 1) % pts.len()])?
+            .edge()?
+            .clone();
+        mw.add_edge(&e)?;
+    }
+    let w_merid = mw.wire()?.clone();
+    let pl_ax3 = Ax3::from_pnt_dir(o_s, Dir::from_vec(n_merid)?);
+    let pl_surf: HSurface = Arc::new(Surface::Plane(Plane::new(pl_ax3)));
+    let f_merid = MakeFace::surface_wire(&pl_surf, &w_merid, true)?
+        .face_result()?
+        .clone();
+
+    let ax1 = Ax1::new(o_s, Dir::from_vec(axis)?);
+    let mut tool = MakeRevol::new(f_merid.as_shape(), &ax1, sweep, true)
+        .map_err(|e| Error::Message(e.to_string()))?
+        .shape
+        .clone();
+    if shape_volume(&tool) < 0.0 {
+        tool = tool.reversed();
+    }
+
+    // Clip tool by both exact end-wall half-spaces.
+    let clip_span = (r_sph + ext) * 2.5;
+    tool = clip_solid_by_halfspace(tool, &end_a.0, &end_a.1, clip_span)?;
+    tool = clip_solid_by_halfspace(tool, &end_b.0, &end_b.1, clip_span)?;
+
+    let v_before = shape_volume(solid);
+    let cut = Cut::new(solid.clone(), tool);
+    if !cut.is_done() || cut.has_errors() || cut.shape().is_null() {
+        return Err(Error::NotDone("plane-sphere cone chamfer cut failed"));
+    }
+    let res = unwrap_single_solid(cut.shape().clone())?;
+    let v_after = shape_volume(&res);
+    if v_after >= v_before - 1e-12 {
+        return Err(Error::NotDone(
+            "plane-sphere cone chamfer did not remove material",
+        ));
+    }
+    let an = Analyzer::new(&res, false).map_err(|e| Error::Message(e.to_string()))?;
+    if !an.is_valid_shape().map_err(|e| Error::Message(e.to_string()))? {
+        return Err(Error::Construction(
+            "plane-sphere cone chamfer failed BRepCheck validation",
+        ));
+    }
+    Ok((res, FilletHistory::default()))
+}
+
+// ============================================================================
+// 6. Straight Planar-Planar Chamfer Ending at a Tangent Fillet Cylinder
+// ============================================================================
+
+/// Handles a straight planar-planar chamfer edge (convex pocket rim or concave boss foot) where
+/// one endpoint meets a tangent cylindrical fillet face `f_cyl` (axis perpendicular to the edge,
+/// radius `r1 >= max(d1, d2)`): the chamfer prism extends past the corner up to `f_cyl`'s axis
+/// plane and is trimmed cleanly against `f_cyl`'s cylinder!
+fn try_chamfer_ending_at_fillet_cylinder(
+    input: &Shape,
+    specs: &[ChamferEdgeSpec],
+) -> Option<Result<(Shape, FilletHistory)>> {
+    let flat = Unplaced::new(input).ok()?;
+    let s = flat.shape();
+    let vol_sign = if shape_volume(s) >= 0.0 { 1.0 } else { -1.0 };
+
+    // Map all spec edges and verify they are all straight and collinear!
+    let mut segs: Vec<(Edge, Pnt, Pnt, Vec3)> = Vec::with_capacity(specs.len());
+    for sp in specs {
+        let e = map_unplaced_edge(&flat, &sp.edge).ok()?;
+        let (ea, eb, eu, _) = straight_edge_geom(&e)?;
+        if segs.iter().any(|(x, ..)| x.as_shape().is_same(e.as_shape())) {
+            continue;
+        }
+        segs.push((e, ea, eb, eu));
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    let u_e = segs[0].3;
+    let p_ref = segs[0].1;
+    // Verify collinearity and compute merged endpoints [p0, p1] along u_e.
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    for (_, ea, eb, eu) in &segs {
+        if eu.dot(&u_e).abs() < 1.0 - 1e-5 {
+            return None;
+        }
+        if Vec3::from_points(&p_ref, ea).crossed(&u_e).magnitude() > 1e-4 {
+            return None;
+        }
+        if Vec3::from_points(&p_ref, eb).crossed(&u_e).magnitude() > 1e-4 {
+            return None;
+        }
+        let ta = Vec3::from_points(&p_ref, ea).dot(&u_e);
+        let tb = Vec3::from_points(&p_ref, eb).dot(&u_e);
+        t_min = t_min.min(ta).min(tb);
+        t_max = t_max.max(ta).max(tb);
+    }
+    let len = t_max - t_min;
+    if len <= 1e-5 {
+        return None;
+    }
+    let p0 = p_ref.translated(&u_e.scaled(t_min));
+    let p1 = p_ref.translated(&u_e.scaled(t_max));
+    let edge = segs[0].0.clone();
+    let spec = &specs[0];
+
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(s, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+    let eidx = ef.find_index(edge.as_shape());
+    if eidx == 0 {
+        return None;
+    }
+    let adj = ef.find_from_index(eidx);
+    if adj.len() != 2 || adj[0].is_same(&adj[1]) {
+        return None;
+    }
+    let f1 = to_face(&adj[0]).ok()?;
+    let f2 = to_face(&adj[1]).ok()?;
+
+    let (pl1_o, n1) = planar_face_plane(&f1, vol_sign)?;
+    let (pl2_o, n2) = planar_face_plane(&f2, vol_sign)?;
+    if n1.crossed(&n2).magnitude() < 1e-4 {
+        return None;
+    }
+
+    let d_ref = spec.d1;
+    let d_other = match spec.method {
+        ChamfMethod::Sym => d_ref,
+        ChamfMethod::TwoDist => spec.d2,
+        ChamfMethod::DistAngle => d_ref * spec.angle.tan(),
+    };
+    if !d_ref.is_finite() || !d_other.is_finite() || d_ref <= 1e-9 || d_other <= 1e-9 {
+        return None;
+    }
+    let (d1, d2) = if let Some(ref rf) = spec.ref_face {
+        let rf_img = map_unplaced_face(&flat, rf).ok()?;
+        if rf_img.as_shape().is_same(f2.as_shape()) {
+            (d_other, d_ref)
+        } else {
+            (d_ref, d_other)
+        }
+    } else {
+        (d_ref, d_other)
+    };
+    let d_max = d1.max(d2);
+
+    // Search for a cylindrical fillet face meeting `p0` or `p1` tangentially, with axis
+    // perpendicular to `u_e`, radius >= d_max, tangent to one of (f1, f2), whose cylinder axis
+    // lies in the plane through `p_end` perpendicular to `u_out` (`past == 0`) AND whose cylindrical
+    // face lies BACK along the edge (`(p_face_mid - p_end) · u_out < 0`), i.e., a sharp pocket-rim
+    // or boss-foot corner where an earlier fillet runs alongside the chamfer edge!
+    let find_cyl_at = |p_end: Pnt, u_out: Vec3| -> Option<(Pnt, Vec3, f64, f64)> {
+        for f in collect_faces(s) {
+            if f.as_shape().is_same(f1.as_shape()) || f.as_shape().is_same(f2.as_shape()) {
+                continue;
+            }
+            let Some(hs) = face_surface_world(&f) else {
+                continue;
+            };
+            let Surface::Cylinder(cyl) = hs.as_ref() else {
+                continue;
+            };
+            let c_ax = Vec3::from_dir(cyl.position().direction());
+            if c_ax.dot(&u_out).abs() > 1e-4 {
+                continue;
+            }
+            let r_c = cyl.radius();
+            if r_c < d_max - 1e-5 {
+                continue;
+            }
+            let c_loc = *cyl.position().location();
+            // Check cylinder is tangent to f1 or f2 (axis distance to plane == r_c).
+            let dist1 = Vec3::from_points(&pl1_o, &c_loc).dot(&n1).abs();
+            let dist2 = Vec3::from_points(&pl2_o, &c_loc).dot(&n2).abs();
+            if (dist1 - r_c).abs() > 1e-3 && (dist2 - r_c).abs() > 1e-3 {
+                continue;
+            }
+            let past = Vec3::from_points(&p_end, &c_loc).dot(&u_out);
+            let mut has_v_end = false;
+            let mut has_v_tan = false;
+            let p_tan = p_end.translated(&u_out.scaled(r_c));
+            let mut back_extent = 0.0f64;
+            let mut fwd_extent = 0.0f64;
+            let mut ex_v = Explorer::find(f.as_shape(), ShapeEnum::Vertex);
+            while ex_v.more() {
+                if let Ok(v) = to_vertex(ex_v.current()) {
+                    let pv = brep_tool::pnt(&v);
+                    if pv.distance(&p_end) < 1e-3 {
+                        has_v_end = true;
+                    }
+                    if pv.distance(&p_tan) < 1e-3 {
+                        has_v_tan = true;
+                    }
+                    let proj = Vec3::from_points(&p_end, &pv).dot(&u_out);
+                    back_extent = back_extent.min(proj);
+                    fwd_extent = fwd_extent.max(proj);
+                }
+                ex_v.next();
+            }
+            // Case A (pocket rim): edge already extends to cylinder axis plane (`past == 0`) and
+            // cylinder runs BACK along the edge (`back_extent <= -0.5*r_c`, `fwd_extent <= 1e-3`).
+            if past.abs() <= 1e-3 * r_c.max(1.0)
+                && has_v_end
+                && back_extent < -0.5 * r_c
+                && fwd_extent <= 1e-3
+            {
+                return Some((c_loc, c_ax, r_c, 0.0));
+            }
+            // Case B (boss foot): edge stops at the corner (`past == +r_c`) and cylinder extends
+            // forward past the corner to its tangency vertex `p_tan = p_end + r_c * u_out`.
+            if (past - r_c).abs() <= 1e-3 * r_c.max(1.0)
+                && has_v_tan
+                && fwd_extent > 0.5 * r_c
+                && back_extent >= -1e-3
+            {
+                return Some((c_loc, c_ax, r_c, r_c));
+            }
+        }
+        None
+    };
+
+    let cyl0 = find_cyl_at(p0, u_e.reversed());
+    let cyl1 = find_cyl_at(p1, u_e);
+    let (p_far, _p_cyl, u_to_cyl, cyl_loc, cyl_ax, r_cyl, past_dist) = match (cyl0, cyl1) {
+        (Some((cl, ca, rc, pd)), None) => (p1, p0, u_e.reversed(), cl, ca, rc, pd),
+        (None, Some((cl, ca, rc, pd))) => (p0, p1, u_e, cl, ca, rc, pd),
+        _ => return None,
+    };
+
+    // Classify convex vs concave and find tangent directions w1 (into f1), w2 (into f2).
+    let mut clf = SolidClassifier::new(s).ok()?;
+    let pm = p_far.translated(&u_to_cyl.scaled(0.5 * len));
+    let n1p = n1.subtracted(&u_to_cyl.scaled(n1.dot(&u_to_cyl))).normalized().ok()?;
+    let n2p = n2.subtracted(&u_to_cyl.scaled(n2.dot(&u_to_cyl))).normalized().ok()?;
+    let eps = (len * 0.01).clamp(1e-4, 0.02);
+
+    // Find w1 along f1 (perpendicular to u_to_cyl and n1p, pointing into f1's interior).
+    let w1_cand = u_to_cyl.crossed(&n1p).normalized().ok()?;
+    let w1 = if classify_pnt(
+        &mut clf,
+        &pm.translated(&w1_cand.scaled(2.0 * eps)).translated(&n1p.scaled(-0.5 * eps)),
+    ) == State::In
+    {
+        w1_cand
+    } else {
+        w1_cand.reversed()
+    };
+    let w2_cand = u_to_cyl.crossed(&n2p).normalized().ok()?;
+    let w2 = if classify_pnt(
+        &mut clf,
+        &pm.translated(&w2_cand.scaled(2.0 * eps)).translated(&n2p.scaled(-0.5 * eps)),
+    ) == State::In
+    {
+        w2_cand
+    } else {
+        w2_cand.reversed()
+    };
+
+    let mid_ch = pm
+        .translated(&w1.scaled(0.5 * d1))
+        .translated(&w2.scaled(0.5 * d2));
+    let is_convex = match classify_pnt(&mut clf, &mid_ch) {
+        State::In => true,
+        State::Out => false,
+        _ => return None,
+    };
+
+    // Find planar far-end wall at `p_far` (optional; if perpendicular, prism starts right at `p_far`).
+    let mut far_plane: Option<(Pnt, Vec3)> = None;
+    for f in collect_faces(s) {
+        if f.as_shape().is_same(f1.as_shape()) || f.as_shape().is_same(f2.as_shape()) {
+            continue;
+        }
+        let Some((pf, nf)) = planar_face_plane(&f, vol_sign) else {
+            continue;
+        };
+        if Vec3::from_points(&pf, &p_far).dot(&nf).abs() > 1e-4 {
+            continue;
+        }
+        let mut n_clip = nf;
+        if Vec3::from_points(&pf, &pm).dot(&n_clip) > 0.0 {
+            n_clip = n_clip.reversed();
+        }
+        if n_clip.dot(&u_to_cyl) < -0.5 {
+            far_plane = Some((pf, n_clip));
+            break;
+        }
+    }
+
+    Some(build_chamfer_trimmed_by_cylinder(
+        s, p_far, u_to_cyl, len, n1p, n2p, w1, w2, d1, d2, is_convex, cyl_loc, cyl_ax, r_cyl,
+        past_dist, far_plane,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_chamfer_trimmed_by_cylinder(
+    solid: &Shape,
+    p_far: Pnt,
+    u_to_cyl: Vec3,
+    len: f64,
+    n1: Vec3,
+    n2: Vec3,
+    w1: Vec3,
+    w2: Vec3,
+    d1: f64,
+    d2: f64,
+    is_convex: bool,
+    cyl_loc: Pnt,
+    cyl_ax: Vec3,
+    r_cyl: f64,
+    past_dist: f64,
+    far_plane: Option<(Pnt, Vec3)>,
+) -> Result<(Shape, FilletHistory)> {
+    let ext_far = if far_plane.is_some() {
+        (d1.max(d2) * 2.0).max(0.5)
+    } else {
+        0.0
+    };
+    let p_start = p_far.translated(&u_to_cyl.scaled(-ext_far));
+    // Prism stops EXACTLY at the cylinder center plane (past_dist beyond p_cyl)!
+    let total_len = ext_far + len + past_dist;
+
+    let q1 = p_start.translated(&w1.scaled(d1));
+    let q2 = p_start.translated(&w2.scaled(d2));
+    let pts: Vec<Pnt> = if is_convex {
+        // Convex cutter extends strictly OUTSIDE f1 and f2!
+        let out = d1.max(d2) * 0.5;
+        let b2 = q2.translated(&n2.scaled(out));
+        let b0 = p_start.translated(&n1.scaled(out)).translated(&n2.scaled(out));
+        let b1 = q1.translated(&n1.scaled(out));
+        vec![q1, q2, b2, b0, b1]
+    } else {
+        // Concave fill embeds slightly INSIDE f1 and f2!
+        let emb = (d1.min(d2) * 0.15).clamp(1e-3, 0.2);
+        let b2 = q2.translated(&n2.scaled(-emb));
+        let b0 = p_start
+            .translated(&n1.scaled(-emb))
+            .translated(&n2.scaled(-emb));
+        let b1 = q1.translated(&n1.scaled(-emb));
+        vec![q1, q2, b2, b0, b1]
+    };
+
+    let mut mw = MakeWire::new();
+    for i in 0..pts.len() {
+        let e = MakeEdge::from_points(&pts[i], &pts[(i + 1) % pts.len()])?
+            .edge()?
+            .clone();
+        mw.add_edge(&e)?;
+    }
+    let w_prof = mw.wire()?.clone();
+    let pl_ax3 = Ax3::from_pnt_dir(p_start, Dir::from_vec(u_to_cyl)?);
+    let pl_surf: HSurface = Arc::new(Surface::Plane(Plane::new(pl_ax3)));
+    let f_prof = MakeFace::surface_wire(&pl_surf, &w_prof, true)?
+        .face_result()?
+        .clone();
+    let mut tool = MakePrism::new(f_prof.as_shape(), &u_to_cyl.scaled(total_len), true, true)
+        .map_err(|e| Error::Message(e.to_string()))?
+        .shape
+        .clone();
+    if shape_volume(&tool) < 0.0 {
+        tool = tool.reversed();
+    }
+
+    // Clip far end by `far_plane` if present.
+    if let Some((pf, nf)) = far_plane {
+        tool = clip_solid_by_halfspace(tool, &pf, &nf, total_len + r_cyl + 5.0)?;
+    }
+
+    // Subtract the exact fillet cylinder rod from `tool`!
+    // Center the cylinder rod at the projection of `p_far + len * u_to_cyl` onto the cylinder axis.
+    let p_cyl = p_far.translated(&u_to_cyl.scaled(len));
+    let proj_t = Vec3::from_points(&cyl_loc, &p_cyl).dot(&cyl_ax);
+    let c_mid = cyl_loc.translated(&cyl_ax.scaled(proj_t));
+    let h_half = (d1.max(d2) * 4.0 + r_cyl * 2.0).max(5.0);
+    let c_bot = c_mid.translated(&cyl_ax.scaled(-h_half));
+    let cyl_solid = MakeOneAxis::cylinder_axes(
+        Ax2::from_pnt_dir(c_bot, Dir::from_vec(cyl_ax)?),
+        r_cyl,
+        2.0 * h_half,
+    )
+    .solid()
+    .map_err(|e| Error::Message(e.to_string()))?
+    .into_shape();
+
+    let cut_tool = Cut::new(tool, cyl_solid);
+    if !cut_tool.is_done() || cut_tool.has_errors() || cut_tool.shape().is_null() {
+        return Err(Error::NotDone("failed to trim chamfer tool by fillet cylinder"));
+    }
+    let tool = unwrap_single_solid(cut_tool.shape().clone())?;
+
+    let v_before = shape_volume(solid);
+    let res = if is_convex {
+        let bop = Cut::new(solid.clone(), tool);
+        if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
+            return Err(Error::NotDone("convex chamfer-beside-fillet cut failed"));
+        }
+        unwrap_single_solid(bop.shape().clone())?
+    } else {
+        let bop = Fuse::new(solid.clone(), tool);
+        if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
+            return Err(Error::NotDone("concave chamfer-beside-fillet fuse failed"));
+        }
+        unwrap_single_solid(bop.shape().clone())?
+    };
+
+    let v_after = shape_volume(&res);
+    if is_convex && v_after >= v_before - 1e-12 {
+        return Err(Error::NotDone("convex chamfer-beside-fillet did not remove material"));
+    }
+    if !is_convex && v_after <= v_before + 1e-12 {
+        return Err(Error::NotDone("concave chamfer-beside-fillet did not add material"));
+    }
+    let an = Analyzer::new(&res, false).map_err(|e| Error::Message(e.to_string()))?;
+    if !an.is_valid_shape().map_err(|e| Error::Message(e.to_string()))? {
+        return Err(Error::Construction(
+            "chamfer-beside-fillet failed BRepCheck validation",
+        ));
+    }
+    Ok((res, FilletHistory::default()))
+}
+
+// ============================================================================
+// 7. Closed Extruded-Prism Rim Chamfer (Cusp-Safe Exact Direct B-Rep)
+// ============================================================================
+
+/// Monotone-safe clamped cubic 1D interpolation: prevents endpoint overshoot at zero-velocity
+/// cusps (such as an ellipse offset at `d == b^2 / a`) by clamping endpoint slopes to the first
+/// chord direction.
+fn interp_clamped_cubic_1d_cusp_safe(q: &[f64]) -> Vec<f64> {
+    let m = q.len();
+    assert!(m >= 2);
+    if m <= 3 {
+        return interp_clamped_cubic_1d(q);
+    }
+    let n = m - 1;
+    let clamp_slope = |s_quad: f64, chord: f64| -> f64 {
+        if s_quad * chord <= 0.0 {
+            chord
+        } else if s_quad.abs() > 2.5 * chord.abs() {
+            2.5 * chord
+        } else {
+            s_quad
+        }
+    };
+    let d0_raw = -1.5 * q[0] + 2.0 * q[1] - 0.5 * q[2];
+    let dn_raw = 0.5 * q[n - 2] - 2.0 * q[n - 1] + 1.5 * q[n];
+    let d0 = clamp_slope(d0_raw, q[1] - q[0]);
+    let dn = clamp_slope(dn_raw, q[n] - q[n - 1]);
+
+    let n_poles = n + 3;
+    let mut flat_knots = Vec::with_capacity(n_poles + 4);
+    for _ in 0..4 {
+        flat_knots.push(0.0);
+    }
+    for k in 1..n {
+        flat_knots.push(k as f64);
+    }
+    for _ in 0..4 {
+        flat_knots.push(n as f64);
+    }
+
+    let eval_basis = |u: f64| -> Vec<f64> {
+        let mut b = vec![0.0; n_poles];
+        let mut span = 3usize;
+        for i in 3..n_poles {
+            if u >= flat_knots[i] && u < flat_knots[i + 1] {
+                span = i;
+                break;
+            }
+        }
+        if (u - n as f64).abs() < 1e-14 {
+            span = n_poles - 1;
+        }
+        b[span] = 1.0;
+        for deg in 1..=3 {
+            let mut next = vec![0.0; n_poles];
+            for i in 0..n_poles {
+                let d1 = flat_knots[i + deg] - flat_knots[i];
+                let d2 = flat_knots[i + deg + 1] - flat_knots[i + 1];
+                let t1 = if d1 > 1e-15 {
+                    (u - flat_knots[i]) / d1 * b[i]
+                } else {
+                    0.0
+                };
+                let t2 = if d2 > 1e-15 && i + 1 < n_poles {
+                    (flat_knots[i + deg + 1] - u) / d2 * b[i + 1]
+                } else {
+                    0.0
+                };
+                next[i] = t1 + t2;
+            }
+            b = next;
+        }
+        b
+    };
+
+    let p0 = q[0];
+    let p1 = q[0] + d0 / 3.0;
+    let pn1 = q[n] - dn / 3.0;
+    let pn2 = q[n];
+
+    let n_int = n - 1;
+    let mut a = vec![0.0; n_int];
+    let mut b = vec![0.0; n_int];
+    let mut c = vec![0.0; n_int];
+    let mut rhs = vec![0.0; n_int];
+    for row in 0..n_int {
+        let k = row + 1;
+        let basis = eval_basis(k as f64);
+        b[row] = basis[row + 2];
+        if row > 0 {
+            a[row] = basis[row + 1];
+        }
+        if row + 1 < n_int {
+            c[row] = basis[row + 3];
+        }
+        rhs[row] = q[k] - basis[0] * p0 - basis[1] * p1 - basis[n + 1] * pn1 - basis[n + 2] * pn2;
+    }
+    for i in 1..n_int {
+        let w = a[i] / b[i - 1];
+        b[i] -= w * c[i - 1];
+        rhs[i] -= w * rhs[i - 1];
+    }
+    let mut x = vec![0.0; n_int];
+    x[n_int - 1] = rhs[n_int - 1] / b[n_int - 1];
+    for i in (0..n_int - 1).rev() {
+        x[i] = (rhs[i] - c[i] * x[i + 1]) / b[i];
+    }
+
+    let mut poles = Vec::with_capacity(n_poles);
+    poles.push(p0);
+    poles.push(p1);
+    poles.extend_from_slice(&x);
+    poles.push(pn1);
+    poles.push(pn2);
+    poles
+}
+
+fn interp_bspline_curve3d_cusp_safe(pts: &[Pnt]) -> Result<BSplineCurve> {
+    let m = pts.len();
+    let xs: Vec<f64> = pts.iter().map(|p| p.x()).collect();
+    let ys: Vec<f64> = pts.iter().map(|p| p.y()).collect();
+    let zs: Vec<f64> = pts.iter().map(|p| p.z()).collect();
+    let px = interp_clamped_cubic_1d_cusp_safe(&xs);
+    let py = interp_clamped_cubic_1d_cusp_safe(&ys);
+    let pz = interp_clamped_cubic_1d_cusp_safe(&zs);
+    let poles: Vec<Pnt> = px
+        .into_iter()
+        .zip(py)
+        .zip(pz)
+        .map(|((x, y), z)| Pnt::new(x, y, z))
+        .collect();
+    let n_spans = m - 1;
+    let knots: Vec<f64> = (0..=n_spans).map(|i| i as f64).collect();
+    let mut mults = vec![1i32; n_spans + 1];
+    mults[0] = 4;
+    mults[n_spans] = 4;
+    Ok(BSplineCurve::new(poles, knots, mults, 3, false)?)
+}
+
+/// Direct B-Rep chamfer for a closed smooth outer rim of a vertical extruded prism (planar cap
+/// meeting vertical extruded walls at 90°), safely handling curvature-limit cusps (`d == R_min`).
+fn try_closed_extruded_rim_chamfer(
+    input: &Shape,
+    specs: &[ChamferEdgeSpec],
+) -> Result<(Shape, FilletHistory)> {
+    if specs.is_empty() {
+        return Err(Error::NotImplemented("empty specs"));
+    }
+    let flat = Unplaced::new(input).map_err(|e| Error::Message(e.to_string()))?;
+    let s = flat.shape();
+    let vol_sign = if shape_volume(s) >= 0.0 { 1.0 } else { -1.0 };
+
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(s, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+
+    // Map all spec edges and verify they all belong to ONE common planar cap face `f_cap`.
+    let mut rim_edges: Vec<Edge> = Vec::with_capacity(specs.len());
+    for sp in specs {
+        let em = map_unplaced_edge(&flat, &sp.edge)?;
+        if !rim_edges.iter().any(|x| x.as_shape().is_same(em.as_shape())) {
+            rim_edges.push(em);
+        }
+    }
+
+    // Find common planar cap face shared by all rim edges.
+    let e0_idx = ef.find_index(rim_edges[0].as_shape());
+    if e0_idx == 0 {
+        return Err(Error::NoSuchObject("rim edge not in solid"));
+    }
+    let adj0 = ef.find_from_index(e0_idx);
+    if adj0.len() != 2 {
+        return Err(Error::NotImplemented("rim edge does not have 2 faces"));
+    }
+    let mut f_cap_opt = None;
+    for cand_sh in adj0 {
+        let Ok(cand) = to_face(cand_sh) else { continue };
+        if planar_face_plane(&cand, vol_sign).is_none() {
+            continue;
+        }
+        let all_on = rim_edges.iter().all(|re| {
+            let idx = ef.find_index(re.as_shape());
+            idx > 0
+                && ef
+                    .find_from_index(idx)
+                    .iter()
+                    .any(|af| af.is_same(cand.as_shape()))
+        });
+        if all_on {
+            f_cap_opt = Some(cand);
+            break;
+        }
+    }
+    let f_cap = f_cap_opt.ok_or(Error::NotImplemented("no common planar cap face"))?;
+    let (cap_o, n_cap) = planar_face_plane(&f_cap, vol_sign)
+        .ok_or(Error::NotImplemented("cap is not planar"))?;
+
+    // Verify all rim edges form the ENTIRE outer wire of `f_cap` (a closed rim loop).
+    let (outer_w, cap_holes) = split_face_wires(&f_cap);
+    let mut ordered_rim: Vec<Edge> = Vec::new();
+    let mut wx = WireExplorer::new(&outer_w).map_err(|e| Error::Message(e.to_string()))?;
+    while wx.more() {
+        let cur = wx.current().clone();
+        let _ = wx.next();
+        if !brep_tool::degenerated(&cur) {
+            ordered_rim.push(cur);
+        }
+    }
+    if ordered_rim.len() != rim_edges.len()
+        || !ordered_rim
+            .iter()
+            .all(|oe| rim_edges.iter().any(|re| re.as_shape().is_same(oe.as_shape())))
+    {
+        return Err(Error::NotImplemented(
+            "specs do not match entire outer wire of planar cap",
+        ));
+    }
+
+    // Resolve uniform (d_cap, d_wall) across all specs.
+    let sp0 = &specs[0];
+    let d_ref = sp0.d1;
+    let d_other = match sp0.method {
+        ChamfMethod::Sym => d_ref,
+        ChamfMethod::TwoDist => sp0.d2,
+        ChamfMethod::DistAngle => d_ref * sp0.angle.tan(),
+    };
+    if !d_ref.is_finite() || !d_other.is_finite() || d_ref <= 1e-9 || d_other <= 1e-9 {
+        return Err(Error::Domain("chamfer distances must be positive"));
+    }
+    let (d_cap, d_wall) = if let Some(ref rf) = sp0.ref_face {
+        let rf_img = map_unplaced_face(&flat, rf)?;
+        if rf_img.as_shape().is_same(f_cap.as_shape()) {
+            (d_ref, d_other)
+        } else {
+            (d_other, d_ref)
+        }
+    } else {
+        (d_ref, d_other)
+    };
+
+    // For each edge in `ordered_rim`, find its adjacent vertical extruded wall face!
+    let mut wall_faces: Vec<Face> = Vec::with_capacity(ordered_rim.len());
+    for re in &ordered_rim {
+        let idx = ef.find_index(re.as_shape());
+        let adj = ef.find_from_index(idx);
+        let wall_sh = adj
+            .iter()
+            .find(|af| !af.is_same(f_cap.as_shape()))
+            .ok_or(Error::NotImplemented("missing wall face"))?;
+        let wf = to_face(wall_sh)?;
+        if !is_extruded_wall_along(&wf, &n_cap) {
+            return Err(Error::NotImplemented("wall is not extruded along cap normal"));
+        }
+        wall_faces.push(wf);
+    }
+
+    // Verify convex rim & determine inward normal direction on `f_cap`:
+    // With `ordered_rim` oriented CCW around `n_cap`, `n_in = n_cap × tangent` points INTO `f_cap`!
+    // Check using SolidClassifier at the midpoint of edge 0!
+    let mut clf = SolidClassifier::new(s).map_err(|e| Error::Message(e.to_string()))?;
+    let (Some(c0), a0, b0) = brep_tool::curve_transformed(&ordered_rim[0])? else {
+        return Err(Error::Construction("missing curve on rim edge 0"));
+    };
+    let d1_0 = c0.d1(0.5 * (a0 + b0))?;
+    let rev0 = ordered_rim[0].as_shape().orientation() == Orientation::Reversed;
+    let t0_dir = d1_0
+        .d1
+        .normalized()?
+        .scaled(if rev0 { -1.0 } else { 1.0 });
+    let cand_in = n_cap.crossed(&t0_dir).normalized()?;
+    let eps = (d_cap.min(d_wall) * 0.05).clamp(1e-4, 0.05);
+    let n_in_sign = if classify_pnt(
+        &mut clf,
+        &d1_0
+            .p
+            .translated(&cand_in.scaled(eps))
+            .translated(&n_cap.scaled(-eps)),
+    ) == State::In
+    {
+        1.0
+    } else if classify_pnt(
+        &mut clf,
+        &d1_0
+            .p
+            .translated(&cand_in.scaled(-eps))
+            .translated(&n_cap.scaled(-eps)),
+    ) == State::In
+    {
+        -1.0
+    } else {
+        return Err(Error::NotDone("could not orient closed rim inward normal"));
+    };
+
+    // Build sampled top offset curves, bottom shifted curves, and ruled chamfer faces!
+    let n_segs = ordered_rim.len();
+    let n_st = 64usize;
+    let mut top_pts_all: Vec<Vec<Pnt>> = Vec::with_capacity(n_segs);
+    let mut bot_pts_all: Vec<Vec<Pnt>> = Vec::with_capacity(n_segs);
+
+    for e in &ordered_rim {
+        let (Some(c), ta, tb) = brep_tool::curve_transformed(e)? else {
+            return Err(Error::Construction("missing rim curve"));
+        };
+        let rev = e.as_shape().orientation() == Orientation::Reversed;
+        let mut tps = Vec::with_capacity(n_st + 1);
+        let mut bps = Vec::with_capacity(n_st + 1);
+        for i in 0..=n_st {
+            let frac = i as f64 / n_st as f64;
+            let t = if rev {
+                tb - (tb - ta) * frac
+            } else {
+                ta + (tb - ta) * frac
+            };
+            let d2 = c.d2(t)?;
+            let speed_sq = d2.d1.square_magnitude();
+            if speed_sq < 1e-18 {
+                return Err(Error::Construction("degenerate rim curve speed"));
+            }
+            let tang = d2.d1.scaled(1.0 / speed_sq.sqrt()).scaled(if rev { -1.0 } else { 1.0 });
+            let n_in = n_cap.crossed(&tang).normalized()?.scaled(n_in_sign);
+            // Signed inward curvature: refuse if chamfer distance strictly exceeds local radius of
+            // curvature (would self-intersect on the inward offset!).
+            let kappa_in = d2.d2.dot(&n_in) / speed_sq;
+            if kappa_in * d_cap > 1.0 + 1e-6 {
+                return Err(Error::RadiusTooBig(
+                    "chamfer distance exceeds rim radius of curvature",
+                ));
+            }
+            tps.push(d2.p.translated(&n_in.scaled(d_cap)));
+            bps.push(d2.p.translated(&n_cap.scaled(-d_wall)));
+        }
+        top_pts_all.push(tps);
+        bot_pts_all.push(bps);
+    }
+
+    // Snap adjacent segment junctions so vertices match bit-for-bit across the closed loop!
+    let mut top_verts: Vec<Vertex> = Vec::with_capacity(n_segs);
+    let mut bot_verts: Vec<Vertex> = Vec::with_capacity(n_segs);
+    for k in 0..n_segs {
+        let prev = (k + n_segs - 1) % n_segs;
+        let tp = top_pts_all[k][0];
+        let bp = bot_pts_all[k][0];
+        if tp.distance(&top_pts_all[prev][n_st]) > 1e-4
+            || bp.distance(&bot_pts_all[prev][n_st]) > 1e-4
+        {
+            return Err(Error::NotImplemented(
+                "closed rim is not G1 smooth at junctions",
+            ));
+        }
+        top_pts_all[prev][n_st] = tp;
+        bot_pts_all[prev][n_st] = bp;
+        top_verts.push(MakeVertex::new(&tp));
+        bot_verts.push(MakeVertex::new(&bp));
+    }
+
+    let bb = BRepBuilder;
+    let mut top_edges: Vec<Edge> = Vec::with_capacity(n_segs);
+    let mut bot_edges: Vec<Edge> = Vec::with_capacity(n_segs);
+    let mut seam_edges: Vec<Edge> = Vec::with_capacity(n_segs);
+    let mut ch_faces: Vec<Face> = Vec::with_capacity(n_segs);
+
+    for k in 0..n_segs {
+        let next = (k + 1) % n_segs;
+        let e_seam = MakeEdge::curve_vertices_params(
+            &Arc::new(Curve::Line(Line::new(Ax1::new(
+                top_pts_all[k][0],
+                Dir::from_vec(Vec3::from_points(&top_pts_all[k][0], &bot_pts_all[k][0]))?,
+            )))),
+            &top_verts[k],
+            &bot_verts[k],
+            0.0,
+            top_pts_all[k][0].distance(&bot_pts_all[k][0]),
+        )?
+        .edge()?
+        .clone();
+        seam_edges.push(e_seam);
+        let _ = next;
+    }
+
+    for k in 0..n_segs {
+        let next = (k + 1) % n_segs;
+        let c_top = interp_bspline_curve3d_cusp_safe(&top_pts_all[k])?;
+        let c_bot = interp_bspline_curve3d_cusp_safe(&bot_pts_all[k])?;
+        let surf_ch = build_ruled_bspline_surface(&c_top, &c_bot)?;
+        let (u0, u1, v0, v1) = surf_ch.bounds();
+
+        let e_top = MakeEdge::curve_vertices_params(
+            &Arc::new(Curve::BSpline(c_top)),
+            &top_verts[k],
+            &top_verts[next],
+            u0,
+            u1,
+        )?
+        .edge()?
+        .clone();
+        let e_bot = MakeEdge::curve_vertices_params(
+            &Arc::new(Curve::BSpline(c_bot)),
+            &bot_verts[k],
+            &bot_verts[next],
+            u0,
+            u1,
+        )?
+        .edge()?
+        .clone();
+
+        let hs_ch: HSurface = Arc::new(Surface::BSpline(surf_ch.clone()));
+        let fb_fwd = bb.make_face(Some(hs_ch), TOL);
+        attach_line_pcurve(&bb, &e_top, &fb_fwd, Pnt2d::new(u0, v0), Pnt2d::new(u1, v0))?;
+        attach_line_pcurve(&bb, &e_bot, &fb_fwd, Pnt2d::new(u0, v1), Pnt2d::new(u1, v1))?;
+        attach_line_pcurve(
+            &bb,
+            &seam_edges[k],
+            &fb_fwd,
+            Pnt2d::new(u0, v0),
+            Pnt2d::new(u0, v1),
+        )?;
+        attach_line_pcurve(
+            &bb,
+            &seam_edges[next],
+            &fb_fwd,
+            Pnt2d::new(u1, v0),
+            Pnt2d::new(u1, v1),
+        )?;
+
+        let mut mw = MakeWire::new();
+        mw.add_edge(&e_top)?;
+        mw.add_edge(&seam_edges[next])?;
+        mw.add_edge(&Edge::from_shape_unchecked(e_bot.as_shape().reversed()))?;
+        mw.add_edge(&Edge::from_shape_unchecked(seam_edges[k].as_shape().reversed()))?;
+        bb.add(fb_fwd.as_shape(), mw.wire()?.as_shape())?;
+
+        // Check outward normal at midpoint (should point outward: +n_cap component > 0).
+        let d1_m = surf_ch.d1(0.5 * (u0 + u1), 0.5)?;
+        let n_m = d1_m.d1u.crossed(&d1_m.d1v).normalized()?;
+        let fb = if n_m.dot(&n_cap) >= 0.0 {
+            fb_fwd
+        } else {
+            Face::from_shape_unchecked(fb_fwd.as_shape().reversed())
+        };
+
+        top_edges.push(e_top);
+        bot_edges.push(e_bot);
+        ch_faces.push(fb);
+    }
+
+    // Rebuild planar cap face `f_cap_new` with `top_edges`!
+    let pl_ax3 = Ax3::from_pnt_dir(cap_o, Dir::from_vec(n_cap)?);
+    let px = Vec3::from_dir(pl_ax3.x_direction());
+    let py = Vec3::from_dir(pl_ax3.y_direction());
+    let mut area_top = 0.0;
+    for pts in &top_pts_all {
+        for w in pts.windows(2) {
+            let v0 = Vec3::from_points(&cap_o, &w[0]);
+            let v1 = Vec3::from_points(&cap_o, &w[1]);
+            area_top += v0.dot(&px) * v1.dot(&py) - v1.dot(&px) * v0.dot(&py);
+        }
+    }
+    let mut mw_cap = MakeWire::new();
+    if area_top >= 0.0 {
+        for e in &top_edges {
+            mw_cap.add_edge(e)?;
+        }
+    } else {
+        for e in top_edges.iter().rev() {
+            mw_cap.add_edge(&Edge::from_shape_unchecked(e.as_shape().reversed()))?;
+        }
+    }
+    let w_cap_outer = mw_cap.wire()?.clone();
+    let cap_surf: HSurface = Arc::new(Surface::Plane(Plane::new(pl_ax3)));
+    let mut mf_cap = MakeFace::surface_wire(&cap_surf, &w_cap_outer, true)
+        .map_err(|e| Error::Message(e.to_string()))?;
+    for hw in &cap_holes {
+        mf_cap.add(hw).map_err(|e| Error::Message(e.to_string()))?;
+    }
+    let f_cap_new = mf_cap
+        .face_result()
+        .map_err(|e| Error::Message(e.to_string()))?
+        .clone();
+
+    // Rebuild each vertical wall face `wall_faces[k]` by replacing its top edge `ordered_rim[k]`
+    // with `bot_edges[k]` and trimming its vertical side edges by `d_wall`!
+    let mut rebuilt_walls: Vec<Face> = Vec::with_capacity(n_segs);
+    let mut trimmed_vert_map: Vec<(Edge, Edge)> = Vec::new();
+    let trim_vert_edge = |orig_v: &Edge,
+                          p_top_old: &Pnt,
+                          p_top_new: &Pnt,
+                          v_top_new: &Vertex,
+                          cache: &mut Vec<(Edge, Edge)>|
+     -> Result<Edge> {
+        if let Some((_, existing)) = cache
+            .iter()
+            .find(|(k, _)| k.as_shape().is_same(orig_v.as_shape()))
+        {
+            return Ok(existing.clone());
+        }
+        let (Some(c), ta, tb) = brep_tool::curve_transformed(orig_v)? else {
+            return Err(Error::Construction("missing curve on vertical edge"));
+        };
+        let pa = c.value(ta)?;
+        let pb = c.value(tb)?;
+        let cut_first = pa.distance(p_top_old) <= pb.distance(p_top_old);
+        let u_cut = project_pnt_on_edge_curve(orig_v, p_top_new)
+            .ok_or(Error::RadiusTooBig("chamfer wall distance exceeds prism height"))?;
+        let (vf_raw, vl_raw) = top_exp::vertices(orig_v, false);
+        let vf = if vf_raw.as_shape().is_null() {
+            MakeVertex::new(&pa)
+        } else {
+            vf_raw
+        };
+        let vl = if vl_raw.as_shape().is_null() {
+            MakeVertex::new(&pb)
+        } else {
+            vl_raw
+        };
+        let (nt0, nt1, nv0, nv1) = if cut_first {
+            (u_cut, tb, v_top_new.clone(), vl)
+        } else {
+            (ta, u_cut, vf, v_top_new.clone())
+        };
+        if (nt1 - nt0).abs() <= 1e-9 {
+            return Err(Error::RadiusTooBig("chamfer consumes vertical edge"));
+        }
+        let en = MakeEdge::curve_vertices_params(&c, &nv0, &nv1, nt0, nt1)?
+            .edge()?
+            .clone();
+        cache.push((orig_v.clone(), en.clone()));
+        Ok(en)
+    };
+
+    for k in 0..n_segs {
+        let next = (k + 1) % n_segs;
+        let orig_w = &wall_faces[k];
+        let Some(hs_w) = face_surface_world(orig_w) else {
+            return Err(Error::Construction("missing wall surface"));
+        };
+        let (p_r0, p_r1) = edge_end_points(&ordered_rim[k], true)?;
+        let (w_outer, w_holes) = split_face_wires(orig_w);
+        let fw_fwd = bb.make_face(Some(hs_w.clone()), TOL);
+        attach_accurate_pcurve_on_face(&bb, &bot_edges[k], &fw_fwd, hs_w.as_ref(), None)?;
+
+        for w in std::iter::once(&w_outer).chain(w_holes.iter()) {
+            let mut mw = MakeWire::new();
+            let mut wx = WireExplorer::new(w).map_err(|e| Error::Message(e.to_string()))?;
+            while wx.more() {
+                let cur = wx.current().clone();
+                let _ = wx.next();
+                if cur.as_shape().is_same(ordered_rim[k].as_shape()) {
+                    let (pc0, _) = edge_end_points(&cur, true)?;
+                    if pc0.distance(&p_r0) <= pc0.distance(&p_r1) {
+                        mw.add_edge(&bot_edges[k])?;
+                    } else {
+                        mw.add_edge(&Edge::from_shape_unchecked(bot_edges[k].as_shape().reversed()))?;
+                    }
+                } else {
+                    let (ea, eb) = edge_end_points(&cur, false)?;
+                    let touches_r0 = ea.distance(&p_r0) < 1e-4 || eb.distance(&p_r0) < 1e-4;
+                    let touches_r1 = ea.distance(&p_r1) < 1e-4 || eb.distance(&p_r1) < 1e-4;
+                    if touches_r0 || touches_r1 {
+                        let (p_old, p_new, v_new) = if touches_r0 {
+                            (&p_r0, &bot_pts_all[k][0], &bot_verts[k])
+                        } else {
+                            (&p_r1, &bot_pts_all[k][n_st], &bot_verts[next])
+                        };
+                        let en_unori =
+                            trim_vert_edge(&cur, p_old, p_new, v_new, &mut trimmed_vert_map)?;
+                        // Copy original pcurve onto fw_fwd with trimmed range!
+                        let (pc_opt, _, _, _) = brep_tool::curve_on_surface(&cur, orig_w);
+                        if let Some(pc) = pc_opt {
+                            let (t0, t1) = brep_tool::range(&en_unori);
+                            bb.update_edge_pcurve_face(&en_unori, Some(pc), &fw_fwd, TOL)?;
+                            bb.range_face(&en_unori, &fw_fwd, t0, t1)?;
+                            bb.same_parameter(&en_unori, true)?;
+                            bb.same_range(&en_unori, true)?;
+                        } else {
+                            attach_accurate_pcurve_on_face(
+                                &bb,
+                                &en_unori,
+                                &fw_fwd,
+                                hs_w.as_ref(),
+                                None,
+                            )?;
+                        }
+                        let en = if cur.as_shape().orientation() == Orientation::Reversed {
+                            Edge::from_shape_unchecked(en_unori.as_shape().reversed())
+                        } else {
+                            en_unori
+                        };
+                        mw.add_edge(&en)?;
+                    } else {
+                        let (pc_opt, t0, t1, _) = brep_tool::curve_on_surface(&cur, orig_w);
+                        if let Some(pc) = pc_opt {
+                            bb.update_edge_pcurve_face(&cur, Some(pc), &fw_fwd, TOL)?;
+                            bb.range_face(&cur, &fw_fwd, t0, t1)?;
+                        }
+                        mw.add_edge(&cur)?;
+                    }
+                }
+            }
+            let mut nw = mw.wire()?.clone();
+            if w.as_shape().orientation() == Orientation::Reversed {
+                nw = Wire::from_shape_unchecked(nw.as_shape().reversed());
+            }
+            bb.add(fw_fwd.as_shape(), nw.as_shape())?;
+        }
+        let fw_out = if orig_w.as_shape().orientation() == Orientation::Reversed {
+            Face::from_shape_unchecked(fw_fwd.as_shape().reversed())
+        } else {
+            fw_fwd
+        };
+        rebuilt_walls.push(fw_out);
+    }
+
+    let mut all_faces: Vec<Face> = Vec::new();
+    for f in collect_faces(s) {
+        if f.as_shape().is_same(f_cap.as_shape())
+            || wall_faces.iter().any(|wf| f.as_shape().is_same(wf.as_shape()))
+        {
+            continue;
+        }
+        all_faces.push(f);
+    }
+    all_faces.push(f_cap_new);
+    all_faces.extend(rebuilt_walls);
+    all_faces.extend(ch_faces);
+
+    let v_before = shape_volume(s);
+    let res = sew_faces_to_solid(&all_faces)?;
+    let v_after = shape_volume(&res);
+    if v_after >= v_before - 1e-12 {
+        return Err(Error::NotDone("closed rim chamfer did not remove material"));
+    }
+    Ok((res, FilletHistory::default()))
 }
