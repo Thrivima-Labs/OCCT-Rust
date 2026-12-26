@@ -282,6 +282,14 @@ pub(crate) fn try_build_convex_polyhedron_all_edges_fillet(
         return Ok(None);
     }
 
+    // Fast merged-plane & pre-rounded concave-reflex Type-A recognizer:
+    // handles drafted non-convex prisms built via Boolean union (with split coplanar faces /
+    // 180° internal seam edges) AND two-call workflows where concave reflex uprights were
+    // already rounded to concave cylinders of radius `rho` in a previous call.
+    if let Some(res) = try_build_merged_drafted_prism_type_a(input, specs, r)? {
+        return Ok(Some(res));
+    }
+
     // Verify ALL non-degenerate edges of `input` are in `specs`.
     let spec_keys: HashSet<ShapeKey> = specs
         .iter()
@@ -886,17 +894,17 @@ fn build_spherical_corner_patch(
 fn try_build_type_a_nonconvex_drafted_polyhedron(
     n_hi: Vec3,
     d_hi: f64,
-    f_hi_orig: &Face,
+    f_hi_origs: &[Face],
     n_lo: Vec3,
     d_lo: f64,
-    f_lo_orig: &Face,
-    side_planes: &[(Vec3, f64, Face)],
-    is_reflex: &[bool],
+    f_lo_origs: &[Face],
+    side_planes: &[(Vec3, f64, Vec<Face>)],
+    reflex_radii: &[Option<(f64, Option<Face>)>],
     r: f64,
     specs: &[FilletEdgeSpec],
 ) -> Result<Option<(Shape, FilletHistory)>> {
     let m = side_planes.len();
-    if m < 5 || is_reflex.len() != m {
+    if m < 5 || reflex_radii.len() != m {
         return Ok(None);
     }
 
@@ -927,6 +935,8 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
         Reflex {
             a_k: Vec3,
             beta: f64,
+            rho: f64,
+            orig_cyl: Option<Face>,
             o_int_lo: Pnt,
             hi: Box<SaddleCapData>,
             lo: Box<SaddleCapData>,
@@ -939,6 +949,7 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
     let build_saddle_cap = |mb: &mut MeshBRep,
                             a_k: Vec3,
                             beta: f64,
+                            rho: f64,
                             e_x: Vec3,
                             e_y: Vec3,
                             n_cap: Vec3,
@@ -948,6 +959,7 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
         if denom.abs() < 0.1 {
             return Ok(None);
         }
+        let rc = rho + r;
         let n_spans = 32usize;
         let mut triples: Vec<(Pnt, Pnt, Pnt, f64)> = Vec::with_capacity(n_spans + 1);
         let mut cyl_pts: Vec<Pnt> = Vec::with_capacity(n_spans + 1);
@@ -957,8 +969,8 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
         for i in 0..=n_spans {
             let theta = beta * (i as f64 / n_spans as f64);
             let u = e_x.scaled(theta.cos()).added(&e_y.scaled(theta.sin()));
-            let s = -2.0 * r * u.dot(&n_cap) / denom;
-            let c = o_int.translated(&u.scaled(2.0 * r)).translated(&a_k.scaled(s));
+            let s = -rc * u.dot(&n_cap) / denom;
+            let c = o_int.translated(&u.scaled(rc)).translated(&a_k.scaled(s));
             let p_cap = c.translated(&n_cap.scaled(r));
             let p_cyl = c.translated(&u.scaled(-r));
             if i == 0 {
@@ -1019,7 +1031,49 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
             return Ok(None);
         }
 
-        if !is_reflex[k] {
+        if let Some((rho, orig_cyl)) = &reflex_radii[k] {
+            let rho = *rho;
+            let Some(o_int_hi) = solve_3_planes(*na, da + rho, *nb, db + rho, n_hi, d_hi - r) else {
+                return Ok(None);
+            };
+            let Some(o_int_lo) = solve_3_planes(*na, da + rho, *nb, db + rho, n_lo, d_lo - r) else {
+                return Ok(None);
+            };
+            let u_a = na.reversed();
+            let u_b = nb.reversed();
+            let beta = u_a.dot(&u_b).clamp(-1.0 + 1e-9, 1.0 - 1e-9).acos();
+            if beta <= 1e-4 || beta >= PI - 1e-4 {
+                return Ok(None);
+            }
+            let e_x = u_a;
+            let Ok(e_y) = u_b.subtracted(&e_x.scaled(u_b.dot(&e_x))).normalized() else {
+                return Ok(None);
+            };
+            let Some((hi, cyl_hi_pts)) =
+                build_saddle_cap(&mut mb, a_k, beta, rho, e_x, e_y, n_hi, o_int_hi)?
+            else {
+                return Ok(None);
+            };
+            let Some((lo, cyl_lo_pts)) =
+                build_saddle_cap(&mut mb, a_k, beta, rho, e_x, e_y, n_lo, o_int_lo)?
+            else {
+                return Ok(None);
+            };
+            for (ph, pl) in cyl_hi_pts.iter().zip(cyl_lo_pts.iter()) {
+                if Vec3::from_points(pl, ph).dot(&a_k) <= 1e-4 {
+                    return Ok(None);
+                }
+            }
+            corners.push(CornerData::Reflex {
+                a_k,
+                beta,
+                rho,
+                orig_cyl: orig_cyl.clone(),
+                o_int_lo,
+                hi: Box::new(hi),
+                lo: Box::new(lo),
+            });
+        } else {
             let Some(c_hi) = solve_3_planes(*na, da - r, *nb, db - r, n_hi, d_hi - r) else {
                 return Ok(None);
             };
@@ -1044,45 +1098,6 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
                 v_lo_cap,
                 v_lo_wprev,
                 v_lo_wcurr,
-            });
-        } else {
-            let Some(o_int_hi) = solve_3_planes(*na, da + r, *nb, db + r, n_hi, d_hi - r) else {
-                return Ok(None);
-            };
-            let Some(o_int_lo) = solve_3_planes(*na, da + r, *nb, db + r, n_lo, d_lo - r) else {
-                return Ok(None);
-            };
-            let u_a = na.reversed();
-            let u_b = nb.reversed();
-            let beta = u_a.dot(&u_b).clamp(-1.0 + 1e-9, 1.0 - 1e-9).acos();
-            if beta <= 1e-4 || beta >= PI - 1e-4 {
-                return Ok(None);
-            }
-            let e_x = u_a;
-            let Ok(e_y) = u_b.subtracted(&e_x.scaled(u_b.dot(&e_x))).normalized() else {
-                return Ok(None);
-            };
-            let Some((hi, cyl_hi_pts)) =
-                build_saddle_cap(&mut mb, a_k, beta, e_x, e_y, n_hi, o_int_hi)?
-            else {
-                return Ok(None);
-            };
-            let Some((lo, cyl_lo_pts)) =
-                build_saddle_cap(&mut mb, a_k, beta, e_x, e_y, n_lo, o_int_lo)?
-            else {
-                return Ok(None);
-            };
-            for (ph, pl) in cyl_hi_pts.iter().zip(cyl_lo_pts.iter()) {
-                if Vec3::from_points(pl, ph).dot(&a_k) <= 1e-4 {
-                    return Ok(None);
-                }
-            }
-            corners.push(CornerData::Reflex {
-                a_k,
-                beta,
-                o_int_lo,
-                hi: Box::new(hi),
-                lo: Box::new(lo),
             });
         }
     }
@@ -1265,7 +1280,9 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
         let p_hi0 = corner_hi_curr(0).0.translated(&n_hi.scaled(r));
         let f_hi = make_planar_face_from_edges(&mb, &hi_edges, p_hi0, Dir::from_vec(n_hi)?)?;
         out_faces.push(f_hi.clone());
-        hist.record_modified(f_hi_orig.as_shape(), f_hi.as_shape().clone());
+        for orig in f_hi_origs {
+            hist.record_modified(orig.as_shape(), f_hi.as_shape().clone());
+        }
 
         let mut lo_edges = Vec::with_capacity(2 * m);
         for k in (0..m).rev() {
@@ -1277,12 +1294,14 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
         let p_lo0 = corner_lo_curr(0).0.translated(&n_lo.scaled(r));
         let f_lo = make_planar_face_from_edges(&mb, &lo_edges, p_lo0, Dir::from_vec(n_lo)?)?;
         out_faces.push(f_lo.clone());
-        hist.record_modified(f_lo_orig.as_shape(), f_lo.as_shape().clone());
+        for orig in f_lo_origs {
+            hist.record_modified(orig.as_shape(), f_lo.as_shape().clone());
+        }
     }
 
     for k in 0..m {
         let kn = (k + 1) % m;
-        let (ns, _, orig_f) = &side_planes[k];
+        let (ns, _, orig_fs) = &side_planes[k];
         let wall_edges = [
             e_wall_lo[k].clone(),
             e_vert_wprev[kn].clone(),
@@ -1292,7 +1311,9 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
         let p_w0 = corner_lo_curr(k).0.translated(&ns.scaled(r));
         let f_w = make_planar_face_from_edges(&mb, &wall_edges, p_w0, Dir::from_vec(*ns)?)?;
         out_faces.push(f_w.clone());
-        hist.record_modified(orig_f.as_shape(), f_w.as_shape().clone());
+        for orig in orig_fs {
+            hist.record_modified(orig.as_shape(), f_w.as_shape().clone());
+        }
     }
 
     for k in 0..m {
@@ -1381,6 +1402,8 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
             CornerData::Reflex {
                 a_k,
                 beta,
+                rho,
+                orig_cyl,
                 o_int_lo,
                 hi,
                 lo,
@@ -1388,7 +1411,7 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
                 let z_dir = Dir::from_vec(*a_k)?;
                 let x_dir = Dir::from_vec(nb.reversed())?;
                 let ax3 = Ax3::new(*o_int_lo, z_dir, x_dir)?;
-                let hs_cyl = Arc::new(Surface::Cylinder(CylindricalSurface::new(ax3, r)?));
+                let hs_cyl = Arc::new(Surface::Cylinder(CylindricalSurface::new(ax3, *rho)?));
                 let mut mw = MakeWire::new();
                 mw.add_edge(&rev_edge(&lo.e_cyl))?;
                 mw.add_edge(&e_vert_wprev[k])?;
@@ -1432,6 +1455,9 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
                     Some(0.5 * beta),
                 )?;
                 let f_vcyl = to_face(&f_vcyl_fwd.as_shape().reversed())?;
+                if let Some(oc) = orig_cyl {
+                    hist.record_modified(oc.as_shape(), f_vcyl.as_shape().clone());
+                }
                 out_faces.push(f_vcyl.clone());
                 cyl_faces_all.push(f_vcyl);
 
@@ -1518,6 +1544,441 @@ fn try_build_type_a_nonconvex_drafted_polyhedron(
     Ok(Some((solid, hist)))
 }
 
+/// Merged-plane and pre-rounded concave-reflex recognizer for `try_build_type_a_nonconvex_drafted_polyhedron`.
+/// Handles drafted non-convex prisms built via Boolean union (with split coplanar faces / 180° seam
+/// edges) and two-call workflows where concave reflex uprights were rounded at `rho` in an earlier call.
+fn try_build_merged_drafted_prism_type_a(
+    input: &Shape,
+    specs: &[FilletEdgeSpec],
+    r: f64,
+) -> Result<Option<(Shape, FilletHistory)>> {
+    let vol = brep_gprop::volume_properties(input, false, false)
+        .map(|g| g.mass())
+        .unwrap_or(0.0);
+    if vol.abs() <= 1e-12 {
+        return Ok(None);
+    }
+    let s_vol = if vol >= 0.0 { 1.0 } else { -1.0 };
+
+    struct PlanGroup {
+        n: Vec3,
+        d: f64,
+        faces: Vec<Face>,
+    }
+    struct ConcaveCyl {
+        face: Face,
+        axis_loc: Pnt,
+        axis_dir: Vec3,
+        radius: f64,
+    }
+    enum FaceKind {
+        Plane(usize),
+        Cyl(usize),
+    }
+
+    let mut groups: Vec<PlanGroup> = Vec::new();
+    let mut cyls: Vec<ConcaveCyl> = Vec::new();
+    let mut face_kind: std::collections::HashMap<usize, FaceKind> = std::collections::HashMap::new();
+
+    let mut ex_f = Explorer::find(input, ShapeEnum::Face);
+    while ex_f.more() {
+        let f_sh = ex_f.current().clone();
+        ex_f.next();
+        let Ok(face) = to_face(&f_sh) else { return Ok(None) };
+        let key = face.as_shape().tshape_addr();
+        if face_kind.contains_key(&key) {
+            continue;
+        }
+        let (Some(hs), loc) = brep_tool::surface(&face) else {
+            return Ok(None);
+        };
+        let hs_w = if loc.is_identity() {
+            hs
+        } else if let Ok(s) = hs.transformed(loc.transformation()) {
+            Arc::new(s)
+        } else {
+            return Ok(None);
+        };
+        match hs_w.as_ref() {
+            Surface::Plane(_) => {
+                let Some((p, n)) = extract_face_plane(&face, s_vol) else {
+                    return Ok(None);
+                };
+                let d = n.x() * p.x() + n.y() * p.y() + n.z() * p.z();
+                let gi = if let Some(idx) = groups
+                    .iter()
+                    .position(|g| g.n.dot(&n) > 1.0 - 1e-5 && (g.d - d).abs() < 1e-4)
+                {
+                    groups[idx].faces.push(face);
+                    idx
+                } else {
+                    let idx = groups.len();
+                    groups.push(PlanGroup {
+                        n,
+                        d,
+                        faces: vec![face],
+                    });
+                    idx
+                };
+                face_kind.insert(key, FaceKind::Plane(gi));
+            }
+            Surface::Cylinder(cyl) => {
+                let pos = cyl.position();
+                let handed = if pos.direct() { 1.0 } else { -1.0 };
+                let s_ori = if f_sh.orientation() == Orientation::Reversed {
+                    -1.0
+                } else {
+                    1.0
+                };
+                // Must be a concave cylinder (outward normal points toward axis).
+                if handed * s_ori * s_vol >= 0.0 {
+                    return Ok(None);
+                }
+                let ci = cyls.len();
+                cyls.push(ConcaveCyl {
+                    face,
+                    axis_loc: *pos.location(),
+                    axis_dir: Vec3::from_dir(pos.direction()),
+                    radius: cyl.radius(),
+                });
+                face_kind.insert(key, FaceKind::Cyl(ci));
+            }
+            _ => return Ok(None),
+        }
+    }
+
+    if groups.len() < 7 || cyls.len() > 4 {
+        return Ok(None);
+    }
+
+    // Build edge -> faces adjacency and verify every sharp non-degenerate edge is in `specs`.
+    let spec_keys: HashSet<ShapeKey> = specs
+        .iter()
+        .map(|s| FilletHistory::key(s.edge.as_shape()))
+        .collect();
+    let mut ef = occt_topo::IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(input, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+
+    let is_cyl_tangent_to_plane = |ci: usize, gi: usize| -> bool {
+        let c = &cyls[ci];
+        let g = &groups[gi];
+        if g.n.dot(&c.axis_dir).abs() > 1e-3 {
+            return false;
+        }
+        let dist = g.n.x() * c.axis_loc.x()
+            + g.n.y() * c.axis_loc.y()
+            + g.n.z() * c.axis_loc.z()
+            - g.d;
+        (dist - c.radius).abs() < 1e-3
+    };
+
+    for i in 1..=ef.extent() {
+        let e_sh = ef.find_key(i);
+        let Ok(e) = to_edge(e_sh) else { return Ok(None) };
+        if brep_tool::degenerated(&e) {
+            continue;
+        }
+        let adj = ef.find_from_index(i);
+        let mut uniq_faces: Vec<usize> = Vec::new();
+        for f_sh in adj {
+            let k = f_sh.tshape_addr();
+            if !uniq_faces.contains(&k) {
+                uniq_faces.push(k);
+            }
+        }
+        if uniq_faces.len() != 2 {
+            return Ok(None);
+        }
+        let (Some(ka), Some(kb)) = (
+            face_kind.get(&uniq_faces[0]),
+            face_kind.get(&uniq_faces[1]),
+        ) else {
+            return Ok(None);
+        };
+        let is_smooth = match (ka, kb) {
+            (FaceKind::Plane(ga), FaceKind::Plane(gb)) => ga == gb,
+            (FaceKind::Cyl(ci), FaceKind::Plane(gi)) | (FaceKind::Plane(gi), FaceKind::Cyl(ci)) => {
+                is_cyl_tangent_to_plane(*ci, *gi)
+            }
+            (FaceKind::Cyl(ca), FaceKind::Cyl(cb)) => ca == cb,
+        };
+        if !is_smooth && !spec_keys.contains(&FilletHistory::key(e_sh)) {
+            return Ok(None);
+        }
+    }
+
+    // Identify the two opposing parallel cap plane groups `(hi_idx, lo_idx)`.
+    let mut cap_pair: Option<(usize, usize)> = None;
+    for i in 0..groups.len() {
+        for j in (i + 1)..groups.len() {
+            if groups[i].n.dot(&groups[j].n) < -1.0 + 1e-5 {
+                let n_hi = groups[i].n;
+                let walls_ok = groups.iter().enumerate().all(|(k, g)| {
+                    k == i || k == j || g.n.dot(&n_hi).abs() < 0.5
+                });
+                let cyls_ok = cyls.iter().all(|c| c.axis_dir.dot(&n_hi).abs() > 0.5);
+                if walls_ok && cyls_ok && groups[i].d + groups[j].d > 1e-4 {
+                    cap_pair = Some((i, j));
+                    break;
+                }
+            }
+        }
+        if cap_pair.is_some() {
+            break;
+        }
+    }
+    let Some((hi_idx, lo_idx)) = cap_pair else {
+        return Ok(None);
+    };
+
+    // Collect boundary edges of `hi_idx` (edges separating `hi_idx` from a wall or concave cyl).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BndNbr {
+        Wall(usize),
+        Cyl(usize),
+    }
+    let mut bnd_segs: Vec<(Pnt, Pnt, BndNbr)> = Vec::new();
+    for i in 1..=ef.extent() {
+        let e_sh = ef.find_key(i);
+        let Ok(e) = to_edge(e_sh) else { continue };
+        if brep_tool::degenerated(&e) {
+            continue;
+        }
+        let adj = ef.find_from_index(i);
+        let mut uniq_faces: Vec<usize> = Vec::new();
+        for f_sh in adj {
+            let k = f_sh.tshape_addr();
+            if !uniq_faces.contains(&k) {
+                uniq_faces.push(k);
+            }
+        }
+        if uniq_faces.len() != 2 {
+            continue;
+        }
+        let (Some(ka), Some(kb)) = (
+            face_kind.get(&uniq_faces[0]),
+            face_kind.get(&uniq_faces[1]),
+        ) else {
+            continue;
+        };
+        let other = match (ka, kb) {
+            (FaceKind::Plane(ga), FaceKind::Plane(gb)) if *ga == hi_idx && *gb != hi_idx => {
+                if *gb == lo_idx {
+                    return Ok(None);
+                }
+                Some(BndNbr::Wall(*gb))
+            }
+            (FaceKind::Plane(ga), FaceKind::Plane(gb)) if *gb == hi_idx && *ga != hi_idx => {
+                if *ga == lo_idx {
+                    return Ok(None);
+                }
+                Some(BndNbr::Wall(*ga))
+            }
+            (FaceKind::Plane(g), FaceKind::Cyl(c)) | (FaceKind::Cyl(c), FaceKind::Plane(g))
+                if *g == hi_idx =>
+            {
+                Some(BndNbr::Cyl(*c))
+            }
+            _ => None,
+        };
+        if let Some(nbr) = other {
+            let (v0, v1) = top_exp::vertices(&e, false);
+            bnd_segs.push((brep_tool::pnt(&v0), brep_tool::pnt(&v1), nbr));
+        }
+    }
+    if bnd_segs.len() < 5 {
+        return Ok(None);
+    }
+
+    // Chain boundary edges into a single closed loop.
+    let n_bnd = bnd_segs.len();
+    let mut used = vec![false; n_bnd];
+    let mut loop_nbrs: Vec<BndNbr> = vec![bnd_segs[0].2];
+    let start_pt = bnd_segs[0].0;
+    let mut cur = bnd_segs[0].1;
+    used[0] = true;
+    for _ in 1..n_bnd {
+        let mut found = None;
+        for (idx, &(a, b, nbr)) in bnd_segs.iter().enumerate() {
+            if used[idx] {
+                continue;
+            }
+            if a.distance(&cur) < 1e-4 {
+                found = Some((idx, b, nbr));
+                break;
+            }
+            if b.distance(&cur) < 1e-4 {
+                found = Some((idx, a, nbr));
+                break;
+            }
+        }
+        let Some((idx, nxt, nbr)) = found else {
+            return Ok(None);
+        };
+        used[idx] = true;
+        cur = nxt;
+        loop_nbrs.push(nbr);
+    }
+    if cur.distance(&start_pt) >= 1e-4 {
+        return Ok(None);
+    }
+
+    // Collapse consecutive identical boundary neighbors (split coplanar walls / split arcs).
+    let mut collapsed: Vec<BndNbr> = Vec::with_capacity(loop_nbrs.len());
+    for nbr in loop_nbrs {
+        if collapsed.last().copied() != Some(nbr) {
+            collapsed.push(nbr);
+        }
+    }
+    while collapsed.len() > 1 && collapsed.first() == collapsed.last() {
+        collapsed.pop();
+    }
+    // Rotate so index 0 is a Wall.
+    let Some(first_wall) = collapsed
+        .iter()
+        .position(|n| matches!(n, BndNbr::Wall(_)))
+    else {
+        return Ok(None);
+    };
+    collapsed.rotate_left(first_wall);
+
+    // Extract cyclic wall list `side_fi` and optional pre-rounded concave cylinder at each corner.
+    let mut side_fi: Vec<usize> = Vec::new();
+    let mut cyl_before_wall: Vec<Option<usize>> = Vec::new();
+    let mut pending_cyl: Option<usize> = None;
+    for item in &collapsed {
+        match *item {
+            BndNbr::Wall(gi) => {
+                side_fi.push(gi);
+                cyl_before_wall.push(pending_cyl.take());
+            }
+            BndNbr::Cyl(ci) => {
+                if pending_cyl.is_some() {
+                    return Ok(None);
+                }
+                pending_cyl = Some(ci);
+            }
+        }
+    }
+    if let Some(ci) = pending_cyl {
+        if cyl_before_wall[0].is_some() {
+            return Ok(None);
+        }
+        cyl_before_wall[0] = Some(ci);
+    }
+
+    let m_sides = side_fi.len();
+    if m_sides < 5 || m_sides != groups.len() - 2 {
+        return Ok(None);
+    }
+    // Every concave cylinder in the solid must appear once in `cyl_before_wall`.
+    let matched_cyls = cyl_before_wall.iter().filter(|c| c.is_some()).count();
+    if matched_cyls != cyls.len() {
+        return Ok(None);
+    }
+
+    let n_hi = groups[hi_idx].n;
+    let d_hi = groups[hi_idx].d;
+    let n_lo = groups[lo_idx].n;
+    let d_lo = groups[lo_idx].d;
+
+    let ref_v = if n_hi.x().abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let x_ax = ref_v.subtracted(&n_hi.scaled(ref_v.dot(&n_hi))).normalized()?;
+    let y_ax = n_hi.crossed(&x_ax);
+    let to_xy = |p: &Pnt| -> (f64, f64) {
+        let v = Vec3::new(p.x(), p.y(), p.z());
+        (v.dot(&x_ax), v.dot(&y_ax))
+    };
+
+    let compute_poly = |sfi: &[usize]| -> Option<Vec<(f64, f64)>> {
+        let mut pts = Vec::with_capacity(sfi.len());
+        for k in 0..sfi.len() {
+            let kp = (k + sfi.len() - 1) % sfi.len();
+            let p = solve_3_planes(
+                groups[sfi[kp]].n,
+                groups[sfi[kp]].d,
+                groups[sfi[k]].n,
+                groups[sfi[k]].d,
+                n_hi,
+                d_hi,
+            )?;
+            pts.push(to_xy(&p));
+        }
+        Some(pts)
+    };
+
+    let Some(mut poly_hi) = compute_poly(&side_fi) else {
+        return Ok(None);
+    };
+    let mut area2 = 0.0;
+    for k in 0..m_sides {
+        let a = poly_hi[k];
+        let b = poly_hi[(k + 1) % m_sides];
+        area2 += a.0 * b.1 - b.0 * a.1;
+    }
+    if area2 < 0.0 {
+        side_fi.reverse();
+        let old_cyl = cyl_before_wall.clone();
+        for j in 0..m_sides {
+            cyl_before_wall[j] = old_cyl[(m_sides - j) % m_sides];
+        }
+        let Some(p2) = compute_poly(&side_fi) else {
+            return Ok(None);
+        };
+        poly_hi = p2;
+    }
+
+    let mut reflex_radii: Vec<Option<(f64, Option<Face>)>> = vec![None; m_sides];
+    let mut n_reflex = 0usize;
+    for k in 0..m_sides {
+        let prev = (k + m_sides - 1) % m_sides;
+        let a = poly_hi[prev];
+        let b = poly_hi[k];
+        let c = poly_hi[(k + 1) % m_sides];
+        let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
+        if let Some(ci) = cyl_before_wall[k] {
+            if cross >= -1e-6 {
+                return Ok(None);
+            }
+            let kp = (k + m_sides - 1) % m_sides;
+            if !is_cyl_tangent_to_plane(ci, side_fi[kp])
+                || !is_cyl_tangent_to_plane(ci, side_fi[k])
+            {
+                return Ok(None);
+            }
+            reflex_radii[k] = Some((cyls[ci].radius, Some(cyls[ci].face.clone())));
+            n_reflex += 1;
+        } else if cross < -1e-6 {
+            reflex_radii[k] = Some((r, None));
+            n_reflex += 1;
+        }
+    }
+    if n_reflex == 0 || n_reflex > 4 {
+        return Ok(None);
+    }
+
+    let side_planes: Vec<(Vec3, f64, Vec<Face>)> = side_fi
+        .iter()
+        .map(|&gi| (groups[gi].n, groups[gi].d, groups[gi].faces.clone()))
+        .collect();
+    try_build_type_a_nonconvex_drafted_polyhedron(
+        n_hi,
+        d_hi,
+        &groups[hi_idx].faces,
+        n_lo,
+        d_lo,
+        &groups[lo_idx].faces,
+        &side_planes,
+        &reflex_radii,
+        r,
+        specs,
+    )
+}
+
 /// Exact non-convex drafted polyhedron all-edges fillet (`rounded_body` and `wide lug_solid` in
 /// NIST CTC-02, L/T/U/H drafted prisms with all convex + concave edges rounded at radius `r`).
 ///
@@ -1540,6 +2001,14 @@ pub(crate) fn try_build_nonconvex_drafted_polyhedron_all_edges_fillet(
     top_exp::map_shapes(input, ShapeEnum::Solid, &mut smap);
     if smap.extent() != 1 {
         return Ok(None);
+    }
+
+    // Fast merged-plane & pre-rounded concave-reflex Type-A recognizer:
+    // handles drafted non-convex prisms built via Boolean union (with split coplanar faces /
+    // 180° internal seam edges) AND two-call workflows where concave reflex uprights were
+    // already rounded to concave cylinders of radius `rho` in a previous call.
+    if let Some(res) = try_build_merged_drafted_prism_type_a(input, specs, r)? {
+        return Ok(Some(res));
     }
 
     // Verify ALL non-degenerate edges of `input` are in `specs`.
@@ -1761,23 +2230,23 @@ pub(crate) fn try_build_nonconvex_drafted_polyhedron_all_edges_fillet(
     // Fast exact Type-A direct B-Rep path (zero Booleans, exact concave vertical reflex cylinders
     // smoothly blended into convex cap rounds via exact 4-sided rolling-ball saddles).
     {
-        let side_planes: Vec<(Vec3, f64, Face)> = side_fi
+        let side_planes: Vec<(Vec3, f64, Vec<Face>)> = side_fi
             .iter()
-            .map(|&fi| (pfaces[fi].n, pfaces[fi].d, pfaces[fi].face.clone()))
+            .map(|&fi| (pfaces[fi].n, pfaces[fi].d, vec![pfaces[fi].face.clone()]))
             .collect();
-        let mut is_reflex = vec![false; m_sides];
+        let mut reflex_radii: Vec<Option<(f64, Option<Face>)>> = vec![None; m_sides];
         for &rv in &reflex_verts {
-            is_reflex[rv] = true;
+            reflex_radii[rv] = Some((r, None));
         }
         if let Ok(Some(res)) = try_build_type_a_nonconvex_drafted_polyhedron(
             pfaces[hi_idx].n,
             pfaces[hi_idx].d,
-            &pfaces[hi_idx].face,
+            std::slice::from_ref(&pfaces[hi_idx].face),
             pfaces[lo_idx].n,
             pfaces[lo_idx].d,
-            &pfaces[lo_idx].face,
+            std::slice::from_ref(&pfaces[lo_idx].face),
             &side_planes,
-            &is_reflex,
+            &reflex_radii,
             r,
             specs,
         ) {
