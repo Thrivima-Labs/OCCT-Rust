@@ -276,8 +276,15 @@ impl ChFi3dChBuilder {
 
         let built = if self.mitre {
             crate::chfi3d::mitre_chamfer::build_mitred_chamfer(&self.base.my_shape, &expanded)
+        } else if let Some(pre) =
+            crate::chfi3d::spline_blends::try_pre_chamfer(&self.base.my_shape, &expanded)
+        {
+            pre.or_else(|_| build_chamfer(&self.base.my_shape, &expanded))
         } else {
-            build_chamfer(&self.base.my_shape, &expanded)
+            build_chamfer(&self.base.my_shape, &expanded).or_else(|e| {
+                crate::chfi3d::spline_blends::try_fallback_chamfer(&self.base.my_shape, &expanded)
+                    .map_err(|_| e)
+            })
         };
         match built {
             Ok((shape, hist)) => {

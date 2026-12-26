@@ -366,7 +366,11 @@ impl ChFi3dFilBuilder {
             }
         };
 
-        match build_fillet(&self.base.my_shape, &expanded) {
+        let built = build_fillet(&self.base.my_shape, &expanded).or_else(|e| {
+            crate::chfi3d::spline_blends::try_fallback_fillet(&self.base.my_shape, &expanded)
+                .map_err(|_| e)
+        });
+        match built {
             Ok((shape, hist)) => {
                 self.base.my_r_shape = Some(shape);
                 self.base.my_history = hist;
