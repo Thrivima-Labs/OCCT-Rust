@@ -10529,6 +10529,483 @@ fn round_corner_networks(
     Ok(vol)
 }
 
+/// Exact 3-primitive analytic terminal-sphere corner solver for a 2-spec tangent chain
+/// `(PlanarPlanar upright, RollingBall Cyl–Cyl crease)` where the upright fillet radius `rr`
+/// reaches or exceeds the earlier rounds' radius (`rr >= min(R1, R2) * (1 - 1e-3)`).
+///
+/// The ball runs up the upright to the last ball `P` touching both walls and the common cap plane
+/// `F_cap`, terminating cleanly with `Sphere(P, rr)` via the exact capsule-complement tool
+/// `Tool = (Col \ Cyl) \ Sphere(P, rr)`.
+fn try_apply_crease_terminal_sphere_fillets(
+    current: &mut Shape,
+    current_vol: &mut Option<f64>,
+    prepared: &mut Vec<PreparedSpec>,
+    gen_tracks: &mut Vec<(Shape, Vec<Shape>)>,
+    mod_tracks: &mut Vec<(Shape, Vec<Shape>)>,
+) -> Result<()> {
+    let solve_3x3 = |a: Vec3, da: f64, b: Vec3, db: f64, c: Vec3, dc: f64| -> Option<Pnt> {
+        let bc = b.crossed(&c);
+        let det = a.dot(&bc);
+        if det.abs() < 1e-10 {
+            return None;
+        }
+        let ca = c.crossed(&a);
+        let ab = a.crossed(&b);
+        let p = bc.scaled(da).added(&ca.scaled(db)).added(&ab.scaled(dc)).scaled(1.0 / det);
+        Some(Pnt::new(p.x(), p.y(), p.z()))
+    };
+
+    loop {
+        let vol_before = current_vol.unwrap_or_else(|| shape_volume(current));
+        let vol_sign = if vol_before >= 0.0 { 1.0 } else { -1.0 };
+
+        // Find a matching `(i_up, i_cr)` pair in `prepared`.
+        let mut found_pair: Option<(
+            usize,
+            usize,
+            Pnt,
+            Pnt,
+            Pnt,
+            Vec3,
+            Vec3,
+            Vec3,
+            f64,
+            bool,
+        )> = None;
+
+        'search: for i_up in 0..prepared.len() {
+            let (
+                OpParams::Fillet { r1: rr, variable: false, .. },
+                PreparedGeom::PlanarPlanar {
+                    p0,
+                    p1,
+                    n1,
+                    n2,
+                    is_convex,
+                    swallowed_tiny_face: false,
+                    ..
+                },
+            ) = (&prepared[i_up].op, &prepared[i_up].geom)
+            else {
+                continue;
+            };
+            let rr = *rr;
+            let is_convex = *is_convex;
+            let (p0, p1, n1, n2) = (*p0, *p1, *n1, *n2);
+
+            for i_cr in 0..prepared.len() {
+                if i_cr == i_up {
+                    continue;
+                }
+                let (
+                    OpParams::Fillet { r1: rr2, variable: false, .. },
+                    PreparedGeom::RollingBall {
+                        p_start,
+                        p_end,
+                        f1_fp: cf1,
+                        f2_fp: cf2,
+                        is_convex: cr_conv,
+                        is_self_closed: false,
+                        ..
+                    },
+                ) = (&prepared[i_cr].op, &prepared[i_cr].geom)
+                else {
+                    continue;
+                };
+                if *cr_conv != is_convex || (*rr2 - rr).abs() > 1e-6 {
+                    continue;
+                }
+
+                // Match junction endpoint between upright and crease.
+                let (p_far, p_junc, p_cap_tip) = if p_start.distance(&p1) < 1e-3 {
+                    (p0, p1, *p_end)
+                } else if p_end.distance(&p1) < 1e-3 {
+                    (p0, p1, *p_start)
+                } else if p_start.distance(&p0) < 1e-3 {
+                    (p1, p0, *p_end)
+                } else if p_end.distance(&p0) < 1e-3 {
+                    (p1, p0, *p_start)
+                } else {
+                    continue;
+                };
+
+                // Inspect the two cylinder faces adjacent to the crease on `current`.
+                let mut cyl_info: Vec<(Pnt, Vec3, f64, bool)> = Vec::new();
+                let mut ex_f = occt_topo::Explorer::find(current, ShapeEnum::Face);
+                while ex_f.more() {
+                    let f_sh = ex_f.current().clone();
+                    ex_f.next();
+                    let Ok(face) = to_face(&f_sh) else { continue };
+                    let fp = FaceFingerprint::from_face(&face);
+                    if !fp.matches(cf1) && !fp.matches(cf2) {
+                        continue;
+                    }
+                    let (Some(hs), loc) = brep_tool::surface(&face) else { continue };
+                    let hs_w = if loc.is_identity() {
+                        hs
+                    } else if let Ok(s) = hs.transformed(loc.transformation()) {
+                        Arc::new(s)
+                    } else {
+                        continue;
+                    };
+                    if let Surface::Cylinder(cyl) = hs_w.as_ref() {
+                        let pos = cyl.position();
+                        let handed = if pos.direct() { 1.0 } else { -1.0 };
+                        let s_ori = if f_sh.orientation() == Orientation::Reversed { -1.0 } else { 1.0 };
+                        let c_conv = handed * s_ori * vol_sign > 0.0;
+                        cyl_info.push((
+                            *pos.location(),
+                            Vec3::from_dir(pos.direction()),
+                            cyl.radius(),
+                            c_conv,
+                        ));
+                    }
+                }
+                if cyl_info.len() < 2 {
+                    continue;
+                }
+                if !cyl_info.iter().all(|c| c.3 == is_convex) {
+                    continue;
+                }
+                let r_min_prev = cyl_info.iter().map(|c| c.2).fold(f64::INFINITY, f64::min);
+                if rr < r_min_prev * (1.0 - 1e-3) {
+                    continue;
+                }
+
+                // Locate the common planar cap face touching `p_cap_tip` and tangent to both cylinders.
+                let Ok(u_up) = Vec3::from_points(&p_far, &p_junc).normalized() else { continue };
+                let mut cap_plane: Option<(Pnt, Vec3)> = None;
+                let mut ex_cf = occt_topo::Explorer::find(current, ShapeEnum::Face);
+                while ex_cf.more() {
+                    let f_sh = ex_cf.current().clone();
+                    ex_cf.next();
+                    let Ok(face) = to_face(&f_sh) else { continue };
+                    let mut touches_tip = false;
+                    let mut ex_v = occt_topo::Explorer::find(&f_sh, ShapeEnum::Vertex);
+                    while ex_v.more() {
+                        if let Ok(v) = occt_topo::topods::vertex(ex_v.current()) {
+                            if brep_tool::pnt(&v).distance(&p_cap_tip) < 1e-3 {
+                                touches_tip = true;
+                                break;
+                            }
+                        }
+                        ex_v.next();
+                    }
+                    if !touches_tip {
+                        continue;
+                    }
+                    let (Some(hs), loc) = brep_tool::surface(&face) else { continue };
+                    let hs_w = if loc.is_identity() {
+                        hs
+                    } else if let Ok(s) = hs.transformed(loc.transformation()) {
+                        Arc::new(s)
+                    } else {
+                        continue;
+                    };
+                    if let Surface::Plane(pl) = hs_w.as_ref() {
+                        let handed = if pl.position().direct() { 1.0 } else { -1.0 };
+                        let s_ori = if f_sh.orientation() == Orientation::Reversed { -1.0 } else { 1.0 };
+                        let n_cap = Vec3::from_dir(pl.position().direction())
+                            .scaled(handed * s_ori * vol_sign);
+                        if n_cap.dot(&u_up).abs() < 0.5 {
+                            continue;
+                        }
+                        // Verify both cylinders are tangent to this cap plane.
+                        let d_cap = n_cap.x() * p_cap_tip.x()
+                            + n_cap.y() * p_cap_tip.y()
+                            + n_cap.z() * p_cap_tip.z();
+                        let c_sign = if is_convex { -1.0 } else { 1.0 };
+                        let all_tan = cyl_info.iter().all(|(cloc, cdir, crad, _)| {
+                            n_cap.dot(cdir).abs() < 1e-3
+                                && ((n_cap.x() * cloc.x() + n_cap.y() * cloc.y() + n_cap.z() * cloc.z()
+                                    - d_cap)
+                                    - c_sign * crad)
+                                    .abs()
+                                    < 1e-3
+                        });
+                        if all_tan {
+                            cap_plane = Some((p_cap_tip, n_cap));
+                            break;
+                        }
+                    }
+                }
+                let Some((p_cap, n_cap)) = cap_plane else {
+                    continue;
+                };
+
+                found_pair = Some((i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, is_convex));
+                break 'search;
+            }
+        }
+
+        let Some((i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, is_convex)) = found_pair
+        else {
+            break;
+        };
+
+        let u_up = Vec3::from_points(&p_far, &p_junc).normalized()?;
+        let ndot = n1.dot(&n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
+        let theta = PI - ndot.acos();
+        let sin_h = (0.5 * theta).sin();
+        if sin_h < 1e-4 {
+            break;
+        }
+        let b_out = n1.added(&n2).normalized()?;
+        let c_sign = if is_convex { -1.0 } else { 1.0 };
+        let s_m = if is_convex { 1.0 } else { -1.0 };
+
+        let d1 = n1.x() * p_far.x() + n1.y() * p_far.y() + n1.z() * p_far.z();
+        let d2 = n2.x() * p_far.x() + n2.y() * p_far.y() + n2.z() * p_far.z();
+        let d_cap = n_cap.x() * p_cap.x() + n_cap.y() * p_cap.y() + n_cap.z() * p_cap.z();
+        let Some(p_ball) = solve_3x3(
+            n1,
+            d1 + c_sign * rr,
+            n2,
+            d2 + c_sign * rr,
+            n_cap,
+            d_cap + c_sign * rr,
+        ) else {
+            break;
+        };
+        let t_p = Vec3::from_points(&p_far, &p_ball).dot(&u_up);
+        let t_cap = Vec3::from_points(&p_far, &p_cap).dot(&u_up);
+        if t_p <= 1e-4 || t_cap <= t_p + 1e-4 {
+            break;
+        }
+
+        let mut clf = SolidClassifier::new(current).map_err(|e| Error::Message(e.to_string()))?;
+        let mut m = (0.25 * rr).clamp(0.05, 0.5);
+        if !is_convex {
+            let p_mid = p_far.translated(&u_up.scaled(0.5 * t_p));
+            let t1_mid = p_mid
+                .translated(&u_up.scaled(0.0))
+                .translated(&Vec3::from_points(&p_mid, &p_ball).subtracted(&u_up.scaled(0.5 * t_p)))
+                .translated(&n1.scaled(-c_sign * rr));
+            let t2_mid = p_mid
+                .translated(&Vec3::from_points(&p_mid, &p_ball).subtracted(&u_up.scaled(0.5 * t_p)))
+                .translated(&n2.scaled(-c_sign * rr));
+            for _ in 0..10 {
+                let b1 = t1_mid.translated(&n1.scaled(-m));
+                let b2 = t2_mid.translated(&n2.scaled(-m));
+                let be = p_mid.translated(&b_out.scaled(-m / sin_h));
+                let b_cap = p_ball.translated(&n_cap.scaled(-(rr + m)));
+                if classify_pnt(&mut clf, &b1) == State::In
+                    && classify_pnt(&mut clf, &b2) == State::In
+                    && classify_pnt(&mut clf, &be) == State::In
+                    && classify_pnt(&mut clf, &b_cap) == State::In
+                {
+                    break;
+                }
+                m *= 0.5;
+                if m < 1e-3 {
+                    break;
+                }
+            }
+            m = m.max(1e-3);
+        }
+
+        let ext_far = if is_convex {
+            safe_convex_end_extension(
+                &mut clf,
+                &p_far,
+                &u_up.reversed(),
+                &b_out.reversed(),
+                rr / (0.5 * theta).tan(),
+                p_far.distance(&p_junc),
+            )
+        } else {
+            0.0
+        };
+        let ext_cap = if is_convex { (0.25 * rr).clamp(0.05, 0.5) } else { m };
+        let z_start = -ext_far;
+        let z_end = t_cap + ext_cap;
+        let orig = p_far.translated(&u_up.scaled(z_start));
+
+        // Cross-section quad in plane `(orig, u_up)`: `[p_proj, b1, b_e, b2]`.
+        // Note: `t1` lies strictly on segment `[p_proj, b1]` and `t2` on `[p_proj, b2]` for
+        // every dihedral angle, so omitting `t1`/`t2` avoids collinear split faces on the tangent lines.
+        let v_op = Vec3::from_points(&orig, &p_ball);
+        let p_proj = orig.translated(&v_op.subtracted(&u_up.scaled(v_op.dot(&u_up))));
+        let t1 = p_proj.translated(&n1.scaled(-c_sign * rr));
+        let t2 = p_proj.translated(&n2.scaled(-c_sign * rr));
+        let b1 = t1.translated(&n1.scaled(s_m * m));
+        let b2 = t2.translated(&n2.scaled(s_m * m));
+        let b_e = orig.translated(&b_out.scaled(s_m * m / sin_h));
+        let mut poly = [p_proj, b1, b_e, b2];
+        if Vec3::from_points(&p_proj, &b1)
+            .crossed(&Vec3::from_points(&p_proj, &b2))
+            .dot(&u_up)
+            < 0.0
+        {
+            poly.reverse();
+        }
+
+        let pln_ax3 = Ax3::new(orig, Dir::from_vec(u_up)?, Dir::from_vec(n1)?)?;
+        let hs_pln = Arc::new(Surface::Plane(Plane::new(pln_ax3)));
+        let bb = BRepBuilder;
+        let verts: Vec<Vertex> = poly.iter().map(|pt| bb.make_vertex(pt, 1e-7)).collect();
+        let w = bb.make_wire();
+        for i in 0..poly.len() {
+            let pa = poly[i];
+            let pb = poly[(i + 1) % poly.len()];
+            let dv = Vec3::from_points(&pa, &pb);
+            let lc = Arc::new(Curve::Line(Line::from_pnt_dir(pa, Dir::from_vec(dv)?)));
+            let e = occt_brepbuilder::MakeEdge::curve_vertices_params(
+                &lc,
+                &verts[i],
+                &verts[(i + 1) % poly.len()],
+                0.0,
+                dv.magnitude(),
+            )?
+            .edge()?
+            .clone();
+            bb.add(w.as_shape(), e.as_shape())?;
+        }
+        w.as_shape().set_closed(true);
+        let f_base = occt_brepbuilder::MakeFace::surface_wire(&hs_pln, &w, false)?
+            .face_result()?
+            .clone();
+        let mut col = MakePrism::new(f_base.as_shape(), &u_up.scaled(z_end - z_start), true, true)
+            .map_err(|e| Error::Message(e.to_string()))?
+            .shape
+            .clone();
+        if shape_volume(&col) < 0.0 {
+            col = col.reversed();
+        }
+
+        // Upright cylinder ending cleanly at `p_ball` (with seam aimed away from the active arc)
+        // and sphere centered at `p_ball` (with poles aimed away from the corner octant).
+        let cyl_h = t_p + ext_far + 0.5;
+        let cyl_base = p_ball.translated(&u_up.scaled(-cyl_h));
+        let cyl_xref = b_out.scaled(-s_m);
+        let cyl_ax2 = Ax2::new(cyl_base, Dir::from_vec(u_up)?, Dir::from_vec(cyl_xref)?)?;
+        let mut cyl_s = occt_prim::api::MakeOneAxis::cylinder_axes(cyl_ax2, rr, cyl_h)
+            .solid()
+            .map_err(|e| Error::Message(e.to_string()))?
+            .clone()
+            .into_shape();
+        if shape_volume(&cyl_s) < 0.0 {
+            cyl_s = cyl_s.reversed();
+        }
+
+        let pole_v = n1.subtracted(&n2).normalized()?;
+        let xref_v = n1.added(&n2).normalized()?;
+        let sph_ax2 = Ax2::new(p_ball, Dir::from_vec(pole_v)?, Dir::from_vec(xref_v)?)?;
+        let mut sph_s = occt_prim::api::MakeOneAxis::sphere_axes(sph_ax2, rr)
+            .solid()
+            .map_err(|e| Error::Message(e.to_string()))?
+            .clone()
+            .into_shape();
+        if shape_volume(&sph_s) < 0.0 {
+            sph_s = sph_s.reversed();
+        }
+
+        let cut1 = Cut::new(col, cyl_s);
+        if !cut1.is_done() || cut1.has_errors() || cut1.shape().is_null() {
+            break;
+        }
+        let cut2 = Cut::new(cut1.shape().clone(), sph_s);
+        if !cut2.is_done() || cut2.has_errors() || cut2.shape().is_null() {
+            break;
+        }
+        let Ok(mut tool) = unwrap_single_solid(cut2.shape().clone()) else {
+            break;
+        };
+        if shape_volume(&tool) < 0.0 {
+            tool = tool.reversed();
+        }
+
+        let (next_raw, bop_mod, bop_del): (Shape, Vec<(Shape, Vec<Shape>)>, Vec<Shape>) = if is_convex {
+            let bop = Cut::new(current.clone(), tool);
+            if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
+                break;
+            }
+            let mut mods = Vec::new();
+            let mut dels = Vec::new();
+            for (_, shapes) in mod_tracks.iter() {
+                for s in shapes {
+                    let m = bop.modified(s);
+                    if !m.is_empty() {
+                        mods.push((s.clone(), m.to_vec()));
+                    } else if bop.is_deleted(s) {
+                        dels.push(s.clone());
+                    }
+                }
+            }
+            (bop.shape().clone(), mods, dels)
+        } else {
+            let bop = Fuse::new(current.clone(), tool);
+            if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
+                break;
+            }
+            let mut mods = Vec::new();
+            let mut dels = Vec::new();
+            for (_, shapes) in mod_tracks.iter() {
+                for s in shapes {
+                    let m = bop.modified(s);
+                    if !m.is_empty() {
+                        mods.push((s.clone(), m.to_vec()));
+                    } else if bop.is_deleted(s) {
+                        dels.push(s.clone());
+                    }
+                }
+            }
+            (bop.shape().clone(), mods, dels)
+        };
+
+        let Ok(next) = unwrap_single_solid(next_raw) else {
+            break;
+        };
+        let vol_after = shape_volume(&next);
+        let vol_ok = vol_after.is_finite()
+            && vol_after > 1e-9
+            && ((is_convex && vol_after < vol_before - 1e-12)
+                || (!is_convex && vol_after > vol_before + 1e-12));
+        if !vol_ok {
+            break;
+        }
+
+        for (_, shapes) in mod_tracks.iter_mut() {
+            advance_history_shapes(
+                shapes,
+                |s| {
+                    bop_mod
+                        .iter()
+                        .find(|(k, _)| k.is_same(s))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default()
+                },
+                |s| bop_del.iter().any(|d| d.is_same(s)),
+            );
+        }
+
+        // Record new cylinder/sphere blend faces as generated from the two specs.
+        let mut new_blends = Vec::new();
+        let mut ex_nf = occt_topo::Explorer::find(&next, ShapeEnum::Face);
+        while ex_nf.more() {
+            let f_sh = ex_nf.current().clone();
+            ex_nf.next();
+            if let Ok(ff) = to_face(&f_sh) {
+                if let (Some(hs), _) = brep_tool::surface(&ff) {
+                    if matches!(hs.as_ref(), Surface::Sphere(_) | Surface::Cylinder(_)) {
+                        new_blends.push(f_sh);
+                    }
+                }
+            }
+        }
+        gen_tracks.push((prepared[i_up].orig_edge.as_shape().clone(), new_blends.clone()));
+        gen_tracks.push((prepared[i_cr].orig_edge.as_shape().clone(), new_blends));
+
+        let (hi_rm, lo_rm) = if i_up > i_cr { (i_up, i_cr) } else { (i_cr, i_up) };
+        prepared.remove(hi_rm);
+        prepared.remove(lo_rm);
+        *current = next;
+        *current_vol = Some(vol_after);
+    }
+
+    Ok(())
+}
+
 /// Core sequential analytical & rolling-ball solid fillet/chamfer engine.
 fn run_general_ops(
     input: &Shape,
@@ -10617,6 +11094,13 @@ fn run_general_ops(
     // same solid, so it takes the number instead of integrating the volume again.
     let mut current_vol: Option<f64> =
         round_corner_networks(&unwrapped, &mut current, &mut prepared, &mut gen_tracks, &mut mod_tracks)?;
+    try_apply_crease_terminal_sphere_fillets(
+        &mut current,
+        &mut current_vol,
+        &mut prepared,
+        &mut gen_tracks,
+        &mut mod_tracks,
+    )?;
     let steps = plan_execution_steps(&prepared);
     for step in &steps {
         let vol_before = match current_vol.take() {
