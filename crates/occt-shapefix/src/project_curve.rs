@@ -389,6 +389,14 @@ impl ProjectCurveOnSurface {
         initial: HCurve2d,
     ) -> HCurve2d {
         let surf = sas.surface().clone();
+        // Self-intersecting (spindle/horn) tori have two (u, v) sheets sharing the same 3D points;
+        // analytic `torus_parameters` only returns one branch, so re-projecting inserted samples
+        // would jump sheets. Keep the initial pcurve from `approx_pcurve` intact.
+        if let Surface::Torus(tor) = &*surf {
+            if tor.major_radius() <= tor.minor_radius() + precision::confusion() {
+                return initial;
+            }
+        }
         let tol_target = self.preci.max(1.0e-7);
         let total_dt = (s.t.last().copied().unwrap_or(0.0) - s.t.first().copied().unwrap_or(0.0)).abs();
         if total_dt <= precision::p_confusion() {
