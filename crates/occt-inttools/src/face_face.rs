@@ -26,6 +26,7 @@ use occt_topo::brep::tool as bt;
 use occt_topo::{Explorer, Face, Orientation, ShapeEnum, State};
 
 use crate::coaxial;
+use crate::parallel_extrusion;
 use crate::context::Context;
 use crate::curve::Curve3d;
 use crate::error::{Error, Result};
@@ -307,6 +308,35 @@ impl FaceFace {
                     }
                     self.my_seq_of_curve.push(a_curve);
                 }
+                self.compute_tol_reached3d(&hs1, &hs2, ctx)?;
+                if b_reverse {
+                    for ic in &mut self.my_seq_of_curve {
+                        let c1 = ic.first_curve2d().cloned();
+                        let c2 = ic.second_curve2d().cloned();
+                        ic.set_first_curve2d(c2);
+                        ic.set_second_curve2d(c1);
+                    }
+                }
+                self.my_is_done = true;
+                return Ok(());
+            }
+        }
+
+        // Parallel surfaces of extrusion: the section is the straight lines through the
+        // 2D crossings of their projected cross-section curves.
+        if parallel_extrusion::applies(type1, type2) && !f1.as_shape().is_same(f2.as_shape()) {
+            let b1 = ctx.uv_bounds(&face1)?;
+            let b2 = ctx.uv_bounds(&face2)?;
+            if let Some(curves) = parallel_extrusion::intersect(
+                &hs1,
+                b1,
+                &hs2,
+                b2,
+                self.my_tol,
+                self.my_approx1,
+                self.my_approx2,
+            )? {
+                self.my_seq_of_curve.extend(curves);
                 self.compute_tol_reached3d(&hs1, &hs2, ctx)?;
                 if b_reverse {
                     for ic in &mut self.my_seq_of_curve {
@@ -2448,6 +2478,38 @@ fn build_adaptive_sphere_pcurve(
     };
 
     unwrap_from_mid(&mut uvs);
+
+    // Reject if the curve hits a pole directly (longitude is undefined there) or if the
+    // unwrapped longitude range cannot fit within the sphere's U domain without crossing the seam.
+    let mut u_lo = f64::INFINITY;
+    let mut u_hi = f64::NEG_INFINITY;
+    for pt in &uvs {
+        if pt.y().abs() >= std::f64::consts::FRAC_PI_2 - 1.0e-7 {
+            return None;
+        }
+        u_lo = u_lo.min(pt.x());
+        u_hi = u_hi.max(pt.x());
+    }
+    if u_hi - u_lo > (umax - umin) - 1.0e-6 {
+        return None;
+    }
+    let shift = if u_lo < umin - 1.0e-9 && u_hi + tau <= umax + 1.0e-9 {
+        tau
+    } else if u_hi > umax + 1.0e-9 && u_lo - tau >= umin - 1.0e-9 {
+        -tau
+    } else {
+        0.0
+    };
+    if shift != 0.0 {
+        for pt in &mut uvs {
+            pt.set_x(pt.x() + shift);
+        }
+        u_lo += shift;
+        u_hi += shift;
+    }
+    if u_lo < umin - 1.0e-6 || u_hi > umax + 1.0e-6 {
+        return None;
+    }
 
     let fit = |ts: &[f64], uvs: &[Pnt2d]| -> Option<HCurve2d> {
         let mut interp = Geom2dApiInterpolate::with_parameters(uvs, ts, false, 1.0e-12).ok()?;
