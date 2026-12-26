@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use occt_approx::interpolate::Geom2dApiInterpolate;
 use occt_brepadaptor::{CurveAdaptor, SurfaceAdaptor};
-use occt_geom::geom2d::{BSplineCurve2d, Curve2d, HCurve2d, Line2d};
+use occt_geom::geom2d::{BSplineCurve2d, Curve2d, GeomCurve2d, HCurve2d, Line2d};
 use occt_geom::{BSplineCurve, Curve, GeomAdaptorCurve, GeomCurve, GeomSurface, HCurve, HSurface, Surface, TrimmedCurve};
 use occt_gp::{elclib, precision, Ax2d, Dir2d, Lin2d, Pnt, Pnt2d, Vec2d};
 use occt_int2d::{Domain, IntConicConic};
@@ -284,6 +284,32 @@ impl ProjectCurveOnSurface {
     /// `ShapeConstruct_ProjectCurveOnSurface::Perform`. The tolerances are those of the vertices at the ends; below
     /// zero, Precision::Confusion().
     pub fn perform(&mut self, c3d: &HCurve, first: f64, last: f64, tol_first: f64, tol_last: f64) -> Option<HCurve2d> {
+        self.perform_impl(c3d, first, last, tol_first, tol_last, false)
+    }
+
+    /// Like [`perform`](Self::perform), but adaptively refines the 2D B-spline pcurve when the
+    /// initial uniform-sample interpolation deviates from `c3d` on the surface by more than
+    /// `self.preci` (e.g. near sphere poles, cone apices, or sharp UV bends).
+    pub fn perform_refined(
+        &mut self,
+        c3d: &HCurve,
+        first: f64,
+        last: f64,
+        tol_first: f64,
+        tol_last: f64,
+    ) -> Option<HCurve2d> {
+        self.perform_impl(c3d, first, last, tol_first, tol_last, true)
+    }
+
+    fn perform_impl(
+        &mut self,
+        c3d: &HCurve,
+        first: f64,
+        last: f64,
+        tol_first: f64,
+        tol_last: f64,
+        adaptive_refine: bool,
+    ) -> Option<HCurve2d> {
         self.status = encode_status(Status::Ok);
         let Some(mut sas) = self.sas.take() else {
             self.status |= encode_status(Status::Fail1);
@@ -309,7 +335,7 @@ impl ProjectCurveOnSurface {
             }
             sas = self.sas.take()?;
         }
-        let c2d = self.by_samples(&mut sas, c3d, first, last, tol_first, tol_last);
+        let c2d = self.by_samples(&mut sas, c3d, first, last, tol_first, tol_last, adaptive_refine);
         self.sas = Some(sas);
         self.status |= encode_status(if c2d.is_some() { Status::Done2 } else { Status::Fail1 });
         c2d
@@ -323,6 +349,7 @@ impl ProjectCurveOnSurface {
         last: f64,
         tol_first: f64,
         tol_last: f64,
+        adaptive_refine: bool,
     ) -> Option<HCurve2d> {
         // generateCurvePoints
         let mut n = NCONTROL;
@@ -340,7 +367,185 @@ impl ProjectCurveOnSurface {
         if let Some(straight) = self.approx_pcurve(sas, c3d, tol_first, tol_last, &mut s) {
             return Some(straight);
         }
-        interpolate(&s, self.preci)
+        let initial = interpolate(&s, self.preci)?;
+        if adaptive_refine {
+            Some(self.refine_pcurve(sas, c3d, &mut s, initial))
+        } else {
+            Some(initial)
+        }
+    }
+
+    /// Adaptively refines `s` and re-interpolates the 2D pcurve whenever the initial
+    /// uniform-sample interpolation deviates from `c3d` on the surface by more than
+    /// `self.preci` (e.g. circles or intersection curves passing close to a sphere pole
+    /// or cone apex where `U(t)` turns sharply over a tiny parameter interval).
+    /// Smooth curves whose initial 23-point spline already meets `self.preci` are returned
+    /// untouched for exact bit-identity.
+    fn refine_pcurve(
+        &mut self,
+        sas: &mut ShapeAnalysisSurface,
+        c3d: &HCurve,
+        s: &mut Samples,
+        initial: HCurve2d,
+    ) -> HCurve2d {
+        let surf = sas.surface().clone();
+        let tol_target = self.preci.max(1.0e-7);
+        let total_dt = (s.t.last().copied().unwrap_or(0.0) - s.t.first().copied().unwrap_or(0.0)).abs();
+        if total_dt <= precision::p_confusion() {
+            return initial;
+        }
+
+        let eval_span_err = |c2d: &HCurve2d, t0: f64, t1: f64, fracs: &[f64]| -> f64 {
+            let mut m = 0.0_f64;
+            for &f in fracs {
+                let tm = t0 + (t1 - t0) * f;
+                if let (Ok(uv), Ok(p3)) = (c2d.d0(tm), c3d.d0(tm)) {
+                    if let Ok(ps) = surf.d0(uv.x(), uv.y()) {
+                        m = m.max(ps.distance(&p3));
+                    }
+                }
+            }
+            m
+        };
+
+        let mut best_c2d = initial;
+        let mut best_err = 0.0_f64;
+        for i in 0..s.t.len().saturating_sub(1) {
+            best_err = best_err.max(eval_span_err(&best_c2d, s.t[i], s.t[i + 1], &[0.25, 0.5, 0.75]));
+        }
+        if best_err <= tol_target {
+            return best_c2d;
+        }
+
+        let is_analytic = matches!(
+            &*surf,
+            Surface::Sphere(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Torus(_)
+        );
+        let (uf, ul, vf, vl) = surf.bounds();
+        let u_period = if surf.is_u_periodic() {
+            surf.u_period().unwrap_or(ul - uf)
+        } else if sas.is_u_closed(self.preci) {
+            ul - uf
+        } else {
+            0.0
+        };
+        let v_period = if surf.is_v_periodic() {
+            surf.v_period().unwrap_or(vl - vf)
+        } else if sas.is_v_closed(self.preci) {
+            vl - vf
+        } else {
+            0.0
+        };
+
+        let mut cur_c2d = best_c2d.clone();
+        const MAX_ROUNDS: usize = 16;
+        const MAX_SAMPLES: usize = 513;
+
+        for round in 0..MAX_ROUNDS {
+            if s.t.len() >= MAX_SAMPLES {
+                break;
+            }
+            let fracs: &[f64] = if round == 0 { &[0.25, 0.5, 0.75] } else { &[0.5] };
+            let mut new_t = Vec::with_capacity(s.t.len() * 2);
+            let mut new_p3 = Vec::with_capacity(s.p3.len() * 2);
+            let mut new_p2 = Vec::with_capacity(s.p2.len() * 2);
+            let mut inserted = 0usize;
+
+            for i in 0..s.t.len() - 1 {
+                new_t.push(s.t[i]);
+                new_p3.push(s.p3[i]);
+                new_p2.push(s.p2[i]);
+
+                let dt = (s.t[i + 1] - s.t[i]).abs();
+                if dt <= 1.0e-11 * total_dt || s.t.len() + inserted >= MAX_SAMPLES {
+                    continue;
+                }
+                let span_err = eval_span_err(&cur_c2d, s.t[i], s.t[i + 1], fracs);
+                let du_big = u_period > 0.0 && (s.p2[i + 1].x() - s.p2[i].x()).abs() > 0.35;
+                if span_err <= tol_target && !(round < 4 && du_big) {
+                    continue;
+                }
+
+                let tm = 0.5 * (s.t[i] + s.t[i + 1]);
+                let Ok(p3m) = c3d.d0(tm) else { continue };
+                let hint = Pnt2d::new(
+                    0.5 * (s.p2[i].x() + s.p2[i + 1].x()),
+                    0.5 * (s.p2[i].y() + s.p2[i + 1].y()),
+                );
+                let uv = if is_analytic {
+                    sas.value_of_uv(p3m, self.preci)
+                } else {
+                    sas.next_value_of_uv(hint, p3m, self.preci, precision::confusion())
+                };
+                let surf_dist = surf
+                    .d0(uv.x(), uv.y())
+                    .map(|q| q.distance(&p3m))
+                    .unwrap_or(f64::INFINITY);
+                if span_err <= 2.0 * surf_dist + 0.5 * tol_target && !(round < 4 && du_big) {
+                    continue;
+                }
+                new_t.push(tm);
+                new_p3.push(p3m);
+                new_p2.push(uv);
+                inserted += 1;
+            }
+            new_t.push(*s.t.last().unwrap());
+            new_p3.push(*s.p3.last().unwrap());
+            new_p2.push(*s.p2.last().unwrap());
+
+            if inserted == 0 {
+                break;
+            }
+
+            // Re-unwrap periodic coordinates continuously from s.p2[0] so inserted points
+            // near a pole follow the true continuous branch.
+            let m = new_p2.len();
+            for k in 1..m {
+                let is_deg_end = (k == m - 1) && sas.is_degenerated_pnt(new_p3[k], precision::confusion());
+                let (prev_u, prev_v) = (new_p2[k - 1].x(), new_p2[k - 1].y());
+                let (cur_u, cur_v) = (new_p2[k].x(), new_p2[k].y());
+                if u_period > 0.0 {
+                    let nu = if is_deg_end {
+                        prev_u
+                    } else {
+                        elclib::in_period(cur_u, prev_u - 0.5 * u_period, prev_u + 0.5 * u_period)
+                    };
+                    new_p2[k].set_x(nu);
+                }
+                if v_period > 0.0 {
+                    let nv = if is_deg_end {
+                        prev_v
+                    } else {
+                        elclib::in_period(cur_v, prev_v - 0.5 * v_period, prev_v + 0.5 * v_period)
+                    };
+                    new_p2[k].set_y(nv);
+                }
+            }
+
+            s.t = new_t;
+            s.p3 = new_p3;
+            s.p2 = new_p2;
+
+            let Some(cand) = interpolate(s, self.preci) else {
+                break;
+            };
+            let mut cand_err = 0.0_f64;
+            for i in 0..s.t.len().saturating_sub(1) {
+                cand_err = cand_err.max(eval_span_err(&cand, s.t[i], s.t[i + 1], &[0.5]));
+            }
+            cur_c2d = cand.clone();
+            if cand_err < best_err {
+                best_err = cand_err;
+                best_c2d = cand;
+            }
+            if best_err <= tol_target {
+                break;
+            }
+        }
+
+        // Refresh end-point cache if refinement changed the final unwrapped UV turn.
+        self.fill_cache(s, false);
+        best_c2d
     }
 
     /// `getLine`: the curve is a straight line in the plane, run through evenly. Also tells whether the ends must

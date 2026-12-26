@@ -1650,6 +1650,27 @@ impl SolidClassifier {
 
     /// Perform(P, Tol)
     pub fn perform(&mut self, p: &Pnt, tol: f64) -> Result<()> {
+        self.perform_inner(p, tol, false)?;
+        if self.state == 1 {
+            // Standard OCCT loop rejected the point (e.g. a point on the axis of a thin spherical
+            // cap, paraboloid tip, or flat cone where a ray toward the planar base has a pole/apex
+            // vertex strictly behind `p` at |lp| <= parmin). Retry while ignoring faults strictly
+            // behind the ray direction relative to `parmin`, restoring `param_on_edge` afterwards
+            // so caller-visible explorer state stays consistent.
+            let saved_pe = self.explorer.param_on_edge;
+            let saved_ff = self.explorer.first_face;
+            let saved_face = self.face.clone();
+            self.perform_inner(p, tol, true)?;
+            self.explorer.param_on_edge = saved_pe;
+            if self.state == 1 {
+                self.explorer.first_face = saved_ff;
+                self.face = saved_face;
+            }
+        }
+        Ok(())
+    }
+
+    fn perform_inner(&mut self, p: &Pnt, tol: f64, directional_fault: bool) -> Result<()> {
         let se = &mut self.explorer;
         if se.reject {
             self.state = 3;
@@ -1699,7 +1720,9 @@ impl SolidClassifier {
             }
             faulty = false;
             let mut parmin = REAL_LAST;
-            let mut near_fault = REAL_LAST;
+            let mut near_fault_any = REAL_LAST;
+            let mut near_fault_pos = REAL_LAST;
+            let mut near_fault_neg = REAL_LAST;
             let (sels, sel_ep, sel_vp) = {
                 let mut sel = SelectorLine {
                     map: &se.map_ev,
@@ -1713,13 +1736,23 @@ impl SolidClassifier {
                 let sels = se.tree.select(&mut sel)?;
                 (sels, sel.ep, sel.vp)
             };
+            let record_fault = |lp: f64, any: &mut f64, pos: &mut f64, neg: &mut f64| {
+                if lp.abs() < any.abs() {
+                    *any = lp;
+                }
+                let pconf = precision::p_confusion();
+                if lp >= -pconf && lp.abs() < pos.abs() {
+                    *pos = lp;
+                }
+                if lp <= pconf && lp.abs() < neg.abs() {
+                    *neg = lp;
+                }
+            };
             if sels > 0 {
                 let mut lv = MapOfShape::new();
                 for (v, lp) in &sel_vp {
                     lv.add(v.as_shape());
-                    if lp.abs() < near_fault.abs() {
-                        near_fault = *lp;
-                    }
+                    record_fault(*lp, &mut near_fault_any, &mut near_fault_pos, &mut near_fault_neg);
                 }
                 if !sel_ep.is_empty() {
                     let map_ef = se.ensure_map_ef();
@@ -1738,8 +1771,8 @@ impl SolidClassifier {
                         if tst == 1 && lpar.abs() < parmin.abs() {
                             parmin = *lpar;
                             trans(parmin, &mut tran, &mut self.state);
-                        } else if lpar.abs() < near_fault.abs() {
-                            near_fault = *lpar;
+                        } else {
+                            record_fault(*lpar, &mut near_fault_any, &mut near_fault_pos, &mut near_fault_neg);
                         }
                     }
                 }
@@ -1869,6 +1902,11 @@ impl SolidClassifier {
                     break 'shells;
                 }
             }
+            let near_fault = if directional_fault {
+                if parmin >= 0.0 { near_fault_pos } else { near_fault_neg }
+            } else {
+                near_fault_any
+            };
             if near_fault != REAL_LAST && parmin.abs() >= near_fault.abs() - precision::p_confusion() {
                 faulty = true;
             }

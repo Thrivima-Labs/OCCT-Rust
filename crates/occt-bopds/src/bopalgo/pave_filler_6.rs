@@ -738,8 +738,24 @@ impl PaveFiller {
                         continue;
                     }
 
-                    // Make section edge + pcurves
-                    let Ok(es) = AlgoTools::make_edge(&ic, &v1, t1, &v2, t2, tol_r3d) else {
+                    // Make section edge + pcurves using the curve's geometric 3D tolerance
+                    // (plus any actual vertex-to-curve endpoint gap), not the tangential search
+                    // band which can be orders of magnitude larger for near-coplanar faces.
+                    let nc_tol = self.ds().interf_ff()[cur_ind].curves()[j].tolerance();
+                    let mut v1_need = nc_tol;
+                    let mut v2_need = nc_tol;
+                    if let Some(c3d) = ic.curve() {
+                        if let Ok(pc1) = c3d.d0(t1) {
+                            v1_need = v1_need.max(p1_v.distance(&pc1));
+                        }
+                        if let Ok(pc2) = c3d.d0(t2) {
+                            v2_need = v2_need.max(p2_v.distance(&pc2));
+                        }
+                    }
+                    let d_tol = AlgoTools::d_tolerance();
+                    let _ = Builder.update_vertex_tol(&v1, v1_need + d_tol);
+                    let _ = Builder.update_vertex_tol(&v2, v2_need + d_tol);
+                    let Ok(es) = AlgoTools::make_edge(&ic, &v1, t1, &v2, t2, nc_tol) else {
                         continue;
                     };
                     let _ = AlgoTools::make_pcurve(
