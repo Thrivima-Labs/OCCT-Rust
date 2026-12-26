@@ -26,6 +26,7 @@ pub(crate) mod mitre_chamfer;
 pub(crate) mod polyhedron_fillet;
 pub(crate) mod rolling_ball;
 pub mod solid_builder;
+pub(crate) mod spline_blends;
 
 pub use blend_section::{BlendSection, SectionBlend, VariableSection};
 pub use builder::{search_sing, ChFi3dBuilder, FilletShape};
