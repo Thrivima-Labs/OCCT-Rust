@@ -223,3 +223,124 @@ fn diag_edge_turning_convex_to_concave() {
     assert!((area - want_a).abs() < 1e-5, "area diff={}", area - want_a);
 }
 
+#[test]
+fn diag_dies_out_both_and_sloped_conic() {
+    use occt_bop::{Cut, Fuse};
+    use occt_geom::GeomCurve;
+    use occt_prim::api::{MakeBox, MakeOneAxis};
+    use occt_prim::prism::MakePrism;
+    use occt_gp::Vec3;
+
+    // 1. dies-out both=true (convex)
+    let a = 5.0;
+    let block = MakeBox::from_corners(&Pnt::new(-6.0, -12.0, -6.0), &Pnt::new(16.0, 6.0, 12.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let w = MakeOneAxis::cylinder_axes(
+        Ax2::new(Pnt::new(a, 0.0, -7.0), Dir::new(0.0, 0.0, 1.0).unwrap(), Dir::new(1.0, 0.0, 0.0).unwrap()).unwrap(),
+        a,
+        20.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let t = MakeOneAxis::cylinder_axes(
+        Ax2::new(Pnt::new(a, -13.0, 0.0), Dir::new(0.0, 1.0, 0.0).unwrap(), Dir::new(1.0, 0.0, 0.0).unwrap()).unwrap(),
+        a,
+        20.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let w_box = MakeBox::from_corners(&Pnt::new(0.0, 0.0, -7.0), &Pnt::new(10.0, 7.0, 13.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let t_box = MakeBox::from_corners(&Pnt::new(0.0, -13.0, -7.0), &Pnt::new(10.0, 7.0, 0.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let c1 = Fuse::new(w, w_box).shape().clone();
+    let c2 = Fuse::new(t, t_box).shape().clone();
+    let cutters = Fuse::new(c1, c2).shape().clone();
+    let base = Cut::new(block, cutters).shape().clone();
+
+    let pick = Pnt::new(5.0, -5.0, 5.0);
+    let v_pick = MakeVertex::new(&pick).into_shape();
+    let edges = all_edges(&base);
+    let mut cyl_edges = Vec::new();
+    for e in &edges {
+        if let Ok(dist) = DistShapeShape::new(e.as_shape(), &v_pick, ExtFlag::Min, ExtAlgo::Grad, 1) {
+            if let Ok(d) = dist.value() {
+                if d < 3.0 {
+                    let (v0, v1) = top_exp::vertices(e, false);
+                    eprintln!("  dies_out edge near pick: d={d:.4} v0={:?} v1={:?}", bt::pnt(&v0), bt::pnt(&v1));
+                    cyl_edges.push((d, e.clone()));
+                }
+            }
+        }
+    }
+    cyl_edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let target = cyl_edges[0].1.clone();
+    let mut mk = MakeFillet::new(base);
+    mk.add_radius(2.0, &target);
+    mk.build();
+    eprintln!("dies_out both=true result: done={} err={:?}", mk.is_done(), mk.last_error());
+
+    // 2. sloped_rim 4-conic circle (using BezierCurve::new_rational like adapter!)
+    use occt_geom::BezierCurve;
+    let p_a = Pnt::new(-9.0, 9.0, 0.0);
+    let p_b = Pnt::new(9.0, 9.0, 0.0);
+    let p_c = Pnt::new(9.0, 9.0, 7.5 - 9.0 / 4.0);
+    let p_d = Pnt::new(-9.0, 9.0, 7.5 + 9.0 / 4.0);
+    let mut mw_b = MakeWire::new();
+    for (q0, q1) in [(p_a, p_b), (p_b, p_c), (p_c, p_d), (p_d, p_a)] {
+        mw_b.add_edge(MakeEdge::from_points(&q0, &q1).unwrap().edge().unwrap()).unwrap();
+    }
+    let pln_b = Arc::new(Surface::Plane(Plane::new(
+        Ax3::new(Pnt::new(0.0, 9.0, 0.0), Dir::new(0.0, -1.0, 0.0).unwrap(), Dir::new(1.0, 0.0, 0.0).unwrap()).unwrap(),
+    )));
+    let f_b = MakeFace::surface_wire(&pln_b, mw_b.wire().unwrap(), true).unwrap().face_result().unwrap().clone();
+    let sblock = MakePrism::new(f_b.as_shape(), &Vec3::new(0.0, -18.0, 0.0), false, true).unwrap().shape.clone();
+
+    let r = 3.0;
+    let w_q = std::f64::consts::FRAC_1_SQRT_2;
+    let quads = [
+        (Pnt::new(r, 0.0, 0.0), Pnt::new(r, r, 0.0), Pnt::new(0.0, r, 0.0)),
+        (Pnt::new(0.0, r, 0.0), Pnt::new(-r, r, 0.0), Pnt::new(-r, 0.0, 0.0)),
+        (Pnt::new(-r, 0.0, 0.0), Pnt::new(-r, -r, 0.0), Pnt::new(0.0, -r, 0.0)),
+        (Pnt::new(0.0, -r, 0.0), Pnt::new(r, -r, 0.0), Pnt::new(r, 0.0, 0.0)),
+    ];
+    let mut mw_c = MakeWire::new();
+    for (qa, qm, qb) in quads {
+        let c = Arc::new(Curve::Bezier(
+            BezierCurve::new_rational(vec![qa, qm, qb], vec![1.0, w_q, 1.0]).unwrap(),
+        ));
+        mw_c.add_edge(MakeEdge::curve(&c).unwrap().edge().unwrap()).unwrap();
+    }
+    let pln_xy = Arc::new(Surface::Plane(Plane::new(
+        Ax3::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap(), Dir::new(1.0, 0.0, 0.0).unwrap()).unwrap(),
+    )));
+    let f_c = MakeFace::surface_wire(&pln_xy, mw_c.wire().unwrap(), true).unwrap().face_result().unwrap().clone();
+    let boss = MakePrism::new(f_c.as_shape(), &Vec3::new(0.0, 0.0, 16.0), false, true).unwrap().shape.clone();
+    let sloped_base = Fuse::new(sblock, boss).shape().clone();
+
+    let mut rim_edges = Vec::new();
+    for e in all_edges(&sloped_base) {
+        if let Ok((Some(c), a, b)) = bt::curve_transformed(&e) {
+            if let Ok(pm) = c.d0(0.5 * (a + b)) {
+                let z_exp = 7.5 - pm.x() / 4.0;
+                if (pm.z() - z_exp).abs() < 1e-3 && (pm.x().hypot(pm.y()) - r).abs() < 1e-2 {
+                    rim_edges.push(e);
+                }
+            }
+        }
+    }
+    eprintln!("sloped_rim 4-conic (Bezier) found {} rim edges", rim_edges.len());
+    let mut mk2 = MakeFillet::new(sloped_base);
+    mk2.add_radius(1.0, &rim_edges[0]);
+    mk2.build();
+    eprintln!("sloped_rim 4-conic (Bezier, 1 seed) result: done={} err={:?}", mk2.is_done(), mk2.last_error());
+}
+

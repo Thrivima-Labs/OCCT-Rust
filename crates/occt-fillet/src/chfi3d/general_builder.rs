@@ -5911,7 +5911,7 @@ fn plan_execution_steps(prepared: &[PreparedSpec]) -> Vec<ExecutionStep> {
         };
 
         consumed[seed_idx] = true;
-        if *is_self_closed || variable {
+        if *is_self_closed {
             steps.push(ExecutionStep::RollingBallChain {
                 spec_indices: vec![seed_idx],
                 reversed_flags: vec![false],
@@ -5920,6 +5920,112 @@ fn plan_execution_steps(prepared: &[PreparedSpec]) -> Vec<ExecutionStep> {
                 is_fillet,
                 r1,
                 r2,
+            });
+            continue;
+        }
+        if variable {
+            // Group open variable-radius RollingBall segments that share the SAME face pair
+            // `(f1_fp, f2_fp)` with continuous matching radii at their shared vertices!
+            let same_face_pair = |a1: &FaceFingerprint, a2: &FaceFingerprint| -> bool {
+                (a1.matches(f1_fp) && a2.matches(f2_fp)) || (a1.matches(f2_fp) && a2.matches(f1_fp))
+            };
+            let mut chain_indices = vec![seed_idx];
+            let mut chain_rev = vec![false];
+            let mut head_pt = *p_start;
+            let mut tail_pt = *p_end;
+            let mut r_head = r1;
+            let mut r_tail = r2;
+
+            // Extend forward from tail_pt.
+            loop {
+                let mut found = None;
+                for j in 0..prepared.len() {
+                    if consumed[j] {
+                        continue;
+                    }
+                    if let (
+                        PreparedGeom::RollingBall {
+                            p_start: ps,
+                            p_end: pe,
+                            f1_fp: g1,
+                            f2_fp: g2,
+                            is_convex: ic,
+                            is_self_closed: false,
+                            ..
+                        },
+                        OpParams::Fillet { r1: jr1, r2: jr2, variable: true, .. },
+                    ) = (&prepared[j].geom, &prepared[j].op)
+                    {
+                        if *ic == *is_convex && same_face_pair(g1, g2) {
+                            if tail_pt.distance(ps) < 1e-3 && (*jr1 - r_tail).abs() < 1e-3 {
+                                found = Some((j, false, *pe, *jr2));
+                                break;
+                            } else if tail_pt.distance(pe) < 1e-3 && (*jr2 - r_tail).abs() < 1e-3 {
+                                found = Some((j, true, *ps, *jr1));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some((j, rev, new_tail, new_rt)) = found {
+                    consumed[j] = true;
+                    chain_indices.push(j);
+                    chain_rev.push(rev);
+                    tail_pt = new_tail;
+                    r_tail = new_rt;
+                } else {
+                    break;
+                }
+            }
+            // Extend backward from head_pt.
+            loop {
+                let mut found = None;
+                for j in 0..prepared.len() {
+                    if consumed[j] {
+                        continue;
+                    }
+                    if let (
+                        PreparedGeom::RollingBall {
+                            p_start: ps,
+                            p_end: pe,
+                            f1_fp: g1,
+                            f2_fp: g2,
+                            is_convex: ic,
+                            is_self_closed: false,
+                            ..
+                        },
+                        OpParams::Fillet { r1: jr1, r2: jr2, variable: true, .. },
+                    ) = (&prepared[j].geom, &prepared[j].op)
+                    {
+                        if *ic == *is_convex && same_face_pair(g1, g2) {
+                            if head_pt.distance(pe) < 1e-3 && (*jr2 - r_head).abs() < 1e-3 {
+                                found = Some((j, false, *ps, *jr1));
+                                break;
+                            } else if head_pt.distance(ps) < 1e-3 && (*jr1 - r_head).abs() < 1e-3 {
+                                found = Some((j, true, *pe, *jr2));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some((j, rev, new_head, new_rh)) = found {
+                    consumed[j] = true;
+                    chain_indices.insert(0, j);
+                    chain_rev.insert(0, rev);
+                    head_pt = new_head;
+                    r_head = new_rh;
+                } else {
+                    break;
+                }
+            }
+            steps.push(ExecutionStep::RollingBallChain {
+                spec_indices: chain_indices,
+                reversed_flags: chain_rev,
+                is_closed: false,
+                is_convex: *is_convex,
+                is_fillet: true,
+                r1: r_head,
+                r2: r_tail,
             });
             continue;
         }
