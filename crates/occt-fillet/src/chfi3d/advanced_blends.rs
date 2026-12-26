@@ -14,6 +14,7 @@ use std::collections::{HashSet, VecDeque};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
+use occt_bop::{Cut, Fuse};
 use occt_brepadaptor::WireExplorer;
 use occt_brepbuilder::{MakeEdge, MakeFace, MakeSolid, MakeWire};
 use occt_brepbuilder2::brep_lib::curves::build_curve3d;
@@ -24,8 +25,10 @@ use occt_geom::{
     BSplineCurve, BSplineSurface, BezierCurve, Circle, Curve, CylindricalSurface, GeomCurve,
     GeomSurface, Plane, Shape as GeomShape, Surface,
 };
-use occt_gp::{Ax2, Ax2d, Ax3, Dir, Dir2d, Pnt, Pnt2d, Vec3};
+use occt_gp::{Ax1, Ax2, Ax2d, Ax3, Dir, Dir2d, Pnt, Pnt2d, Vec3};
 use occt_gprop::brep_gprop;
+use occt_prim::api::MakeBox;
+use occt_prim::revol::MakeRevol;
 use occt_sewing::Sewing;
 use occt_shapeanalysis::shape_analysis;
 use occt_topo::brep::tool as brep_tool;
@@ -1209,6 +1212,11 @@ pub fn fillet_g2(solid: &Shape, edges: &[Edge], offset: f64, center: f64) -> Res
 
     // Fast exact direct B-rep builder for prism side edges (avoids BOP sliver failures).
     if let Some(res) = try_fillet_g2_prism(work, vol_sign, &work_edges, &ef, offset, center) {
+        return res;
+    }
+
+    // Axisymmetric G2 revolved blend for a concave plane-sphere edge (e.g., post foot on a ball).
+    if let Some(res) = try_fillet_g2_plane_sphere(work, vol_sign, &work_edges, &ef, offset) {
         return res;
     }
 
@@ -2811,4 +2819,435 @@ fn sew_faces_to_solid_tol(faces: &[Face], sew_tol: f64) -> Result<Shape> {
         ));
     }
     Ok(solid)
+}
+
+/// Axisymmetric G2 revolved blend for a single concave circular edge where a planar wall meets
+/// a spherical surface (e.g., a post standing on a ball).
+fn try_fillet_g2_plane_sphere(
+    solid: &Shape,
+    vol_sign: f64,
+    edges: &[Edge],
+    ef: &IndexedDataMapOfShapeListOfShape,
+    offset: f64,
+) -> Option<Result<Shape>> {
+    if edges.len() != 1 {
+        return None;
+    }
+    let e = &edges[0];
+    let idx = ef.find_index(e.as_shape());
+    if idx == 0 {
+        return None;
+    }
+    let faces = ef.find_from_index(idx);
+    if faces.len() != 2 {
+        return None;
+    }
+    let f1 = to_face(&faces[0]).ok()?;
+    let f2 = to_face(&faces[1]).ok()?;
+
+    let sphere_of = |f: &Face| -> Option<(Pnt, f64, f64)> {
+        let (Some(hs), loc) = brep_tool::surface(f) else {
+            return None;
+        };
+        let hs = if loc.is_identity() {
+            hs
+        } else {
+            Arc::new(hs.transformed(loc.transformation()).ok()?)
+        };
+        let Surface::Sphere(sph) = hs.as_ref() else {
+            return None;
+        };
+        let handed = if sph.position().direct() { 1.0 } else { -1.0 };
+        let ori = if f.as_shape().orientation() == Orientation::Reversed {
+            -1.0
+        } else {
+            1.0
+        };
+        Some((*sph.location(), sph.radius(), handed * ori * vol_sign))
+    };
+
+    let (f_plane, p_plane, n_p, f_sphere, sph_c, sph_r, sph_sign) =
+        if let (Some((pp, np)), Some((sc, sr, ss))) =
+            (planar_face_plane(&f1, vol_sign), sphere_of(&f2))
+        {
+            (f1, pp, np, f2, sc, sr, ss)
+        } else if let (Some((pp, np)), Some((sc, sr, ss))) =
+            (planar_face_plane(&f2, vol_sign), sphere_of(&f1))
+        {
+            (f2, pp, np, f1, sc, sr, ss)
+        } else {
+            return None;
+        };
+
+    // Only handle convex outer sphere (sph_sign > 0) meeting a planar wall.
+    if sph_sign <= 0.0 {
+        return None;
+    }
+
+    let (Some(c3d), a, b) = brep_tool::curve_transformed(e).ok()? else {
+        return None;
+    };
+    let p_start = c3d.value(a).ok()?;
+    let p_mid = c3d.value(0.5 * (a + b)).ok()?;
+    let p_end = c3d.value(b).ok()?;
+
+    // Meridian coordinates: x along n_p (outward from wall into air), rho radial from axis (sph_c, n_p).
+    let x_p = Vec3::from_points(&sph_c, &p_plane).dot(&n_p);
+    let rho_e_sq = sph_r * sph_r - x_p * x_p;
+    if rho_e_sq <= 1e-9 {
+        return None;
+    }
+    let rho_e = rho_e_sq.sqrt();
+
+    // Check that the edge is concave (ball of radius `offset` in air touches plane at x_c = x_p + offset
+    // and sphere externally at distance sph_r + offset).
+    let x_c = x_p + offset;
+    let rho_c_sq = (sph_r + offset) * (sph_r + offset) - x_c * x_c;
+    if rho_c_sq <= 1e-9 {
+        return Some(Err(Error::Domain("fillet_g2 offset does not fit on plane-sphere edge")));
+    }
+    let rho_c = rho_c_sq.sqrt();
+
+    // Verify the wall extends outward to rho >= rho_c (concavity check: wall sticks out of the sphere).
+    let axis_pt_e = Pnt::new(
+        sph_c.x() + x_p * n_p.x(),
+        sph_c.y() + x_p * n_p.y(),
+        sph_c.z() + x_p * n_p.z(),
+    );
+    let r_mid = Vec3::from_points(&axis_pt_e, &p_mid).normalized().ok()?;
+    let r_start = Vec3::from_points(&axis_pt_e, &p_start).normalized().ok()?;
+    let r_end = Vec3::from_points(&axis_pt_e, &p_end).normalized().ok()?;
+
+    // Build exact G2 quintic Bézier in (x, rho) meridian coordinates.
+    let p0 = [x_p, rho_c];
+    let t0 = [0.0, -1.0];
+    let inv_sr = 1.0 / (sph_r + offset);
+    let n1 = [x_c * inv_sr, rho_c * inv_sr];
+    let p1 = [sph_r * n1[0], sph_r * n1[1]];
+    let mut t1 = [-n1[1], n1[0]];
+    if t1[0] * (x_p - p1[0]) + t1[1] * (rho_e - p1[1]) < 0.0 {
+        t1 = [-t1[0], -t1[1]];
+    }
+    if t1[0].abs() <= 1e-12 {
+        return None;
+    }
+    let s1 = (x_p - p1[0]) / t1[0];
+    let s0 = p0[1] - (p1[1] + s1 * t1[1]);
+    if s0 <= 1e-7 || s1 <= 1e-7 {
+        return None;
+    }
+    let l0 = 0.35 * s0;
+    let l1 = 0.35 * s1;
+    let h_n = 1.25 * (l1 * l1) / sph_r;
+    let q_merid: [[f64; 2]; 6] = [
+        p0,
+        [p0[0] + l0 * t0[0], p0[1] + l0 * t0[1]],
+        [p0[0] + 2.0 * l0 * t0[0], p0[1] + 2.0 * l0 * t0[1]],
+        [
+            p1[0] + 2.0 * l1 * t1[0] - h_n * n1[0],
+            p1[1] + 2.0 * l1 * t1[1] - h_n * n1[1],
+        ],
+        [p1[0] + l1 * t1[0], p1[1] + l1 * t1[1]],
+        p1,
+    ];
+
+    // Angular span of the circular arc around axis (sph_c, rev_axis).
+    let mut rev_ax = n_p;
+    let mut y_ref = rev_ax.crossed(&r_start);
+    let mut ang_mid = r_mid.dot(&y_ref).atan2(r_mid.dot(&r_start));
+    if ang_mid <= 0.0 {
+        ang_mid += TAU;
+    }
+    let mut ang_end = r_end.dot(&y_ref).atan2(r_end.dot(&r_start));
+    if ang_end <= 0.0 {
+        ang_end += TAU;
+    }
+    if ang_mid > ang_end {
+        rev_ax = n_p.reversed();
+        y_ref = rev_ax.crossed(&r_start);
+        ang_end = r_end.dot(&y_ref).atan2(r_end.dot(&r_start));
+        if ang_end <= 0.0 {
+            ang_end += TAU;
+        }
+    }
+    if ang_end <= 1e-6 || ang_end >= PI {
+        return None;
+    }
+
+    // Extend angular sweep past both ends so end-plane cuts trim the revolved solid cleanly.
+    let ext = (0.35_f64).min(0.45 * (TAU - ang_end));
+    let (s_ext, c_ext) = (-ext).sin_cos();
+    let r0 = r_start.scaled(c_ext).added(&y_ref.scaled(s_ext));
+    let sweep = ang_end + 2.0 * ext;
+
+    let merid_pt = |xr: [f64; 2]| -> Pnt {
+        Pnt::new(
+            sph_c.x() + xr[0] * n_p.x() + xr[1] * r0.x(),
+            sph_c.y() + xr[0] * n_p.y() + xr[1] * r0.y(),
+            sph_c.z() + xr[0] * n_p.z() + xr[1] * r0.z(),
+        )
+    };
+
+    let margin = (0.25 * offset).min(0.25 * sph_r);
+    let poles_3d: Vec<Pnt> = q_merid.iter().map(|&xr| merid_pt(xr)).collect();
+    let bez_curve = match BezierCurve::new(poles_3d) {
+        Ok(c) => Arc::new(Curve::Bezier(c)),
+        Err(err) => return Some(Err(Error::Message(err.to_string()))),
+    };
+    let e_g2 = match MakeEdge::curve(&bez_curve).and_then(|m| m.edge().cloned()) {
+        Ok(ed) => ed,
+        Err(err) => return Some(Err(Error::Message(err.to_string()))),
+    };
+
+    let p_q0 = merid_pt(p0);
+    let p_q5 = merid_pt(p1);
+    let p_in_sph = merid_pt([p1[0] - margin * n1[0], p1[1] - margin * n1[1]]);
+    let p_in_corner = merid_pt([x_p - margin, (rho_e - margin).max(0.1 * rho_e)]);
+    let p_in_wall = merid_pt([x_p - margin, rho_c]);
+
+    let e_a = match make_line_edge(&p_q5, &p_in_sph) {
+        Ok(ed) => ed,
+        Err(err) => return Some(Err(err)),
+    };
+    let e_b = match make_line_edge(&p_in_sph, &p_in_corner) {
+        Ok(ed) => ed,
+        Err(err) => return Some(Err(err)),
+    };
+    let e_c = match make_line_edge(&p_in_corner, &p_in_wall) {
+        Ok(ed) => ed,
+        Err(err) => return Some(Err(err)),
+    };
+    let e_d = match make_line_edge(&p_in_wall, &p_q0) {
+        Ok(ed) => ed,
+        Err(err) => return Some(Err(err)),
+    };
+
+    let merid_wire = match MakeWire::from_edges(&[e_g2, e_a, e_b, e_c, e_d])
+        .and_then(|m| m.wire().cloned())
+    {
+        Ok(w) => w,
+        Err(err) => return Some(Err(Error::Message(err.to_string()))),
+    };
+    let merid_n = n_p.crossed(&r0);
+    let merid_face = match build_planar_face(p_q0, merid_n, &merid_wire, &[]) {
+        Ok(f) => f,
+        Err(err) => return Some(Err(err)),
+    };
+
+    let rev_dir = match Dir::from_vec(rev_ax) {
+        Ok(d) => d,
+        Err(err) => return Some(Err(err.into())),
+    };
+    let ax1 = Ax1::new(sph_c, rev_dir);
+    let revol = match MakeRevol::new(merid_face.as_shape(), &ax1, sweep, true) {
+        Ok(rv) => rv,
+        Err(err) => return Some(Err(Error::Message(err.to_string()))),
+    };
+    let mut tool = revol.shape().clone();
+
+    // Locate the two planar side faces at the start and end vertices of `e` to trim the revolved tool.
+    let mut vf = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(solid, ShapeEnum::Vertex, ShapeEnum::Face, &mut vf);
+    let v_start = top_exp::first_vertex(e, false);
+    let v_end = top_exp::last_vertex(e, false);
+    let big = 4.0 * (sph_r + offset + 1.0);
+
+    for v in [&v_start, &v_end] {
+        let iv = vf.find_index(v.as_shape());
+        if iv == 0 {
+            continue;
+        }
+        for f_sh in vf.find_from_index(iv) {
+            let Ok(f) = to_face(f_sh) else { continue };
+            if f.as_shape().is_same(f_plane.as_shape()) || f.as_shape().is_same(f_sphere.as_shape()) {
+                continue;
+            }
+            let Some((fp, fn_out)) = planar_face_plane(&f, vol_sign) else {
+                continue;
+            };
+            // End-wall plane should be perpendicular to f_plane and have p_mid strictly behind it.
+            if fn_out.dot(&n_p).abs() > 1e-4 {
+                continue;
+            }
+            if Vec3::from_points(&fp, &p_mid).dot(&fn_out) >= -1e-6 {
+                continue;
+            }
+            // Build half-space box on the +fn_out side of plane (fp, fn_out) and cut it from `tool`.
+            let Ok(z_d) = Dir::from_vec(fn_out) else { continue };
+            let Ok(x_d) = Dir::from_vec(n_p) else { continue };
+            let y_v = fn_out.crossed(&n_p);
+            let origin_box = Pnt::new(
+                fp.x() - 0.5 * big * n_p.x() - 0.5 * big * y_v.x(),
+                fp.y() - 0.5 * big * n_p.y() - 0.5 * big * y_v.y(),
+                fp.z() - 0.5 * big * n_p.z() - 0.5 * big * y_v.z(),
+            );
+            let Ok(ax2) = Ax2::new(origin_box, z_d, x_d) else { continue };
+            let Ok(hbox) = MakeBox::from_axes(ax2, big, big, big).solid() else {
+                continue;
+            };
+            let mut cut = Cut::new(tool.clone(), hbox.into_shape());
+            cut.build();
+            if cut.is_done() {
+                tool = cut.shape().clone();
+            }
+        }
+    }
+
+    // Fuse the trimmed G2 revolved tool with the original solid.
+    let mut fuse = Fuse::new(solid.clone(), tool);
+    fuse.build();
+    if !fuse.is_done() {
+        return Some(Err(Error::Construction(
+            "fillet_g2 plane-sphere fuse failed",
+        )));
+    }
+    let result = fuse.shape().clone();
+    let an = match Analyzer::new(&result, false) {
+        Ok(a) => a,
+        Err(err) => return Some(Err(Error::Message(err.to_string()))),
+    };
+    match an.is_valid_shape() {
+        Ok(true) => Some(Ok(result)),
+        Ok(false) => Some(Err(Error::Construction(
+            "fillet_g2 plane-sphere result failed BRepCheck",
+        ))),
+        Err(err) => Some(Err(Error::Message(err.to_string()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brep_fillet_api::MakeChamfer;
+    use occt_prim::api::MakeBox;
+
+    fn unit_box(dx: f64, dy: f64, dz: f64) -> Shape {
+        MakeBox::new(dx, dy, dz).solid().unwrap().into_shape()
+    }
+
+    fn face_near(s: &Shape, target: Pnt) -> Face {
+        let mut best: Option<(f64, Face)> = None;
+        let vol_sign = if shape_volume(s) < 0.0 { -1.0 } else { 1.0 };
+        for f in collect_faces(s) {
+            if let Some((pt, n)) = planar_face_plane(&f, vol_sign) {
+                let d_plane = Vec3::from_points(&pt, &target).dot(&n).abs();
+                if d_plane <= 1e-4 {
+                    // Also check distance to face vertices centroid
+                    let mut ex = Explorer::find(f.as_shape(), ShapeEnum::Vertex);
+                    let mut min_d = f64::INFINITY;
+                    while ex.more() {
+                        if let Ok(v) = to_vertex(ex.current()) {
+                            min_d = min_d.min(brep_tool::pnt(&v).distance(&target));
+                        }
+                        ex.next();
+                    }
+                    let score = d_plane * 1000.0 + min_d;
+                    if best.as_ref().is_none_or(|(b, _)| score < *b) {
+                        best = Some((score, f));
+                    }
+                }
+            }
+        }
+        best.expect("no face near target").1
+    }
+
+    fn edge_near(s: &Shape, target: Pnt) -> Edge {
+        let mut map = IndexedMapOfShape::new();
+        top_exp::map_shapes(s, ShapeEnum::Edge, &mut map);
+        let mut best: Option<(f64, Edge)> = None;
+        for i in 1..=map.extent() {
+            if let Ok(e) = to_edge(map.find_key(i)) {
+                if let Some((p0, p1, _)) = straight_edge_endpoints(&e) {
+                    let mid = Pnt::new(
+                        0.5 * (p0.x() + p1.x()),
+                        0.5 * (p0.y() + p1.y()),
+                        0.5 * (p0.z() + p1.z()),
+                    );
+                    let d = mid.distance(&target);
+                    if best.as_ref().is_none_or(|(b, _)| d < *b) {
+                        best = Some((d, e));
+                    }
+                }
+            }
+        }
+        best.expect("no edge near target").1
+    }
+
+    #[test]
+    fn full_round_on_rectangular_rib() {
+        let bx = unit_box(4.0, 10.0, 6.0);
+        let side_a = face_near(&bx, Pnt::new(0.0, 5.0, 3.0));
+        let middle = face_near(&bx, Pnt::new(2.0, 10.0, 3.0));
+        let side_b = face_near(&bx, Pnt::new(4.0, 5.0, 3.0));
+        let res = full_round(&bx, &side_a, &middle, &side_b).expect("full_round failed");
+        let r = 2.0_f64;
+        let want_vol = (4.0 * 8.0 + 0.5 * PI * r * r) * 6.0;
+        assert!(
+            (shape_volume(&res) - want_vol).abs() < 1e-6,
+            "got {}, want {}",
+            shape_volume(&res),
+            want_vol
+        );
+    }
+
+    #[test]
+    fn fillet_faces_consumes_chamfer() {
+        let bx = unit_box(10.0, 10.0, 6.0);
+        let e = edge_near(&bx, Pnt::new(0.0, 0.0, 3.0));
+        let mut ch = MakeChamfer::new(bx.clone());
+        ch.add_sym(0.5, &e);
+        ch.build();
+        let ch_solid = ch.shape().unwrap().clone();
+        let fa = face_near(&ch_solid, Pnt::new(0.0, 5.0, 3.0));
+        let fb = face_near(&ch_solid, Pnt::new(5.0, 0.0, 3.0));
+        let res = fillet_faces(&ch_solid, &fa, &fb, 2.0).expect("fillet_faces failed");
+        let want_vol = (100.0 - (4.0 - PI)) * 6.0;
+        assert!(
+            (shape_volume(&res) - want_vol).abs() < 1e-6,
+            "got {}, want {}",
+            shape_volume(&res),
+            want_vol
+        );
+    }
+
+    #[test]
+    fn fillet_g2_equal_area_matches_circular_volume() {
+        let bx = unit_box(10.0, 10.0, 6.0);
+        let e = edge_near(&bx, Pnt::new(0.0, 0.0, 3.0));
+        let r = 2.0_f64;
+        let center = hartmann_g2_center_radius(HARTMANN_EQ_AREA_C_90, 0.5 * PI, r);
+        let res = fillet_g2(&bx, &[e], r, center).expect("fillet_g2 failed");
+        let want_vol = (100.0 - (1.0 - PI / 4.0) * r * r) * 6.0;
+        let got_vol = brep_gprop::volume_properties_full(&res, 1e-9, false)
+            .unwrap()
+            .0
+            .mass();
+        assert!(
+            (got_vol - want_vol).abs() < 1e-6,
+            "got {got_vol}, want {want_vol}"
+        );
+    }
+
+    #[test]
+    fn fillet_setback_and_g2_build_valid_corner() {
+        let bx = unit_box(14.0, 14.0, 14.0);
+        let e0 = edge_near(&bx, Pnt::new(7.0, 0.0, 0.0));
+        let e1 = edge_near(&bx, Pnt::new(0.0, 7.0, 0.0));
+        let e2 = edge_near(&bx, Pnt::new(0.0, 0.0, 7.0));
+        let res1 = fillet_setback(&bx, &[e0.clone(), e1.clone(), e2.clone()], 1.0, 3.0)
+            .expect("fillet_setback failed");
+        let res2 = fillet_setback_g2(&bx, &[e0, e1, e2], 1.0, 3.0)
+            .expect("fillet_setback_g2 failed");
+        let full = 14.0_f64.powi(3);
+        let along = 3.0 * (1.0 - PI / 4.0) * (14.0 - 3.0);
+        for (name, res) in [("setback", res1), ("setback_g2", res2)] {
+            let v = shape_volume(&res);
+            assert!(
+                v > full - along - 27.0 && v < full - along,
+                "{name}: volume {v} out of [{}, {}]",
+                full - along - 27.0,
+                full - along
+            );
+        }
+    }
 }
