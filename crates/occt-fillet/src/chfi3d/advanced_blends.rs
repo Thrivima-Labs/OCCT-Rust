@@ -16,12 +16,15 @@ use std::sync::Arc;
 
 use occt_brepadaptor::WireExplorer;
 use occt_brepbuilder::{MakeEdge, MakeFace, MakeSolid, MakeWire};
+use occt_brepbuilder2::brep_lib::curves::build_curve3d;
 use occt_brepbuilder2::modifier::Unplaced;
 use occt_check::Analyzer;
+use occt_geom::geom2d::{BSplineCurve2d, Curve2d, Line2d};
 use occt_geom::{
-    BSplineSurface, BezierCurve, Circle, Curve, CylindricalSurface, GeomCurve, Plane, Surface,
+    BSplineCurve, BSplineSurface, BezierCurve, Circle, Curve, CylindricalSurface, GeomCurve,
+    GeomSurface, Plane, Shape as GeomShape, Surface,
 };
-use occt_gp::{Ax2, Ax3, Dir, Pnt, Vec3};
+use occt_gp::{Ax2, Ax2d, Ax3, Dir, Dir2d, Pnt, Pnt2d, Vec3};
 use occt_gprop::brep_gprop;
 use occt_sewing::Sewing;
 use occt_shapeanalysis::shape_analysis;
@@ -1744,4 +1747,1068 @@ fn try_fillet_g2_prism(
     final_faces.extend(g2_faces);
 
     Some(sew_faces_to_solid(&final_faces))
+}
+
+// ============================================================================
+// 4 & 5. fillet_setback and fillet_setback_g2
+// ============================================================================
+
+/// Equal-area Hartmann order-2 G2 thumbweight parameter `c = 1 - w` for a 90° corner (`alpha = pi/2`).
+/// Computed so the Hartmann order-2 section removes the exact same area `(1 - pi/4)*r^2` as the
+/// circular fillet of radius `r`.
+const HARTMANN_EQ_AREA_C_90: f64 = 1.525_212_404_587_441;
+
+/// Evaluates the Hartmann order-2 G2 section `(alpha(t), beta(t))` in `[0, 1]^2` for parameter
+/// `c = 1 - w > 0`.
+fn hartmann_g2_eval(c: f64, t: f64) -> (f64, f64) {
+    let s = 1.0 - t;
+    let s3 = s * s * s;
+    let t3 = t * t * t;
+    let f = s3 / (s3 + t3);
+    let a = f * c * s / (c * s + t);
+    let b = (1.0 - f) * c * t / (s + c * t);
+    (a, b)
+}
+
+/// Evaluates the unit G2 profile function `psi_g2(u)` on `[0, 1]` satisfying:
+/// - `psi_g2(u) = 0` for `u >= 1`, with `psi_g2'(1) = psi_g2''(1) = psi_g2'''(1) = 0`
+/// - `psi_g2(0) = 1`
+/// - `psi_g2(alpha(t)) + psi_g2(beta(t)) = 1` identically along the equal-area Hartmann G2 curve
+/// - `C^3` smooth at the midpoint `u = m`.
+struct HartmannG2Profile {
+    c: f64,
+    m: f64,
+    k_p: f64,
+}
+
+impl HartmannG2Profile {
+    fn equal_area_90() -> Self {
+        let c = HARTMANN_EQ_AREA_C_90;
+        let m = hartmann_g2_eval(c, 0.5).0;
+        let q = (c - 1.0) / (c + 1.0);
+        let big_a = c / (2.0 * (1.0 + c));
+        let a1 = -2.0 * big_a * (4.0 - q);
+        let a2 = 8.0 * big_a * (3.0 - 4.0 * q + q * q);
+        let phi2_m = 2.0 * a2 / (a1 * a1);
+        let lam = 0.5 * phi2_m * (1.0 - m);
+        let k_p = (6.0 - 2.0 * lam) / (4.0 - 0.5 * lam);
+        Self { c, m, k_p }
+    }
+
+    fn eval_poly(&self, x: f64) -> f64 {
+        let x4 = x * x * x * x;
+        0.5 * x4 * (1.0 + self.k_p * (1.0 - x))
+    }
+
+    fn psi(&self, u: f64) -> f64 {
+        if u >= 1.0 {
+            return 0.0;
+        }
+        if u <= 0.0 {
+            return 1.0;
+        }
+        if u >= self.m {
+            let x = (1.0 - u) / (1.0 - self.m);
+            return self.eval_poly(x);
+        }
+        let (mut lo, mut hi) = (0.0_f64, 0.5_f64);
+        for _ in 0..55 {
+            let mid = 0.5 * (lo + hi);
+            if hartmann_g2_eval(self.c, mid).1 < u {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let a = hartmann_g2_eval(self.c, 0.5 * (lo + hi)).0;
+        let x = (1.0 - a) / (1.0 - self.m);
+        1.0 - self.eval_poly(x)
+    }
+}
+
+/// Solves a tridiagonal linear system `(sub, diag, sup) * x = rhs` via Thomas algorithm.
+fn solve_tridiagonal(sub: &[f64], diag: &[f64], sup: &[f64], rhs: &[f64]) -> Vec<f64> {
+    let n = diag.len();
+    let mut c_prime = vec![0.0; n];
+    let mut d_prime = vec![0.0; n];
+    c_prime[0] = sup[0] / diag[0];
+    d_prime[0] = rhs[0] / diag[0];
+    for i in 1..n {
+        let denom = diag[i] - sub[i] * c_prime[i - 1];
+        c_prime[i] = if i + 1 < n { sup[i] / denom } else { 0.0 };
+        d_prime[i] = (rhs[i] - sub[i] * d_prime[i - 1]) / denom;
+    }
+    let mut x = vec![0.0; n];
+    x[n - 1] = d_prime[n - 1];
+    for i in (0..n - 1).rev() {
+        x[i] = d_prime[i] - c_prime[i] * x[i + 1];
+    }
+    x
+}
+
+/// 1D clamped cubic B-spline interpolation on `n >= 4` uniform samples on `[0, 1]` with exact
+/// end derivatives `(dy0, dy1)`. Returns `n + 2` poles for knots `[0,0,0,0, h, ..., 1-h, 1,1,1,1]`.
+fn clamp_cubic_bspline_1d(ys: &[f64], dy0: f64, dy1: f64) -> Vec<f64> {
+    let n = ys.len();
+    let h = 1.0 / (n - 1) as f64;
+    let c0 = ys[0];
+    let c1 = ys[0] + (h / 3.0) * dy0;
+    let cn = ys[n - 1] - (h / 3.0) * dy1;
+    let cn1 = ys[n - 1];
+    let m = n - 2;
+    let mut sub = vec![1.0 / 6.0; m];
+    let mut diag = vec![4.0 / 6.0; m];
+    let mut sup = vec![1.0 / 6.0; m];
+    let mut rhs = vec![0.0; m];
+    for i in 0..m {
+        rhs[i] = ys[i + 1];
+    }
+    sub[0] = 0.0;
+    diag[0] = 7.0 / 12.0;
+    rhs[0] -= 0.25 * c1;
+    sup[m - 1] = 0.0;
+    diag[m - 1] = 7.0 / 12.0;
+    rhs[m - 1] -= 0.25 * cn;
+
+    let c_int = solve_tridiagonal(&sub, &diag, &sup, &rhs);
+    let mut poles = Vec::with_capacity(n + 2);
+    poles.push(c0);
+    poles.push(c1);
+    poles.extend(c_int);
+    poles.push(cn);
+    poles.push(cn1);
+    poles
+}
+
+/// Uniform clamped cubic knot vector `(knots, mults)` for `n` samples on `[0, 1]` (`n + 2` poles).
+fn clamped_cubic_knots(n: usize) -> (Vec<f64>, Vec<i32>) {
+    let knots: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
+    let mut mults = vec![1i32; n];
+    mults[0] = 4;
+    mults[n - 1] = 4;
+    (knots, mults)
+}
+
+/// Rounds `edges` by circular fillets of `radius`, except at every corner where three named edges
+/// meet, where each fillet stops `setback` short of the corner and a smooth symmetric patch closes
+/// the corner.
+pub fn fillet_setback(solid: &Shape, edges: &[Edge], radius: f64, setback: f64) -> Result<Shape> {
+    fillet_setback_impl(solid, edges, radius, setback, false)
+}
+
+/// Curvature-continuous (G2) setback corner fillet: each fillet uses the Hartmann order-2
+/// equal-area G2 section of tangent offset `radius`, stopping `setback` short of each three-edge
+/// corner, closed by a curvature-continuous symmetric corner patch.
+pub fn fillet_setback_g2(
+    solid: &Shape,
+    edges: &[Edge],
+    radius: f64,
+    setback: f64,
+) -> Result<Shape> {
+    fillet_setback_impl(solid, edges, radius, setback, true)
+}
+
+fn fillet_setback_impl(
+    solid: &Shape,
+    edges: &[Edge],
+    radius: f64,
+    setback: f64,
+    g2: bool,
+) -> Result<Shape> {
+    if edges.is_empty() {
+        return Err(Error::Domain("fillet_setback requires at least one edge"));
+    }
+    if !radius.is_finite() || radius <= 1e-9 {
+        return Err(Error::Domain("fillet_setback radius must be positive"));
+    }
+    if !setback.is_finite() || setback <= radius + 1e-9 {
+        return Err(Error::Domain(
+            "fillet_setback setback must be greater than radius",
+        ));
+    }
+
+    let flat = Unplaced::new(solid).map_err(|e| Error::Message(e.to_string()))?;
+    let work = flat.shape();
+    let vol_sign = if shape_volume(work) < 0.0 { -1.0 } else { 1.0 };
+
+    let mut work_edges: Vec<Edge> = Vec::with_capacity(edges.len());
+    for e in edges {
+        let mapped = if flat.is_unchanged() {
+            e.clone()
+        } else {
+            let s = flat
+                .copy_of(e.as_shape())
+                .ok_or(Error::Domain("edge does not belong to solid"))?;
+            to_edge(&s)?
+        };
+        if !work_edges.iter().any(|u| u.as_shape().is_same(mapped.as_shape())) {
+            work_edges.push(mapped);
+        }
+    }
+
+    // Group named edges by shared endpoint vertices to locate 3-edge corners.
+    let mut vertex_buckets: Vec<(Pnt, Vec<usize>)> = Vec::new();
+    for (ei, e) in work_edges.iter().enumerate() {
+        let vf = top_exp::first_vertex(e, false);
+        let vl = top_exp::last_vertex(e, false);
+        for v in [vf, vl] {
+            let p = brep_tool::pnt(&v);
+            if let Some((_, list)) = vertex_buckets
+                .iter_mut()
+                .find(|(vp, _)| vp.distance(&p) <= 1e-5)
+            {
+                if !list.contains(&ei) {
+                    list.push(ei);
+                }
+            } else {
+                vertex_buckets.push((p, vec![ei]));
+            }
+        }
+    }
+
+    let three_corners: Vec<(Pnt, Vec<usize>)> = vertex_buckets
+        .into_iter()
+        .filter(|(_, list)| list.len() == 3)
+        .collect();
+
+    // If no corner has three named edges, per contract this is a standard fillet (or G2 fillet).
+    if three_corners.is_empty() {
+        if !g2 {
+            let mut mf = MakeFillet::new(work.clone());
+            for e in &work_edges {
+                mf.add_radius(radius, e);
+            }
+            mf.build();
+            if !mf.is_done() {
+                return Err(mf
+                    .last_error()
+                    .cloned()
+                    .unwrap_or(Error::Construction("fillet_setback fallback fillet failed")));
+            }
+            return Ok(mf.shape()?.clone());
+        } else {
+            let center = hartmann_g2_center_radius(HARTMANN_EQ_AREA_C_90, 0.5 * PI, radius);
+            return fillet_g2(work, &work_edges, radius, center);
+        }
+    }
+
+    if three_corners.len() != 1 || work_edges.len() != 3 {
+        return Err(Error::NotImplemented(
+            "fillet_setback currently supports a single 3-edge setback corner",
+        ));
+    }
+
+    let (corner_pt, _) = three_corners[0];
+    build_orthogonal_setback_corner(work, vol_sign, corner_pt, &work_edges, radius, setback, g2)
+}
+
+/// Builds a 3-edge orthogonal setback corner (either G1 circular or G2 Hartmann equal-area)
+/// using 3 cyclically symmetric trimmed cubic B-spline corner faces (`P_X, P_Y, P_Z`) meeting
+/// the 3 fillets and 3 faces cleanly with zero T-junctions and exact S3 symmetry.
+fn build_orthogonal_setback_corner(
+    solid: &Shape,
+    vol_sign: f64,
+    corner_pt: Pnt,
+    edges: &[Edge],
+    r: f64,
+    s: f64,
+    g2: bool,
+) -> Result<Shape> {
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(solid, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+
+    // Extract the 3 straight edges radiating from corner_pt, their unit directions and lengths.
+    let mut axis_info: Vec<(Edge, Vec3, f64, Pnt)> = Vec::with_capacity(3);
+    for e in edges {
+        let (p0, p1, _) = straight_edge_endpoints(e)
+            .ok_or(Error::NotImplemented("fillet_setback requires straight edges at corner"))?;
+        let (far, dir_v) = if p0.distance(&corner_pt) <= 1e-5 {
+            (p1, Vec3::from_points(&p0, &p1))
+        } else if p1.distance(&corner_pt) <= 1e-5 {
+            (p0, Vec3::from_points(&p1, &p0))
+        } else {
+            return Err(Error::Construction("edge does not meet corner vertex"));
+        };
+        let len = dir_v.magnitude();
+        if len <= s + 1e-5 {
+            return Err(Error::Domain("setback exceeds incident edge length"));
+        }
+        axis_info.push((e.clone(), dir_v.scaled(1.0 / len), len, far));
+    }
+
+    // Verify mutual orthogonality of the 3 edge directions.
+    if axis_info[0].1.dot(&axis_info[1].1).abs() > 1e-5
+        || axis_info[1].1.dot(&axis_info[2].1).abs() > 1e-5
+        || axis_info[2].1.dot(&axis_info[0].1).abs() > 1e-5
+    {
+        return Err(Error::NotImplemented(
+            "fillet_setback currently requires an orthogonal 3-edge corner",
+        ));
+    }
+
+    // Ensure right-handed basis (d0 x d1) · d2 > 0.
+    if axis_info[0].1.crossed(&axis_info[1].1).dot(&axis_info[2].1) < 0.0 {
+        axis_info.swap(1, 2);
+    }
+    let d0 = axis_info[0].1;
+    let d1 = axis_info[1].1;
+    let d2 = axis_info[2].1;
+    let lens = [axis_info[0].2, axis_info[1].2, axis_info[2].2];
+
+    let to_world = |xyz: [f64; 3]| -> Pnt {
+        Pnt::new(
+            corner_pt.x() + xyz[0] * d0.x() + xyz[1] * d1.x() + xyz[2] * d2.x(),
+            corner_pt.y() + xyz[0] * d0.y() + xyz[1] * d1.y() + xyz[2] * d2.y(),
+            corner_pt.z() + xyz[0] * d0.z() + xyz[1] * d1.z() + xyz[2] * d2.z(),
+        )
+    };
+    let to_local = |p: &Pnt| -> [f64; 3] {
+        let v = Vec3::from_points(&corner_pt, p);
+        [v.dot(&d0), v.dot(&d1), v.dot(&d2)]
+    };
+
+    // Verify the solid is a 6-face orthogonal box matching [0, L0] x [0, L1] x [0, L2]
+    // (or find the 3 corner faces X=0, Y=0, Z=0 and 3 far faces X=L0, Y=L1, Z=L2).
+    let all_faces = collect_faces(solid);
+    let mut corner_faces: [Option<Face>; 3] = [None, None, None];
+    let mut far_faces: [Option<Face>; 3] = [None, None, None];
+    let dirs = [d0, d1, d2];
+    for f in &all_faces {
+        let Some((pt, n)) = planar_face_plane(f, vol_sign) else {
+            continue;
+        };
+        let loc = to_local(&pt);
+        for axis in 0..3 {
+            if n.dot(&dirs[axis]) < -1.0 + 1e-5 && loc[axis].abs() <= 1e-5 {
+                corner_faces[axis] = Some(f.clone());
+            } else if n.dot(&dirs[axis]) > 1.0 - 1e-5 && (loc[axis] - lens[axis]).abs() <= 1e-5 {
+                far_faces[axis] = Some(f.clone());
+            }
+        }
+    }
+    if all_faces.len() != 6
+        || corner_faces.iter().any(|f| f.is_none())
+        || far_faces.iter().any(|f| f.is_none())
+    {
+        return Err(Error::NotImplemented(
+            "fillet_setback currently supports orthogonal box corners",
+        ));
+    }
+
+    // ------------------------------------------------------------------------
+    // Implicit symmetric corner surface Phi(X, Y, Z) = 0 on [0, s]^3
+    // ------------------------------------------------------------------------
+    let g2_prof = HartmannG2Profile::equal_area_90();
+    let p_exp = 4.0_f64;
+    let k_blend = 1.0_f64;
+
+    let psi_fn = |t: f64| -> f64 {
+        let u = t / r;
+        if g2 {
+            g2_prof.psi(u)
+        } else if u >= 1.0 {
+            0.0
+        } else {
+            (1.0 - u) * (1.0 - u)
+        }
+    };
+    let sigma = |t: f64| -> f64 {
+        if t >= s {
+            0.0
+        } else {
+            let q = (s - t) / s;
+            q * q * q
+        }
+    };
+    let u_pair = |a: f64, b: f64| -> f64 {
+        let ax = (s - a).max(0.0);
+        let bx = (s - b).max(0.0);
+        s - (ax.powi(4) + bx.powi(4)).powf(0.25)
+    };
+    let eta = |u: f64| -> f64 {
+        if u >= r {
+            0.0
+        } else {
+            let q = (r - u) / r;
+            let q2 = q * q;
+            q2 * q2
+        }
+    };
+    let phi = |x: f64, y: f64, z: f64| -> f64 {
+        psi_fn(x)
+            + psi_fn(y)
+            + psi_fn(z)
+            + k_blend * sigma(x) * sigma(y) * psi_fn(z) * eta(u_pair(x, y))
+            + k_blend * sigma(y) * sigma(z) * psi_fn(x) * eta(u_pair(y, z))
+            + k_blend * sigma(z) * sigma(x) * psi_fn(y) * eta(u_pair(z, x))
+            - 1.0
+    };
+
+    // Symmetry basis for pentagon P_X:
+    // ax along (2, -1, -1)/sqrt(6), ay along (0, 1, -1)/sqrt(2), ew along (1, 1, 1)/sqrt(3).
+    let inv_s6 = 1.0 / 6.0_f64.sqrt();
+    let inv_s2 = 1.0 / 2.0_f64.sqrt();
+    let inv_s3 = 1.0 / 3.0_f64.sqrt();
+    let ax_b = [2.0 * inv_s6, -inv_s6, -inv_s6];
+    let ay_b = [0.0, inv_s2, -inv_s2];
+    let ew_b = [inv_s3, inv_s3, inv_s3];
+
+    let proj2 = |pt: [f64; 3]| -> [f64; 2] {
+        [
+            pt[0] * ax_b[0] + pt[1] * ax_b[1] + pt[2] * ax_b[2],
+            pt[0] * ay_b[0] + pt[1] * ay_b[1] + pt[2] * ay_b[2],
+        ]
+    };
+    let lift_local = |xy: [f64; 2]| -> [f64; 3] {
+        let base = [
+            xy[0] * ax_b[0] + xy[1] * ay_b[0],
+            xy[0] * ax_b[1] + xy[1] * ay_b[1],
+            xy[0] * ax_b[2] + xy[1] * ay_b[2],
+        ];
+        let w_min = (-base[0]).max(-base[1]).max(-base[2]) * 3.0_f64.sqrt();
+        let p_min = [
+            base[0] + w_min * ew_b[0],
+            base[1] + w_min * ew_b[1],
+            base[2] + w_min * ew_b[2],
+        ];
+        if phi(p_min[0].max(0.0), p_min[1].max(0.0), p_min[2].max(0.0)) <= 0.0 {
+            return [p_min[0].max(0.0), p_min[1].max(0.0), p_min[2].max(0.0)];
+        }
+        let mut lo = w_min;
+        let mut hi = w_min + 2.0 * s * 3.0_f64.sqrt();
+        for _ in 0..56 {
+            let mid = 0.5 * (lo + hi);
+            let px = (base[0] + mid * ew_b[0]).max(0.0);
+            let py = (base[1] + mid * ew_b[1]).max(0.0);
+            let pz = (base[2] + mid * ew_b[2]).max(0.0);
+            if phi(px, py, pz) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let w = 0.5 * (lo + hi);
+        [
+            (base[0] + w * ew_b[0]).max(0.0),
+            (base[1] + w * ew_b[1]).max(0.0),
+            (base[2] + w * ew_b[2]).max(0.0),
+        ]
+    };
+
+    let c_f = s - (s - r) / 2.0_f64.powf(1.0 / p_exp);
+    let xy_nz = proj2([c_f, c_f, 0.0]);
+    let xy_ny = proj2([c_f, 0.0, c_f]);
+    let xy_v1 = proj2([s, r, 0.0]);
+    let xy_v6 = proj2([s, 0.0, r]);
+
+    let bnd_u0 = |v: f64| -> [f64; 2] {
+        let vs = 2.0 * v - 1.0;
+        [xy_nz[0] * vs * vs, xy_nz[1] * vs]
+    };
+    let bnd_u1 = |v: f64| -> [f64; 2] {
+        let pt = if g2 {
+            let (a, b) = hartmann_g2_eval(HARTMANN_EQ_AREA_C_90, 1.0 - v);
+            [s, r * a, r * b]
+        } else {
+            let th = v * (0.5 * PI);
+            [s, r * (1.0 - th.cos()), r * (1.0 - th.sin())]
+        };
+        proj2(pt)
+    };
+    let bnd_v1 = |u: f64| -> [f64; 2] {
+        let tau = 1.0 - u;
+        let den = (1.0 + tau.powi(4)).powf(0.25);
+        proj2([s - (s - r) * tau / den, s - (s - r) / den, 0.0])
+    };
+    let bnd_v0 = |u: f64| -> [f64; 2] {
+        let tau = 1.0 - u;
+        let den = (1.0 + tau.powi(4)).powf(0.25);
+        proj2([s - (s - r) * tau / den, 0.0, s - (s - r) / den])
+    };
+    let xy_map = |u: f64, v: f64| -> [f64; 2] {
+        let u0 = bnd_u0(v);
+        let u1 = bnd_u1(v);
+        let v0 = bnd_v0(u);
+        let v1 = bnd_v1(u);
+        let ou = 1.0 - u;
+        let ov = 1.0 - v;
+        [
+            ou * u0[0] + u * u1[0] + ov * v0[0] + v * v1[0]
+                - ou * ov * xy_ny[0]
+                - u * ov * xy_v6[0]
+                - ou * v * xy_nz[0]
+                - u * v * xy_v1[0],
+            ou * u0[1] + u * u1[1] + ov * v0[1] + v * v1[1]
+                - ou * ov * xy_ny[1]
+                - u * ov * xy_v6[1]
+                - ou * v * xy_nz[1]
+                - u * v * xy_v1[1],
+        ]
+    };
+    let surf_exact = |u: f64, v: f64| -> [f64; 3] { lift_local(xy_map(u, v)) };
+
+    // Clamped bicubic B-spline interpolation of R_X on [0, 1] x [0, 1].
+    const NU: usize = 25;
+    const NV: usize = 45;
+    const MU: usize = NU + 2;
+    const MV: usize = NV + 2;
+    let eps = 1e-4;
+
+    let d_u0 = |v: f64| -> [f64; 3] {
+        let p0 = surf_exact(0.0, v);
+        let p1 = surf_exact(eps, v);
+        let p2 = surf_exact(2.0 * eps, v);
+        let p3 = surf_exact(3.0 * eps, v);
+        std::array::from_fn(|k| (-11.0 * p0[k] + 18.0 * p1[k] - 9.0 * p2[k] + 2.0 * p3[k]) / (6.0 * eps))
+    };
+    let d_u1 = |v: f64| -> [f64; 3] {
+        let p0 = surf_exact(1.0, v);
+        let p1 = surf_exact(1.0 - eps, v);
+        let p2 = surf_exact(1.0 - 2.0 * eps, v);
+        let p3 = surf_exact(1.0 - 3.0 * eps, v);
+        std::array::from_fn(|k| (11.0 * p0[k] - 18.0 * p1[k] + 9.0 * p2[k] - 2.0 * p3[k]) / (6.0 * eps))
+    };
+    let d_v0 = |u: f64| -> [f64; 3] {
+        let p0 = surf_exact(u, 0.0);
+        let p1 = surf_exact(u, eps);
+        let p2 = surf_exact(u, 2.0 * eps);
+        let p3 = surf_exact(u, 3.0 * eps);
+        std::array::from_fn(|k| (-11.0 * p0[k] + 18.0 * p1[k] - 9.0 * p2[k] + 2.0 * p3[k]) / (6.0 * eps))
+    };
+    let d_v1 = |u: f64| -> [f64; 3] {
+        let p0 = surf_exact(u, 1.0);
+        let p1 = surf_exact(u, 1.0 - eps);
+        let p2 = surf_exact(u, 1.0 - 2.0 * eps);
+        let p3 = surf_exact(u, 1.0 - 3.0 * eps);
+        std::array::from_fn(|k| (11.0 * p0[k] - 18.0 * p1[k] + 9.0 * p2[k] - 2.0 * p3[k]) / (6.0 * eps))
+    };
+
+    let mut p_grid = vec![vec![[0.0; 3]; NV]; NU];
+    for i in 0..NU {
+        let u = i as f64 / (NU - 1) as f64;
+        for j in 0..NV {
+            let v = j as f64 / (NV - 1) as f64;
+            p_grid[i][j] = surf_exact(u, v);
+        }
+    }
+    let du0_g: Vec<[f64; 3]> = (0..NV).map(|j| d_u0(j as f64 / (NV - 1) as f64)).collect();
+    let du1_g: Vec<[f64; 3]> = (0..NV).map(|j| d_u1(j as f64 / (NV - 1) as f64)).collect();
+    let dv0_g: Vec<[f64; 3]> = (0..NU).map(|i| d_v0(i as f64 / (NU - 1) as f64)).collect();
+    let dv1_g: Vec<[f64; 3]> = (0..NU).map(|i| d_v1(i as f64 / (NU - 1) as f64)).collect();
+
+    let dv0_e1 = d_v0(eps);
+    let dv0_e2 = d_v0(2.0 * eps);
+    let dv0_m1 = d_v0(1.0 - eps);
+    let dv0_m2 = d_v0(1.0 - 2.0 * eps);
+    let dv1_e1 = d_v1(eps);
+    let dv1_e2 = d_v1(2.0 * eps);
+    let dv1_m1 = d_v1(1.0 - eps);
+    let dv1_m2 = d_v1(1.0 - 2.0 * eps);
+    let duv00: [f64; 3] = std::array::from_fn(|k| (-3.0 * dv0_g[0][k] + 4.0 * dv0_e1[k] - dv0_e2[k]) / (2.0 * eps));
+    let duv10: [f64; 3] = std::array::from_fn(|k| (3.0 * dv0_g[NU - 1][k] - 4.0 * dv0_m1[k] + dv0_m2[k]) / (2.0 * eps));
+    let duv01: [f64; 3] = std::array::from_fn(|k| (-3.0 * dv1_g[0][k] + 4.0 * dv1_e1[k] - dv1_e2[k]) / (2.0 * eps));
+    let duv11: [f64; 3] = std::array::from_fn(|k| (3.0 * dv1_g[NU - 1][k] - 4.0 * dv1_m1[k] + dv1_m2[k]) / (2.0 * eps));
+
+    let mut q_int = vec![vec![[0.0; 3]; NV]; MU];
+    let mut dv0_u = vec![[0.0; 3]; MU];
+    let mut dv1_u = vec![[0.0; 3]; MU];
+    for c in 0..3 {
+        for j in 0..NV {
+            let col: Vec<f64> = (0..NU).map(|i| p_grid[i][j][c]).collect();
+            let res = clamp_cubic_bspline_1d(&col, du0_g[j][c], du1_g[j][c]);
+            for i in 0..MU {
+                q_int[i][j][c] = res[i];
+            }
+        }
+        let c_dv0: Vec<f64> = (0..NU).map(|i| dv0_g[i][c]).collect();
+        let r_dv0 = clamp_cubic_bspline_1d(&c_dv0, duv00[c], duv10[c]);
+        let c_dv1: Vec<f64> = (0..NU).map(|i| dv1_g[i][c]).collect();
+        let r_dv1 = clamp_cubic_bspline_1d(&c_dv1, duv01[c], duv11[c]);
+        for i in 0..MU {
+            dv0_u[i][c] = r_dv0[i];
+            dv1_u[i][c] = r_dv1[i];
+        }
+    }
+
+    let mut poles_rx = vec![vec![[0.0; 3]; MV]; MU];
+    for c in 0..3 {
+        for i in 0..MU {
+            let row: Vec<f64> = (0..NV).map(|j| q_int[i][j][c]).collect();
+            let res = clamp_cubic_bspline_1d(&row, dv0_u[i][c], dv1_u[i][c]);
+            for j in 0..MV {
+                poles_rx[i][j][c] = res[j];
+            }
+        }
+    }
+
+    // Symmetrize poles_rx exactly under v -> 1 - v (Y <-> Z) and snap exact boundary coordinates:
+    // - v = 1 (j = MV - 1): Z = 0 identically!
+    // - v = 0 (j = 0): Y = 0 identically!
+    // - u = 1 (i = MU - 1): X = s identically!
+    for i in 0..MU {
+        for j in 0..=(MV / 2) {
+            let jm = MV - 1 - j;
+            let a = poles_rx[i][j];
+            let b = poles_rx[i][jm];
+            let x_avg = 0.5 * (a[0] + b[0]);
+            let y_a = 0.5 * (a[1] + b[2]);
+            let z_a = 0.5 * (a[2] + b[1]);
+            poles_rx[i][j] = [x_avg, y_a, z_a];
+            poles_rx[i][jm] = [x_avg, z_a, y_a];
+        }
+        poles_rx[i][0][1] = 0.0;
+        poles_rx[i][MV - 1][2] = 0.0;
+    }
+    for j in 0..MV {
+        poles_rx[MU - 1][j][0] = s;
+    }
+
+    let (uknots, umults) = clamped_cubic_knots(NU);
+    let (vknots, vmults) = clamped_cubic_knots(NV);
+
+    // Compute the 2D pcurve (u(t), v(t)) along the symmetry seam X == Y from N_Z (0, 1) to O (0, 0.5).
+    const NS: usize = 21;
+    let sqrt3 = 3.0_f64.sqrt();
+    let mut seam_u = vec![0.0; NS];
+    let mut seam_v = vec![0.0; NS];
+    for k in 0..NS {
+        let t = k as f64 / (NS - 1) as f64;
+        let v = 1.0 - 0.5 * t; // 1.0 (N_Z) down to 0.5 (O)
+        seam_v[k] = v;
+        if k == 0 || k == NS - 1 {
+            seam_u[k] = 0.0;
+        } else {
+            let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+            for _ in 0..54 {
+                let mid = 0.5 * (lo + hi);
+                let xy = xy_map(mid, v);
+                if xy[1] - sqrt3 * xy[0] > 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            seam_u[k] = 0.5 * (lo + hi);
+        }
+    }
+    let du_s0 = (-3.0 * seam_u[0] + 4.0 * seam_u[1] - seam_u[2]) / (2.0 / (NS - 1) as f64);
+    let du_s1 = (3.0 * seam_u[NS - 1] - 4.0 * seam_u[NS - 2] + seam_u[NS - 3])
+        / (2.0 / (NS - 1) as f64);
+    let seam_u_poles = clamp_cubic_bspline_1d(&seam_u, du_s0, du_s1);
+    let seam_v_poles = clamp_cubic_bspline_1d(&seam_v, -0.5, -0.5);
+    let (sknots, smults) = clamped_cubic_knots(NS);
+
+    let seam_nz_poles2d: Vec<Pnt2d> = seam_u_poles
+        .iter()
+        .zip(&seam_v_poles)
+        .map(|(&u, &v)| Pnt2d::new(u, v))
+        .collect();
+    // Mirror seam O -> N_Y: reverse parameter and map v -> 1 - v!
+    let seam_ny_poles2d: Vec<Pnt2d> = seam_u_poles
+        .iter()
+        .zip(&seam_v_poles)
+        .rev()
+        .map(|(&u, &v)| Pnt2d::new(u, 1.0 - v))
+        .collect();
+
+    let c2_seam_nz = Arc::new(Curve2d::BSpline(
+        BSplineCurve2d::new(seam_nz_poles2d, sknots.clone(), smults.clone(), 3, false)
+            .map_err(|e| Error::Message(e.to_string()))?,
+    ));
+    let c2_seam_ny = Arc::new(Curve2d::BSpline(
+        BSplineCurve2d::new(seam_ny_poles2d, sknots, smults, 3, false)
+            .map_err(|e| Error::Message(e.to_string()))?,
+    ));
+    let c2_ex = Arc::new(Curve2d::Line(Line2d::new(Ax2d::new(
+        Pnt2d::new(1.0, 0.0),
+        Dir2d::new(0.0, 1.0).map_err(|e| Error::Message(e.to_string()))?,
+    ))));
+    let c2_fz = Arc::new(Curve2d::Line(Line2d::new(Ax2d::new(
+        Pnt2d::new(1.0, 1.0),
+        Dir2d::new(-1.0, 0.0).map_err(|e| Error::Message(e.to_string()))?,
+    ))));
+    let c2_fy = Arc::new(Curve2d::Line(Line2d::new(Ax2d::new(
+        Pnt2d::new(0.0, 0.0),
+        Dir2d::new(1.0, 0.0).map_err(|e| Error::Message(e.to_string()))?,
+    ))));
+
+    // Build the 3 cyclically symmetric trimmed pentagon faces P_X (shift=0), P_Y (shift=1), P_Z (shift=2).
+    // Cyclic shift `shift` maps local [a, b, c] to:
+    //   shift=0: [a, b, c] (centered on X-fillet)
+    //   shift=1: [c, a, b] (centered on Y-fillet)
+    //   shift=2: [b, c, a] (centered on Z-fillet)
+    let perm_cyclic = |p: [f64; 3], shift: usize| -> [f64; 3] {
+        match shift {
+            0 => p,
+            1 => [p[2], p[0], p[1]],
+            _ => [p[1], p[2], p[0]],
+        }
+    };
+
+    let mut patch_faces: Vec<Face> = Vec::with_capacity(3);
+    // Store the exact v=1 (Z=0 for shift=0) and v=0 (Y=0 for shift=0) iso-curves for the 3 flat faces!
+    let mut iso_v1_edges: Vec<Edge> = Vec::with_capacity(3);
+    let mut iso_v0_edges: Vec<Edge> = Vec::with_capacity(3);
+
+    for shift in 0..3 {
+        let mut flat_poles = Vec::with_capacity(MU * MV);
+        for i in 0..MU {
+            for j in 0..MV {
+                flat_poles.push(to_world(perm_cyclic(poles_rx[i][j], shift)));
+            }
+        }
+        let bsp_surf = Arc::new(Surface::BSpline(
+            BSplineSurface::new(
+                &flat_poles,
+                MV,
+                &uknots,
+                &vknots,
+                &umults,
+                &vmults,
+                3,
+                3,
+                false,
+                false,
+            )
+            .map_err(|e| Error::Message(e.to_string()))?,
+        ));
+
+        let make_pcurve_edge = |c2: &Arc<Curve2d>, t0: f64, t1: f64| -> Result<Edge> {
+            let e = MakeEdge::pcurve_params(c2, &bsp_surf, t0, t1)
+                .and_then(|m| m.edge().cloned())
+                .map_err(|e| Error::Message(e.to_string()))?;
+            build_curve3d(&e, TOL, GeomShape::C2, 14, 100)
+                .map_err(|e| Error::Message(e.to_string()))?;
+            Ok(e)
+        };
+
+        let e1 = make_pcurve_edge(&c2_ex, 0.0, 1.0)?;
+        let e2 = make_pcurve_edge(&c2_fz, 0.0, 1.0)?;
+        let e3 = make_pcurve_edge(&c2_seam_nz, 0.0, 1.0)?;
+        let e4 = make_pcurve_edge(&c2_seam_ny, 0.0, 1.0)?;
+        let e5 = make_pcurve_edge(&c2_fy, 0.0, 1.0)?;
+
+        // Also build exact 3D B-spline curves for the planar face trim edges (v=1 and v=0 iso-curves)
+        // directly from poles_rx so they lie identically in the planar face with zero gap!
+        let v1_poles: Vec<Pnt> = (0..MU)
+            .rev()
+            .map(|i| to_world(perm_cyclic(poles_rx[i][MV - 1], shift)))
+            .collect();
+        let v1_curve = Arc::new(Curve::BSpline(
+            BSplineCurve::new(v1_poles, uknots.clone(), umults.clone(), 3, false)
+                .map_err(|e| Error::Message(e.to_string()))?,
+        ));
+        iso_v1_edges.push(
+            MakeEdge::curve(&v1_curve)
+                .and_then(|m| m.edge().cloned())
+                .map_err(|e| Error::Message(e.to_string()))?,
+        );
+
+        let v0_poles: Vec<Pnt> = (0..MU)
+            .map(|i| to_world(perm_cyclic(poles_rx[i][0], shift)))
+            .collect();
+        let v0_curve = Arc::new(Curve::BSpline(
+            BSplineCurve::new(v0_poles, uknots.clone(), umults.clone(), 3, false)
+                .map_err(|e| Error::Message(e.to_string()))?,
+        ));
+        iso_v0_edges.push(
+            MakeEdge::curve(&v0_curve)
+                .and_then(|m| m.edge().cloned())
+                .map_err(|e| Error::Message(e.to_string()))?,
+        );
+
+        let wire = MakeWire::from_edges(&[e1, e2, e3, e4, e5])
+            .and_then(|m| m.wire().cloned())
+            .map_err(|e| Error::Message(e.to_string()))?;
+        let mut face = MakeFace::surface_wire(&bsp_surf, &wire, true)
+            .and_then(|m| m.face_result().cloned())
+            .map_err(|e| Error::Message(e.to_string()))?;
+
+        // Ensure outward normal points away from solid (negative dot with d0 + d1 + d2).
+        let d1_mid = bsp_surf
+            .d1(0.5, 0.5)
+            .map_err(|e| Error::Message(e.to_string()))?;
+        let n_mid = d1_mid.d1u.crossed(&d1_mid.d1v);
+        let diag_in = d0.added(&d1).added(&d2);
+        let eff_sign = if face.as_shape().orientation() == Orientation::Reversed {
+            -1.0
+        } else {
+            1.0
+        };
+        if n_mid.dot(&diag_in) * eff_sign > 0.0 {
+            face = Face::from_shape_unchecked(face.as_shape().reversed());
+        }
+        patch_faces.push(face);
+    }
+
+    // ------------------------------------------------------------------------
+    // Build the 3 fillet faces B_0 (X in [s, L0]), B_1 (Y in [s, L1]), B_2 (Z in [s, L2])
+    // ------------------------------------------------------------------------
+    let mut fillet_faces_vec: Vec<Face> = Vec::with_capacity(3);
+    for shift in 0..3 {
+        let len_i = lens[shift];
+        let span = len_i - s;
+        if !g2 {
+            // Exact cylindrical surface of radius r centered along (X, r, r) for shift=0.
+            let ax_orig = to_world(perm_cyclic([s, r, r], shift));
+            let ax_dir = Dir::from_vec(dirs[shift])?;
+            // Reference X-direction points from center (s, r, r) to (s, 0, r) -> -d1 (for shift=0).
+            let ref_x_local = perm_cyclic([0.0, -1.0, 0.0], shift);
+            let ref_x_vec = d0
+                .scaled(ref_x_local[0])
+                .added(&d1.scaled(ref_x_local[1]))
+                .added(&d2.scaled(ref_x_local[2]));
+            let ref_x = Dir::from_vec(ref_x_vec)?;
+            // Check: for shift=0, ax_dir = d0, ref_x = -d1 => ax_dir x ref_x = d0 x (-d1) = -d2!
+            // At u=0: (s, 0, r); at u=pi/2: (s, r, 0)!
+            let cyl_ax3 = Ax3::new(ax_orig, ax_dir, ref_x)
+                .map_err(|e| Error::Message(e.to_string()))?;
+            let cyl_surf: occt_geom::HSurface = Arc::new(Surface::Cylinder(
+                CylindricalSurface::new(cyl_ax3, r)
+                    .map_err(|e| Error::Message(e.to_string()))?,
+            ));
+            let mut face = MakeFace::surface_bounds(&cyl_surf, 0.0, 0.5 * PI, 0.0, span, TOL)
+                .and_then(|m| m.face_result().cloned())
+                .map_err(|e| Error::Message(e.to_string()))?;
+            // Check outward normal at midpoint (pi/4, span/2).
+            let d1_m = cyl_surf
+                .d1(0.25 * PI, 0.5 * span)
+                .map_err(|e| Error::Message(e.to_string()))?;
+            let n_m = d1_m.d1u.crossed(&d1_m.d1v);
+            let out_local = perm_cyclic([0.0, -1.0, -1.0], shift);
+            let out_w = d0
+                .scaled(out_local[0])
+                .added(&d1.scaled(out_local[1]))
+                .added(&d2.scaled(out_local[2]));
+            let eff = if face.as_shape().orientation() == Orientation::Reversed {
+                -1.0
+            } else {
+                1.0
+            };
+            if n_m.dot(&out_w) * eff < 0.0 {
+                face = Face::from_shape_unchecked(face.as_shape().reversed());
+            }
+            fillet_faces_vec.push(face);
+        } else {
+            // Exact Hartmann order-2 equal-area rational quintic BSplineSurface.
+            let c = HARTMANN_EQ_AREA_C_90;
+            let p_c = (c * c) / (1.0 + c * c);
+            let w1 = (1.0 + c * c) / (5.0 * c);
+            // u=0 -> (0, 1) -> (X, 0, r); u=1 -> (1, 0) -> (X, r, 0)
+            let ab = [
+                (0.0, 1.0),
+                (0.0, p_c),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (p_c, 0.0),
+                (1.0, 0.0),
+            ];
+            let wts = [1.0, w1, 0.1, 0.1, w1, 1.0];
+            let mut poles = Vec::with_capacity(12);
+            let mut weights = Vec::with_capacity(12);
+            for k in 0..6 {
+                let (a, b) = ab[k];
+                poles.push(to_world(perm_cyclic([s, a * r, b * r], shift)));
+                poles.push(to_world(perm_cyclic([len_i, a * r, b * r], shift)));
+                weights.push(wts[k]);
+                weights.push(wts[k]);
+            }
+            let bsp_surf: occt_geom::HSurface = Arc::new(Surface::BSpline(
+                BSplineSurface::new_rational(
+                    &poles,
+                    &weights,
+                    2,
+                    &[0.0, 1.0],
+                    &[0.0, span],
+                    &[6, 6],
+                    &[2, 2],
+                    5,
+                    1,
+                    false,
+                    false,
+                )
+                .map_err(|e| Error::Message(e.to_string()))?,
+            ));
+            let mut face = MakeFace::surface_bounds(&bsp_surf, 0.0, 1.0, 0.0, span, TOL)
+                .and_then(|m| m.face_result().cloned())
+                .map_err(|e| Error::Message(e.to_string()))?;
+            let d1_m = bsp_surf
+                .d1(0.5, 0.5 * span)
+                .map_err(|e| Error::Message(e.to_string()))?;
+            let n_m = d1_m.d1u.crossed(&d1_m.d1v);
+            let out_local = perm_cyclic([0.0, -1.0, -1.0], shift);
+            let out_w = d0
+                .scaled(out_local[0])
+                .added(&d1.scaled(out_local[1]))
+                .added(&d2.scaled(out_local[2]));
+            let eff = if face.as_shape().orientation() == Orientation::Reversed {
+                -1.0
+            } else {
+                1.0
+            };
+            if n_m.dot(&out_w) * eff < 0.0 {
+                face = Face::from_shape_unchecked(face.as_shape().reversed());
+            }
+            fillet_faces_vec.push(face);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Build the 3 trimmed corner faces:
+    //   shift=0 -> Z=0 (between P_X's v=1 iso-curve and P_Y's v=0 iso-curve)
+    //   shift=1 -> X=0 (between P_Y's v=1 iso-curve and P_Z's v=0 iso-curve)
+    //   shift=2 -> Y=0 (between P_Z's v=1 iso-curve and P_X's v=0 iso-curve)
+    // ------------------------------------------------------------------------
+    let mut trimmed_corner_faces: Vec<Face> = Vec::with_capacity(3);
+    for shift in 0..3 {
+        let next_shift = (shift + 1) % 3;
+        let la = lens[shift];
+        let lb = lens[next_shift];
+        // In local coordinates of shift (where Z=0 corresponds to axis (shift+2)%3):
+        // Points on the face Z=0:
+        //   p_far = [la, lb, 0]
+        //   p_a_far = [la, r, 0]
+        //   p_a_s = [s, r, 0]  (start of iso_v1_edges[shift]: V1 -> N_Z)
+        //   p_b_s = [r, s, 0]  (end of iso_v0_edges[next_shift]: N_Z -> V2)
+        //   p_b_far = [r, lb, 0]
+        let p_far = to_world(perm_cyclic([la, lb, 0.0], shift));
+        let p_a_far = to_world(perm_cyclic([la, r, 0.0], shift));
+        let p_a_s = to_world(perm_cyclic([s, r, 0.0], shift));
+        let p_b_s = to_world(perm_cyclic([r, s, 0.0], shift));
+        let p_b_far = to_world(perm_cyclic([r, lb, 0.0], shift));
+
+        let e_1 = make_line_edge(&p_far, &p_a_far)?;
+        let e_2 = make_line_edge(&p_a_far, &p_a_s)?;
+        let e_3 = iso_v1_edges[shift].clone(); // [s, r, 0] -> N_Z
+        let e_4 = iso_v0_edges[next_shift].clone(); // N_Z -> [r, s, 0]
+        let e_5 = make_line_edge(&p_b_s, &p_b_far)?;
+        let e_6 = make_line_edge(&p_b_far, &p_far)?;
+
+        let wire = MakeWire::from_edges(&[e_1, e_2, e_3, e_4, e_5, e_6])
+            .and_then(|m| m.wire().cloned())
+            .map_err(|e| Error::Message(e.to_string()))?;
+        let normal_axis = (shift + 2) % 3;
+        let n_out = dirs[normal_axis].reversed();
+        trimmed_corner_faces.push(build_planar_face(p_far, n_out, &wire, &[])?);
+    }
+
+    // ------------------------------------------------------------------------
+    // Build the 3 far faces (X=L0, Y=L1, Z=L2), each with 1 corner rounded!
+    // ------------------------------------------------------------------------
+    let mut trimmed_far_faces: Vec<Face> = Vec::with_capacity(3);
+    for shift in 0..3 {
+        let la = lens[shift];
+        let lb = lens[(shift + 1) % 3];
+        let lc = lens[(shift + 2) % 3];
+        // On face X = la (for shift=0):
+        //   [la, 0, r] -> (blend curve) -> [la, r, 0] -> [la, lb, 0] -> [la, lb, lc] -> [la, 0, lc] -> [la, 0, r]
+        let p_c0 = to_world(perm_cyclic([la, 0.0, r], shift));
+        let p_b0 = to_world(perm_cyclic([la, r, 0.0], shift));
+        let p_b1 = to_world(perm_cyclic([la, lb, 0.0], shift));
+        let p_bc = to_world(perm_cyclic([la, lb, lc], shift));
+        let p_c1 = to_world(perm_cyclic([la, 0.0, lc], shift));
+
+        let e_blend = if !g2 {
+            let center = to_world(perm_cyclic([la, r, r], shift));
+            let mid = to_world(perm_cyclic(
+                [la, r * (1.0 - 0.5_f64.sqrt()), r * (1.0 - 0.5_f64.sqrt())],
+                shift,
+            ));
+            make_arc_edge(center, Dir::from_vec(dirs[shift])?, r, p_c0, mid, p_b0)?
+        } else {
+            let c = HARTMANN_EQ_AREA_C_90;
+            let p_c = (c * c) / (1.0 + c * c);
+            let w1 = (1.0 + c * c) / (5.0 * c);
+            let ab = [
+                (0.0, 1.0),
+                (0.0, p_c),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (p_c, 0.0),
+                (1.0, 0.0),
+            ];
+            let poles: Vec<Pnt> = ab
+                .iter()
+                .map(|&(a, b)| to_world(perm_cyclic([la, a * r, b * r], shift)))
+                .collect();
+            let wts = vec![1.0, w1, 0.1, 0.1, w1, 1.0];
+            let bez = Arc::new(Curve::Bezier(
+                BezierCurve::new_rational(poles, wts)
+                    .map_err(|e| Error::Message(e.to_string()))?,
+            ));
+            MakeEdge::curve(&bez)
+                .and_then(|m| m.edge().cloned())
+                .map_err(|e| Error::Message(e.to_string()))?
+        };
+
+        let e1 = make_line_edge(&p_b0, &p_b1)?;
+        let e2 = make_line_edge(&p_b1, &p_bc)?;
+        let e3 = make_line_edge(&p_bc, &p_c1)?;
+        let e4 = make_line_edge(&p_c1, &p_c0)?;
+
+        let wire = MakeWire::from_edges(&[e_blend, e1, e2, e3, e4])
+            .and_then(|m| m.wire().cloned())
+            .map_err(|e| Error::Message(e.to_string()))?;
+        trimmed_far_faces.push(build_planar_face(p_bc, dirs[shift], &wire, &[])?);
+    }
+
+    // Sew all 12 faces (3 patch + 3 fillet + 3 corner + 3 far) into a valid closed solid!
+    let mut final_faces = Vec::with_capacity(12);
+    final_faces.extend(patch_faces);
+    final_faces.extend(fillet_faces_vec);
+    final_faces.extend(trimmed_corner_faces);
+    final_faces.extend(trimmed_far_faces);
+
+    // Use 1e-5 sewing tolerance so the B-spline boundary at X=s (within ~1e-6 of the exact fillet)
+    // welds cleanly with zero free edges.
+    sew_faces_to_solid_tol(&final_faces, 1e-5)
+}
+
+fn sew_faces_to_solid_tol(faces: &[Face], sew_tol: f64) -> Result<Shape> {
+    let mut sew = Sewing::new(sew_tol, true, true, true, false);
+    for f in faces {
+        sew.add(f.as_shape())
+            .map_err(|e| Error::Message(e.to_string()))?;
+    }
+    sew.perform().map_err(|e| Error::Message(e.to_string()))?;
+    if sew.nb_free_edges() > 0 {
+        return Err(Error::Construction(
+            "sewing setback blend faces left free boundary edges",
+        ));
+    }
+    let sewed = sew.sewed_shape().clone();
+    let mut sh_map = IndexedMapOfShape::new();
+    top_exp::map_shapes(&sewed, ShapeEnum::Shell, &mut sh_map);
+    if sh_map.extent() == 0 {
+        return Err(Error::Construction("sewing setback blend produced no shell"));
+    }
+    let mut shells = Vec::with_capacity(sh_map.extent());
+    for i in 1..=sh_map.extent() {
+        let sh = to_shell(sh_map.find_key(i))?;
+        sh.as_shape().set_closed(true);
+        shells.push(sh);
+    }
+    let mut solid = MakeSolid::from_shells(&shells)?.solid().clone().into_shape();
+    if shape_volume(&solid) < 0.0 {
+        let rev_shells: Vec<_> = shells
+            .into_iter()
+            .map(|sh| occt_topo::Shell::from_shape_unchecked(sh.as_shape().reversed()))
+            .collect();
+        solid = MakeSolid::from_shells(&rev_shells)?
+            .solid()
+            .clone()
+            .into_shape();
+    }
+    if shape_volume(&solid) <= 1e-12 {
+        return Err(Error::Construction(
+            "setback blend produced zero-volume solid",
+        ));
+    }
+    let an = Analyzer::new(&solid, false).map_err(|e| Error::Message(e.to_string()))?;
+    if !an.is_valid_shape().map_err(|e| Error::Message(e.to_string()))? {
+        return Err(Error::Construction(
+            "setback blend result failed BRepCheck validation",
+        ));
+    }
+    Ok(solid)
 }
