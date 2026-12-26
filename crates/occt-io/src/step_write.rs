@@ -1379,13 +1379,19 @@ impl StepWriter {
         Ok(Some(self.emit(&format!("{kind}('',{list_s})"))))
     }
 
-    fn write_solid(&mut self, solid: &Solid, name: &str) -> Result<Option<u64>> {
+    fn write_solid_with_extra_voids(
+        &mut self,
+        solid: &Solid,
+        extra_void_shells: &[Shell],
+        name: &str,
+    ) -> Result<Option<u64>> {
         let mut shells = Vec::new();
         let mut ex = Explorer::find(solid.as_shape(), ShapeEnum::Shell);
         while ex.more() {
             shells.push(Shell::from_shape_unchecked(ex.current().clone()));
             ex.next();
         }
+        shells.extend(extra_void_shells.iter().cloned());
         if shells.is_empty() {
             return Ok(None);
         }
@@ -1482,21 +1488,60 @@ pub fn write_step(shape: &Shape, product_name: &str) -> Result<String> {
     // World origin placement.
     let origin_ax2 = w.write_axis2(&occt_gp::gp::XOY);
 
-    // Export solids first.
+    // Export solids first. If a compound holds an inward-oriented (negative-volume) solid
+    // enclosed by a positive-volume solid, emit its shells as void shells of that enclosing
+    // solid (`BREP_WITH_VOIDS`) since a standalone STEP `MANIFOLD_SOLID_BREP` is always outward.
     let mut rep_items = vec![origin_ax2];
     let mut solid_ids = Vec::new();
+    let mut raw_solids: Vec<Solid> = Vec::new();
     let mut ex_sol = Explorer::find(shape, ShapeEnum::Solid);
-    let mut solid_idx = 0usize;
     while ex_sol.more() {
-        let sol = Solid::from_shape_unchecked(ex_sol.current().clone());
+        raw_solids.push(Solid::from_shape_unchecked(ex_sol.current().clone()));
         ex_sol.next();
+    }
+    let mut extra_voids: Vec<Vec<Shell>> = vec![Vec::new(); raw_solids.len()];
+    let mut consumed_as_void = vec![false; raw_solids.len()];
+    if raw_solids.len() >= 2 {
+        let vols: Vec<f64> = raw_solids
+            .iter()
+            .map(|s| {
+                occt_gprop::brep_gprop::volume_properties(s.as_shape(), false, false)
+                    .map(|p| p.mass())
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        for (i, &vi) in vols.iter().enumerate() {
+            if vi < -1e-9 {
+                // Attach to the smallest positive-volume solid strictly larger than |vi|.
+                let host = vols
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, &vj)| j != i && vj > -vi)
+                    .min_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(j, _)| j);
+                if let Some(h) = host {
+                    let mut sh_ex = Explorer::find(raw_solids[i].as_shape(), ShapeEnum::Shell);
+                    while sh_ex.more() {
+                        extra_voids[h].push(Shell::from_shape_unchecked(sh_ex.current().clone()));
+                        sh_ex.next();
+                    }
+                    consumed_as_void[i] = true;
+                }
+            }
+        }
+    }
+    let mut solid_idx = 0usize;
+    for (i, sol) in raw_solids.iter().enumerate() {
+        if consumed_as_void[i] {
+            continue;
+        }
         solid_idx += 1;
         let sname = if solid_idx == 1 {
             prod.to_string()
         } else {
             format!("{prod}_{solid_idx}")
         };
-        if let Some(sid) = w.write_solid(&sol, &sname)? {
+        if let Some(sid) = w.write_solid_with_extra_voids(sol, &extra_voids[i], &sname)? {
             solid_ids.push(sid);
             rep_items.push(sid);
         }
