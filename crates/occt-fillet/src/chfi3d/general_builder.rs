@@ -6114,16 +6114,46 @@ fn build_step_tool(
                 if *is_convex {
                     let da_tiny = (0.02 * setback / *radius).min(0.05 * span).max(1e-4);
                     let da_ext = (0.25 * setback / *radius).clamp(1e-3, 0.15);
-                    let in_rz = sub2(corner_rz, scale2(b_out, setback * 0.25));
+                    let eps_probe = (0.05 * (*radius) * da_tiny).min(setback * 1e-2).max(1e-5);
+                    let in_rz = sub2(corner_rz, scale2(b_out, eps_probe));
+                    let eps_in = (setback * 0.02).clamp(1e-4, 0.02);
+                    let t1_chk_rz = sub2(t1_rz, scale2(*n1_rz, eps_in));
+                    let t2_chk_rz = sub2(t2_rz, scale2(*n2_rz, eps_in));
+                    let mid_chk_rz = (0.5 * (t1_chk_rz.0 + t2_chk_rz.0), 0.5 * (t1_chk_rz.1 + t2_chk_rz.1));
+                    let max_march = ((2.0 * PI - span) * 0.45).min(PI * 0.45);
+                    let step_da = (0.12 * setback / *radius).clamp(5e-3, 0.05);
+                    let march_until_out = |clf: &mut SolidClassifier, base_ang: f64, dir_sign: f64| -> f64 {
+                        let mut da = da_ext;
+                        let sec_clear = |clf: &mut SolidClassifier, ang: f64| -> bool {
+                            let rh = r_hat_at(ang);
+                            classify_pnt(clf, &pnt_rz(&rh, t1_chk_rz)) == State::Out
+                                && classify_pnt(clf, &pnt_rz(&rh, t2_chk_rz)) == State::Out
+                                && classify_pnt(clf, &pnt_rz(&rh, mid_chk_rz)) == State::Out
+                        };
+                        if !sec_clear(clf, base_ang + dir_sign * da) {
+                            while da < max_march {
+                                da = (da + step_da).min(max_march);
+                                if sec_clear(clf, base_ang + dir_sign * da) {
+                                    // Add a small clean pad beyond exit if it stays strictly Out.
+                                    let pad = (da + 0.5 * step_da).min(max_march);
+                                    if sec_clear(clf, base_ang + dir_sign * pad) {
+                                        da = pad;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        da
+                    };
                     let mut ext_a0 = 0.0_f64;
                     let mut ext_a1 = 0.0_f64;
                     let p_before = pnt_rz(&r_hat_at(a0 - da_tiny), in_rz);
                     if classify_pnt(clf, &p_before) == State::Out {
-                        ext_a0 = da_ext;
+                        ext_a0 = march_until_out(clf, a0, -1.0);
                     }
                     let p_after = pnt_rz(&r_hat_at(a1 + da_tiny), in_rz);
                     if classify_pnt(clf, &p_after) == State::Out {
-                        ext_a1 = da_ext;
+                        ext_a1 = march_until_out(clf, a1, 1.0);
                     }
 
                     // Check if either end of a Plane-Cylinder arc meets an adjacent vertical

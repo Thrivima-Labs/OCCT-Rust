@@ -438,3 +438,91 @@ fn turned_wall_curved_rim_riding() {
     );
 }
 
+#[test]
+fn diag_crowned_bar_wider() {
+    use occt_bop::{Common, Fuse};
+    use occt_prim::api::{MakeBox, MakeOneAxis};
+
+    let b = 1.5_f64;
+    let rc = 3.0_f64;
+    let zc = 2.5_f64;
+    let long = 14.0_f64;
+    let z_edge = zc + (rc * rc - b * b).sqrt();
+
+    let blk = MakeBox::from_corners(&Pnt::new(0.0, -b, 0.0), &Pnt::new(long, b, zc + rc + 1.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let crown_cyl = MakeOneAxis::cylinder_axes(
+        Ax2::new(
+            Pnt::new(-1.0, 0.0, zc),
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+            Dir::new(0.0, 1.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+        rc,
+        long + 2.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let lower_blk = MakeBox::from_corners(&Pnt::new(0.0, -b, 0.0), &Pnt::new(long, b, zc))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let bar = Fuse::new(lower_blk, Common::new(blk, crown_cyl).shape().clone()).shape().clone();
+    let hub = MakeOneAxis::cylinder_axes(
+        Ax2::new(Pnt::new(0.0, 0.0, 0.0), Dir::new(0.0, 0.0, 1.0).unwrap(), Dir::new(1.0, 0.0, 0.0).unwrap()).unwrap(),
+        4.0,
+        3.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let base = Fuse::new(bar, hub).shape().clone();
+
+    let pick = |s: &Shape, pt: Pnt| -> Edge {
+        let vp = MakeVertex::new(&pt).into_shape();
+        all_edges(s)
+            .into_iter()
+            .min_by(|a, b| {
+                let da = DistShapeShape::new(a.as_shape(), &vp, ExtFlag::Min, ExtAlgo::Grad, 1).ok().and_then(|d| d.value().ok()).unwrap_or(1e9);
+                let db = DistShapeShape::new(b.as_shape(), &vp, ExtFlag::Min, ExtAlgo::Grad, 1).ok().and_then(|d| d.value().ok()).unwrap_or(1e9);
+                da.total_cmp(&db)
+            })
+            .unwrap()
+    };
+
+    // Call 1: wall rounds rw = 0.8
+    let x_wall = (16.0_f64 - b * b).sqrt();
+    let e_w1 = pick(&base, Pnt::new(x_wall, b, 1.5));
+    let e_w2 = pick(&base, Pnt::new(x_wall, -b, 1.5));
+    let mut mk1 = MakeFillet::new(base);
+    mk1.add_radius(0.8, &e_w1);
+    mk1.add_radius(0.8, &e_w2);
+    mk1.build();
+    assert!(mk1.is_done(), "call 1 failed: {:?}", mk1.last_error());
+    let s1 = mk1.shape().unwrap().clone();
+
+    // Call 2: end top arc ra = 0.8
+    let e_end = pick(&s1, Pnt::new(long, 0.0, zc + rc));
+    let mut mk2 = MakeFillet::new(s1);
+    mk2.add_radius(0.8, &e_end);
+    mk2.build();
+    assert!(mk2.is_done(), "call 2 failed: {:?}", mk2.last_error());
+    let s2 = mk2.shape().unwrap().clone();
+
+    // Call 3: side rounds rb = 0.6 (two-calls exact)
+    let es1 = pick(&s2, Pnt::new(7.0, b, z_edge));
+    let es2 = pick(&s2, Pnt::new(7.0, -b, z_edge));
+    let mut mk3 = MakeFillet::new(s2);
+    mk3.add_radius(0.6, &es1);
+    mk3.add_radius(0.6, &es2);
+    mk3.build();
+    assert!(mk3.is_done(), "call 3 rb=0.6 failed: {:?}", mk3.last_error());
+    let vol3 = occt_gprop::brep_gprop::volume_properties(mk3.shape().unwrap(), true, false)
+        .unwrap()
+        .mass();
+    assert!((vol3 - 339.573197287).abs() < 1e-4, "vol3={vol3}");
+}
+
