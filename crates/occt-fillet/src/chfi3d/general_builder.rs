@@ -798,6 +798,424 @@ fn build_rim_riding_profile_face(
     Ok((face, e_arc))
 }
 
+/// Build the 2D cross-section profile face for a constant-radius fillet whose ball rolls over a
+/// smooth tangent edge on the short planar face onto an earlier opposite-convexity cylindrical
+/// round `(c_prev, r_prev)` parallel to the spine edge.
+///
+/// The fillet arc of radius `r` centered at `c_ball` runs from `t_keep` (tangent to `F_keep`) to
+/// `t_cyl` (externally tangent to the earlier cylinder), with backing `(b_keep, b_corner, b_cyl)`
+/// strictly inside the solid (concave) or strictly outside the solid (convex).
+#[allow(clippy::too_many_arguments)]
+fn build_roll_onto_cyl_profile_face(
+    pos: &Ax3,
+    corner_uv: (f64, f64),
+    n_keep_uv: (f64, f64),
+    b_out_uv: (f64, f64),
+    sin_h: f64,
+    is_convex: bool,
+    r: f64,
+    t_keep_uv: (f64, f64),
+    t_cyl_uv: (f64, f64),
+    c_ball_uv: (f64, f64),
+    n_cyl_out_uv: (f64, f64),
+    margin: f64,
+) -> Result<(Face, Edge)> {
+    let origin = *pos.location();
+    let x_vec = Vec3::from_dir(pos.x_direction());
+    let y_vec = Vec3::from_dir(pos.y_direction());
+
+    let n_keep = normalize2(n_keep_uv)?;
+    let b_out = normalize2(b_out_uv)?;
+    let n_cyl_out = normalize2(n_cyl_out_uv)?;
+
+    let u_k = normalize2(sub2(t_keep_uv, c_ball_uv))?;
+    let u_c = normalize2(sub2(t_cyl_uv, c_ball_uv))?;
+    let u_mid = normalize2(add2(u_k, u_c))?;
+    let m_arc = add2(c_ball_uv, scale2(u_mid, r));
+
+    let s_m = if is_convex { margin } else { -margin };
+    let b_keep = add2(t_keep_uv, scale2(n_keep, s_m));
+    let b_e = add2(corner_uv, scale2(b_out, s_m / sin_h));
+    let b_cyl = add2(t_cyl_uv, scale2(n_cyl_out, s_m));
+
+    let mut poly_pts = vec![t_keep_uv, b_keep, b_e, b_cyl, t_cyl_uv];
+    let mut area_pts = poly_pts.clone();
+    area_pts.push(m_arc);
+    if polygon_signed_area(&area_pts) < 0.0 {
+        poly_pts.reverse();
+    }
+
+    let surf = Arc::new(Surface::Plane(Plane::from_pln(&Pln::new(*pos))));
+    let bb = BRepBuilder;
+    let face = bb.make_face(Some(surf), TOL);
+    let verts: Vec<Vertex> = poly_pts
+        .iter()
+        .map(|&uv| bb.make_vertex(&from_2d(&origin, &x_vec, &y_vec, uv), TOL))
+        .collect();
+
+    let n_v = verts.len();
+    let w = bb.make_wire();
+    for i in 0..(n_v - 1) {
+        let e = make_line_edge_on_plane(&bb, &verts[i], &verts[i + 1], &face, pos)?;
+        bb.add(&w, &e)?;
+    }
+    let e_arc = make_arc_edge_on_plane(
+        &bb,
+        &verts[n_v - 1],
+        &verts[0],
+        poly_pts[n_v - 1],
+        m_arc,
+        poly_pts[0],
+        c_ball_uv,
+        r,
+        &face,
+        pos,
+    )?;
+    bb.add(&w, &e_arc)?;
+    w.set_closed(true);
+    bb.add(&face, &w)?;
+    occt_prim::builder::update_face(&face);
+    Ok((face, e_arc))
+}
+
+/// Result of inspecting a planar face `F_short` for a parallel smooth tangent edge leading onto
+/// an earlier cylindrical round within setback distance `d_s`.
+enum EarlierCylOnShortFace {
+    /// Same convexity as the new round: the new round keeps its radius as if `F_short` ran on
+    /// and trims against the earlier cylinder along a crease.
+    SameConvexityTrim,
+    /// Opposite convexity: the new ball of radius `r` rolls tangentially onto the earlier cylinder
+    /// `(c_prev_p0, r_prev)` with exact contact points `t_keep_p0` and `t_cyl_p0` (in the
+    /// cross-section plane through `p0`).
+    OppositeConvexityRoll {
+        short_side: usize,
+        s_keep: f64,
+        t_keep_p0: Pnt,
+        t_cyl_p0: Pnt,
+        c_ball_p0: Pnt,
+        n_cyl_out: Vec3,
+        r_prev: f64,
+        /// Longitudinal coordinate `u` along `u_e` from `p0` where the earlier cylinder exists.
+        probe_u: f64,
+    },
+}
+
+/// Detect whether planar face `f_short_fp` ends at a smooth tangent edge parallel to `(p0, u_e)`
+/// within `0 < w_tan < d_s` meeting an earlier cylindrical round (either same-convexity trim or
+/// opposite-convexity tangent roll-onto).
+#[allow(clippy::too_many_arguments)]
+fn detect_planar_earlier_cyl_round(
+    current_solid: &Shape,
+    current_vol: f64,
+    clf: &mut SolidClassifier,
+    ef_map: &IndexedDataMapOfShape<Vec<Shape>>,
+    p0: &Pnt,
+    u_e: &Dir,
+    len: f64,
+    f_short_fp: &FaceFingerprint,
+    short_side: usize,
+    n_s: &Vec3,
+    w_s: &Vec3,
+    n_k: &Vec3,
+    w_k: &Vec3,
+    d_s: f64,
+    r: f64,
+    is_convex: bool,
+) -> Option<EarlierCylOnShortFace> {
+    let ue_v = Vec3::from_dir(u_e);
+    let c_sign = if is_convex { -1.0 } else { 1.0 };
+    let vol_sign = if current_vol >= 0.0 { 1.0 } else { -1.0 };
+
+    let mut ex_f = occt_topo::Explorer::find(current_solid, ShapeEnum::Face);
+    while ex_f.more() {
+        let f_sh = ex_f.current().clone();
+        ex_f.next();
+        let Ok(face) = to_face(&f_sh) else { continue };
+        if !FaceFingerprint::from_face(&face).matches(f_short_fp) {
+            continue;
+        }
+        let mut ex_e = occt_topo::Explorer::find(&f_sh, ShapeEnum::Edge);
+        while ex_e.more() {
+            let e_sh = ex_e.current().clone();
+            ex_e.next();
+            let Ok(edge) = to_edge(&e_sh) else { continue };
+            if brep_tool::degenerated(&edge) {
+                continue;
+            }
+            let Ok((Some(c_w), t0, t1)) = brep_tool::curve_transformed(&edge) else {
+                continue;
+            };
+            let (Ok(qa), Ok(qb), Ok(qm)) = (c_w.d0(t0), c_w.d0(t1), c_w.d0(0.5 * (t0 + t1))) else {
+                continue;
+            };
+            let chord = Vec3::from_points(&qa, &qb);
+            let clen = chord.magnitude();
+            if clen < 1e-4 {
+                continue;
+            }
+            let Ok(cdir) = chord.normalized() else { continue };
+            if cdir.dot(&ue_v).abs() < 1.0 - 1e-3 {
+                continue;
+            }
+            // Check longitudinal overlap with `[0, len]`.
+            let ua = Vec3::from_points(p0, &qa).dot(&ue_v);
+            let ub = Vec3::from_points(p0, &qb).dot(&ue_v);
+            let u_lo = ua.min(ub).max(0.0);
+            let u_hi = ua.max(ub).min(len);
+            if u_hi - u_lo < 1e-3 {
+                continue;
+            }
+            let probe_u = 0.5 * (u_lo + u_hi);
+            let v_pm = Vec3::from_points(p0, &qm);
+            if v_pm.dot(n_s).abs() > 1e-3 {
+                continue;
+            }
+            let w_tan = v_pm.dot(w_s);
+            if w_tan <= 1e-4 || w_tan >= d_s - 1e-4 {
+                continue;
+            }
+            let eidx = ef_map.find_index(&e_sh);
+            if eidx == 0 {
+                continue;
+            }
+            for adj_f in ef_map.find_from_index(eidx) {
+                if adj_f.is_same(&f_sh) {
+                    continue;
+                }
+                let Ok(nbr_f) = to_face(adj_f) else { continue };
+                let (Some(hs), loc) = brep_tool::surface(&nbr_f) else { continue };
+                let hs_w = if loc.is_identity() {
+                    hs
+                } else if let Ok(s) = hs.transformed(loc.transformation()) {
+                    Arc::new(s)
+                } else {
+                    continue;
+                };
+                let Surface::Cylinder(cyl) = hs_w.as_ref() else { continue };
+                let cyl_ax = Vec3::from_dir(cyl.position().direction());
+                if cyl_ax.dot(&ue_v).abs() < 1.0 - 1e-3 {
+                    continue;
+                }
+                // Check smooth tangency along `e_tan` (`n_nbr · n_s > 1 - 1e-3`).
+                let Some(n_nbr) = face_outward_normal_at_pnt(current_solid, current_vol, adj_f, &qm)
+                else {
+                    continue;
+                };
+                if n_nbr.dot(n_s) < 1.0 - 1e-3 {
+                    continue;
+                }
+                let r_prev = cyl.radius();
+                let pos = cyl.position();
+                let handed = if pos.direct() { 1.0 } else { -1.0 };
+                let s_ori = if adj_f.orientation() == Orientation::Reversed { -1.0 } else { 1.0 };
+                let prev_is_convex = handed * s_ori * vol_sign > 0.0;
+
+                // Project cylinder axis onto the cross-section plane through `p0`.
+                let c_raw = *pos.location();
+                let v_pc = Vec3::from_points(p0, &c_raw);
+                let c_prev_p0 = p0.translated(&v_pc.subtracted(&ue_v.scaled(v_pc.dot(&ue_v))));
+
+                if prev_is_convex == is_convex {
+                    if !is_convex {
+                        continue;
+                    }
+                    // Same convexity (convex new round trimming against convex earlier round):
+                    // verify the two circles intersect cleanly.
+                    let c_new_p0 = p0
+                        .translated(&w_s.scaled(d_s))
+                        .translated(&n_s.scaled(-r));
+                    let dist = c_new_p0.distance(&c_prev_p0);
+                    if dist > (r_prev - r).abs() + 1e-5 && dist < r_prev + r - 1e-5 {
+                        return Some(EarlierCylOnShortFace::SameConvexityTrim);
+                    }
+                    continue;
+                }
+
+                // Opposite convexity: solve `||C_ball(s) - C_prev||^2 = (R_prev + r)^2`
+                // with `C_ball(s) = p0 + c_sign * r * n_k + s * w_k`.
+                let p_base = p0.translated(&n_k.scaled(c_sign * r));
+                let v0 = Vec3::from_points(&c_prev_p0, &p_base);
+                let r_sum = r_prev + r;
+                let b_q = v0.dot(w_k);
+                let c_q = v0.dot(&v0) - r_sum * r_sum;
+                let disc = b_q * b_q - c_q;
+                if disc <= 1e-10 {
+                    continue;
+                }
+                let sq = disc.sqrt();
+                let p_tan_p0 = p0.translated(&w_s.scaled(w_tan));
+                let mut best: Option<(f64, f64, Pnt, Pnt, Pnt, Vec3)> = None;
+                for s_cand in [-b_q + sq, -b_q - sq] {
+                    if s_cand <= 1e-5 {
+                        continue;
+                    }
+                    let c_ball_p0 = p_base.translated(&w_k.scaled(s_cand));
+                    let v_cp = Vec3::from_points(&c_prev_p0, &c_ball_p0);
+                    let d_cp = v_cp.magnitude();
+                    if (d_cp - r_sum).abs() > 1e-5 {
+                        continue;
+                    }
+                    let u_cp = v_cp.scaled(1.0 / d_cp);
+                    let t_cyl_p0 = c_prev_p0.translated(&u_cp.scaled(r_prev));
+                    let t_keep_p0 = p0.translated(&w_k.scaled(s_cand));
+                    // Outward solid normal of `F_cyl` at `t_cyl_p0`.
+                    let n_cyl_out = if prev_is_convex { u_cp } else { u_cp.reversed() };
+                    // Verify `t_keep` lies on `F_keep` and `t_cyl` lies on `F_cyl` at `probe_u`.
+                    let shift = ue_v.scaled(probe_u);
+                    let tiny_k = (s_cand * 0.02).clamp(1e-4, 0.02);
+                    let tiny_c = (r_prev.min(r) * 0.02).clamp(1e-4, 0.02);
+                    let tk_in = t_keep_p0.translated(&shift).translated(&n_k.scaled(-tiny_k));
+                    let tc_in = t_cyl_p0.translated(&shift).translated(&n_cyl_out.scaled(-tiny_c));
+                    let tc_out = t_cyl_p0.translated(&shift).translated(&n_cyl_out.scaled(tiny_c));
+                    if !matches!(classify_pnt(clf, &tk_in), State::In | State::On) {
+                        continue;
+                    }
+                    if !matches!(classify_pnt(clf, &tc_in), State::In | State::On) {
+                        continue;
+                    }
+                    if classify_pnt(clf, &tc_out) != State::Out {
+                        continue;
+                    }
+                    let dist_tan = t_cyl_p0.distance(&p_tan_p0);
+                    if best.as_ref().is_none_or(|b| dist_tan < b.0) {
+                        best = Some((dist_tan, s_cand, t_keep_p0, t_cyl_p0, c_ball_p0, n_cyl_out));
+                    }
+                }
+                if let Some((_, s_keep, t_keep_p0, t_cyl_p0, c_ball_p0, n_cyl_out)) = best {
+                    return Some(EarlierCylOnShortFace::OppositeConvexityRoll {
+                        short_side,
+                        s_keep,
+                        t_keep_p0,
+                        t_cyl_p0,
+                        c_ball_p0,
+                        n_cyl_out,
+                        r_prev,
+                        probe_u,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detect whether an axisymmetric face `f_short_fp` ends at a smooth coaxial tangent circle within
+/// `0 < w_tan < d_s` meeting a same-convexity convex `Torus` or `Sphere` whose meridian circle
+/// intersects the new convex fillet circle (allowing the new fillet to keep its radius and trim
+/// against the earlier round along a crease, e.g. `fillet-onto-an-earlier-round-turned`).
+#[allow(clippy::too_many_arguments)]
+fn has_same_convexity_earlier_round_axisym(
+    current_solid: &Shape,
+    current_vol: f64,
+    ef_map: &IndexedDataMapOfShape<Vec<Shape>>,
+    center: &Pnt,
+    z_dir: &Dir,
+    r_hat: &Vec3,
+    corner_rz: (f64, f64),
+    f_short_fp: &FaceFingerprint,
+    n_s_rz: (f64, f64),
+    w_s_rz: (f64, f64),
+    d_s: f64,
+    r: f64,
+) -> bool {
+    let z_v = Vec3::from_dir(z_dir);
+    let vol_sign = if current_vol >= 0.0 { 1.0 } else { -1.0 };
+    let c_new_rz = sub2(add2(corner_rz, scale2(w_s_rz, d_s)), scale2(n_s_rz, r));
+
+    let mut ex_f = occt_topo::Explorer::find(current_solid, ShapeEnum::Face);
+    while ex_f.more() {
+        let f_sh = ex_f.current().clone();
+        ex_f.next();
+        let Ok(face) = to_face(&f_sh) else { continue };
+        if !FaceFingerprint::from_face(&face).matches(f_short_fp) {
+            continue;
+        }
+        let mut ex_e = occt_topo::Explorer::find(&f_sh, ShapeEnum::Edge);
+        while ex_e.more() {
+            let e_sh = ex_e.current().clone();
+            ex_e.next();
+            let Ok(edge) = to_edge(&e_sh) else { continue };
+            if brep_tool::degenerated(&edge) {
+                continue;
+            }
+            let Ok((Some(c_w), t0, t1)) = brep_tool::curve_transformed(&edge) else {
+                continue;
+            };
+            let Ok(qm) = c_w.d0(0.5 * (t0 + t1)) else { continue };
+            let v_cq = Vec3::from_points(center, &qm);
+            let qz = v_cq.dot(&z_v);
+            let q_rad = v_cq.subtracted(&z_v.scaled(qz));
+            let qr = q_rad.magnitude();
+            let dv_rz = (qr - corner_rz.0, qz - corner_rz.1);
+            if dot2(dv_rz, n_s_rz).abs() > 1e-3 {
+                continue;
+            }
+            let w_tan = dot2(dv_rz, w_s_rz);
+            if w_tan <= 1e-4 || w_tan >= d_s - 1e-4 {
+                continue;
+            }
+            let eidx = ef_map.find_index(&e_sh);
+            if eidx == 0 {
+                continue;
+            }
+            let Ok(rh_q) = q_rad.normalized() else { continue };
+            let n_s_3d = rh_q.scaled(n_s_rz.0).added(&z_v.scaled(n_s_rz.1));
+            for adj_f in ef_map.find_from_index(eidx) {
+                if adj_f.is_same(&f_sh) {
+                    continue;
+                }
+                let Ok(nbr_f) = to_face(adj_f) else { continue };
+                let (Some(hs), loc) = brep_tool::surface(&nbr_f) else { continue };
+                let hs_w = if loc.is_identity() {
+                    hs
+                } else if let Ok(s) = hs.transformed(loc.transformation()) {
+                    Arc::new(s)
+                } else {
+                    continue;
+                };
+                let Some(n_nbr) = face_outward_normal_at_pnt(current_solid, current_vol, adj_f, &qm)
+                else {
+                    continue;
+                };
+                if n_nbr.dot(&n_s_3d) < 1.0 - 1e-3 {
+                    continue;
+                }
+                let s_ori = if adj_f.orientation() == Orientation::Reversed { -1.0 } else { 1.0 };
+                let (c_prev_rz, r_prev) = match hs_w.as_ref() {
+                    Surface::Torus(tor) => {
+                        let pos = tor.position();
+                        if Vec3::from_dir(pos.direction()).dot(&z_v).abs() < 1.0 - 1e-3 {
+                            continue;
+                        }
+                        let handed = if pos.direct() { 1.0 } else { -1.0 };
+                        if handed * s_ori * vol_sign <= 0.0 {
+                            continue;
+                        }
+                        let tz = Vec3::from_points(center, pos.location()).dot(&z_v);
+                        ((tor.major_radius(), tz), tor.minor_radius())
+                    }
+                    Surface::Sphere(sph) => {
+                        let pos = sph.position();
+                        let handed = if pos.direct() { 1.0 } else { -1.0 };
+                        if handed * s_ori * vol_sign <= 0.0 {
+                            continue;
+                        }
+                        let sz = Vec3::from_points(center, pos.location()).dot(&z_v);
+                        ((0.0, sz), sph.radius())
+                    }
+                    _ => continue,
+                };
+                let _ = r_hat;
+                let dist = ((c_new_rz.0 - c_prev_rz.0).powi(2) + (c_new_rz.1 - c_prev_rz.1).powi(2)).sqrt();
+                if dist > (r_prev - r).abs() + 1e-5 && dist < r_prev + r - 1e-5 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Evaluate the outward unit normal of face `f_sh` in `solid` (with signed volume `current_vol`)
 /// at 3D point `p` (lying on `f_sh`).
 fn face_outward_normal_at_pnt(
@@ -5005,13 +5423,85 @@ fn build_step_tool(
                 }
             }
 
+            let section_net = section_net_for(&spec.op, f1_fp, f2_fp, theta)?;
+
+            // Detect rolling over a smooth tangent edge on F1 or F2 onto an earlier parallel
+            // cylindrical round (either same-convexity trim or opposite-convexity tangent roll).
+            let mut roll_onto_cyl: Option<(usize, f64, Pnt, Pnt, Pnt, Vec3, f64, f64)> = None;
+            if !*swallowed_tiny_face && is_fillet && section_net.is_none() {
+                if let OpParams::Fillet { r1: r_fil, variable: false, .. } = &spec.op {
+                    let mut ef_cyl: IndexedDataMapOfShape<Vec<Shape>> = IndexedDataMapOfShape::new();
+                    top_exp::map_shapes_and_ancestors(
+                        current_solid,
+                        ShapeEnum::Edge,
+                        ShapeEnum::Face,
+                        &mut ef_cyl,
+                    );
+                    for (side, f_s_fp, n_s, w_s, n_k, w_k, d_s) in [
+                        (1usize, f1_fp, n1, &w1, n2, &w2, d1),
+                        (2usize, f2_fp, n2, &w2, n1, &w1, d2),
+                    ] {
+                        if let Some(hit) = detect_planar_earlier_cyl_round(
+                            current_solid,
+                            current_vol,
+                            clf,
+                            &ef_cyl,
+                            p0,
+                            u_e,
+                            *len,
+                            f_s_fp,
+                            side,
+                            n_s,
+                            w_s,
+                            n_k,
+                            w_k,
+                            d_s,
+                            *r_fil,
+                            *is_convex,
+                        ) {
+                            match hit {
+                                EarlierCylOnShortFace::SameConvexityTrim => {
+                                    if side == 1 {
+                                        t1_ok = true;
+                                    } else {
+                                        t2_ok = true;
+                                    }
+                                }
+                                EarlierCylOnShortFace::OppositeConvexityRoll {
+                                    short_side,
+                                    s_keep,
+                                    t_keep_p0,
+                                    t_cyl_p0,
+                                    c_ball_p0,
+                                    n_cyl_out,
+                                    r_prev,
+                                    probe_u,
+                                } => {
+                                    roll_onto_cyl = Some((
+                                        short_side, s_keep, t_keep_p0, t_cyl_p0, c_ball_p0,
+                                        n_cyl_out, r_prev, probe_u,
+                                    ));
+                                    t1_ok = true;
+                                    t2_ok = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Detect sharp rim-riding (`SurfRst`) for constant-radius standard fillets:
             // - Concave + outer drop-off (`!t1_ok` or `!t2_ok`), OR
             // - Convex + inner rising wall (checked even when `t1_ok && t2_ok` because `p_t` can
             //   land inside the rising wall!).
-            let section_net = section_net_for(&spec.op, f1_fp, f2_fp, theta)?;
             let mut rim_ride: Option<(usize, f64, f64, Vec3)> = None;
-            if !*swallowed_tiny_face && is_fillet && section_net.is_none() && (*is_convex || !t1_ok || !t2_ok) {
+            if roll_onto_cyl.is_none()
+                && !*swallowed_tiny_face
+                && is_fillet
+                && section_net.is_none()
+                && (*is_convex || !t1_ok || !t2_ok)
+            {
                 let r_fil = match &spec.op {
                     OpParams::Fillet { r1: r, .. } => *r,
                     _ => 0.0,
@@ -5107,7 +5597,7 @@ fn build_step_tool(
                 }
             }
 
-            if is_fillet && section_net.is_none() && rim_ride.is_none() {
+            if is_fillet && section_net.is_none() && rim_ride.is_none() && roll_onto_cyl.is_none() {
                 if let OpParams::Fillet { r1: r_fil, variable: false, .. } = &spec.op {
                     if let Some(res) = try_build_planar_curved_rim_riding_tool(
                         current_solid,
@@ -5139,9 +5629,11 @@ fn build_step_tool(
                 ));
             }
 
-            let (eff_d1, eff_d2) = match rim_ride {
-                Some((1, w_rim, s_keep, _)) => (w_rim, s_keep),
-                Some((2, w_rim, s_keep, _)) => (s_keep, w_rim),
+            let (eff_d1, eff_d2) = match (roll_onto_cyl, rim_ride) {
+                (Some((1, s_keep, ..)), _) => (d1, s_keep),
+                (Some((2, s_keep, ..)), _) => (s_keep, d2),
+                (_, Some((1, w_rim, s_keep, _))) => (w_rim, s_keep),
+                (_, Some((2, w_rim, s_keep, _))) => (s_keep, w_rim),
                 _ => (d1, d2),
             };
             let setback = eff_d1.max(eff_d2);
@@ -5288,7 +5780,52 @@ fn build_step_tool(
                 (req_ext_for(&c0, &ue_v.reversed()), req_ext_for(&c1, &ue_v), c0, c1)
             };
 
-            let margin = if let Some((short_side, w_rim, s_keep, wall_dir)) = rim_ride {
+            let margin = if let Some((
+                short_side,
+                _s_keep,
+                t_keep_p0,
+                t_cyl_p0,
+                _c_ball_p0,
+                n_cyl_out,
+                r_prev,
+                probe_u,
+            )) = roll_onto_cyl
+            {
+                let n_k = if short_side == 1 { n2 } else { n1 };
+                let r_fil = match &spec.op {
+                    OpParams::Fillet { r1: r, .. } => *r,
+                    _ => d1.min(d2),
+                };
+                let mut m = (r_fil.min(r_prev) * 0.25).clamp(1e-2, 0.35) * sin_h;
+                let want = if *is_convex { State::Out } else { State::In };
+                let s_m = if *is_convex { 1.0 } else { -1.0 };
+                let shift = ue_v.scaled(probe_u);
+                let anc_p = p0.translated(&shift);
+                let tk_p = t_keep_p0.translated(&shift);
+                let tc_p = t_cyl_p0.translated(&shift);
+                for _ in 0..10 {
+                    let b_k = tk_p.translated(&n_k.scaled(s_m * m));
+                    let b_e = anc_p.translated(&b_out.scaled(s_m * m / sin_h));
+                    let b_c = tc_p.translated(&n_cyl_out.scaled(s_m * m));
+                    let mid_ec = Pnt::new(
+                        0.5 * (b_e.x() + b_c.x()),
+                        0.5 * (b_e.y() + b_c.y()),
+                        0.5 * (b_e.z() + b_c.z()),
+                    );
+                    if classify_pnt(clf, &b_k) == want
+                        && classify_pnt(clf, &b_e) == want
+                        && classify_pnt(clf, &b_c) == want
+                        && classify_pnt(clf, &mid_ec) == want
+                    {
+                        break;
+                    }
+                    m *= 0.5;
+                    if m < 1e-3 {
+                        break;
+                    }
+                }
+                m.max(1e-3)
+            } else if let Some((short_side, w_rim, s_keep, wall_dir)) = rim_ride {
                 let (n_k, w_k, w_s) = if short_side == 1 {
                     (n2, &w2, &w1)
                 } else {
@@ -5354,7 +5891,39 @@ fn build_step_tool(
                 OpParams::Chamfer { .. } => d1,
             };
 
-            let (face, blend_edge) = if let Some((short_side, w_rim, _s_keep, wall_dir)) = rim_ride {
+            let (face, blend_edge) = if let Some((
+                short_side,
+                _s_keep,
+                t_keep_p0,
+                t_cyl_p0,
+                c_ball_p0,
+                n_cyl_out,
+                _r_prev,
+                _probe_u,
+            )) = roll_onto_cyl
+            {
+                let to_uv = |q: &Pnt| {
+                    let v = Vec3::from_points(p0, q);
+                    (v.dot(&x_v), v.dot(&y_v))
+                };
+                let n_keep_uv = if short_side == 1 { n2_uv } else { n1_uv };
+                let b_out_uv = (b_out.dot(&x_v), b_out.dot(&y_v));
+                let n_cyl_out_uv = (n_cyl_out.dot(&x_v), n_cyl_out.dot(&y_v));
+                build_roll_onto_cyl_profile_face(
+                    &pos,
+                    (0.0, 0.0),
+                    n_keep_uv,
+                    b_out_uv,
+                    sin_h,
+                    *is_convex,
+                    r_or_d1,
+                    to_uv(&t_keep_p0),
+                    to_uv(&t_cyl_p0),
+                    to_uv(&c_ball_p0),
+                    n_cyl_out_uv,
+                    margin,
+                )?
+            } else if let Some((short_side, w_rim, _s_keep, wall_dir)) = rim_ride {
                 let wall_uv = (wall_dir.dot(&x_v), wall_dir.dot(&y_v));
                 build_rim_riding_profile_face(
                     &pos,
@@ -6041,6 +6610,55 @@ fn build_step_tool(
                                 t2_ok = true;
                             }
                         }
+                    }
+                }
+            }
+
+            if *is_convex && is_fillet && section_net.is_none() && rim_ride.is_none() && (!t1_ok || !t2_ok) {
+                if let OpParams::Fillet { r1: r_fil, variable: false, .. } = &spec.op {
+                    let mut ef_ax: IndexedDataMapOfShape<Vec<Shape>> = IndexedDataMapOfShape::new();
+                    top_exp::map_shapes_and_ancestors(
+                        current_solid,
+                        ShapeEnum::Edge,
+                        ShapeEnum::Face,
+                        &mut ef_ax,
+                    );
+                    let r_hat_mid = r_hat_at(sample_angs[0]);
+                    if !t1_ok
+                        && has_same_convexity_earlier_round_axisym(
+                            current_solid,
+                            current_vol,
+                            &ef_ax,
+                            center,
+                            z_dir,
+                            &r_hat_mid,
+                            corner_rz,
+                            f1_fp,
+                            *n1_rz,
+                            w1,
+                            d1,
+                            *r_fil,
+                        )
+                    {
+                        t1_ok = true;
+                    }
+                    if !t2_ok
+                        && has_same_convexity_earlier_round_axisym(
+                            current_solid,
+                            current_vol,
+                            &ef_ax,
+                            center,
+                            z_dir,
+                            &r_hat_mid,
+                            corner_rz,
+                            f2_fp,
+                            *n2_rz,
+                            w2,
+                            d2,
+                            *r_fil,
+                        )
+                    {
+                        t2_ok = true;
                     }
                 }
             }
