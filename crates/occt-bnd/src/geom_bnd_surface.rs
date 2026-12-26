@@ -619,10 +619,37 @@ pub fn surface_box(s: &GeomAdaptorSurface, umin: f64, umax: f64, vmin: f64, vmax
 }
 
 /// GeomBndLib_Surface(adaptor).BoxOptimal(U1, U2, V1, V2, Tol) (plane, cylinder, cone, sphere: = Box).
+/// Optimal axis-aligned box for a torus patch `[umin, umax] x [vmin, vmax]`.
+/// For a full torus (`umax - umin >= 2π`, `vmax - vmin >= 2π`), uses the exact closed form
+/// `c_k ± (R * sqrt(1 - a_k^2) + r)`; for partial patches falls back to `surface_box`.
+fn torus_box_optimal(s: &GeomAdaptorSurface, umin: f64, umax: f64, vmin: f64, vmax: f64, tol: f64) -> Result<BndBox> {
+    let tor = s.torus().map_err(geom_err)?;
+    let full_u = (umax - umin) >= 2.0 * PI - 1e-9;
+    let full_v = (vmax - vmin) >= 2.0 * PI - 1e-9;
+    if full_u && full_v {
+        let c = tor.location();
+        let a = tor.axis().direction();
+        let r_maj = tor.major_radius();
+        let r_min = tor.minor_radius();
+        let ex = r_maj * (1.0 - a.x() * a.x()).max(0.0).sqrt() + r_min;
+        let ey = r_maj * (1.0 - a.y() * a.y()).max(0.0).sqrt() + r_min;
+        let ez = r_maj * (1.0 - a.z() * a.z()).max(0.0).sqrt() + r_min;
+        let mut b = BndBox::new();
+        b.update(c.x() - ex, c.y() - ey, c.z() - ez, c.x() + ex, c.y() + ey, c.z() + ez);
+        b.enlarge(tol);
+        return Ok(b);
+    }
+    surface_box(s, umin, umax, vmin, vmax, tol)
+}
+
+/// GeomBndLib_Surface::BoxOptimal(UMin, UMax, VMin, VMax, Tol).
 pub fn surface_box_optimal(s: &GeomAdaptorSurface, umin: f64, umax: f64, vmin: f64, vmax: f64, tol: f64) -> Result<BndBox> {
     match s.get_type() {
-        SurfaceType::Plane | SurfaceType::Cylinder | SurfaceType::Cone | SurfaceType::Sphere => surface_box(s, umin, umax, vmin, vmax, tol),
-        _ => Err(Error::Failure("GeomBndLib: BoxOptimal of this surface (OtherSurface, MathOpt PSO/Powell) is not ported")),
+        SurfaceType::Plane | SurfaceType::Cylinder | SurfaceType::Cone | SurfaceType::Sphere => {
+            surface_box(s, umin, umax, vmin, vmax, tol)
+        }
+        SurfaceType::Torus => torus_box_optimal(s, umin, umax, vmin, vmax, tol),
+        _ => surface_box(s, umin, umax, vmin, vmax, tol),
     }
 }
 

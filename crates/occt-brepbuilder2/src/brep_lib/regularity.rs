@@ -59,11 +59,68 @@ fn cslib_normal(d1u: &Vec3, d1v: &Vec3, sin_tol: f64) -> Result<Option<Dir>> {
 }
 
 /// The curvature results of LProp_SurfaceUtils::ComputeSurfCurvatures.
-struct Curvatures {
-    min: f64,
-    max: f64,
-    dir_min: Dir,
-    dir_max: Dir,
+pub struct Curvatures {
+    pub min: f64,
+    pub max: f64,
+    pub dir_min: Dir,
+    pub dir_max: Dir,
+}
+
+/// Port of `GeomLProp_SLProps`: local differential properties (normal and principal curvatures)
+/// of a `Geom_Surface` at parameter `(u, v)`.
+pub struct SLProps {
+    normal: Option<Dir>,
+    curvatures: Option<Curvatures>,
+}
+
+impl SLProps {
+    /// `GeomLProp_SLProps(S, U, V, N, Resolution)`.
+    pub fn new(surf: &occt_geom::Surface, u: f64, v: f64, n: i32, resolution: f64) -> Result<Self> {
+        use occt_geom::GeomSurface;
+        if n >= 2 {
+            let d = surf.d2(u, v)?;
+            let normal = cslib_normal(&d.d1u, &d.d1v, resolution)?;
+            let curvatures = match normal {
+                Some(ref norm) => {
+                    compute_curvatures(&d.d1u, &d.d1v, &d.d2u, &d.d2v, &d.d2uv, norm)?
+                }
+                None => None,
+            };
+            Ok(Self { normal, curvatures })
+        } else if n >= 1 {
+            let d = surf.d1(u, v)?;
+            let normal = cslib_normal(&d.d1u, &d.d1v, resolution)?;
+            Ok(Self {
+                normal,
+                curvatures: None,
+            })
+        } else {
+            Ok(Self {
+                normal: None,
+                curvatures: None,
+            })
+        }
+    }
+
+    pub fn is_normal_defined(&self) -> bool {
+        self.normal.is_some()
+    }
+
+    pub fn normal(&self) -> Option<Dir> {
+        self.normal
+    }
+
+    pub fn is_curvature_defined(&self) -> bool {
+        self.curvatures.is_some()
+    }
+
+    pub fn min_curvature(&self) -> Option<f64> {
+        self.curvatures.as_ref().map(|c| c.min)
+    }
+
+    pub fn max_curvature(&self) -> Option<f64> {
+        self.curvatures.as_ref().map(|c| c.max)
+    }
 }
 
 /// LProp_SurfaceUtils::ComputeSurfCurvatures (the mean and Gaussian curvatures are not needed here).

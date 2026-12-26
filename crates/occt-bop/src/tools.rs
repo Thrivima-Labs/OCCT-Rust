@@ -227,8 +227,15 @@ pub fn make_connexity_blocks(
                 if regular {
                     let mut exp = Explorer::find(&s, conn_type);
                     while exp.more() && regular {
+                        let cur = exp.current();
+                        if cur.orientation() == Orientation::Internal
+                            || cur.orientation() == Orientation::External
+                        {
+                            regular = false;
+                            break;
+                        }
                         let cnt = conn_map
-                            .get(&ShapeKey(exp.current().clone()))
+                            .get(&ShapeKey(cur.clone()))
                             .map(|v| v.len())
                             .unwrap_or(0);
                         regular = cnt == 2;
@@ -345,11 +352,12 @@ pub fn orient_faces_on_shell(shell: &mut Shape) {
         let mut exp_e = Explorer::find(&f, ShapeEnum::Edge);
         while exp_e.more() {
             let es = exp_e.current();
-            let ek = ShapeKey(es.clone());
-            if seen_e.insert(ek.clone()) {
-                ef_map
-                    .entry_or_default(ek)
-                    .push((f.clone(), es.orientation()));
+            let ori = es.orientation();
+            if ori != Orientation::Internal && ori != Orientation::External {
+                let ek = ShapeKey(es.clone());
+                if seen_e.insert(ek.clone()) {
+                    ef_map.entry_or_default(ek).push((f.clone(), ori));
+                }
             }
             exp_e.next();
         }

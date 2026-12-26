@@ -308,7 +308,10 @@ impl RangeSplitter {
         let scale = du * radius;
         let ratio = 1.0_f64.max((diff_v / scale).ln());
         let nb_u = (diff_u / du) as i32;
-        let nb_v = (diff_v / scale / ratio) as i32;
+        let mut nb_v = (diff_v / scale / ratio) as i32;
+        if (nb_u.max(1) as i64) * (nb_v.max(1) as i64) > 20_000 {
+            nb_v = nb_v.min((20_000 / nb_u.max(1)).max(1));
+        }
         du = diff_u / (nb_u + 1) as f64;
         let dv = diff_v / (nb_v + ratio as i32) as f64;
         ((du, dv), (nb_u, nb_v))
@@ -384,13 +387,19 @@ impl RangeSplitter {
         let Ok(sph) = self.surface.sphere() else {
             return Vec::new();
         };
-        let step = 0.7
+        let mut step = 0.7
             * TangentialDeflection::arc_angular_step(
                 sph.radius(),
                 self.face_deflection,
                 params.angle,
                 params.min_size,
             );
+        let diff_u = (self.range_u.1 - self.range_u.0).abs();
+        let diff_v = (self.range_v.1 - self.range_v.0).abs();
+        const MAX_SPHERE_NODES: f64 = 180_000.0;
+        if step > 0.0 && (diff_u / step) * (diff_v / step) > MAX_SPHERE_NODES {
+            step = (diff_u * diff_v / MAX_SPHERE_NODES).sqrt();
+        }
         let compute_step = |range: (f64, f64), s: f64| -> (f64, f64) {
             let diff = range.1 - range.0;
             let step_out = diff / ((diff / s) as i32 + 1) as f64;
@@ -813,6 +822,7 @@ impl RangeSplitter {
 
                 if (sq_dist > sq_max_defl || angle > mesh_params.angle_interior)
                     && sq_dist > sq_min_size
+                    && control_params.len() < 400
                 {
                     control_params.insert(j, mid_p);
                     continue;

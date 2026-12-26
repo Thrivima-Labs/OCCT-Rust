@@ -14,7 +14,9 @@ pub mod prism;
 pub mod revol;
 pub mod api;
 pub mod ellipsoid;
+pub mod slab;
 
 pub use error::{Error, Result};
 pub use ellipsoid::MakeEllipsoid;
 pub use revol::MakeRevol;
+pub use slab::MakeSlab;

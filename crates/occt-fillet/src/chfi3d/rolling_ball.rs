@@ -207,6 +207,121 @@ pub(crate) fn project_pnt_on_surface(
                 return Some((u, v));
             }
         }
+        Surface::Revolution(rev) => {
+            let basis = rev.basis_curve();
+            let o = *rev.location();
+            let z = Vec3::from_dir(rev.direction());
+            let vp = Vec3::from_points(&o, p);
+            let pz = vp.dot(&z);
+            let pr_vec = vp.subtracted(&z.scaled(pz));
+            let pr = pr_vec.magnitude();
+
+            let (v0, v1) = (basis.first_parameter(), basis.last_parameter());
+            let v0 = v0.max(-1e4);
+            let v1 = v1.min(1e4);
+            let nv = 64usize;
+            let mut best_v = v0;
+            let mut best_d2 = f64::INFINITY;
+            for i in 0..=nv {
+                let v = v0 + (v1 - v0) * (i as f64 / nv as f64);
+                if let Ok(q) = basis.d0(v) {
+                    let vq = Vec3::from_points(&o, &q);
+                    let qz = vq.dot(&z);
+                    let qr = vq.subtracted(&z.scaled(qz)).magnitude();
+                    let d2 = (qr - pr).powi(2) + (qz - pz).powi(2);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_v = v;
+                    }
+                }
+            }
+            let mut v = best_v;
+            let is_per = basis.is_periodic();
+            for _ in 0..16 {
+                let Ok(d1) = basis.d1(v) else { break };
+                let vq = Vec3::from_points(&o, &d1.p);
+                let qz = vq.dot(&z);
+                let qr_vec = vq.subtracted(&z.scaled(qz));
+                let qr = qr_vec.magnitude();
+                let dz = d1.d1.dot(&z);
+                let dr = if qr > 1e-12 {
+                    qr_vec.dot(&d1.d1) / qr
+                } else {
+                    0.0
+                };
+                let denom = dr * dr + dz * dz;
+                if denom < 1e-18 {
+                    break;
+                }
+                let dv = ((pr - qr) * dr + (pz - qz) * dz) / denom;
+                v += dv;
+                if !is_per {
+                    v = v.clamp(v0, v1);
+                }
+                if dv.abs() < 1e-12 {
+                    break;
+                }
+            }
+            if is_per {
+                let span = v1 - v0;
+                if span > 1e-9 {
+                    while v < v0 {
+                        v += span;
+                    }
+                    while v > v1 {
+                        v -= span;
+                    }
+                }
+            }
+            if let Ok(q) = basis.d0(v) {
+                let vq = Vec3::from_points(&o, &q);
+                let qz = vq.dot(&z);
+                let qr_vec = vq.subtracted(&z.scaled(qz));
+                let qr = qr_vec.magnitude();
+                let mut u = if qr > 1e-12 && pr > 1e-12 {
+                    let cos_u = qr_vec.dot(&pr_vec) / (qr * pr);
+                    let sin_u = z.crossed(&qr_vec).dot(&pr_vec) / (qr * pr);
+                    let mut ang = sin_u.atan2(cos_u);
+                    if ang < 0.0 {
+                        ang += 2.0 * PI;
+                    }
+                    ang
+                } else {
+                    0.0
+                };
+                // Polish (u, v) with 2D Gauss-Newton on `surf`.
+                for _ in 0..6 {
+                    let Ok(d1) = surf.d1(u, v) else { break };
+                    let r = Vec3::from_points(&d1.p, p);
+                    if r.magnitude() < 1e-12 {
+                        break;
+                    }
+                    let a11 = d1.d1u.dot(&d1.d1u);
+                    let a12 = d1.d1u.dot(&d1.d1v);
+                    let a22 = d1.d1v.dot(&d1.d1v);
+                    let det = a11 * a22 - a12 * a12;
+                    if det.abs() < 1e-18 {
+                        break;
+                    }
+                    let b1 = d1.d1u.dot(&r);
+                    let b2 = d1.d1v.dot(&r);
+                    let du = (a22 * b1 - a12 * b2) / det;
+                    let dv = (a11 * b2 - a12 * b1) / det;
+                    u += du;
+                    v = if is_per { v + dv } else { (v + dv).clamp(v0, v1) };
+                    if du.hypot(dv) < 1e-12 {
+                        break;
+                    }
+                }
+                while u < 0.0 {
+                    u += 2.0 * PI;
+                }
+                while u >= 2.0 * PI {
+                    u -= 2.0 * PI;
+                }
+                return Some((u, v));
+            }
+        }
         _ => {}
     }
 
@@ -230,8 +345,10 @@ pub(crate) fn project_pnt_on_surface(
     let v0 = v0.max(-1e4);
     let v1 = v1.min(1e4);
 
-    let nu = 16usize;
-    let nv = 16usize;
+    let u_per = surface_u_period(surf);
+    let v_per = surface_v_period(surf);
+    let nu = if matches!(surf, Surface::BSpline(_)) { 48usize } else { 16usize };
+    let nv = if matches!(surf, Surface::BSpline(_)) { 24usize } else { 16usize };
     let mut best_uv = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
     let mut best_d2 = f64::INFINITY;
     for iu in 0..=nu {
@@ -265,8 +382,28 @@ pub(crate) fn project_pnt_on_surface(
         }
         let du = (a22 * b1 - a12 * b2) / det;
         let dv = (a11 * b2 - a12 * b1) / det;
-        u = (u + du).clamp(u0, u1);
-        v = (v + dv).clamp(v0, v1);
+        u += du;
+        if let Some(per) = u_per {
+            while u < u0 {
+                u += per;
+            }
+            while u > u1 {
+                u -= per;
+            }
+        } else {
+            u = u.clamp(u0, u1);
+        }
+        v += dv;
+        if let Some(per) = v_per {
+            while v < v0 {
+                v += per;
+            }
+            while v > v1 {
+                v -= per;
+            }
+        } else {
+            v = v.clamp(v0, v1);
+        }
         if du.hypot(dv) < 1e-11 {
             break;
         }
@@ -322,22 +459,43 @@ fn solver_surface_bounds(surf: &Surface, reach: f64) -> (f64, f64, f64, f64) {
 }
 
 /// Evaluate exact SLERP circular arc points from `P2` to `P1` around `center` with `k_pts` samples.
+/// Smoothly handles vanishing tangent arcs (`alpha -> 0`, where the two faces become tangent and
+/// the rolling-ball arc pinches to a point).
 fn sample_slerp_arc(p2: &Pnt, p1: &Pnt, center: &Pnt, radius: f64, k_pts: usize) -> Result<Vec<Pnt>> {
+    if p2.distance(p1) < 1e-9 {
+        return Ok(vec![*p2; k_pts]);
+    }
     let e0 = Vec3::from_points(center, p2).normalized()?;
     let e1 = Vec3::from_points(center, p1).normalized()?;
     let cos_a = e0.dot(&e1).clamp(-1.0, 1.0);
     let alpha = cos_a.acos();
-    if alpha < 1e-6 || alpha > PI - 1e-6 {
+    if alpha > PI - 1e-6 {
         return Err(Error::Construction("degenerate rolling-ball arc angle"));
     }
-    let sin_a = alpha.sin();
     let mut pts = Vec::with_capacity(k_pts);
-    for j in 0..k_pts {
-        let lam = j as f64 / (k_pts - 1) as f64;
-        let w0 = ((1.0 - lam) * alpha).sin() / sin_a;
-        let w1 = (lam * alpha).sin() / sin_a;
-        let dir = e0.scaled(w0).added(&e1.scaled(w1));
-        pts.push(center.translated(&dir.scaled(radius)));
+    if alpha < 1e-4 {
+        for j in 0..k_pts {
+            let lam = j as f64 / (k_pts - 1) as f64;
+            let raw = e0.scaled(1.0 - lam).added(&e1.scaled(lam));
+            if let Ok(dir) = raw.normalized() {
+                pts.push(center.translated(&dir.scaled(radius)));
+            } else {
+                pts.push(Pnt::new(
+                    p2.x() + lam * (p1.x() - p2.x()),
+                    p2.y() + lam * (p1.y() - p2.y()),
+                    p2.z() + lam * (p1.z() - p2.z()),
+                ));
+            }
+        }
+    } else {
+        let sin_a = alpha.sin();
+        for j in 0..k_pts {
+            let lam = j as f64 / (k_pts - 1) as f64;
+            let w0 = ((1.0 - lam) * alpha).sin() / sin_a;
+            let w1 = (lam * alpha).sin() / sin_a;
+            let dir = e0.scaled(w0).added(&e1.scaled(w1));
+            pts.push(center.translated(&dir.scaled(radius)));
+        }
     }
     // Pin endpoints exactly.
     pts[0] = *p2;
@@ -390,6 +548,10 @@ fn solve_4x4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
 /// - `(P1 + c_sign * r * N1_3d) - (P2 + c_sign * r * N2_3d) = 0`
 ///
 /// where `N1_3d`, `N2_3d` are the true 3D unit outward surface normals (not projected onto `nplan`).
+///
+/// When either surface is a `Sphere` or `Plane`, reduces the 4×4 system to a singularity-free 2×2
+/// system on the other surface alone (eliminating sphere north/south pole singularities and acute
+/// plane-wall divergence).
 #[allow(clippy::too_many_arguments)]
 fn solve_true_rolling_ball_station(
     s1: &Surface,
@@ -404,6 +566,203 @@ fn solve_true_rolling_ball_station(
     bounds: ([f64; 4], [f64; 4]),
 ) -> Option<([f64; 4], Pnt, Pnt, Pnt, Vec3, Vec3)> {
     let (lo, hi) = bounds;
+
+    // Pole-free 2×2 reduced solver when one surface is Sphere or Plane and the other is general.
+    enum ReducedKind {
+        Sphere {
+            center: Pnt,
+            radius: f64,
+            radial_out: f64,
+            r_eff: f64,
+            pos: Ax3,
+        },
+        Plane {
+            origin: Pnt,
+            n_out: Vec3,
+            pos: Ax3,
+        },
+    }
+    let classify_reduced = |s: &Surface, s_out: f64| -> Option<ReducedKind> {
+        match s {
+            Surface::Sphere(sph) => {
+                let d0 = sph.d1(0.0, 0.0).ok()?;
+                let rad = Vec3::from_points(sph.location(), &d0.p).normalized().ok()?;
+                let geo_sign = if d0.d1u.crossed(&d0.d1v).dot(&rad) >= 0.0 { 1.0 } else { -1.0 };
+                let radial_out = geo_sign * s_out;
+                let r_eff = sph.radius() + c_sign * radial_out * r;
+                if r_eff <= 1e-6 {
+                    return None;
+                }
+                Some(ReducedKind::Sphere {
+                    center: *sph.location(),
+                    radius: sph.radius(),
+                    radial_out,
+                    r_eff,
+                    pos: *sph.position(),
+                })
+            }
+            Surface::Plane(pln) => {
+                let handed = if pln.position().direct() { 1.0 } else { -1.0 };
+                let n_out = Vec3::from_dir(pln.position().direction()).scaled(handed * s_out);
+                Some(ReducedKind::Plane {
+                    origin: *pln.location(),
+                    n_out,
+                    pos: *pln.position(),
+                })
+            }
+            _ => None,
+        }
+    };
+
+    let solve_reduced_2x2 = |kind: &ReducedKind,
+                             s_other: &Surface,
+                             other_out: f64,
+                             g_other: [f64; 2],
+                             lo_other: [f64; 2],
+                             hi_other: [f64; 2]|
+     -> Option<([f64; 2], [f64; 2], Pnt, Pnt, Pnt, Vec3, Vec3)> {
+        let eval2 = |uv: [f64; 2]| -> Option<([f64; 2], Pnt, Pnt, Pnt, Vec3, Vec3)> {
+            let d = s_other.d1(uv[0], uv[1]).ok()?;
+            let n_o = d.d1u.crossed(&d.d1v).normalized().ok()?.scaled(other_out);
+            let c = d.p.translated(&n_o.scaled(c_sign * r));
+            let (p_k, n_k, f1) = match kind {
+                ReducedKind::Sphere { center, radius, radial_out, r_eff, .. } => {
+                    let v = Vec3::from_points(center, &c);
+                    let dist = v.magnitude();
+                    if dist < 1e-12 {
+                        return None;
+                    }
+                    let u_dir = v.scaled(1.0 / dist);
+                    let pk = center.translated(&u_dir.scaled(*radius));
+                    let nk = u_dir.scaled(*radial_out);
+                    (pk, nk, dist - *r_eff)
+                }
+                ReducedKind::Plane { origin, n_out, .. } => {
+                    let signed_d = Vec3::from_points(origin, &c).dot(n_out);
+                    let pk = c.translated(&n_out.scaled(-signed_d));
+                    (pk, *n_out, signed_d - c_sign * r)
+                }
+            };
+            let mid = Pnt::new(
+                0.5 * (p_k.x() + d.p.x()),
+                0.5 * (p_k.y() + d.p.y()),
+                0.5 * (p_k.z() + d.p.z()),
+            );
+            let f0 = Vec3::from_points(e_pt, &mid).dot(nplan);
+            Some(([f0, f1], p_k, d.p, c, n_k, n_o))
+        };
+
+        let mut uv = [
+            g_other[0].clamp(lo_other[0], hi_other[0]),
+            g_other[1].clamp(lo_other[1], hi_other[1]),
+        ];
+        let tol2 = 1e-12 * r.max(1.0);
+        let mut cur = eval2(uv)?;
+        let ninf = |f: &[f64; 2]| f[0].abs().max(f[1].abs());
+        for _ in 0..30 {
+            let err = ninf(&cur.0);
+            if err < tol2 {
+                break;
+            }
+            let mut jac = [[0.0; 2]; 2];
+            for col in 0..2 {
+                let h = 1e-7 * (1.0 + uv[col].abs());
+                let mut uvp = uv;
+                let mut uvm = uv;
+                uvp[col] = (uv[col] + h).min(hi_other[col]);
+                uvm[col] = (uv[col] - h).max(lo_other[col]);
+                let dh = uvp[col] - uvm[col];
+                if dh.abs() < 1e-14 {
+                    return None;
+                }
+                let fp = eval2(uvp)?.0;
+                let fm = eval2(uvm)?.0;
+                jac[0][col] = (fp[0] - fm[0]) / dh;
+                jac[1][col] = (fp[1] - fm[1]) / dh;
+            }
+            let det = jac[0][0] * jac[1][1] - jac[0][1] * jac[1][0];
+            if det.abs() < 1e-18 {
+                return None;
+            }
+            let du = -(jac[1][1] * cur.0[0] - jac[0][1] * cur.0[1]) / det;
+            let dv = -(-jac[1][0] * cur.0[0] + jac[0][0] * cur.0[1]) / det;
+            let mut alpha = 1.0;
+            let mut accepted = false;
+            for _ in 0..10 {
+                let uvn = [
+                    (uv[0] + alpha * du).clamp(lo_other[0], hi_other[0]),
+                    (uv[1] + alpha * dv).clamp(lo_other[1], hi_other[1]),
+                ];
+                if let Some(next) = eval2(uvn) {
+                    if ninf(&next.0) < err || alpha < 1e-2 {
+                        uv = uvn;
+                        cur = next;
+                        accepted = true;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
+        }
+        if ninf(&cur.0) < 1e-7 * r.max(1.0) {
+            let cos_n = cur.4.dot(&cur.5).clamp(-1.0, 1.0);
+            if cos_n.abs() > 1.0 - 1e-6 {
+                return None;
+            }
+            let uv_k = match kind {
+                ReducedKind::Sphere { radius, pos, .. } => {
+                    let (u, v) = elslib::sphere_parameters(pos, *radius, &cur.1);
+                    [u, v]
+                }
+                ReducedKind::Plane { pos, .. } => {
+                    let (u, v) = elslib::plane_parameters(pos, &cur.1);
+                    [u, v]
+                }
+            };
+            Some((uv_k, uv, cur.1, cur.2, cur.3, cur.4, cur.5))
+        } else {
+            None
+        }
+    };
+
+    // Prefer reducing Sphere first (eliminates poles), then Plane.
+    if matches!(s1, Surface::Sphere(_)) && !matches!(s2, Surface::Sphere(_)) {
+        if let Some(kind) = classify_reduced(s1, s1_out) {
+            if let Some((uv1, uv2, p1, p2, c, n1, n2)) =
+                solve_reduced_2x2(&kind, s2, s2_out, [guess[2], guess[3]], [lo[2], lo[3]], [hi[2], hi[3]])
+            {
+                return Some(([uv1[0], uv1[1], uv2[0], uv2[1]], p1, p2, c, n1, n2));
+            }
+        }
+    } else if matches!(s2, Surface::Sphere(_)) && !matches!(s1, Surface::Sphere(_)) {
+        if let Some(kind) = classify_reduced(s2, s2_out) {
+            if let Some((uv2, uv1, p2, p1, c, n2, n1)) =
+                solve_reduced_2x2(&kind, s1, s1_out, [guess[0], guess[1]], [lo[0], lo[1]], [hi[0], hi[1]])
+            {
+                return Some(([uv1[0], uv1[1], uv2[0], uv2[1]], p1, p2, c, n1, n2));
+            }
+        }
+    } else if matches!(s1, Surface::Plane(_)) && !matches!(s2, Surface::Plane(_)) {
+        if let Some(kind) = classify_reduced(s1, s1_out) {
+            if let Some((uv1, uv2, p1, p2, c, n1, n2)) =
+                solve_reduced_2x2(&kind, s2, s2_out, [guess[2], guess[3]], [lo[2], lo[3]], [hi[2], hi[3]])
+            {
+                return Some(([uv1[0], uv1[1], uv2[0], uv2[1]], p1, p2, c, n1, n2));
+            }
+        }
+    } else if matches!(s2, Surface::Plane(_)) && !matches!(s1, Surface::Plane(_)) {
+        if let Some(kind) = classify_reduced(s2, s2_out) {
+            if let Some((uv2, uv1, p2, p1, c, n2, n1)) =
+                solve_reduced_2x2(&kind, s1, s1_out, [guess[0], guess[1]], [lo[0], lo[1]], [hi[0], hi[1]])
+            {
+                return Some(([uv1[0], uv1[1], uv2[0], uv2[1]], p1, p2, c, n1, n2));
+            }
+        }
+    }
+
     let eval = |x: [f64; 4]| -> Option<([f64; 4], Pnt, Pnt, Pnt, Pnt, Vec3, Vec3)> {
         let d1 = s1.d1(x[0], x[1]).ok()?;
         let d2 = s2.d1(x[2], x[3]).ok()?;
@@ -506,7 +865,18 @@ fn sample_rolling_ball_sections(
     r2: f64,
     k_arc_pts: usize,
 ) -> Result<Vec<CrossSection>> {
-    sample_rolling_ball_sections_ext(chain, is_closed, is_convex, r1, r2, k_arc_pts, [None, None])
+    sample_rolling_ball_sections_ext(chain, is_closed, is_convex, r1, r2, k_arc_pts, [None, None], false)
+        .map(|(sections, _)| sections)
+}
+
+fn sample_rolling_ball_sections_for_direct(
+    chain: &[RollingBallSegment],
+    is_convex: bool,
+    r1: f64,
+    r2: f64,
+    k_arc_pts: usize,
+) -> Result<Vec<CrossSection>> {
+    sample_rolling_ball_sections_ext(chain, false, is_convex, r1, r2, k_arc_pts, [None, None], true)
         .map(|(sections, _)| sections)
 }
 
@@ -532,6 +902,7 @@ fn sample_rolling_ball_sections_ext(
     r2: f64,
     k_arc_pts: usize,
     ends: [Option<ConcaveEndPlane>; 2],
+    extend_both_for_direct: bool,
 ) -> Result<(Vec<CrossSection>, [bool; 2])> {
     if chain.is_empty() {
         return Err(Error::NotDone("empty rolling-ball chain"));
@@ -591,7 +962,7 @@ fn sample_rolling_ball_sections_ext(
 
     // Target station count: even number for clean 2-half split on closed loops.
     let target_total: usize = if is_closed {
-        if chain.len() >= 2 { 96 } else { 64 }
+        if chain.len() >= 2 { 128 } else { 160 }
     } else {
         48
     };
@@ -680,8 +1051,50 @@ fn sample_rolling_ball_sections_ext(
                 nplan = nplan.reversed();
             }
 
-            // Build local linearized initial guess at `t`.
-            let local_guess = || -> Result<Vector> {
+            // Detect exact tangency pinch at a station (e.g. fillet dying out where its two faces
+            // touch tangentially: `n1_e · n2_e -> +1`, so the rolling-ball arc collapses to `e_pt`).
+            let tangent_pinch_info: Option<(f64, Vec3, Vec3)> = (|| {
+                let (u1e, v1e) = project_pnt_on_surface(
+                    s1_arc.as_ref(),
+                    Some(&seg.f1),
+                    Some(&seg.edge),
+                    Some(t),
+                    &e_pt,
+                )?;
+                let (u2e, v2e) = project_pnt_on_surface(
+                    s2_arc.as_ref(),
+                    Some(&seg.f2),
+                    Some(&seg.edge),
+                    Some(t),
+                    &e_pt,
+                )?;
+                let s1_d1 = s1_arc.d1(u1e, v1e).ok()?;
+                let s2_d1 = s2_arc.d1(u2e, v2e).ok()?;
+                let n1_e = s1_d1.d1u.crossed(&s1_d1.d1v).normalized().ok()?.scaled(seg.s1_out);
+                let n2_e = s2_d1.d1u.crossed(&s2_d1.d1v).normalized().ok()?.scaled(seg.s2_out);
+                Some((n1_e.dot(&n2_e), n1_e, n2_e))
+            })();
+            let is_chain_end = (seg_idx == 0 && i == 0)
+                || (!is_closed && seg_idx + 1 == chain.len() && i == i_end);
+            if let Some((dot_n, n1_e, n2_e)) = tangent_pinch_info {
+                if dot_n > 1.0 - 1e-6 || (is_chain_end && dot_n > 1.0 - 1e-4) {
+                    sections.push(CrossSection {
+                        e_pt,
+                        cap_pt: e_pt,
+                        nplan,
+                        p1: e_pt,
+                        p2: e_pt,
+                        n1_perp: n1_e,
+                        n2_perp: n2_e,
+                        arc_pts: vec![e_pt; k_arc_pts],
+                        radius: r_cur,
+                    });
+                    continue;
+                }
+            }
+
+            // Build local linearized initial guess at `t` with optional step fraction `frac_step`.
+            let local_guess_scaled = |frac_step: f64| -> Result<Vector> {
                 let (u1e, v1e) = project_pnt_on_surface(
                     s1_arc.as_ref(),
                     Some(&seg.f1),
@@ -699,6 +1112,15 @@ fn sample_rolling_ball_sections_ext(
                 )
                 .ok_or(Error::NotDone("failed to project spine point onto face 2"))?;
 
+                if frac_step == 0.0 {
+                    let mut x0 = Vector::new(1, 4);
+                    x0[1] = u1e.clamp(u1_lo, u1_hi);
+                    x0[2] = v1e.clamp(v1_lo, v1_hi);
+                    x0[3] = u2e.clamp(u2_lo, u2_hi);
+                    x0[4] = v2e.clamp(v2_lo, v2_hi);
+                    return Ok(x0);
+                }
+
                 let s1_d1 = s1_arc.d1(u1e, v1e)?;
                 let s2_d1 = s2_arc.d1(u2e, v2e)?;
                 let n1_e = s1_d1.d1u.crossed(&s1_d1.d1v).normalized()?.scaled(seg.s1_out);
@@ -709,7 +1131,7 @@ fn sample_rolling_ball_sections_ext(
                 let ndot = n1p.dot(&n2p).clamp(-1.0 + 1e-6, 1.0 - 1e-6);
                 let theta = PI - ndot.acos();
                 let tan_h = (0.5 * theta).tan().max(1e-3);
-                let dist = r_cur / tan_h;
+                let dist = frac_step * (r_cur / tan_h).min(10.0 * r_cur);
                 let (w1, w2) = if is_convex {
                     (
                         n2p.reversed().added(&n1p.scaled(ndot)).normalized()?,
@@ -730,6 +1152,7 @@ fn sample_rolling_ball_sections_ext(
                 x0[4] = (v2e + dv2).clamp(v2_lo, v2_hi);
                 Ok(x0)
             };
+            let local_guess = || local_guess_scaled(1.0);
 
             // 1. Try exact 3D rolling-ball canal-surface solver first (exact tangency to both S1 & S2).
             let try_3d = |guess: [f64; 4]| {
@@ -747,12 +1170,31 @@ fn sample_rolling_ball_sections_ext(
                 )
             };
             let sol_3d = if let Some(ref prev) = prev_sol {
-                try_3d([prev[1], prev[2], prev[3], prev[4]]).or_else(|| {
-                    let g = local_guess().ok()?;
-                    try_3d([g[1], g[2], g[3], g[4]])
-                })
+                try_3d([prev[1], prev[2], prev[3], prev[4]])
+                    .or_else(|| {
+                        let g = local_guess().ok()?;
+                        try_3d([g[1], g[2], g[3], g[4]])
+                    })
+                    .or_else(|| {
+                        let g = local_guess_scaled(0.25).ok()?;
+                        try_3d([g[1], g[2], g[3], g[4]])
+                    })
+                    .or_else(|| {
+                        let g = local_guess_scaled(0.0).ok()?;
+                        try_3d([g[1], g[2], g[3], g[4]])
+                    })
             } else {
-                local_guess().ok().and_then(|g| try_3d([g[1], g[2], g[3], g[4]]))
+                local_guess()
+                    .ok()
+                    .and_then(|g| try_3d([g[1], g[2], g[3], g[4]]))
+                    .or_else(|| {
+                        let g = local_guess_scaled(0.25).ok()?;
+                        try_3d([g[1], g[2], g[3], g[4]])
+                    })
+                    .or_else(|| {
+                        let g = local_guess_scaled(0.0).ok()?;
+                        try_3d([g[1], g[2], g[3], g[4]])
+                    })
             };
 
             if let Some((x_sol, p1, p2, center, n1_3d, n2_3d)) = sol_3d {
@@ -808,6 +1250,24 @@ fn sample_rolling_ball_sections_ext(
             };
 
             let Some(sol) = sol else {
+                if is_chain_end {
+                    if let Some((dot_n, n1_e, n2_e)) = tangent_pinch_info {
+                        if dot_n > 1.0 - 1e-2 {
+                            sections.push(CrossSection {
+                                e_pt,
+                                cap_pt: e_pt,
+                                nplan,
+                                p1: e_pt,
+                                p2: e_pt,
+                                n1_perp: n1_e,
+                                n2_perp: n2_e,
+                                arc_pts: vec![e_pt; k_arc_pts],
+                                radius: r_cur,
+                            });
+                            continue;
+                        }
+                    }
+                }
                 return Err(Error::NotDone(
                     "rolling-ball BlendFuncConstRad failed to converge along curved edge",
                 ));
@@ -860,7 +1320,7 @@ fn sample_rolling_ball_sections_ext(
     // completely clear the trimming end faces of the solid. Open concave ones are carried past the
     // ends that have an end plane, until their sections lie beyond it.
     let mut extended = [false; 2];
-    let concave_ext = !is_closed && !is_convex && ends.iter().any(Option::is_some);
+    let concave_ext = !is_closed && !is_convex && (ends.iter().any(Option::is_some) || extend_both_for_direct);
     if !is_closed && (is_convex || concave_ext) && sections.len() >= 2 {
         // Concave extensions keep the stations' spacing, so the skin through them stays even.
         let n_sec = sections.len();
@@ -981,9 +1441,11 @@ fn sample_rolling_ball_sections_ext(
 
         let first_sec = sections[0].clone();
         let last_sec = sections[sections.len() - 1].clone();
+        let pinched_start = first_sec.p1.distance(&first_sec.p2) < 1e-4;
+        let pinched_end = last_sec.p1.distance(&last_sec.p2) < 1e-4;
         let (clip0, clip1) = if is_convex { (None, None) } else { (ends[0], ends[1]) };
-        let want0 = is_convex || clip0.is_some();
-        let want1 = is_convex || clip1.is_some();
+        let want0 = !pinched_start && (is_convex || extend_both_for_direct || clip0.is_some());
+        let want1 = !pinched_end && (is_convex || extend_both_for_direct || clip1.is_some());
         let start_ext = if want0 {
             extend_end(&chain[0], &first_sec, true, r1, clip0)
         } else {
@@ -1211,6 +1673,21 @@ fn make_uv_quad_face(
 
 /// Build an edge on `curve` over `[t0, t1]` between existing vertices `v0` and `v1`.
 fn make_curve_edge(curve: Arc<Curve>, v0: &Vertex, v1: &Vertex, t0: f64, t1: f64) -> Result<Edge> {
+    let bb = BRepBuilder;
+    let pv0 = brep_tool::pnt(v0);
+    if let Ok(q0) = curve.d0(t0) {
+        let d0 = q0.distance(&pv0);
+        if d0 > brep_tool::tolerance_vertex(v0) && d0 < 1e-3 {
+            let _ = bb.update_vertex(v0, &pv0, d0 * 1.5);
+        }
+    }
+    let pv1 = brep_tool::pnt(v1);
+    if let Ok(q1) = curve.d0(t1) {
+        let d1 = q1.distance(&pv1);
+        if d1 > brep_tool::tolerance_vertex(v1) && d1 < 1e-3 {
+            let _ = bb.update_vertex(v1, &pv1, d1 * 1.5);
+        }
+    }
     Ok(MakeEdge::curve_vertices_params(&curve, v0, v1, t0, t1)?
         .edge()?
         .clone())
@@ -1639,8 +2116,44 @@ fn skin_sections_with_backing(
         Ok((solid, blend_faces))
     } else {
         // Open curve: 5 lateral BSpline faces + 2 planar end-cap faces!
-        let (u0, u1, v0, v1) = blend_full.bounds();
+        let (mut u0, mut u1, v0, v1) = blend_full.bounds();
         let (_, _, bv0, bv1) = back_full.bounds();
+        let pinched_start = sections.first().is_some_and(|s| s.p1.distance(&s.p2) < 1e-4);
+        let pinched_end = sections.last().is_some_and(|s| s.p1.distance(&s.p2) < 1e-4);
+        if pinched_start || pinched_end {
+            let span = u1 - u0;
+            let mut u_lo = u0;
+            let mut u_hi = u1;
+            if pinched_start {
+                for &frac in &[1e-3, 3e-3, 1e-2, 2e-2, 5e-2] {
+                    let cand = u0 + frac * span;
+                    if let (Ok(pa), Ok(pb)) = (blend_full.d0(cand, v0), blend_full.d0(cand, v1)) {
+                        if pa.distance(&pb) >= 1e-3 {
+                            u_lo = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+            if pinched_end {
+                for &frac in &[1e-3, 3e-3, 1e-2, 2e-2, 5e-2] {
+                    let cand = u1 - frac * span;
+                    if let (Ok(pa), Ok(pb)) = (blend_full.d0(cand, v0), blend_full.d0(cand, v1)) {
+                        if pa.distance(&pb) >= 1e-3 {
+                            u_hi = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+            if u_hi > u_lo + 1e-6 && (u_lo > u0 || u_hi < u1) {
+                blend_full.segment(u_lo, u_hi, v0, v1, 1e-7, 1e-7)?;
+                back_full.segment(u_lo, u_hi, bv0, bv1, 1e-7, 1e-7)?;
+                let (nu0, nu1, _, _) = blend_full.bounds();
+                u0 = nu0;
+                u1 = nu1;
+            }
+        }
         let bv_mid = 0.5 * (bv0 + bv1);
 
         let Curve::BSpline(c_p2) = blend_full.v_iso(v0)? else {
@@ -1793,7 +2306,7 @@ pub(crate) fn build_rolling_ball_tool_to_end_planes(
     ends: [Option<ConcaveEndPlane>; 2],
 ) -> Result<(Shape, Vec<Shape>, [bool; 2])> {
     let k_arc = 9usize;
-    let (sections, extended) = sample_rolling_ball_sections_ext(chain, false, false, r1, r2, k_arc, ends)?;
+    let (sections, extended) = sample_rolling_ball_sections_ext(chain, false, false, r1, r2, k_arc, ends, false)?;
     let planes: Vec<ConcaveEndPlane> = (0..2).filter(|&k| extended[k]).filter_map(|k| ends[k]).collect();
     let (tool, blends) = skin_sections_to_tool_solid_to_planes(clf, &sections, false, false, &planes)?;
     Ok((tool, blends, extended))
@@ -2060,6 +2573,188 @@ pub(crate) fn build_var_rad_planar_tool(
     Ok((solid, blend_face_sh))
 }
 
+/// Smooth cubic-Hermite (`r'(0) = r'(len) = 0`) variable-radius planar-planar fillet tool solid.
+/// Uses exact Bernstein control radii `[r1, r1, r2, r2]` at `s = [0, len/3, 2*len/3, len]`
+/// (degree 3 in `u`, rational degree 2 circular arc in `v`), guaranteeing exact G1 tangency
+/// to both adjacent faces and to constant-radius fillets/spheres at both ends `s = 0` and `s = len`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_smooth_var_rad_planar_tool(
+    p0: &Pnt,
+    u_e: &Dir,
+    len: f64,
+    n1: &Vec3,
+    n2: &Vec3,
+    is_convex: bool,
+    r1: f64,
+    r2: f64,
+    margin: f64,
+) -> Result<(Shape, Option<Shape>)> {
+    let ue_v = Vec3::from_dir(u_e);
+    let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
+    let theta = PI - ndot.acos();
+    let half = 0.5 * theta;
+    let sin_h = half.sin();
+    let tan_h = half.tan();
+    if sin_h < 1e-6 || tan_h < 1e-6 {
+        return Err(Error::Construction("degenerate dihedral angle for smooth variable fillet"));
+    }
+    if r1 <= 1e-6 || r2 <= 1e-6 || len <= 1e-6 {
+        return Err(Error::Domain("smooth variable fillet radius and length must be positive"));
+    }
+
+    let (w1, w2) = if is_convex {
+        (
+            n2.reversed().added(&n1.scaled(ndot)).normalized()?,
+            n1.reversed().added(&n2.scaled(ndot)).normalized()?,
+        )
+    } else {
+        (
+            n2.subtracted(&n1.scaled(ndot)).normalized()?,
+            n1.subtracted(&n2.scaled(ndot)).normalized()?,
+        )
+    };
+    let b_out = n1.added(n2).normalized()?;
+    let s_dir = if is_convex { 1.0 } else { -1.0 };
+
+    let section_pts = |s: f64, r: f64| -> (Pnt, [Pnt; 5]) {
+        let e = p0.translated(&ue_v.scaled(s));
+        let t = r / tan_h;
+        let t1 = e.translated(&w1.scaled(t));
+        let t2 = e.translated(&w2.scaled(t));
+        let b1 = t1.translated(&n1.scaled(s_dir * margin));
+        let b2 = t2.translated(&n2.scaled(s_dir * margin));
+        let bc = e.translated(&b_out.scaled(s_dir * margin / sin_h));
+        (e, [t2, t1, b1, bc, b2])
+    };
+
+    let s_ctrl = [0.0, len / 3.0, 2.0 * len / 3.0, len];
+    let r_ctrl = [r1, r1, r2, r2];
+    let mut e_ctrl = [Pnt::new(0.0, 0.0, 0.0); 4];
+    let mut ring_ctrl = [[Pnt::new(0.0, 0.0, 0.0); 5]; 4];
+    for i in 0..4 {
+        let (e, ring) = section_pts(s_ctrl[i], r_ctrl[i]);
+        e_ctrl[i] = e;
+        ring_ctrl[i] = ring;
+    }
+
+    let mut blend_poles = Vec::with_capacity(12);
+    let mut blend_weights = Vec::with_capacity(12);
+    for i in 0..4 {
+        blend_poles.push(ring_ctrl[i][0]); // t2
+        blend_poles.push(e_ctrl[i]);       // e
+        blend_poles.push(ring_ctrl[i][1]); // t1
+        blend_weights.push(1.0);
+        blend_weights.push(sin_h);
+        blend_weights.push(1.0);
+    }
+    let blend_surf = BSplineSurface::new_rational(
+        &blend_poles,
+        &blend_weights,
+        3,
+        &[0.0, len],
+        &[0.0, 1.0],
+        &[4, 4],
+        &[3, 3],
+        3,
+        2,
+        false,
+        false,
+    )?;
+
+    let make_cubic_strip = |idx_a: usize, idx_b: usize| -> Result<BSplineSurface> {
+        let mut poles = Vec::with_capacity(8);
+        for i in 0..4 {
+            poles.push(ring_ctrl[i][idx_a]);
+            poles.push(ring_ctrl[i][idx_b]);
+        }
+        Ok(BSplineSurface::new(
+            &poles,
+            2,
+            &[0.0, len],
+            &[0.0, 1.0],
+            &[4, 4],
+            &[2, 2],
+            3,
+            1,
+            false,
+            false,
+        )?)
+    };
+
+    let surfs: [BSplineSurface; 5] = [
+        blend_surf,
+        make_cubic_strip(1, 2)?,
+        make_cubic_strip(2, 3)?,
+        make_cubic_strip(3, 4)?,
+        make_cubic_strip(4, 0)?,
+    ];
+
+    let bb = BRepBuilder;
+    let v_start: [Vertex; 5] = ring_ctrl[0]
+        .iter()
+        .map(|p| bb.make_vertex(p, TOL))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let v_end: [Vertex; 5] = ring_ctrl[3]
+        .iter()
+        .map(|p| bb.make_vertex(p, TOL))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+
+    let mut c_start_vec = Vec::with_capacity(5);
+    let mut c_end_vec = Vec::with_capacity(5);
+    let mut rails_vec = Vec::with_capacity(5);
+    for k in 0..5 {
+        let (_, _, vk0, vk1) = surfs[k].bounds();
+        let cs = Arc::new(surfs[k].u_iso(0.0)?);
+        let ce = Arc::new(surfs[k].u_iso(len)?);
+        let cr = Arc::new(surfs[k].v_iso(vk0)?);
+        c_start_vec.push(make_curve_edge(cs, &v_start[k], &v_start[(k + 1) % 5], vk0, vk1)?);
+        c_end_vec.push(make_curve_edge(ce, &v_end[k], &v_end[(k + 1) % 5], vk0, vk1)?);
+        rails_vec.push(make_curve_edge(cr, &v_start[k], &v_end[k], 0.0, len)?);
+    }
+    let cross_start: [Edge; 5] = c_start_vec.try_into().unwrap();
+    let cross_end: [Edge; 5] = c_end_vec.try_into().unwrap();
+    let rails: [Edge; 5] = rails_vec.try_into().unwrap();
+
+    let mut faces = Vec::with_capacity(7);
+    let mut blend_face_sh = None;
+    for k in 0..5 {
+        let (_, _, vk0, vk1) = surfs[k].bounds();
+        let f = make_uv_quad_face(
+            &bb,
+            Arc::new(Surface::BSpline(surfs[k].clone())),
+            &rails[k],
+            &cross_end[k],
+            &rails[(k + 1) % 5],
+            &cross_start[k],
+            0.0,
+            len,
+            vk0,
+            vk1,
+        )?;
+        if k == 0 {
+            blend_face_sh = Some(f.as_shape().clone());
+        }
+        faces.push(f);
+    }
+
+    let cap_start = make_planar_cap_face(&bb, e_ctrl[0], u_e.reversed(), &cross_start, false)?;
+    let cap_end = make_planar_cap_face(&bb, e_ctrl[3], *u_e, &cross_end, true)?;
+    let cap_start = fix_cap_face_orientation(cap_start, &cross_start[0], Orientation::Forward);
+    let cap_end = fix_cap_face_orientation(cap_end, &cross_end[0], Orientation::Reversed);
+    faces.push(cap_start);
+    faces.push(cap_end);
+
+    let (solid, flipped) = assemble_positive_solid(&faces)?;
+    if flipped {
+        blend_face_sh = blend_face_sh.map(|bf| bf.reversed());
+    }
+    Ok((solid, blend_face_sh))
+}
+
 // -----------------------------------------------------------------------------------------------
 // Direct Topological B-Rep Reconstruction (OCCT ChFi3d architecture)
 // -----------------------------------------------------------------------------------------------
@@ -2136,9 +2831,11 @@ fn copy_edge_pcurves(
 /// or geometrically U-closed clamped BSplineSurface like a NURBS cylinder!).
 fn surface_u_period(surf: &Surface) -> Option<f64> {
     match surf {
-        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) | Surface::Torus(_) => {
-            Some(2.0 * PI)
-        }
+        Surface::Cylinder(_)
+        | Surface::Cone(_)
+        | Surface::Sphere(_)
+        | Surface::Torus(_)
+        | Surface::Revolution(_) => Some(2.0 * PI),
         Surface::LinearExtrusion(ext) if ext.basis_curve().is_periodic() => {
             let b = ext.basis_curve();
             let span = b.last_parameter() - b.first_parameter();
@@ -2169,6 +2866,33 @@ fn surface_u_period(surf: &Surface) -> Option<f64> {
     }
 }
 
+/// Surface V-period if periodic in V (e.g., `2π` for Torus, or V-closed BSplineSurface).
+fn surface_v_period(surf: &Surface) -> Option<f64> {
+    match surf {
+        Surface::Torus(_) => Some(2.0 * PI),
+        Surface::BSpline(bs) => {
+            let (u0, u1, v0, v1) = bs.bounds();
+            let span = v1 - v0;
+            if span <= 1e-9 {
+                return None;
+            }
+            if bs.is_v_periodic() {
+                return Some(span);
+            }
+            let um = 0.5 * (u0 + u1);
+            if let (Ok(p00), Ok(p01), Ok(pm0), Ok(pm1)) =
+                (bs.d0(u0, v0), bs.d0(u0, v1), bs.d0(um, v0), bs.d0(um, v1))
+            {
+                if p00.distance(&p01) < 1e-5 && pm0.distance(&pm1) < 1e-5 {
+                    return Some(span);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Attach an accurate 2D pcurve for `edge` on `face` (underlying surface `surf`), aligning the
 /// periodic U-branch to `u_ref_mid` when provided.
 pub(crate) fn attach_accurate_pcurve_on_face(
@@ -2177,6 +2901,19 @@ pub(crate) fn attach_accurate_pcurve_on_face(
     face: &Face,
     surf: &Surface,
     u_ref_mid: Option<f64>,
+) -> Result<()> {
+    attach_accurate_pcurve_on_face_uv(bb, edge, face, surf, u_ref_mid, None)
+}
+
+/// Attach an accurate 2D pcurve for `edge` on `face` (underlying surface `surf`), aligning both
+/// periodic U- and V-branches to `u_ref_mid` / `v_ref_mid` when provided.
+pub(crate) fn attach_accurate_pcurve_on_face_uv(
+    bb: &BRepBuilder,
+    edge: &Edge,
+    face: &Face,
+    surf: &Surface,
+    u_ref_mid: Option<f64>,
+    v_ref_mid: Option<f64>,
 ) -> Result<()> {
     let (Some(c3), _, t1, t2) = brep_tool::curve(edge) else {
         return Ok(());
@@ -2192,13 +2929,13 @@ pub(crate) fn attach_accurate_pcurve_on_face(
             Curve::BSpline(bs) => {
                 let pc = project_bspline_to_plane_2d(bs, pos)?;
                 let mut max_dev = TOL;
-                for k in 0..=32 {
-                    let t = t1 + (t2 - t1) * (k as f64 / 32.0);
+                for k in 0..=193 {
+                    let t = t1 + (t2 - t1) * (k as f64 / 193.0);
                     if let (Ok(p3), Ok(uv)) =
                         (c3.d0(t), occt_geom::geom2d::GeomCurve2d::d0(pc.as_ref(), t))
                     {
                         if let Ok(ps) = surf.d0(uv.x(), uv.y()) {
-                            max_dev = max_dev.max(p3.distance(&ps) * 1.25);
+                            max_dev = max_dev.max(p3.distance(&ps) * 1.5);
                         }
                     }
                 }
@@ -2219,44 +2956,143 @@ pub(crate) fn attach_accurate_pcurve_on_face(
         }
     }
 
-    // 2. General surface: sample 32 points, unwrap continuously, shift to u_ref_mid,
+    // 2. General surface: sample 32 points, unwrap continuously, shift to u_ref_mid/v_ref_mid,
     //    and fit a C1 cubic Hermite BSplineCurve2d (O(h^4) accuracy, <1e-8).
     let u_period = surface_u_period(surf);
+    let v_period = surface_v_period(surf);
     let n = 32usize;
     let mut knots = Vec::with_capacity(n);
     let mut pts: Vec<Pnt2d> = Vec::with_capacity(n);
 
-    let proj = |p: &Pnt| -> Result<Pnt2d> {
+    let proj_global = |p: &Pnt| -> Result<Pnt2d> {
         let (u, v) = project_pnt_on_surface(surf, None, None, None, p)
             .ok_or(Error::Construction("failed to project edge point onto surface"))?;
         Ok(Pnt2d::new(u, v))
     };
 
+    // Warm-started Gauss-Newton projection for general surfaces (prevents branch jumps on
+    // non-convex periodic BSpline walls like bean lofts/sweeps).
+    let (su0, su1, sv0, sv1) = surf.bounds();
+    let proj_near = |p: &Pnt, hint: Option<Pnt2d>| -> Result<Pnt2d> {
+        if let (Surface::BSpline(_), Some(h)) = (surf, hint) {
+            let (mut u, mut v) = (h.x(), h.y());
+            if let Some(per) = u_period {
+                while u < su0 {
+                    u += per;
+                }
+                while u > su1 {
+                    u -= per;
+                }
+            } else {
+                u = u.clamp(su0, su1);
+            }
+            if let Some(per) = v_period {
+                while v < sv0 {
+                    v += per;
+                }
+                while v > sv1 {
+                    v -= per;
+                }
+            } else {
+                v = v.clamp(sv0, sv1);
+            }
+            for _ in 0..16 {
+                let Ok(d1) = surf.d1(u, v) else { break };
+                let r = Vec3::from_points(&d1.p, p);
+                if r.magnitude() < 1e-11 {
+                    break;
+                }
+                let a11 = d1.d1u.dot(&d1.d1u);
+                let a12 = d1.d1u.dot(&d1.d1v);
+                let a22 = d1.d1v.dot(&d1.d1v);
+                let det = a11 * a22 - a12 * a12;
+                if det.abs() < 1e-18 {
+                    break;
+                }
+                let b1 = d1.d1u.dot(&r);
+                let b2 = d1.d1v.dot(&r);
+                let du = (a22 * b1 - a12 * b2) / det;
+                let dv = (a11 * b2 - a12 * b1) / det;
+                u += du;
+                if let Some(per) = u_period {
+                    while u < su0 {
+                        u += per;
+                    }
+                    while u > su1 {
+                        u -= per;
+                    }
+                } else {
+                    u = u.clamp(su0, su1);
+                }
+                v += dv;
+                if let Some(per) = v_period {
+                    while v < sv0 {
+                        v += per;
+                    }
+                    while v > sv1 {
+                        v -= per;
+                    }
+                } else {
+                    v = v.clamp(sv0, sv1);
+                }
+                if du.hypot(dv) < 1e-11 {
+                    break;
+                }
+            }
+            if let Ok(q) = surf.d0(u, v) {
+                if q.distance(p) < 1e-3 {
+                    return Ok(Pnt2d::new(u, v));
+                }
+            }
+        }
+        proj_global(p)
+    };
+
     for i in 0..n {
         let s = i as f64 / (n - 1) as f64;
         let t = t1 + s * (t2 - t1);
-        let mut uv = proj(&c3.d0(t)?)?;
-        if let (Some(per), Some(prev)) = (u_period, pts.last().copied()) {
+        let mut uv = proj_near(&c3.d0(t)?, pts.last().copied())?;
+        if let Some(prev) = pts.last().copied() {
             let mut u = uv.x();
-            while u - prev.x() > 0.5 * per {
-                u -= per;
+            let mut v = uv.y();
+            if let Some(per) = u_period {
+                while u - prev.x() > 0.5 * per {
+                    u -= per;
+                }
+                while u - prev.x() < -0.5 * per {
+                    u += per;
+                }
             }
-            while u - prev.x() < -0.5 * per {
-                u += per;
+            if let Some(per) = v_period {
+                while v - prev.y() > 0.5 * per {
+                    v -= per;
+                }
+                while v - prev.y() < -0.5 * per {
+                    v += per;
+                }
             }
-            uv = Pnt2d::new(u, uv.y());
+            uv = Pnt2d::new(u, v);
         }
         knots.push(t);
         pts.push(uv);
     }
 
-    // Shift the whole U-curve by an integer multiple of `u_period` to match `u_ref_mid`.
+    // Shift the whole U/V-curve by an integer multiple of period to match reference midpoint.
     if let (Some(per), Some(u_ref)) = (u_period, u_ref_mid) {
         let u_mid = pts[n / 2].x();
         let shift = ((u_ref - u_mid) / per).round() * per;
         if shift.abs() > 1e-9 {
             for uv in &mut pts {
                 *uv = Pnt2d::new(uv.x() + shift, uv.y());
+            }
+        }
+    }
+    if let (Some(per), Some(v_ref)) = (v_period, v_ref_mid) {
+        let v_mid = pts[n / 2].y();
+        let shift = ((v_ref - v_mid) / per).round() * per;
+        if shift.abs() > 1e-9 {
+            for uv in &mut pts {
+                *uv = Pnt2d::new(uv.x(), uv.y() + shift);
             }
         }
     }
@@ -2268,8 +3104,8 @@ pub(crate) fn attach_accurate_pcurve_on_face(
         let eps = ((t2 - t1) * 1e-5).max(1e-8);
         let tm = (t - eps).max(t1);
         let tp = (t + eps).min(t2);
-        let uvm = proj(&c3.d0(tm)?)?;
-        let uvp = proj(&c3.d0(tp)?)?;
+        let uvm = proj_near(&c3.d0(tm)?, Some(pts[i]))?;
+        let uvp = proj_near(&c3.d0(tp)?, Some(pts[i]))?;
         let mut du = uvp.x() - uvm.x();
         if let Some(per) = u_period {
             while du > 0.5 * per {
@@ -2279,7 +3115,15 @@ pub(crate) fn attach_accurate_pcurve_on_face(
                 du += per;
             }
         }
-        let dv = uvp.y() - uvm.y();
+        let mut dv = uvp.y() - uvm.y();
+        if let Some(per) = v_period {
+            while dv > 0.5 * per {
+                dv -= per;
+            }
+            while dv < -0.5 * per {
+                dv += per;
+            }
+        }
         let dt = tp - tm;
         tangs.push(Pnt2d::new(du / dt, dv / dt));
     }
@@ -2322,11 +3166,11 @@ pub(crate) fn attach_accurate_pcurve_on_face(
         h_poles, knots, h_mults, 3, false,
     )?));
     let mut max_dev = TOL;
-    for k in 0..=64 {
-        let t = t1 + (t2 - t1) * (k as f64 / 64.0);
+    for k in 0..=193 {
+        let t = t1 + (t2 - t1) * (k as f64 / 193.0);
         if let (Ok(p3), Ok(uv)) = (c3.d0(t), occt_geom::geom2d::GeomCurve2d::d0(pc.as_ref(), t)) {
             if let Ok(ps) = surf.d0(uv.x(), uv.y()) {
-                max_dev = max_dev.max(p3.distance(&ps) * 1.25);
+                max_dev = max_dev.max(p3.distance(&ps) * 1.5);
             }
         }
     }
@@ -2336,7 +3180,60 @@ pub(crate) fn attach_accurate_pcurve_on_face(
     Ok(())
 }
 
-/// Retrim a straight line edge (possibly a closed seam edge on `old_face`) to new endpoints
+/// Project `p` onto a 3D curve `c3` searching around `[t_lo, t_hi]`.
+fn project_pnt_on_curve_extended(c3: &Curve, t_lo: f64, t_hi: f64, p: &Pnt) -> Option<(f64, f64)> {
+    let span = t_hi - t_lo;
+    if !span.is_finite() || span.abs() < 1e-12 {
+        return None;
+    }
+    let (dom_lo, dom_hi) = (c3.first_parameter(), c3.last_parameter());
+    let is_per = c3.is_periodic();
+    let pad = 0.15 * span.abs();
+    let s_lo = if is_per {
+        t_lo - pad
+    } else {
+        (t_lo - pad).max(dom_lo)
+    };
+    let s_hi = if is_per {
+        t_hi + pad
+    } else {
+        (t_hi + pad).min(dom_hi)
+    };
+    let n = 64usize;
+    let mut best_t = t_lo;
+    let mut best_d2 = f64::INFINITY;
+    for i in 0..=n {
+        let t = s_lo + (s_hi - s_lo) * (i as f64 / n as f64);
+        if let Ok(q) = c3.d0(t) {
+            let d2 = q.square_distance(p);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_t = t;
+            }
+        }
+    }
+    let mut t = best_t;
+    for _ in 0..20 {
+        let Ok(d1) = c3.d1(t) else { break };
+        let r = Vec3::from_points(&d1.p, p);
+        let denom = d1.d1.dot(&d1.d1);
+        if denom < 1e-18 {
+            break;
+        }
+        let dt = r.dot(&d1.d1) / denom;
+        t += dt;
+        if !is_per {
+            t = t.clamp(dom_lo, dom_hi);
+        }
+        if dt.abs() < 1e-13 {
+            break;
+        }
+    }
+    let q = c3.d0(t).ok()?;
+    Some((t, q.distance(p)))
+}
+
+/// Retrim an edge (straight line OR curved meridian/seam on `old_face`) to new endpoints
 /// `(v0_new, v1_new)` and attach exact pcurve(s) on `new_face`.
 fn retrim_line_edge_on_face(
     bb: &BRepBuilder,
@@ -2354,15 +3251,118 @@ fn retrim_line_edge_on_face(
         return Err(Error::Construction("trimmed edge collapsed to zero length"));
     }
 
-    // Preserve the original 3D line curve parametrization when available so seam pcurves shift cleanly.
     let (c_opt, _, old_t0, old_t1) = brep_tool::curve(old_edge);
+    let old_f_fwd = old_face.oriented(Orientation::Forward);
+
+    // 1. Curved edge path (e.g., Circle/Ellipse/BSpline meridian seam on Sphere/Torus/Revolution):
+    //    keep the exact original 3D curve and trim its parameter domain cleanly!
+    if let Some(ref c3) = c_opt {
+        if !matches!(c3.as_ref(), Curve::Line(_)) {
+            if let (Some((t0_new, d0)), Some((t1_new, d1))) = (
+                project_pnt_on_curve_extended(c3.as_ref(), old_t0, old_t1, &p0),
+                project_pnt_on_curve_extended(c3.as_ref(), old_t0, old_t1, &p1),
+            ) {
+                if d0 < 1e-3 && d1 < 1e-3 && t1_new > t0_new + 1e-8 {
+                    if d0 > brep_tool::tolerance_vertex(v0_new) {
+                        let _ = bb.update_vertex(v0_new, &p0, d0 * 1.5);
+                    }
+                    if d1 > brep_tool::tolerance_vertex(v1_new) {
+                        let _ = bb.update_vertex(v1_new, &p1, d1 * 1.5);
+                    }
+                    let new_e = MakeEdge::curve_vertices_params(c3, v0_new, v1_new, t0_new, t1_new)?
+                        .edge()?
+                        .clone();
+                    let span_old = old_t1 - old_t0;
+                    if brep_tool::is_closed_on_face(old_edge, &old_f_fwd) {
+                        let ef = old_edge.oriented(Orientation::Forward);
+                        let er = old_edge.oriented(Orientation::Reversed);
+                        let (c1_opt, pc1_f, pc1_l, _) = brep_tool::curve_on_surface(&ef, &old_f_fwd);
+                        let (c2_opt, pc2_f, pc2_l, _) = brep_tool::curve_on_surface(&er, &old_f_fwd);
+                        let adapt_seam_pc =
+                            |pc_opt: Option<Arc<Curve2d>>, pc_f: f64, pc_l: f64| -> Result<Option<Arc<Curve2d>>> {
+                                let Some(pc) = pc_opt else { return Ok(None) };
+                                let same_domain = (pc_f - old_t0).abs() < 1e-5
+                                    && (pc_l - old_t1).abs() < 1e-5;
+                                // If the pcurve shares c3's parameter domain and covers [t0_new, t1_new],
+                                // reuse it directly!
+                                if same_domain
+                                    && (matches!(pc.as_ref(), Curve2d::Line(_))
+                                        || (t0_new >= pc_f - 1e-7 && t1_new <= pc_l + 1e-7))
+                                {
+                                    return Ok(Some(pc));
+                                }
+                                // Otherwise map UV endpoints from the pcurve's own domain [pc_f, pc_l]
+                                // using exact parameter fraction along c3.
+                                let s0 = (t0_new - old_t0) / span_old;
+                                let s1 = (t1_new - old_t0) / span_old;
+                                let uv_a = pc.d0(pc_f)?;
+                                let uv_b = pc.d0(pc_l)?;
+                                let n_a = Pnt2d::new(
+                                    uv_a.x() + s0 * (uv_b.x() - uv_a.x()),
+                                    uv_a.y() + s0 * (uv_b.y() - uv_a.y()),
+                                );
+                                let n_b = Pnt2d::new(
+                                    uv_a.x() + s1 * (uv_b.x() - uv_a.x()),
+                                    uv_a.y() + s1 * (uv_b.y() - uv_a.y()),
+                                );
+                                Ok(Some(Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+                                    vec![n_a, n_b],
+                                    vec![t0_new, t1_new],
+                                    vec![2, 2],
+                                    1,
+                                    false,
+                                )?))))
+                            };
+                        let nc1 = adapt_seam_pc(c1_opt, pc1_f, pc1_l)?;
+                        let nc2 = adapt_seam_pc(c2_opt, pc2_f, pc2_l)?;
+                        let tol_e = TOL.max(d0 * 2.0).max(d1 * 2.0);
+                        bb.update_edge_pcurves_face(&new_e, nc1, nc2, new_face, tol_e)?;
+                        bb.same_parameter(&new_e, true)?;
+                        bb.same_range(&new_e, true)?;
+                    } else {
+                        let (pc_opt, pc_f, pc_l, _) = brep_tool::curve_on_surface(old_edge, &old_f_fwd);
+                        if let Some(pc) = pc_opt {
+                            let same_domain = (pc_f - old_t0).abs() < 1e-5
+                                && (pc_l - old_t1).abs() < 1e-5;
+                            if same_domain
+                                && (matches!(pc.as_ref(), Curve2d::Line(_))
+                                    || (t0_new >= pc_f - 1e-7 && t1_new <= pc_l + 1e-7))
+                            {
+                                let tol_e = TOL.max(d0 * 2.0).max(d1 * 2.0);
+                                bb.update_edge_pcurve_face(&new_e, Some(pc), new_face, tol_e)?;
+                                bb.same_parameter(&new_e, true)?;
+                                bb.same_range(&new_e, true)?;
+                                return Ok(new_e);
+                            }
+                        }
+                        if let (Some(surf), _) = brep_tool::surface(new_face) {
+                            attach_accurate_pcurve_on_face(bb, &new_e, new_face, surf.as_ref(), None)?;
+                        }
+                    }
+                    return Ok(new_e);
+                }
+            }
+        }
+    }
+
+    // 2. Straight line path: preserve the original 3D line parametrization when available.
+    let is_seam = brep_tool::is_closed_on_face(old_edge, &old_f_fwd);
+    let mut seam_v_tol = TOL;
     let (new_e, new_t0, new_t1) = if let Some(ref c3) = c_opt {
         if let Curve::Line(l) = c3.as_ref() {
             let t0 = occt_gp::elclib::line_parameter(l.lin().position(), &p0);
             let t1 = occt_gp::elclib::line_parameter(l.lin().position(), &p1);
-            let on_line = l.d0(t0).is_ok_and(|q| q.distance(&p0) < 1e-7)
-                && l.d0(t1).is_ok_and(|q| q.distance(&p1) < 1e-7);
-            if on_line && t1 > t0 + 1e-8 {
+            let d0 = l.d0(t0).map_or(f64::INFINITY, |q| q.distance(&p0));
+            let d1 = l.d0(t1).map_or(f64::INFINITY, |q| q.distance(&p1));
+            let line_tol = if is_seam { 1e-3 } else { 1e-7 };
+            if d0 < line_tol && d1 < line_tol && t1 > t0 + 1e-8 {
+                if d0 > brep_tool::tolerance_vertex(v0_new) {
+                    let _ = bb.update_vertex(v0_new, &p0, d0 * 1.5);
+                }
+                if d1 > brep_tool::tolerance_vertex(v1_new) {
+                    let _ = bb.update_vertex(v1_new, &p1, d1 * 1.5);
+                }
+                seam_v_tol = seam_v_tol.max(d0 * 1.5).max(d1 * 1.5);
                 let e = MakeEdge::curve_vertices_params(c3, v0_new, v1_new, t0, t1)?
                     .edge()?
                     .clone();
@@ -2392,8 +3392,7 @@ fn retrim_line_edge_on_face(
         (e, 0.0, len)
     };
 
-    let old_f_fwd = old_face.oriented(Orientation::Forward);
-    if brep_tool::is_closed_on_face(old_edge, &old_f_fwd) {
+    if is_seam {
         // Compute geometric fractions `s0, s1 ∈ [0, 1]` along `old_edge` so this works identically
         // whether `old_edge` is an arc-length `Curve::Line` or a normalized `[0, 1]` degree-1 `BSplineCurve`!
         let (ov_a, ov_b) = top_exp::vertices(old_edge, false);
@@ -2407,34 +3406,57 @@ fn retrim_line_edge_on_face(
         let s0 = Vec3::from_points(&old_p0, &p0).dot(&old_v) / old_len2;
         let s1 = Vec3::from_points(&old_p0, &p1).dot(&old_v) / old_len2;
 
-        // Shift both existing linear seam pcurves from `[0, 1]` fraction to `[s0, s1]`.
+        // Shift both existing linear seam pcurves from their own domain `[pc_f, pc_l]` to `[s0, s1]`.
         let ef = old_edge.oriented(Orientation::Forward);
         let er = old_edge.oriented(Orientation::Reversed);
-        let (c1_opt, _, _, _) = brep_tool::curve_on_surface(&ef, &old_f_fwd);
-        let (c2_opt, _, _, _) = brep_tool::curve_on_surface(&er, &old_f_fwd);
-        let build_shifted_seam = |pc_opt: Option<Arc<Curve2d>>| -> Result<Option<Arc<Curve2d>>> {
-            let Some(pc) = pc_opt else { return Ok(None) };
-            let uv_a = pc.d0(old_t0)?;
-            let uv_b = pc.d0(old_t1)?;
-            let n_a = Pnt2d::new(
-                uv_a.x() + s0 * (uv_b.x() - uv_a.x()),
-                uv_a.y() + s0 * (uv_b.y() - uv_a.y()),
-            );
-            let n_b = Pnt2d::new(
-                uv_a.x() + s1 * (uv_b.x() - uv_a.x()),
-                uv_a.y() + s1 * (uv_b.y() - uv_a.y()),
-            );
-            Ok(Some(Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
-                vec![n_a, n_b],
-                vec![new_t0, new_t1],
-                vec![2, 2],
-                1,
-                false,
-            )?))))
-        };
-        let nc1 = build_shifted_seam(c1_opt)?;
-        let nc2 = build_shifted_seam(c2_opt)?;
-        bb.update_edge_pcurves_face(&new_e, nc1, nc2, new_face, TOL)?;
+        let (c1_opt, pc1_f, pc1_l, _) = brep_tool::curve_on_surface(&ef, &old_f_fwd);
+        let (c2_opt, pc2_f, pc2_l, _) = brep_tool::curve_on_surface(&er, &old_f_fwd);
+        let build_shifted_seam =
+            |pc_opt: Option<Arc<Curve2d>>, pc_f: f64, pc_l: f64| -> Result<Option<Arc<Curve2d>>> {
+                let Some(pc) = pc_opt else { return Ok(None) };
+                let uv_a = pc.d0(pc_f)?;
+                let uv_b = pc.d0(pc_l)?;
+                let n_a = Pnt2d::new(
+                    uv_a.x() + s0 * (uv_b.x() - uv_a.x()),
+                    uv_a.y() + s0 * (uv_b.y() - uv_a.y()),
+                );
+                let n_b = Pnt2d::new(
+                    uv_a.x() + s1 * (uv_b.x() - uv_a.x()),
+                    uv_a.y() + s1 * (uv_b.y() - uv_a.y()),
+                );
+                Ok(Some(Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+                    vec![n_a, n_b],
+                    vec![new_t0, new_t1],
+                    vec![2, 2],
+                    1,
+                    false,
+                )?))))
+            };
+        let nc1 = build_shifted_seam(c1_opt, pc1_f, pc1_l)?;
+        let nc2 = build_shifted_seam(c2_opt, pc2_f, pc2_l)?;
+        // Measure actual max 3D discrepancy between new_e's 3D curve and both seam pcurves.
+        let mut max_err = seam_v_tol;
+        if let (Some(surf), _) = brep_tool::surface(new_face) {
+            if let (Some(c3n), _, cf, cl) = brep_tool::curve(&new_e) {
+                for pc_opt in [&nc1, &nc2] {
+                    if let Some(pc) = pc_opt {
+                        for k in 0..=8 {
+                            let tt = cf + (cl - cf) * (k as f64 / 8.0);
+                            if let (Ok(p3), Ok(uv)) = (c3n.d0(tt), pc.d0(tt)) {
+                                if let Ok(ps) = surf.d0(uv.x(), uv.y()) {
+                                    let d = p3.distance(&ps);
+                                    if d > max_err {
+                                        max_err = d;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let tol_e = TOL.max(max_err * 1.5);
+        bb.update_edge_pcurves_face(&new_e, nc1, nc2, new_face, tol_e)?;
         bb.same_parameter(&new_e, true)?;
         bb.same_range(&new_e, true)?;
     } else if let (Some(surf), _) = brep_tool::surface(new_face) {
@@ -3022,45 +4044,95 @@ fn solve_surface_chord_point(
     nplan: &Vec3,
     w_init: &Vec3,
     dist: f64,
+    extend_bounds: bool,
 ) -> Result<(Pnt, Vec3)> {
     // Fast exact path for Plane
     if let Surface::Plane(pl) = surf {
         let p = e_pt.translated(&w_init.scaled(dist));
-        let n = Vec3::from_dir(pl.position().direction());
+        let handed = if pl.position().direct() { 1.0 } else { -1.0 };
+        let n = Vec3::from_dir(pl.position().direction()).scaled(handed);
         return Ok((p, n));
     }
 
-    let (u_lo, u_hi, v_lo, v_hi) = solver_surface_bounds(surf, 0.0);
+    let (u_lo, u_hi, v_lo, v_hi) = solver_surface_bounds(surf, if extend_bounds { dist * 3.0 } else { 0.0 });
     let (du0, dv0) = surface_tangent_step(surf, u_e, v_e, &w_init.scaled(dist));
     let mut u = (u_e + du0).clamp(u_lo, u_hi);
     let mut v = (v_e + dv0).clamp(v_lo, v_hi);
 
-    for _ in 0..25 {
-        let d1 = surf.d1(u, v)?;
-        let diff = Vec3::from_points(e_pt, &d1.p);
-        let f1 = diff.dot(nplan);
-        let f2 = diff.square_magnitude() - dist * dist;
-        if f1.abs() < 1e-11 && f2.abs() < 1e-10 * dist.max(1.0) {
-            let n = d1.d1u.crossed(&d1.d1v).normalized()?;
-            return Ok((d1.p, n));
+    if !extend_bounds {
+        for _ in 0..25 {
+            let d1 = surf.d1(u, v)?;
+            let diff = Vec3::from_points(e_pt, &d1.p);
+            let f1 = diff.dot(nplan);
+            let f2 = diff.square_magnitude() - dist * dist;
+            if f1.abs() < 1e-11 && f2.abs() < 1e-10 * dist.max(1.0) && diff.dot(w_init) > 0.0 {
+                let n = d1.d1u.crossed(&d1.d1v).normalized()?;
+                return Ok((d1.p, n));
+            }
+            let j11 = d1.d1u.dot(nplan);
+            let j12 = d1.d1v.dot(nplan);
+            let j21 = 2.0 * diff.dot(&d1.d1u);
+            let j22 = 2.0 * diff.dot(&d1.d1v);
+            let det = j11 * j22 - j12 * j21;
+            if det.abs() < 1e-18 {
+                break;
+            }
+            let du = -(j22 * f1 - j12 * f2) / det;
+            let dv = -(-j21 * f1 + j11 * f2) / det;
+            u = (u + du).clamp(u_lo, u_hi);
+            v = (v + dv).clamp(v_lo, v_hi);
         }
-        let j11 = d1.d1u.dot(nplan);
-        let j12 = d1.d1v.dot(nplan);
-        let j21 = 2.0 * diff.dot(&d1.d1u);
-        let j22 = 2.0 * diff.dot(&d1.d1v);
-        let det = j11 * j22 - j12 * j21;
-        if det.abs() < 1e-18 {
-            break;
+    } else {
+        for _ in 0..30 {
+            let d1 = surf.d1(u, v)?;
+            let diff = Vec3::from_points(e_pt, &d1.p);
+            let f1 = diff.dot(nplan);
+            let f2 = diff.square_magnitude() - dist * dist;
+            if f1.abs() < 1e-11 && f2.abs() < 1e-10 * dist.max(1.0) && diff.dot(w_init) > 0.0 {
+                let n = d1.d1u.crossed(&d1.d1v).normalized()?;
+                return Ok((d1.p, n));
+            }
+            let j11 = d1.d1u.dot(nplan);
+            let j12 = d1.d1v.dot(nplan);
+            let j21 = 2.0 * diff.dot(&d1.d1u);
+            let j22 = 2.0 * diff.dot(&d1.d1v);
+            let det = j11 * j22 - j12 * j21;
+            if det.abs() < 1e-18 {
+                break;
+            }
+            let du = -(j22 * f1 - j12 * f2) / det;
+            let dv = -(-j21 * f1 + j11 * f2) / det;
+            let err0 = f1.abs() + f2.abs() / dist.max(1.0);
+            let mut alpha = 1.0;
+            let mut accepted = false;
+            for _ in 0..8 {
+                let un = (u + alpha * du).clamp(u_lo, u_hi);
+                let vn = (v + alpha * dv).clamp(v_lo, v_hi);
+                if let Ok(pn) = surf.d0(un, vn) {
+                    let dn = Vec3::from_points(e_pt, &pn);
+                    let e1 = dn.dot(nplan).abs()
+                        + (dn.square_magnitude() - dist * dist).abs() / dist.max(1.0);
+                    if e1 < err0 || alpha < 1e-2 {
+                        u = un;
+                        v = vn;
+                        accepted = true;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
         }
-        let du = -(j22 * f1 - j12 * f2) / det;
-        let dv = -(-j21 * f1 + j11 * f2) / det;
-        u = (u + du).clamp(u_lo, u_hi);
-        v = (v + dv).clamp(v_lo, v_hi);
     }
 
     let d1 = surf.d1(u, v)?;
     let diff = Vec3::from_points(e_pt, &d1.p);
-    if diff.dot(nplan).abs() < 1e-5 && (diff.magnitude() - dist).abs() < 1e-4 * dist.max(1.0) {
+    if diff.dot(nplan).abs() < 1e-5
+        && (diff.magnitude() - dist).abs() < 1e-4 * dist.max(1.0)
+        && diff.dot(w_init) > 0.0
+    {
         let n = d1.d1u.crossed(&d1.d1v).normalized()?;
         Ok((d1.p, n))
     } else {
@@ -3068,9 +4140,87 @@ fn solve_surface_chord_point(
     }
 }
 
-/// Sample straight-line ruled chamfer cross-sections along a closed free-form edge chain.
-fn sample_chamfer_sections(
+/// Solve the intersection point `P = S1(u1, v1) = S2(u2, v2)` on the plane `(P - e_ref) · nplan = 0`
+/// via 4×4 Newton iteration, used to continue chamfer sections past the endpoints of an open curved edge.
+#[allow(clippy::too_many_arguments)]
+fn solve_surface_pair_spine_point(
+    s1: &Surface,
+    s2: &Surface,
+    e_ref: &Pnt,
+    nplan: &Vec3,
+    guess: [f64; 4],
+    bounds: ([f64; 4], [f64; 4]),
+) -> Option<([f64; 4], Pnt)> {
+    let (lo, hi) = bounds;
+    let mut x = guess;
+    for i in 0..4 {
+        x[i] = x[i].clamp(lo[i], hi[i]);
+    }
+    let eval = |xv: [f64; 4]| -> Option<([f64; 4], Pnt, Vec3, Vec3, Vec3, Vec3)> {
+        let d1 = s1.d1(xv[0], xv[1]).ok()?;
+        let d2 = s2.d1(xv[2], xv[3]).ok()?;
+        let diff = Vec3::from_points(&d2.p, &d1.p);
+        let mid = Pnt::new(
+            0.5 * (d1.p.x() + d2.p.x()),
+            0.5 * (d1.p.y() + d2.p.y()),
+            0.5 * (d1.p.z() + d2.p.z()),
+        );
+        let f0 = Vec3::from_points(e_ref, &mid).dot(nplan);
+        Some(([f0, diff.x(), diff.y(), diff.z()], mid, d1.d1u, d1.d1v, d2.d1u, d2.d1v))
+    };
+    let norm_inf = |f: &[f64; 4]| f.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let mut cur = eval(x)?;
+    for _ in 0..20 {
+        let err = norm_inf(&cur.0);
+        if err < 1e-11 {
+            return Some((x, cur.1));
+        }
+        let (_, _, d1u, d1v, d2u, d2v) = cur;
+        let jac = [
+            [
+                0.5 * d1u.dot(nplan),
+                0.5 * d1v.dot(nplan),
+                0.5 * d2u.dot(nplan),
+                0.5 * d2v.dot(nplan),
+            ],
+            [d1u.x(), d1v.x(), -d2u.x(), -d2v.x()],
+            [d1u.y(), d1v.y(), -d2u.y(), -d2v.y()],
+            [d1u.z(), d1v.z(), -d2u.z(), -d2v.z()],
+        ];
+        let rhs = [-cur.0[0], -cur.0[1], -cur.0[2], -cur.0[3]];
+        let dx = solve_4x4(jac, rhs)?;
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        for _ in 0..8 {
+            let mut xn = [0.0; 4];
+            for i in 0..4 {
+                xn[i] = (x[i] + alpha * dx[i]).clamp(lo[i], hi[i]);
+            }
+            if let Some(next) = eval(xn) {
+                if norm_inf(&next.0) < err || alpha < 1e-2 {
+                    x = xn;
+                    cur = next;
+                    accepted = true;
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    if norm_inf(&cur.0) < 1e-6 {
+        Some((x, cur.1))
+    } else {
+        None
+    }
+}
+
+/// Sample straight-line ruled chamfer cross-sections along a closed or open free-form edge chain.
+fn sample_chamfer_sections_ext(
     chain: &[RollingBallSegment],
+    is_closed: bool,
     is_convex: bool,
     d1: f64,
     d2: f64,
@@ -3080,32 +4230,128 @@ fn sample_chamfer_sections(
         return Err(Error::Domain("chamfer distances must be positive"));
     }
 
+    let mut seg_arc_tables: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(chain.len());
     let mut seg_lens = Vec::with_capacity(chain.len());
     for seg in chain {
-        let bac = BRepAdaptorCurve::new(&seg.edge)?;
-        let (u0, u1) = (bac.first_parameter(), bac.last_parameter());
+        let (Some(c_arc), _, u0, u1) = brep_tool::curve(&seg.edge) else {
+            return Err(Error::Construction("missing 3D curve on chamfer edge"));
+        };
+        let n_tbl = 128usize;
+        let mut ts = Vec::with_capacity(n_tbl + 1);
+        let mut ss = Vec::with_capacity(n_tbl + 1);
         let mut l = 0.0;
-        let mut prev = bac.d0(u0)?;
-        for i in 1..=32 {
-            let p = bac.d0(u0 + (u1 - u0) * (i as f64 / 32.0))?;
+        let t_start = if seg.reversed { u1 } else { u0 };
+        let t_end = if seg.reversed { u0 } else { u1 };
+        let mut prev = c_arc.d0(t_start)?;
+        ts.push(t_start);
+        ss.push(0.0);
+        for i in 1..=n_tbl {
+            let t = t_start + (t_end - t_start) * (i as f64 / n_tbl as f64);
+            let p = c_arc.d0(t)?;
             l += prev.distance(&p);
+            ts.push(t);
+            ss.push(l);
             prev = p;
         }
+        seg_arc_tables.push((ts, ss));
         seg_lens.push(l.max(1e-6));
     }
+    let param_at_arc_frac = |table: &(Vec<f64>, Vec<f64>), frac: f64| -> f64 {
+        let (ts, ss) = table;
+        let total = *ss.last().unwrap_or(&1.0);
+        let target = frac.clamp(0.0, 1.0) * total;
+        let idx = ss.partition_point(|&s| s < target);
+        if idx == 0 {
+            return ts[0];
+        }
+        if idx >= ss.len() {
+            return *ts.last().unwrap();
+        }
+        let s0 = ss[idx - 1];
+        let s1 = ss[idx];
+        let w = if (s1 - s0).abs() > 1e-15 { (target - s0) / (s1 - s0) } else { 0.0 };
+        ts[idx - 1] + w * (ts[idx] - ts[idx - 1])
+    };
+
     let total_len: f64 = seg_lens.iter().sum();
-    let target_total = 48usize;
+    let target_total = if is_closed { 96usize } else { 48usize };
     let mut seg_counts = Vec::with_capacity(chain.len());
     for &sl in &seg_lens {
-        let n = ((target_total as f64 * (sl / total_len)).round() as usize).max(16);
+        let min_n = if is_closed { 24 } else { 12 };
+        let n = ((target_total as f64 * (sl / total_len)).round() as usize).max(min_n);
         seg_counts.push(n);
     }
-    let sum: usize = seg_counts.iter().sum();
-    if !sum.is_multiple_of(2) {
-        seg_counts[0] += 1;
+    if is_closed {
+        let sum: usize = seg_counts.iter().sum();
+        if !sum.is_multiple_of(2) {
+            seg_counts[0] += 1;
+        }
     }
 
+    let build_section_at = |s1_arc: &Surface,
+                            s2_arc: &Surface,
+                            s1_out: f64,
+                            s2_out: f64,
+                            e_pt: Pnt,
+                            nplan: Vec3,
+                            u1e: f64,
+                            v1e: f64,
+                            u2e: f64,
+                            v2e: f64|
+     -> Result<CrossSection> {
+        let s1_d1 = s1_arc.d1(u1e, v1e)?;
+        let s2_d1 = s2_arc.d1(u2e, v2e)?;
+        let n1_e = s1_d1.d1u.crossed(&s1_d1.d1v).normalized()?.scaled(s1_out);
+        let n2_e = s2_d1.d1u.crossed(&s2_d1.d1v).normalized()?.scaled(s2_out);
+
+        let n1p = n1_e.subtracted(&nplan.scaled(n1_e.dot(&nplan))).normalized()?;
+        let n2p = n2_e.subtracted(&nplan.scaled(n2_e.dot(&nplan))).normalized()?;
+        let ndot = n1p.dot(&n2p).clamp(-1.0 + 1e-6, 1.0 - 1e-6);
+
+        let (w1, w2) = if is_convex {
+            (
+                n2p.reversed().added(&n1p.scaled(ndot)).normalized()?,
+                n1p.reversed().added(&n2p.scaled(ndot)).normalized()?,
+            )
+        } else {
+            (
+                n2p.subtracted(&n1p.scaled(ndot)).normalized()?,
+                n1p.subtracted(&n2p.scaled(ndot)).normalized()?,
+            )
+        };
+
+        let (p1, n1_raw) = solve_surface_chord_point(s1_arc, u1e, v1e, &e_pt, &nplan, &w1, d1, !is_closed)?;
+        let (p2, n2_raw) = solve_surface_chord_point(s2_arc, u2e, v2e, &e_pt, &nplan, &w2, d2, !is_closed)?;
+
+        let n1_3d = n1_raw.scaled(s1_out);
+        let n2_3d = n2_raw.scaled(s2_out);
+        let n1_perp = n1_3d.subtracted(&nplan.scaled(n1_3d.dot(&nplan))).normalized()?;
+        let n2_perp = n2_3d.subtracted(&nplan.scaled(n2_3d.dot(&nplan))).normalized()?;
+
+        let mut line_pts = Vec::with_capacity(k_pts);
+        for j in 0..k_pts {
+            let s = j as f64 / (k_pts - 1) as f64;
+            line_pts.push(Pnt::new(
+                p2.x() + s * (p1.x() - p2.x()),
+                p2.y() + s * (p1.y() - p2.y()),
+                p2.z() + s * (p1.z() - p2.z()),
+            ));
+        }
+        Ok(CrossSection {
+            e_pt,
+            cap_pt: e_pt,
+            nplan,
+            p1,
+            p2,
+            n1_perp,
+            n2_perp,
+            arc_pts: line_pts,
+            radius: 0.5 * (d1 + d2),
+        })
+    };
+
     let mut sections = Vec::new();
+    let n_chain = chain.len();
     for (seg_idx, seg) in chain.iter().enumerate() {
         let (Some(s1_arc), _) = brep_tool::surface(&seg.f1) else {
             return Err(Error::Construction("missing surface on chamfer face 1"));
@@ -3118,12 +4364,17 @@ fn sample_chamfer_sections(
         };
 
         let n_seg = seg_counts[seg_idx];
-        for i in 0..n_seg {
+        let i_end = if !is_closed && seg_idx == n_chain - 1 { n_seg } else { n_seg - 1 };
+        for i in 0..=i_end {
             let frac_seg = i as f64 / n_seg as f64;
-            let t = if seg.reversed {
-                c_u1 - frac_seg * (c_u1 - c_u0)
+            let t = if is_closed {
+                if seg.reversed {
+                    c_u1 - frac_seg * (c_u1 - c_u0)
+                } else {
+                    c_u0 + frac_seg * (c_u1 - c_u0)
+                }
             } else {
-                c_u0 + frac_seg * (c_u1 - c_u0)
+                param_at_arc_frac(&seg_arc_tables[seg_idx], frac_seg)
             };
             let d1_e = c_arc.d1(t)?;
             let e_pt = d1_e.p;
@@ -3149,65 +4400,116 @@ fn sample_chamfer_sections(
             )
             .ok_or(Error::NotDone("failed to project chamfer spine point onto face 2"))?;
 
-            let s1_d1 = s1_arc.d1(u1e, v1e)?;
-            let s2_d1 = s2_arc.d1(u2e, v2e)?;
-            let n1_e = s1_d1.d1u.crossed(&s1_d1.d1v).normalized()?.scaled(seg.s1_out);
-            let n2_e = s2_d1.d1u.crossed(&s2_d1.d1v).normalized()?.scaled(seg.s2_out);
-
-            let n1p = n1_e.subtracted(&nplan.scaled(n1_e.dot(&nplan))).normalized()?;
-            let n2p = n2_e.subtracted(&nplan.scaled(n2_e.dot(&nplan))).normalized()?;
-            let ndot = n1p.dot(&n2p).clamp(-1.0 + 1e-6, 1.0 - 1e-6);
-
-            let (w1, w2) = if is_convex {
-                (
-                    n2p.reversed().added(&n1p.scaled(ndot)).normalized()?,
-                    n1p.reversed().added(&n2p.scaled(ndot)).normalized()?,
-                )
-            } else {
-                (
-                    n2p.subtracted(&n1p.scaled(ndot)).normalized()?,
-                    n1p.subtracted(&n2p.scaled(ndot)).normalized()?,
-                )
-            };
-
-            let (p1, n1_raw) =
-                solve_surface_chord_point(s1_arc.as_ref(), u1e, v1e, &e_pt, &nplan, &w1, d1)?;
-            let (p2, n2_raw) =
-                solve_surface_chord_point(s2_arc.as_ref(), u2e, v2e, &e_pt, &nplan, &w2, d2)?;
-
-            let n1_3d = n1_raw.scaled(seg.s1_out);
-            let n2_3d = n2_raw.scaled(seg.s2_out);
-            let n1_perp = n1_3d
-                .subtracted(&nplan.scaled(n1_3d.dot(&nplan)))
-                .normalized()?;
-            let n2_perp = n2_3d
-                .subtracted(&nplan.scaled(n2_3d.dot(&nplan)))
-                .normalized()?;
-
-            let mut line_pts = Vec::with_capacity(k_pts);
-            for j in 0..k_pts {
-                let s = j as f64 / (k_pts - 1) as f64;
-                line_pts.push(Pnt::new(
-                    p2.x() + s * (p1.x() - p2.x()),
-                    p2.y() + s * (p1.y() - p2.y()),
-                    p2.z() + s * (p1.z() - p2.z()),
-                ));
-            }
-            sections.push(CrossSection {
+            sections.push(build_section_at(
+                s1_arc.as_ref(),
+                s2_arc.as_ref(),
+                seg.s1_out,
+                seg.s2_out,
                 e_pt,
-                cap_pt: e_pt,
                 nplan,
-                p1,
-                p2,
-                n1_perp,
-                n2_perp,
-                arc_pts: line_pts,
-                radius: 0.5 * (d1 + d2),
-            });
+                u1e,
+                v1e,
+                u2e,
+                v2e,
+            )?);
+        }
+    }
+
+    // For open convex chamfers, extend past both endpoints so tilted contact chords clear the end faces.
+    if !is_closed && is_convex && sections.len() >= 2 {
+        let d_max = d1.max(d2);
+        let extend_end = |seg: &RollingBallSegment,
+                          anchor_sec: &CrossSection,
+                          at_start: bool|
+         -> Option<Vec<CrossSection>> {
+            let outward_dir = if at_start { anchor_sec.nplan.reversed() } else { anchor_sec.nplan };
+            let (Some(s1_arc), _) = brep_tool::surface(&seg.f1) else { return None };
+            let (Some(s2_arc), _) = brep_tool::surface(&seg.f2) else { return None };
+            let reach = 4.0 * d_max;
+            let (u1_lo, u1_hi, v1_lo, v1_hi) = solver_surface_bounds(s1_arc.as_ref(), reach);
+            let (u2_lo, u2_hi, v2_lo, v2_hi) = solver_surface_bounds(s2_arc.as_ref(), reach);
+            let bounds_arr = ([u1_lo, v1_lo, u2_lo, v2_lo], [u1_hi, v1_hi, u2_hi, v2_hi]);
+            let (u1_0, v1_0) = project_pnt_on_surface(s1_arc.as_ref(), None, None, None, &anchor_sec.e_pt)?;
+            let (u2_0, v2_0) = project_pnt_on_surface(s2_arc.as_ref(), None, None, None, &anchor_sec.e_pt)?;
+            let mut guess = [u1_0, v1_0, u2_0, v2_0];
+            let step_len = (0.3 * d_max).max(0.05);
+            let target_clear = 0.5 * d_max;
+            let mut extra = Vec::new();
+            for k in 1..=6 {
+                let e_ref = anchor_sec.e_pt.translated(&outward_dir.scaled(step_len * k as f64));
+                let Some((x_sol, e_true)) = solve_surface_pair_spine_point(
+                    s1_arc.as_ref(),
+                    s2_arc.as_ref(),
+                    &e_ref,
+                    &anchor_sec.nplan,
+                    guess,
+                    bounds_arr,
+                ) else {
+                    break;
+                };
+                guess = x_sol;
+                let Ok(sec) = build_section_at(
+                    s1_arc.as_ref(),
+                    s2_arc.as_ref(),
+                    seg.s1_out,
+                    seg.s2_out,
+                    e_true,
+                    anchor_sec.nplan,
+                    x_sol[0],
+                    x_sol[1],
+                    x_sol[2],
+                    x_sol[3],
+                ) else {
+                    break;
+                };
+                let c1 = Vec3::from_points(&anchor_sec.e_pt, &sec.p1).dot(&outward_dir);
+                let c2 = Vec3::from_points(&anchor_sec.e_pt, &sec.p2).dot(&outward_dir);
+                extra.push(sec);
+                if c1 > target_clear && c2 > target_clear {
+                    break;
+                }
+            }
+            Some(extra)
+        };
+        let first_sec = sections[0].clone();
+        let last_sec = sections[sections.len() - 1].clone();
+        if let Some(mut pre) = extend_end(&chain[0], &first_sec, true) {
+            pre.reverse();
+            pre.extend(sections);
+            sections = pre;
+        }
+        if let Some(post) = extend_end(&chain[chain.len() - 1], &last_sec, false) {
+            sections.extend(post);
         }
     }
 
     Ok(sections)
+}
+
+/// Sample straight-line ruled chamfer cross-sections along a closed free-form edge chain.
+fn sample_chamfer_sections(
+    chain: &[RollingBallSegment],
+    is_convex: bool,
+    d1: f64,
+    d2: f64,
+    k_pts: usize,
+) -> Result<Vec<CrossSection>> {
+    sample_chamfer_sections_ext(chain, true, is_convex, d1, d2, k_pts)
+}
+
+/// Build a chamfer tool solid for a closed or open curved spine chain (Plane-BSpline,
+/// BSpline-BSpline, Cylinder-Sphere, Cylinder-Cylinder, etc.).
+pub(crate) fn build_chamfer_tool(
+    clf: &mut SolidClassifier,
+    chain: &[RollingBallSegment],
+    is_closed: bool,
+    is_convex: bool,
+    d1: f64,
+    d2: f64,
+) -> Result<(Shape, Vec<Shape>)> {
+    let k_pts = 4usize;
+    let sections = sample_chamfer_sections_ext(chain, is_closed, is_convex, d1, d2, k_pts)?;
+    skin_sections_to_tool_solid(clf, &sections, is_closed, is_convex)
 }
 
 /// Direct topological B-Rep reconstruction for a closed rolling-ball loop (`Cylinder`–`Cylinder`
@@ -3231,6 +4533,13 @@ pub(crate) fn apply_closed_rolling_ball_direct(
     }
     let k_arc = 13usize;
     let sections = sample_rolling_ball_sections(chain, true, is_convex, r1, r1, k_arc)?;
+    if chain.len() == 1 && sections.first().is_some_and(|s| s.p1.distance(&s.p2) < 1e-4) {
+        let mut open_secs = sections.clone();
+        open_secs.push(sections[0].clone());
+        if let Ok(Some(res)) = apply_open_single_seg_sections_direct(current, &chain[0], &open_secs) {
+            return Ok(res);
+        }
+    }
     apply_closed_sections_direct(current, chain, &sections)
 }
 
@@ -5747,18 +7056,19 @@ fn build_clamped_blend_surface(sections: &[CrossSection]) -> Result<BSplineSurfa
         let half_chord = 0.5 * p2.distance(&p1);
         let sag_vec = Vec3::from_points(&chord_mid, &p_mid);
         let sag = sag_vec.magnitude();
-        if sag < 1e-9 || half_chord < 1e-9 {
-            return Err(Error::Construction("degenerate circular arc in clamped blend"));
-        }
-        let t = sag / half_chord;
-        let cos_beta = (1.0 - t * t) / (1.0 + t * t);
-        if cos_beta <= 0.05 {
-            return Err(Error::Construction("arc sweep too close to PI for single quadratic"));
-        }
-        let m_dist = 2.0 * sag / (1.0 - t * t);
-        let sag_dir = sag_vec.scaled(1.0 / sag);
-        let m_pt = chord_mid.translated(&sag_dir.scaled(m_dist));
-        let w = cos_beta;
+        let (m_pt, w) = if half_chord < 1e-9 || sag < 1e-11 {
+            // Pinched/vanishing tangent section or straight-line chamfer chord.
+            (chord_mid, 1.0)
+        } else {
+            let t = sag / half_chord;
+            let cos_beta = (1.0 - t * t) / (1.0 + t * t);
+            if cos_beta <= 0.05 {
+                return Err(Error::Construction("arc sweep too close to PI for single quadratic"));
+            }
+            let m_dist = 2.0 * sag / (1.0 - t * t);
+            let sag_dir = sag_vec.scaled(1.0 / sag);
+            (chord_mid.translated(&sag_dir.scaled(m_dist)), cos_beta)
+        };
 
         p2s.push(p2);
         p1s.push(p1);
@@ -5911,8 +7221,34 @@ pub(crate) fn apply_open_rolling_ball_direct(
     if segments.len() != 1 {
         return Ok(None);
     }
-    let seg = &segments[0];
+    let sections = sample_rolling_ball_sections_for_direct(segments, is_convex, r1, r2, 9)?;
+    apply_open_single_seg_sections_direct(current, &segments[0], &sections)
+}
+
+/// Direct topological B-Rep reconstruction for an open single-edge free-form chamfer
+/// bounded by two planar end faces.
+pub(crate) fn apply_open_chamfer_direct(
+    current: &Shape,
+    segments: &[RollingBallSegment],
+    is_convex: bool,
+    d1: f64,
+    d2: f64,
+) -> Result<Option<(Shape, Vec<Shape>, Vec<(Shape, Shape)>)>> {
+    if segments.len() != 1 {
+        return Ok(None);
+    }
+    let sections = sample_chamfer_sections_ext(segments, false, is_convex, d1, d2, 4)?;
+    apply_open_single_seg_sections_direct(current, &segments[0], &sections)
+}
+
+fn apply_open_single_seg_sections_direct(
+    current: &Shape,
+    seg: &RollingBallSegment,
+    sections: &[CrossSection],
+) -> Result<Option<(Shape, Vec<Shape>, Vec<(Shape, Shape)>)>> {
     let e_cur = &seg.edge;
+    let pinched_start = sections.first().is_some_and(|s| s.p1.distance(&s.p2) < 1e-4);
+    let pinched_end = sections.last().is_some_and(|s| s.p1.distance(&s.p2) < 1e-4);
 
     let all_faces = collect_solid_faces_with_ori(current);
     let find_oriented_face = |sh: &Shape| -> Option<Face> {
@@ -5932,11 +7268,13 @@ pub(crate) fn apply_open_rolling_ball_direct(
     top_exp::map_shapes_and_ancestors(current, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
 
     let (v_e0, v_e1) = top_exp::vertices(e_cur, false);
-    let (p_start, p_end) = if seg.reversed {
-        (brep_tool::pnt(&v_e1), brep_tool::pnt(&v_e0))
+    let (v_start_orig, v_end_orig) = if seg.reversed {
+        (v_e1.clone(), v_e0.clone())
     } else {
-        (brep_tool::pnt(&v_e0), brep_tool::pnt(&v_e1))
+        (v_e0.clone(), v_e1.clone())
     };
+    let p_start = brep_tool::pnt(&v_start_orig);
+    let p_end = brep_tool::pnt(&v_end_orig);
 
     let find_adj_edge_on_face = |f: &Face, corner: &Pnt| -> Option<(Edge, Vertex, bool)> {
         let mut ex = Explorer::find(f.as_shape(), ShapeEnum::Edge);
@@ -5963,22 +7301,6 @@ pub(crate) fn apply_open_rolling_ball_direct(
         None
     };
 
-    let (Some((e1_0, v1_0_far, e1_0_c_is_v0)), Some((e1_1, v1_1_far, e1_1_c_is_v0))) = (
-        find_adj_edge_on_face(&f1, &p_start),
-        find_adj_edge_on_face(&f1, &p_end),
-    ) else {
-        return Ok(None);
-    };
-    let (Some((e2_0, v2_0_far, e2_0_c_is_v0)), Some((e2_1, v2_1_far, e2_1_c_is_v0))) = (
-        find_adj_edge_on_face(&f2, &p_start),
-        find_adj_edge_on_face(&f2, &p_end),
-    ) else {
-        return Ok(None);
-    };
-    if e1_0.as_shape().is_same(e1_1.as_shape()) || e2_0.as_shape().is_same(e2_1.as_shape()) {
-        return Ok(None);
-    }
-
     let find_other_face_of_edge = |e: &Edge, skip_f: &Face| -> Option<Face> {
         let idx = ef.find_index(e.as_shape());
         if idx == 0 {
@@ -5992,157 +7314,245 @@ pub(crate) fn apply_open_rolling_ball_direct(
         None
     };
 
-    let (Some(fs_a), Some(fs_b)) = (
-        find_other_face_of_edge(&e1_0, &f1),
-        find_other_face_of_edge(&e2_0, &f2),
-    ) else {
-        return Ok(None);
-    };
-    let (Some(fe_a), Some(fe_b)) = (
-        find_other_face_of_edge(&e1_1, &f1),
-        find_other_face_of_edge(&e2_1, &f2),
-    ) else {
-        return Ok(None);
-    };
-    if !fs_a.as_shape().is_same(fs_b.as_shape())
-        || !fe_a.as_shape().is_same(fe_b.as_shape())
-        || fs_a.as_shape().is_same(fe_a.as_shape())
-    {
-        return Ok(None);
+    struct EndFaceInfo {
+        face: Face,
+        surf: Arc<Surface>,
+        e1: Edge,
+        v1_far: Vertex,
+        e1_c_is_v0: bool,
+        e2: Edge,
+        v2_far: Vertex,
+        e2_c_is_v0: bool,
     }
-    let f_start = fs_a;
-    let f_end = fe_a;
+    let find_end_face = |corner: &Pnt| -> Option<EndFaceInfo> {
+        let (e1, v1_far, e1_c_is_v0) = find_adj_edge_on_face(&f1, corner)?;
+        let (e2, v2_far, e2_c_is_v0) = find_adj_edge_on_face(&f2, corner)?;
+        let fa = find_other_face_of_edge(&e1, &f1)?;
+        let fb = find_other_face_of_edge(&e2, &f2)?;
+        if !fa.as_shape().is_same(fb.as_shape()) {
+            return None;
+        }
+        let (Some(s_arc), loc) = brep_tool::surface(&fa) else {
+            return None;
+        };
+        let surf = if loc.is_identity() {
+            s_arc
+        } else {
+            Arc::new(s_arc.transformed(loc.transformation()).ok()?)
+        };
+        Some(EndFaceInfo {
+            face: fa,
+            surf,
+            e1,
+            v1_far,
+            e1_c_is_v0,
+            e2,
+            v2_far,
+            e2_c_is_v0,
+        })
+    };
 
-    let (Some(s_start_arc), _) = brep_tool::surface(&f_start) else {
-        return Ok(None);
+    let start_info = if pinched_start {
+        None
+    } else {
+        let Some(info) = find_end_face(&p_start) else {
+            return Ok(None);
+        };
+        Some(info)
     };
-    let (Some(s_end_arc), _) = brep_tool::surface(&f_end) else {
-        return Ok(None);
+    let end_info = if pinched_end {
+        None
+    } else {
+        let Some(info) = find_end_face(&p_end) else {
+            return Ok(None);
+        };
+        Some(info)
     };
-    let (Surface::Plane(pln_start), Surface::Plane(pln_end)) =
-        (s_start_arc.as_ref(), s_end_arc.as_ref())
-    else {
-        return Ok(None);
-    };
-    let o_start = *pln_start.location();
-    let n_start = Vec3::from_dir(pln_start.axis().direction());
-    let o_end = *pln_end.location();
-    let n_end = Vec3::from_dir(pln_end.axis().direction());
+    if let (Some(si), Some(ei)) = (&start_info, &end_info) {
+        if si.face.as_shape().is_same(ei.face.as_shape())
+            || si.e1.as_shape().is_same(ei.e1.as_shape())
+            || si.e2.as_shape().is_same(ei.e2.as_shape())
+        {
+            return Ok(None);
+        }
+    }
 
-    // 1. Sample exact extended rolling-ball canal surface.
-    let sections = sample_rolling_ball_sections(segments, false, is_convex, r1, r2, 9)?;
-    let b_ext = build_clamped_blend_surface(&sections)?;
+    // 1. Skin exact extended cross-sections into a clamped rational (3, 2) B-spline surface.
+    let b_ext = build_clamped_blend_surface(sections)?;
     let (s_lo, s_hi, _, _) = b_ext.bounds();
 
-    let solve_plane_crossing = |v: f64, o_pln: Pnt, n_pln: Vec3, prefer_start: bool| -> Option<f64> {
-        let f = |s: f64| -> Option<f64> {
-            let p = b_ext.d0(s, v).ok()?;
-            Some(Vec3::from_points(&o_pln, &p).dot(&n_pln))
-        };
-        let n_scan = 128usize;
-        let mut prev_s = s_lo;
-        let mut prev_val = f(prev_s)?;
-        let mut bracket: Option<(f64, f64)> = None;
-        for i in 1..=n_scan {
-            let s = s_lo + (s_hi - s_lo) * (i as f64 / n_scan as f64);
-            let val = f(s)?;
-            if prev_val == 0.0 {
-                return Some(prev_s);
+    let signed_dist_to_surf = |s_end: &Surface, f_end: &Face, p: &Pnt| -> Option<f64> {
+        match s_end {
+            Surface::Plane(pln) => {
+                let n = Vec3::from_dir(pln.axis().direction());
+                Some(Vec3::from_points(pln.location(), p).dot(&n))
             }
-            if prev_val * val <= 0.0 {
-                bracket = Some((prev_s, s));
-                if prefer_start {
-                    break;
-                }
+            Surface::Cylinder(cyl) => {
+                let ax = Lin::from_pnt_dir(*cyl.position().location(), *cyl.position().direction());
+                Some(ax.distance(p) - cyl.radius())
             }
-            prev_s = s;
-            prev_val = val;
-        }
-        let (mut a, mut b) = bracket?;
-        let mut fa = f(a)?;
-        for _ in 0..60 {
-            let mid = 0.5 * (a + b);
-            let fm = f(mid)?;
-            if fm.abs() < 1e-13 || (b - a) < 1e-13 {
-                return Some(mid);
-            }
-            if fa * fm <= 0.0 {
-                b = mid;
-            } else {
-                a = mid;
-                fa = fm;
+            Surface::Sphere(sph) => Some(p.distance(sph.location()) - sph.radius()),
+            _ => {
+                let (u, v) = project_pnt_on_surface(s_end, Some(f_end), None, None, p)?;
+                let d1 = s_end.d1(u, v).ok()?;
+                let n = d1.d1u.crossed(&d1.d1v).normalized().ok()?;
+                Some(Vec3::from_points(&d1.p, p).dot(&n))
             }
         }
-        Some(0.5 * (a + b))
     };
 
-    // 2. Reparametrize B_ext onto [0, 1] x [0, 1] bounded exactly by Π_start and Π_end!
-    let n_u = 48usize;
-    let n_v = 12usize;
-    let mut s_starts = Vec::with_capacity(n_v + 1);
-    let mut s_ends = Vec::with_capacity(n_v + 1);
-    for j in 0..=n_v {
-        let v = j as f64 / n_v as f64;
-        let Some(ss) = solve_plane_crossing(v, o_start, n_start, true) else {
-            return Ok(None);
-        };
-        let Some(se) = solve_plane_crossing(v, o_end, n_end, false) else {
-            return Ok(None);
-        };
-        if se <= ss + 1e-6 {
-            return Ok(None);
-        }
-        s_starts.push(ss);
-        s_ends.push(se);
-    }
-
-    let snap_on_edge = |old_e: &Edge, q: Pnt| -> Pnt {
-        let (Some(c3), loc, t0, t1) = brep_tool::curve(old_e) else { return q };
-        let c_world = if loc.is_identity() {
-            c3
-        } else if let Ok(ct) = c3.transformed(loc.transformation()) {
-            Arc::new(ct)
-        } else {
-            return q;
-        };
-        if let Some((t_trim, dist)) = project_pnt_on_curve_range(c_world.as_ref(), t0, t1, &q) {
-            if dist < 1e-3 {
-                if let Ok(ps) = c_world.d0(t_trim) {
-                    return ps;
+    let solve_end_crossing =
+        |v: f64, info: &EndFaceInfo, prefer_start: bool| -> Option<f64> {
+            let f = |s: f64| -> Option<f64> {
+                let p = b_ext.d0(s, v).ok()?;
+                signed_dist_to_surf(info.surf.as_ref(), &info.face, &p)
+            };
+            let n_scan = 128usize;
+            let mut prev_s = s_lo;
+            let mut prev_val = f(prev_s)?;
+            let mut bracket: Option<(f64, f64)> = None;
+            for i in 1..=n_scan {
+                let s = s_lo + (s_hi - s_lo) * (i as f64 / n_scan as f64);
+                let val = f(s)?;
+                if prev_val == 0.0 {
+                    return Some(prev_s);
+                }
+                if prev_val * val <= 0.0 {
+                    bracket = Some((prev_s, s));
+                    if prefer_start {
+                        break;
+                    }
+                }
+                prev_s = s;
+                prev_val = val;
+            }
+            let (mut a, mut b) = bracket?;
+            let mut fa = f(a)?;
+            for _ in 0..60 {
+                let mid = 0.5 * (a + b);
+                let fm = f(mid)?;
+                if fm.abs() < 1e-13 || (b - a) < 1e-13 {
+                    return Some(mid);
+                }
+                if fa * fm <= 0.0 {
+                    b = mid;
+                } else {
+                    a = mid;
+                    fa = fm;
                 }
             }
-        }
-        q
-    };
+            Some(0.5 * (a + b))
+        };
 
-    let mut grid: Vec<Vec<[f64; 3]>> = Vec::with_capacity(n_u + 1);
-    for i in 0..=n_u {
-        let w = i as f64 / n_u as f64;
-        let mut row = Vec::with_capacity(n_v + 1);
+    // 2. Build the trimmed blend surface. When both ends are pinched (or both s_starts and s_ends
+    //    are constant across v!), keep `b_ext`'s EXACT rational (3, 2) cross-sections for 1e-12 G1
+    //    normal continuity! Otherwise reparametrize with exact end-surface crossings.
+    let blend_surf = if start_info.is_none() && end_info.is_none() {
+        b_ext
+    } else {
+        let n_u = 48usize;
+        let n_v = 12usize;
+        let mut s_starts = Vec::with_capacity(n_v + 1);
+        let mut s_ends = Vec::with_capacity(n_v + 1);
         for j in 0..=n_v {
             let v = j as f64 / n_v as f64;
-            let s = (1.0 - w) * s_starts[j] + w * s_ends[j];
-            let p = b_ext.d0(s, v)?;
-            row.push([p.x(), p.y(), p.z()]);
+            let ss = match &start_info {
+                Some(si) => match solve_end_crossing(v, si, true) {
+                    Some(s) => s,
+                    None => return Ok(None),
+                },
+                None => s_lo,
+            };
+            let se = match &end_info {
+                Some(ei) => match solve_end_crossing(v, ei, false) {
+                    Some(s) => s,
+                    None => return Ok(None),
+                },
+                None => s_hi,
+            };
+            if se <= ss + 1e-6 {
+                return Ok(None);
+            }
+            s_starts.push(ss);
+            s_ends.push(se);
         }
-        grid.push(row);
-    }
-    // Pin the 4 corners exactly onto the 4 adjacent boundary curves so vertices match to < 1e-13.
-    let pin = |pt: &mut [f64; 3], old_e: &Edge| {
-        let s = snap_on_edge(old_e, Pnt::new(pt[0], pt[1], pt[2]));
-        *pt = [s.x(), s.y(), s.z()];
-    };
-    pin(&mut grid[0][0], &e2_0);
-    pin(&mut grid[n_u][0], &e2_1);
-    pin(&mut grid[0][n_v], &e1_0);
-    pin(&mut grid[n_u][n_v], &e1_1);
 
-    let blend_surf = points_to_bspline_surface::interpolate(
-        &grid,
-        ParametrizationType::IsoParametric,
-        false,
-    )
-    .map_err(|e| Error::Message(e.to_string()))?;
+        let s_start_const = s_starts
+            .iter()
+            .all(|&s| (s - s_starts[0]).abs() < 1e-6 * (s_hi - s_lo));
+        let s_end_const = s_ends
+            .iter()
+            .all(|&s| (s - s_ends[0]).abs() < 1e-6 * (s_hi - s_lo));
+        if s_start_const && s_end_const {
+            let mut trimmed = b_ext;
+            let (u0b, u1b, v0b, v1b) = trimmed.bounds();
+            let sa = s_starts[0].clamp(u0b, u1b);
+            let sb = s_ends[0].clamp(u0b, u1b);
+            if sa > u0b + 1e-9 || sb < u1b - 1e-9 {
+                trimmed.segment(sa, sb, v0b, v1b, 1e-7, 1e-7)?;
+            }
+            trimmed
+        } else {
+            let snap_on_edge = |old_e: &Edge, q: Pnt| -> Pnt {
+                let (Some(c3), loc, t0, t1) = brep_tool::curve(old_e) else { return q };
+                let c_world = if loc.is_identity() {
+                    c3
+                } else if let Ok(ct) = c3.transformed(loc.transformation()) {
+                    Arc::new(ct)
+                } else {
+                    return q;
+                };
+                if let Some((t_trim, dist)) = project_pnt_on_curve_range(c_world.as_ref(), t0, t1, &q) {
+                    if dist < 1e-3 {
+                        if let Ok(ps) = c_world.d0(t_trim) {
+                            return ps;
+                        }
+                    }
+                }
+                q
+            };
+
+            let mut grid: Vec<Vec<[f64; 3]>> = Vec::with_capacity(n_u + 1);
+            for i in 0..=n_u {
+                let w = i as f64 / n_u as f64;
+                let mut row = Vec::with_capacity(n_v + 1);
+                for j in 0..=n_v {
+                    let v = j as f64 / n_v as f64;
+                    let s = (1.0 - w) * s_starts[j] + w * s_ends[j];
+                    let p = b_ext.d0(s, v)?;
+                    row.push([p.x(), p.y(), p.z()]);
+                }
+                grid.push(row);
+            }
+            let pin = |pt: &mut [f64; 3], old_e: &Edge| {
+                let s = snap_on_edge(old_e, Pnt::new(pt[0], pt[1], pt[2]));
+                *pt = [s.x(), s.y(), s.z()];
+            };
+            if let Some(si) = &start_info {
+                pin(&mut grid[0][0], &si.e2);
+                pin(&mut grid[0][n_v], &si.e1);
+            } else {
+                for j in 0..=n_v {
+                    grid[0][j] = [p_start.x(), p_start.y(), p_start.z()];
+                }
+            }
+            if let Some(ei) = &end_info {
+                pin(&mut grid[n_u][0], &ei.e2);
+                pin(&mut grid[n_u][n_v], &ei.e1);
+            } else {
+                for j in 0..=n_v {
+                    grid[n_u][j] = [p_end.x(), p_end.y(), p_end.z()];
+                }
+            }
+
+            points_to_bspline_surface::interpolate(
+                &grid,
+                ParametrizationType::IsoParametric,
+                false,
+            )
+            .map_err(|e| Error::Message(e.to_string()))?
+        }
+    };
     let (bu0, bu1, bv0, bv1) = blend_surf.bounds();
 
     let p2_0 = blend_surf.d0(bu0, bv0)?;
@@ -6150,22 +7560,53 @@ pub(crate) fn apply_open_rolling_ball_direct(
     let p1_0 = blend_surf.d0(bu0, bv1)?;
     let p1_1 = blend_surf.d0(bu1, bv1)?;
 
-    // 3. Build vertices, blend boundary edges, and retrimmed adjacent edges.
+    // 3. Build vertices, blend boundary edges (degenerated at pinched ends), and retrimmed adjacent edges.
     let bb = BRepBuilder;
-    let vp1_0 = bb.make_vertex(&p1_0, TOL);
-    let vp1_1 = bb.make_vertex(&p1_1, TOL);
-    let vp2_0 = bb.make_vertex(&p2_0, TOL);
-    let vp2_1 = bb.make_vertex(&p2_1, TOL);
+    let make_degen_pinch = |v_pinch: &Vertex| -> Result<Edge> {
+        let e = bb.make_edge(None, TOL);
+        bb.add(e.as_shape(), &v_pinch.as_shape().oriented(Orientation::Forward))?;
+        bb.add(e.as_shape(), &v_pinch.as_shape().oriented(Orientation::Reversed))?;
+        bb.degenerated(&e, true)?;
+        Ok(e)
+    };
+    let (vp1_0, vp2_0, e_arc_0) = if start_info.is_some() {
+        let v1 = bb.make_vertex(&p1_0, TOL);
+        let v2 = bb.make_vertex(&p2_0, TOL);
+        let ea = make_curve_edge(Arc::new(blend_surf.u_iso(bu0)?), &v2, &v1, bv0, bv1)?;
+        (v1, v2, ea)
+    } else {
+        let vp = v_start_orig.clone();
+        let ea = make_degen_pinch(&vp)?;
+        (vp.clone(), vp, ea)
+    };
+    let (vp1_1, vp2_1, e_arc_1) = if end_info.is_some() {
+        let v1 = bb.make_vertex(&p1_1, TOL);
+        let v2 = bb.make_vertex(&p2_1, TOL);
+        let ea = make_curve_edge(Arc::new(blend_surf.u_iso(bu1)?), &v2, &v1, bv0, bv1)?;
+        (v1, v2, ea)
+    } else {
+        let vp = v_end_orig.clone();
+        let ea = make_degen_pinch(&vp)?;
+        (vp.clone(), vp, ea)
+    };
 
     let e_p2 = make_curve_edge(Arc::new(blend_surf.v_iso(bv0)?), &vp2_0, &vp2_1, bu0, bu1)?;
     let e_p1 = make_curve_edge(Arc::new(blend_surf.v_iso(bv1)?), &vp1_0, &vp1_1, bu0, bu1)?;
-    let e_arc_0 = make_curve_edge(Arc::new(blend_surf.u_iso(bu0)?), &vp2_0, &vp1_0, bv0, bv1)?;
-    let e_arc_1 = make_curve_edge(Arc::new(blend_surf.u_iso(bu1)?), &vp2_1, &vp1_1, bv0, bv1)?;
 
-    let e1_0_new = retrim_general_edge(&e1_0, &v1_0_far, &vp1_0, e1_0_c_is_v0)?;
-    let e1_1_new = retrim_general_edge(&e1_1, &v1_1_far, &vp1_1, e1_1_c_is_v0)?;
-    let e2_0_new = retrim_general_edge(&e2_0, &v2_0_far, &vp2_0, e2_0_c_is_v0)?;
-    let e2_1_new = retrim_general_edge(&e2_1, &v2_1_far, &vp2_1, e2_1_c_is_v0)?;
+    let start_retrimmed = match &start_info {
+        Some(si) => Some((
+            retrim_general_edge(&si.e1, &si.v1_far, &vp1_0, si.e1_c_is_v0)?,
+            retrim_general_edge(&si.e2, &si.v2_far, &vp2_0, si.e2_c_is_v0)?,
+        )),
+        None => None,
+    };
+    let end_retrimmed = match &end_info {
+        Some(ei) => Some((
+            retrim_general_edge(&ei.e1, &ei.v1_far, &vp1_1, ei.e1_c_is_v0)?,
+            retrim_general_edge(&ei.e2, &ei.v2_far, &vp2_1, ei.e2_c_is_v0)?,
+        )),
+        None => None,
+    };
 
     let rebuild_face = |old_f: &Face,
                         replacements: &[(Edge, Edge, bool)],
@@ -6283,44 +7724,44 @@ pub(crate) fn apply_open_rolling_ball_direct(
     };
 
     let flip_spine = seg.reversed;
-    let f1_new = rebuild_face(
-        &f1,
-        &[
-            (e_cur.clone(), e_p1.clone(), flip_spine),
-            (e1_0.clone(), e1_0_new.clone(), false),
-            (e1_1.clone(), e1_1_new.clone(), false),
-        ],
-        &[],
-        Some((e_cur, &e_p1)),
-    )?;
-    let f2_new = rebuild_face(
-        &f2,
-        &[
-            (e_cur.clone(), e_p2.clone(), flip_spine),
-            (e2_0.clone(), e2_0_new.clone(), false),
-            (e2_1.clone(), e2_1_new.clone(), false),
-        ],
-        &[],
-        Some((e_cur, &e_p2)),
-    )?;
-    let f_start_new = rebuild_face(
-        &f_start,
-        &[
-            (e1_0.clone(), e1_0_new.clone(), false),
-            (e2_0.clone(), e2_0_new.clone(), false),
-        ],
-        &[(&e1_0, &e2_0, &e_arc_0)],
-        None,
-    )?;
-    let f_end_new = rebuild_face(
-        &f_end,
-        &[
-            (e1_1.clone(), e1_1_new.clone(), false),
-            (e2_1.clone(), e2_1_new.clone(), false),
-        ],
-        &[(&e1_1, &e2_1, &e_arc_1)],
-        None,
-    )?;
+    let mut f1_repls = vec![(e_cur.clone(), e_p1.clone(), flip_spine)];
+    let mut f2_repls = vec![(e_cur.clone(), e_p2.clone(), flip_spine)];
+    if let (Some(si), Some((e1_0_new, e2_0_new))) = (&start_info, &start_retrimmed) {
+        f1_repls.push((si.e1.clone(), e1_0_new.clone(), false));
+        f2_repls.push((si.e2.clone(), e2_0_new.clone(), false));
+    }
+    if let (Some(ei), Some((e1_1_new, e2_1_new))) = (&end_info, &end_retrimmed) {
+        f1_repls.push((ei.e1.clone(), e1_1_new.clone(), false));
+        f2_repls.push((ei.e2.clone(), e2_1_new.clone(), false));
+    }
+    let f1_new = rebuild_face(&f1, &f1_repls, &[], Some((e_cur, &e_p1)))?;
+    let f2_new = rebuild_face(&f2, &f2_repls, &[], Some((e_cur, &e_p2)))?;
+
+    let mut extra_face_repls: Vec<(Face, Face)> = Vec::new();
+    if let (Some(si), Some((e1_0_new, e2_0_new))) = (&start_info, &start_retrimmed) {
+        let f_start_new = rebuild_face(
+            &si.face,
+            &[
+                (si.e1.clone(), e1_0_new.clone(), false),
+                (si.e2.clone(), e2_0_new.clone(), false),
+            ],
+            &[(&si.e1, &si.e2, &e_arc_0)],
+            None,
+        )?;
+        extra_face_repls.push((si.face.clone(), f_start_new));
+    }
+    if let (Some(ei), Some((e1_1_new, e2_1_new))) = (&end_info, &end_retrimmed) {
+        let f_end_new = rebuild_face(
+            &ei.face,
+            &[
+                (ei.e1.clone(), e1_1_new.clone(), false),
+                (ei.e2.clone(), e2_1_new.clone(), false),
+            ],
+            &[(&ei.e1, &ei.e2, &e_arc_1)],
+            None,
+        )?;
+        extra_face_repls.push((ei.face.clone(), f_end_new));
+    }
 
     let mut eff_p1_on_f1 = Orientation::Forward;
     let mut ex_p1 = Explorer::find(f1_new.as_shape(), ShapeEnum::Edge);
@@ -6358,12 +7799,12 @@ pub(crate) fn apply_open_rolling_ball_direct(
         } else if f.as_shape().is_same(f2.as_shape()) {
             out_faces.push(f2_new.clone());
             mod_pairs.push((f2.as_shape().clone(), f2_new.as_shape().clone()));
-        } else if f.as_shape().is_same(f_start.as_shape()) {
-            out_faces.push(f_start_new.clone());
-            mod_pairs.push((f_start.as_shape().clone(), f_start_new.as_shape().clone()));
-        } else if f.as_shape().is_same(f_end.as_shape()) {
-            out_faces.push(f_end_new.clone());
-            mod_pairs.push((f_end.as_shape().clone(), f_end_new.as_shape().clone()));
+        } else if let Some((of, nf)) = extra_face_repls
+            .iter()
+            .find(|(of, _)| f.as_shape().is_same(of.as_shape()))
+        {
+            out_faces.push(nf.clone());
+            mod_pairs.push((of.as_shape().clone(), nf.as_shape().clone()));
         } else {
             out_faces.push(f.clone());
         }
@@ -6405,96 +7846,8 @@ fn apply_closed_sections_direct(
             .map_err(|e| Error::Message(e.to_string()))?
         }
     };
-    blend_full.set_u_not_periodic();
-
     let (u0, u1, v0, v1) = blend_full.bounds();
-    // Choose split parameter `u_mid`:
-    // - For 2-segment loop (e.g., Cylinder-Cylinder saddle split at seam), split at the exact
-    //   station index where segment 0 transitions to segment 1!
-    // - For 1-segment self-closed loop (e.g., Plane-BSpline), split at 0.5 * (u0 + u1).
     let n_total = sections.len();
-    let u_mid = if chain.len() == 2 {
-        // Compute exact fraction of segment 0 stations.
-        let p_junc = {
-            let bac0 = BRepAdaptorCurve::new(&chain[0].edge)?;
-            let t_end = if chain[0].reversed {
-                bac0.first_parameter()
-            } else {
-                bac0.last_parameter()
-            };
-            bac0.d0(t_end)?
-        };
-        let mut best_idx = n_total / 2;
-        let mut best_d = f64::INFINITY;
-        for (i, sec) in sections.iter().enumerate().skip(1) {
-            let d = sec.e_pt.distance(&p_junc);
-            if d < best_d {
-                best_d = d;
-                best_idx = i;
-            }
-        }
-        u0 + (u1 - u0) * (best_idx as f64 / n_total as f64)
-    } else {
-        0.5 * (u0 + u1)
-    };
-
-    let mut blend_h0 = blend_full.clone();
-    blend_h0.segment(u0, u_mid, v0, v1, 1e-7, 1e-7)?;
-    let mut blend_h1 = blend_full;
-    blend_h1.segment(u_mid, u1, v0, v1, 1e-7, 1e-7)?;
-
-    let bb = BRepBuilder;
-    // 4 corner vertices of the 2-half closed ribbon:
-    //   v0 = P2 (on F2), v1 = P1 (on F1).
-    let vp2_0 = bb.make_vertex(&blend_h0.d0(u0, v0)?, TOL);
-    let vp2_m = bb.make_vertex(&blend_h0.d0(u_mid, v0)?, TOL);
-    let vp1_0 = bb.make_vertex(&blend_h0.d0(u0, v1)?, TOL);
-    let vp1_m = bb.make_vertex(&blend_h0.d0(u_mid, v1)?, TOL);
-
-    let e_p2_0 = make_curve_edge(Arc::new(blend_h0.v_iso(v0)?), &vp2_0, &vp2_m, u0, u_mid)?;
-    let e_p2_1 = make_curve_edge(Arc::new(blend_h1.v_iso(v0)?), &vp2_m, &vp2_0, u_mid, u1)?;
-    let e_p1_0 = make_curve_edge(Arc::new(blend_h0.v_iso(v1)?), &vp1_0, &vp1_m, u0, u_mid)?;
-    let e_p1_1 = make_curve_edge(Arc::new(blend_h1.v_iso(v1)?), &vp1_m, &vp1_0, u_mid, u1)?;
-    let e_cross_0 = make_curve_edge(Arc::new(blend_h0.u_iso(u0)?), &vp2_0, &vp1_0, v0, v1)?;
-    let e_cross_m = make_curve_edge(Arc::new(blend_h0.u_iso(u_mid)?), &vp2_m, &vp1_m, v0, v1)?;
-
-    // Build the 2 blend faces (shared along e_cross_0 and e_cross_m).
-    let f_blend_0_raw = make_uv_quad_face(
-        &bb,
-        Arc::new(Surface::BSpline(blend_h0)),
-        &e_p2_0,
-        &e_cross_m,
-        &e_p1_0,
-        &e_cross_0,
-        u0,
-        u_mid,
-        v0,
-        v1,
-    )?;
-    let f_blend_1_raw = make_uv_quad_face(
-        &bb,
-        Arc::new(Surface::BSpline(blend_h1)),
-        &e_p2_1,
-        &e_cross_0,
-        &e_p1_1,
-        &e_cross_m,
-        u_mid,
-        u1,
-        v0,
-        v1,
-    )?;
-
-    // Locate oriented F1 and F2 face(s) in `current`.
-    let solid_faces = collect_solid_faces_with_ori(current);
-    let find_solid_face = |f: &Face, label: &'static str| -> Result<Face> {
-        solid_faces
-            .iter()
-            .find(|sf| sf.as_shape().is_same(f.as_shape()))
-            .cloned()
-            .ok_or(Error::NoSuchObject(label))
-    };
-    let f1_0_old = find_solid_face(&chain[0].f1, "F1[0] not found in solid")?;
-    let f2_0_old = find_solid_face(&chain[0].f2, "F2[0] not found in solid")?;
 
     // Compute old junction points for vertex matching on seam/adjacent edges.
     let seg_end_pts = |seg: &RollingBallSegment| -> Result<(Pnt, Pnt)> {
@@ -6507,13 +7860,240 @@ fn apply_closed_sections_direct(
         Ok((bac.d0(t_a)?, bac.d0(t_b)?))
     };
 
+    // For a single closed loop (`chain.len() == 1`) on a slanted/twisted closed wall (e.g., loft
+    // or sweep_path BSplineSurface), align `u_start` of the periodic blend ribbon so the split
+    // vertex `vp2[0]` (or `vp1[0]`) lands EXACTLY on the closed face's seam edge!
+    let mut u_start_aligned = u0;
+    if chain.len() == 1 && blend_full.is_u_periodic() {
+        let seg = &chain[0];
+        if let Ok((p_s0, _)) = seg_end_pts(seg) {
+            let find_seam_on_face = |f: &Face| -> Option<Edge> {
+                let f_fwd = f.oriented(Orientation::Forward);
+                let mut ex = Explorer::find(f_fwd.as_shape(), ShapeEnum::Edge);
+                while ex.more() {
+                    if let Ok(oe) = to_edge(ex.current()) {
+                        if !oe.as_shape().is_same(seg.edge.as_shape())
+                            && brep_tool::is_closed_on_face(&oe, &f_fwd)
+                        {
+                            let (va, vb) = top_exp::vertices(&oe, false);
+                            if brep_tool::pnt(&va).distance(&p_s0) < 1e-3
+                                || brep_tool::pnt(&vb).distance(&p_s0) < 1e-3
+                            {
+                                return Some(oe);
+                            }
+                        }
+                    }
+                    ex.next();
+                }
+                None
+            };
+            let seam_target = find_seam_on_face(&seg.f2)
+                .map(|e| (e, v0))
+                .or_else(|| find_seam_on_face(&seg.f1).map(|e| (e, v1)));
+            if let Some((e_seam, v_iso_val)) = seam_target {
+                if let (Some(c_seam), _, ts0, ts1) = brep_tool::curve(&e_seam) {
+                    if let Ok(c_loop) = blend_full.v_iso(v_iso_val) {
+                        let per = u1 - u0;
+                        let nu_s = 128usize;
+                        let nt_s = 32usize;
+                        let mut best_u = u0;
+                        let mut best_t = ts0;
+                        let mut best_d2 = f64::INFINITY;
+                        for iu in 0..nu_s {
+                            let u = u0 + per * (iu as f64 / nu_s as f64);
+                            let Ok(pl) = c_loop.d0(u) else { continue };
+                            for it in 0..=nt_s {
+                                let t = ts0 + (ts1 - ts0) * (it as f64 / nt_s as f64);
+                                if let Ok(ps) = c_seam.d0(t) {
+                                    let d2 = pl.square_distance(&ps);
+                                    if d2 < best_d2 {
+                                        best_d2 = d2;
+                                        best_u = u;
+                                        best_t = t;
+                                    }
+                                }
+                            }
+                        }
+                        // 2D Gauss-Newton to refine exact intersection of `c_loop(u)` and `c_seam(t)`.
+                        let t_span = (ts1 - ts0).abs().max(1.0);
+                        let t_lo = ts0.min(ts1) - 2.0 * t_span;
+                        let t_hi = ts0.max(ts1) + 2.0 * t_span;
+                        let (mut u, mut t) = (best_u, best_t);
+                        for _ in 0..20 {
+                            let (Ok(dl), Ok(ds)) = (c_loop.d1(u), c_seam.d1(t)) else {
+                                break;
+                            };
+                            let r = Vec3::from_points(&ds.p, &dl.p);
+                            if r.magnitude() < 1e-12 {
+                                break;
+                            }
+                            let a11 = dl.d1.dot(&dl.d1);
+                            let a12 = -dl.d1.dot(&ds.d1);
+                            let a22 = ds.d1.dot(&ds.d1);
+                            let det = a11 * a22 - a12 * a12;
+                            if det.abs() < 1e-18 {
+                                break;
+                            }
+                            let b1 = -dl.d1.dot(&r);
+                            let b2 = ds.d1.dot(&r);
+                            let du = (a22 * b1 - a12 * b2) / det;
+                            let dt = (a11 * b2 - a12 * b1) / det;
+                            u += du;
+                            while u < u0 {
+                                u += per;
+                            }
+                            while u >= u1 {
+                                u -= per;
+                            }
+                            t = (t + dt).clamp(t_lo, t_hi);
+                            if du.hypot(dt) < 1e-12 {
+                                break;
+                            }
+                        }
+                        if let (Ok(pl), Ok(ps)) = (c_loop.d0(u), c_seam.d0(t)) {
+                            if pl.distance(&ps) < 1e-3 {
+                                let mut u_norm = u;
+                                while u_norm < u0 {
+                                    u_norm += per;
+                                }
+                                while u_norm >= u1 {
+                                    u_norm -= per;
+                                }
+                                // Only shift if meaningfully off `u0` (avoids unnecessary re-origin).
+                                let dist_u0 = (u_norm - u0).abs().min((u1 - u_norm).abs());
+                                if dist_u0 > 1e-9 {
+                                    u_start_aligned = u_norm;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let shifted_periodic = chain.len() == 1
+        && blend_full.is_u_periodic()
+        && (u_start_aligned - u0).abs() > 1e-9;
+    if !shifted_periodic {
+        blend_full.set_u_not_periodic();
+    }
+
+    // Split parameter array `u_splits` of length `n_pieces + 1`:
+    // - For `chain.len() == 1` (single self-closed edge): 2 halves split at `0.5 * per`.
+    // - For `chain.len() >= 2`: `m = chain.len()` pieces split at the exact station index where
+    //   each segment `k` starts!
+    let n_pieces = if chain.len() == 1 { 2 } else { chain.len() };
+    let mut u_splits: Vec<f64> = Vec::with_capacity(n_pieces + 1);
+    if chain.len() == 1 {
+        let per = u1 - u0;
+        u_splits.push(u_start_aligned);
+        u_splits.push(u_start_aligned + 0.5 * per);
+        u_splits.push(u_start_aligned + per);
+    } else {
+        u_splits.push(u0);
+        let mut prev_idx = 0usize;
+        for seg in chain.iter().skip(1) {
+            let (p_junc, _) = seg_end_pts(seg)?;
+            let mut best_idx = (prev_idx + 1).min(n_total - 1);
+            let mut best_d = f64::INFINITY;
+            for (i, sec) in sections.iter().enumerate().skip(prev_idx + 1) {
+                let d = sec.e_pt.distance(&p_junc);
+                if d < best_d {
+                    best_d = d;
+                    best_idx = i;
+                }
+            }
+            prev_idx = best_idx;
+            u_splits.push(u0 + (u1 - u0) * (best_idx as f64 / n_total as f64));
+        }
+        u_splits.push(u1);
+    }
+
+    let mut blend_pieces: Vec<BSplineSurface> = Vec::with_capacity(n_pieces);
+    let mut piece_u_bounds: Vec<(f64, f64)> = Vec::with_capacity(n_pieces);
+    for k in 0..n_pieces {
+        let mut piece = blend_full.clone();
+        piece.segment(u_splits[k], u_splits[k + 1], v0, v1, 1e-7, 1e-7)?;
+        let (pu0, pu1, _, _) = piece.bounds();
+        piece_u_bounds.push((pu0, pu1));
+        blend_pieces.push(piece);
+    }
+
+    let bb = BRepBuilder;
+    let mut vp2: Vec<Vertex> = Vec::with_capacity(n_pieces);
+    let mut vp1: Vec<Vertex> = Vec::with_capacity(n_pieces);
+    for k in 0..n_pieces {
+        let (pu0, _) = piece_u_bounds[k];
+        vp2.push(bb.make_vertex(&blend_pieces[k].d0(pu0, v0)?, TOL));
+        vp1.push(bb.make_vertex(&blend_pieces[k].d0(pu0, v1)?, TOL));
+    }
+
+    let mut e_p2: Vec<Edge> = Vec::with_capacity(n_pieces);
+    let mut e_p1: Vec<Edge> = Vec::with_capacity(n_pieces);
+    let mut e_cross: Vec<Edge> = Vec::with_capacity(n_pieces);
+    for k in 0..n_pieces {
+        let kn = (k + 1) % n_pieces;
+        let (pu0, pu1) = piece_u_bounds[k];
+        e_p2.push(make_curve_edge(
+            Arc::new(blend_pieces[k].v_iso(v0)?),
+            &vp2[k],
+            &vp2[kn],
+            pu0,
+            pu1,
+        )?);
+        e_p1.push(make_curve_edge(
+            Arc::new(blend_pieces[k].v_iso(v1)?),
+            &vp1[k],
+            &vp1[kn],
+            pu0,
+            pu1,
+        )?);
+        e_cross.push(make_curve_edge(
+            Arc::new(blend_pieces[k].u_iso(pu0)?),
+            &vp2[k],
+            &vp1[k],
+            v0,
+            v1,
+        )?);
+    }
+
+    let mut f_blends_raw: Vec<Face> = Vec::with_capacity(n_pieces);
+    for k in 0..n_pieces {
+        let kn = (k + 1) % n_pieces;
+        let (pu0, pu1) = piece_u_bounds[k];
+        let f_raw = make_uv_quad_face(
+            &bb,
+            Arc::new(Surface::BSpline(blend_pieces[k].clone())),
+            &e_p2[k],
+            &e_cross[kn],
+            &e_p1[k],
+            &e_cross[k],
+            pu0,
+            pu1,
+            v0,
+            v1,
+        )?;
+        f_blends_raw.push(f_raw);
+    }
+
+    // Locate oriented F1 and F2 face(s) in `current`.
+    let solid_faces = collect_solid_faces_with_ori(current);
+    let find_solid_face = |f: &Face, label: &'static str| -> Result<Face> {
+        solid_faces
+            .iter()
+            .find(|sf| sf.as_shape().is_same(f.as_shape()))
+            .cloned()
+            .ok_or(Error::NoSuchObject(label))
+    };
+
     // Build replacement face for `old_f`, replacing `seg_indices` (subset of 0..chain.len()).
-    // Uses shared `trimmed_cache` so edges shared across split F1/F2 halves (e.g., 2-half BSpline
-    // elliptical pad) are retrimmed ONCE and stay topologically identical on both faces!
+    // Uses shared `trimmed_cache` so edges shared across split F1/F2 faces (e.g., 4-quarter conic
+    // elliptic drum walls) are retrimmed ONCE and stay topologically identical on both faces!
     let build_replacement_for_face = |old_f: &Face,
                                       seg_indices: &[usize],
-                                      e_new_pair: (&Edge, &Edge),
-                                      v_new_pair: (&Vertex, &Vertex),
+                                      e_new_all: &[Edge],
+                                      v_new_all: &[Vertex],
                                       trimmed_cache: &mut HashMap<usize, Edge>|
      -> Result<Face> {
         let (Some(s_arc), _) = brep_tool::surface(old_f) else {
@@ -6525,41 +8105,63 @@ fn apply_closed_sections_direct(
         let mut edge_repls: Vec<(Edge, Vec<Edge>, bool)> = Vec::new();
         let mut vert_map: Vec<(Pnt, Vertex)> = Vec::new();
 
-        let pcurve_mid_u = |oe: &Edge, frac: f64| -> Option<f64> {
+        let pcurve_mid_uv = |oe: &Edge, frac: f64| -> Option<(f64, f64)> {
             let (pc_opt, fp, lp, _) = brep_tool::curve_on_surface(oe, old_f);
             let pc = pc_opt?;
             let t = fp + frac * (lp - fp);
-            pc.d0(t).ok().map(|uv| uv.x())
+            pc.d0(t).ok().map(|uv| (uv.x(), uv.y()))
         };
 
         if chain.len() == 1 {
             let seg = &chain[0];
             let (p_s0, _) = seg_end_pts(seg)?;
-            vert_map.push((p_s0, v_new_pair.0.clone()));
-            let u_ref_0 = pcurve_mid_u(&seg.edge, if seg.reversed { 0.75 } else { 0.25 });
-            let u_ref_1 = pcurve_mid_u(&seg.edge, if seg.reversed { 0.25 } else { 0.75 });
-            attach_accurate_pcurve_on_face(&bb, e_new_pair.0, &nf, s_arc.as_ref(), u_ref_0)?;
-            attach_accurate_pcurve_on_face(&bb, e_new_pair.1, &nf, s_arc.as_ref(), u_ref_1)?;
+            vert_map.push((p_s0, v_new_all[0].clone()));
+            let uv_ref_0 = pcurve_mid_uv(&seg.edge, if seg.reversed { 0.75 } else { 0.25 });
+            let uv_ref_1 = pcurve_mid_uv(&seg.edge, if seg.reversed { 0.25 } else { 0.75 });
+            attach_accurate_pcurve_on_face_uv(
+                &bb,
+                &e_new_all[0],
+                &nf,
+                s_arc.as_ref(),
+                uv_ref_0.map(|(u, _)| u),
+                uv_ref_0.map(|(_, v)| v),
+            )?;
+            attach_accurate_pcurve_on_face_uv(
+                &bb,
+                &e_new_all[1],
+                &nf,
+                s_arc.as_ref(),
+                uv_ref_1.map(|(u, _)| u),
+                uv_ref_1.map(|(_, v)| v),
+            )?;
             edge_repls.push((
                 seg.edge.clone(),
-                vec![e_new_pair.0.clone(), e_new_pair.1.clone()],
+                vec![e_new_all[0].clone(), e_new_all[1].clone()],
                 seg.reversed,
             ));
-        } else if chain.len() == 2 {
-            let (p_j0, p_jm) = seg_end_pts(&chain[0])?;
-            vert_map.push((p_j0, v_new_pair.0.clone()));
-            vert_map.push((p_jm, v_new_pair.1.clone()));
+        } else {
             for &si in seg_indices {
                 let seg = &chain[si];
-                let e_new = if si == 0 { e_new_pair.0 } else { e_new_pair.1 };
-                let u_ref = pcurve_mid_u(&seg.edge, 0.5);
-                attach_accurate_pcurve_on_face(&bb, e_new, &nf, s_arc.as_ref(), u_ref)?;
+                let (p_s, p_e) = seg_end_pts(seg)?;
+                let sinext = (si + 1) % n_pieces;
+                if !vert_map.iter().any(|(p, _)| p.distance(&p_s) < 1e-4) {
+                    vert_map.push((p_s, v_new_all[si].clone()));
+                }
+                if !vert_map.iter().any(|(p, _)| p.distance(&p_e) < 1e-4) {
+                    vert_map.push((p_e, v_new_all[sinext].clone()));
+                }
+                let e_new = &e_new_all[si];
+                let uv_ref = pcurve_mid_uv(&seg.edge, 0.5);
+                attach_accurate_pcurve_on_face_uv(
+                    &bb,
+                    e_new,
+                    &nf,
+                    s_arc.as_ref(),
+                    uv_ref.map(|(u, _)| u),
+                    uv_ref.map(|(_, v)| v),
+                )?;
                 edge_repls.push((seg.edge.clone(), vec![e_new.clone()], seg.reversed));
             }
-        } else {
-            return Err(Error::NotImplemented(
-                "closed rolling-ball loops with > 2 split edges not yet supported",
-            ));
         }
 
         let mut it_w = TIterator::new(old_f.as_shape(), false, false);
@@ -6603,13 +8205,14 @@ fn apply_closed_sections_direct(
                             let trimmed = if let Some(cached) = trimmed_cache.get(&key) {
                                 let te = cached.clone();
                                 if brep_tool::curve_on_surface(&te, &nf).0.is_none() {
-                                    let u_ref = pcurve_mid_u(&oe, 0.5);
-                                    attach_accurate_pcurve_on_face(
+                                    let uv_ref = pcurve_mid_uv(&oe, 0.5);
+                                    attach_accurate_pcurve_on_face_uv(
                                         &bb,
                                         &te,
                                         &nf,
                                         s_arc.as_ref(),
-                                        u_ref,
+                                        uv_ref.map(|(u, _)| u),
+                                        uv_ref.map(|(_, v)| v),
                                     )?;
                                 }
                                 te
@@ -6640,71 +8243,52 @@ fn apply_closed_sections_direct(
     let mut replacements: Vec<(Face, Face)> = Vec::new();
     let mut trimmed_cache: HashMap<usize, Edge> = HashMap::new();
 
-    let (f1_for_0, f1_for_1) = if chain.len() == 2
-        && !chain[0].f1.as_shape().is_same(chain[1].f1.as_shape())
-    {
-        let f1_1_old = find_solid_face(&chain[1].f1, "F1[1] not found in solid")?;
-        let n0 = build_replacement_for_face(
-            &f1_0_old,
-            &[0],
-            (&e_p1_0, &e_p1_1),
-            (&vp1_0, &vp1_m),
-            &mut trimmed_cache,
-        )?;
-        let n1 = build_replacement_for_face(
-            &f1_1_old,
-            &[1],
-            (&e_p1_0, &e_p1_1),
-            (&vp1_0, &vp1_m),
-            &mut trimmed_cache,
-        )?;
-        replacements.push((f1_0_old.clone(), n0.clone()));
-        replacements.push((f1_1_old, n1.clone()));
-        (n0, n1)
-    } else {
-        let idxs: &[usize] = if chain.len() == 1 { &[0] } else { &[0, 1] };
-        let n = build_replacement_for_face(
-            &f1_0_old,
-            idxs,
-            (&e_p1_0, &e_p1_1),
-            (&vp1_0, &vp1_m),
-            &mut trimmed_cache,
-        )?;
-        replacements.push((f1_0_old.clone(), n.clone()));
-        (n.clone(), n)
-    };
-
-    if chain.len() == 2 && !chain[0].f2.as_shape().is_same(chain[1].f2.as_shape()) {
-        let f2_1_old = find_solid_face(&chain[1].f2, "F2[1] not found in solid")?;
-        let n0 = build_replacement_for_face(
-            &f2_0_old,
-            &[0],
-            (&e_p2_0, &e_p2_1),
-            (&vp2_0, &vp2_m),
-            &mut trimmed_cache,
-        )?;
-        let n1 = build_replacement_for_face(
-            &f2_1_old,
-            &[1],
-            (&e_p2_0, &e_p2_1),
-            (&vp2_0, &vp2_m),
-            &mut trimmed_cache,
-        )?;
-        replacements.push((f2_0_old.clone(), n0));
-        replacements.push((f2_1_old, n1));
-    } else {
-        let idxs: &[usize] = if chain.len() == 1 { &[0] } else { &[0, 1] };
-        let n = build_replacement_for_face(
-            &f2_0_old,
-            idxs,
-            (&e_p2_0, &e_p2_1),
-            (&vp2_0, &vp2_m),
-            &mut trimmed_cache,
-        )?;
-        replacements.push((f2_0_old.clone(), n));
+    // Group distinct F1 faces and build one replacement face per distinct F1.
+    let mut f1_groups: Vec<(Face, Vec<usize>)> = Vec::new();
+    for (si, seg) in chain.iter().enumerate() {
+        let old_f = find_solid_face(&seg.f1, "F1 not found in solid")?;
+        if let Some((_, idxs)) = f1_groups
+            .iter_mut()
+            .find(|(f, _)| f.as_shape().is_same(old_f.as_shape()))
+        {
+            idxs.push(si);
+        } else {
+            f1_groups.push((old_f, vec![si]));
+        }
+    }
+    let mut f1_for_piece: Vec<Option<Face>> = vec![None; n_pieces];
+    for (old_f, idxs) in f1_groups {
+        let nf = build_replacement_for_face(&old_f, &idxs, &e_p1, &vp1, &mut trimmed_cache)?;
+        replacements.push((old_f, nf.clone()));
+        if chain.len() == 1 {
+            f1_for_piece[0] = Some(nf.clone());
+            f1_for_piece[1] = Some(nf);
+        } else {
+            for si in idxs {
+                f1_for_piece[si] = Some(nf.clone());
+            }
+        }
     }
 
-    // Orient both blend faces consistently opposite to f1 along e_p1_0 and e_p1_1!
+    // Group distinct F2 faces and build one replacement face per distinct F2.
+    let mut f2_groups: Vec<(Face, Vec<usize>)> = Vec::new();
+    for (si, seg) in chain.iter().enumerate() {
+        let old_f = find_solid_face(&seg.f2, "F2 not found in solid")?;
+        if let Some((_, idxs)) = f2_groups
+            .iter_mut()
+            .find(|(f, _)| f.as_shape().is_same(old_f.as_shape()))
+        {
+            idxs.push(si);
+        } else {
+            f2_groups.push((old_f, vec![si]));
+        }
+    }
+    for (old_f, idxs) in f2_groups {
+        let nf = build_replacement_for_face(&old_f, &idxs, &e_p2, &vp2, &mut trimmed_cache)?;
+        replacements.push((old_f, nf));
+    }
+
+    // Orient every blend face consistently opposite to its adjacent F1 along `e_p1[k]`!
     let find_eff_ori = |f: &Face, target_e: &Edge| -> Orientation {
         let mut ex = Explorer::find(f.as_shape(), ShapeEnum::Edge);
         while ex.more() {
@@ -6715,12 +8299,16 @@ fn apply_closed_sections_direct(
         }
         Orientation::Forward
     };
-    let f1_ep1_0_ori = find_eff_ori(&f1_for_0, &e_p1_0);
-    let f1_ep1_1_ori = find_eff_ori(&f1_for_1, &e_p1_1);
-    let f_blend_0 = fix_cap_face_orientation(f_blend_0_raw, &e_p1_0, f1_ep1_0_ori.reverse());
-    let f_blend_1 = fix_cap_face_orientation(f_blend_1_raw, &e_p1_1, f1_ep1_1_ori.reverse());
+    let mut f_blends: Vec<Face> = Vec::with_capacity(n_pieces);
+    for (k, f_raw) in f_blends_raw.into_iter().enumerate() {
+        let f1_k = f1_for_piece[k]
+            .as_ref()
+            .ok_or(Error::Construction("missing F1 replacement for blend piece"))?;
+        let ori = find_eff_ori(f1_k, &e_p1[k]);
+        f_blends.push(fix_cap_face_orientation(f_raw, &e_p1[k], ori.reverse()));
+    }
 
-    let mut final_faces = Vec::with_capacity(solid_faces.len() + 2);
+    let mut final_faces = Vec::with_capacity(solid_faces.len() + n_pieces);
     for sf in &solid_faces {
         if let Some((_, nf)) = replacements
             .iter()
@@ -6731,11 +8319,12 @@ fn apply_closed_sections_direct(
             final_faces.push(sf.clone());
         }
     }
-    final_faces.push(f_blend_0.clone());
-    final_faces.push(f_blend_1.clone());
+    for fb in &f_blends {
+        final_faces.push(fb.clone());
+    }
 
     let (solid, flipped) = assemble_positive_solid(&final_faces)?;
-    let mut blends = vec![f_blend_0.as_shape().clone(), f_blend_1.as_shape().clone()];
+    let mut blends: Vec<Shape> = f_blends.iter().map(|fb| fb.as_shape().clone()).collect();
     if flipped {
         for bf in &mut blends {
             *bf = bf.reversed();

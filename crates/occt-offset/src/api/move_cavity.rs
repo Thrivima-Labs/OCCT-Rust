@@ -17,7 +17,7 @@
 use occt_bnd::{brep_bnd_lib, BndBox};
 use occt_bop::{Cut, Defeaturing};
 use occt_geom::{GeomSurface, Surface};
-use occt_gp::{Ax2, Vec3};
+use occt_gp::{Ax2, Trsf, Vec3};
 use occt_gprop::brep_gprop;
 use occt_prim::api::MakeOneAxis;
 use occt_topo::brep::tool as bt;
@@ -25,12 +25,12 @@ use occt_topo::{Explorer, Face, Shape, ShapeEnum};
 
 use crate::error::{Error, Result};
 
-/// The region a closed surface encloses, translated by `by` and, for a cylinder, long enough to pass through
+/// The region a closed surface encloses, transformed by `trsf` and, for a cylinder, long enough to pass through
 /// a box of diagonal `reach` about any point of its axis near the solid.
-fn enclosed(surf: &Surface, by: &Vec3, reach: f64, centre: &occt_gp::Pnt) -> Result<Shape> {
+fn enclosed_trsf(surf: &Surface, trsf: &Trsf, reach: f64, centre: &occt_gp::Pnt) -> Result<Shape> {
     let solid = match surf {
         Surface::Cylinder(c) => {
-            let ax = c.position().ax2()?.translated(by);
+            let ax = c.position().ax2()?.transformed(trsf);
             let d = occt_gp::Vec3::from_dir(ax.direction());
             // start a reach before the point of the axis nearest the solid's centre
             let along = Vec3::from_points(ax.location(), centre).dot(&d);
@@ -39,10 +39,10 @@ fn enclosed(surf: &Surface, by: &Vec3, reach: f64, centre: &occt_gp::Pnt) -> Res
             MakeOneAxis::cylinder_axes(axes, c.radius(), 2.0 * reach).solid()
         }
         Surface::Sphere(s) => {
-            MakeOneAxis::sphere_axes(s.position().ax2()?.translated(by), s.radius()).solid()
+            MakeOneAxis::sphere_axes(s.position().ax2()?.transformed(trsf), s.radius()).solid()
         }
         Surface::Torus(t) => MakeOneAxis::torus_axes(
-            t.position().ax2()?.translated(by),
+            t.position().ax2()?.transformed(trsf),
             t.major_radius(),
             t.minor_radius(),
         )
@@ -80,6 +80,14 @@ fn cut(a: &Shape, b: &Shape) -> Result<Shape> {
 /// `solid` with the cavity wall `wall` translated by `by`. Errors where the wall is not the whole wall of a
 /// cavity its surface encloses (checked by recutting it in place), or a step fails.
 pub fn move_cavity_wall(solid: &Shape, wall: &Face, by: &Vec3) -> Result<Shape> {
+    let mut trsf = Trsf::new();
+    trsf.set_translation(by);
+    move_cavity_wall_trsf(solid, wall, &trsf)
+}
+
+/// `solid` with the cavity wall `wall` rigidly moved by `trsf`. Errors where the wall is not the whole wall
+/// of a cavity its surface encloses (checked by recutting it in place), or a step fails.
+pub fn move_cavity_wall_trsf(solid: &Shape, wall: &Face, trsf: &Trsf) -> Result<Shape> {
     let (Some(surf), loc) = bt::surface(wall) else {
         return Err(Error::NotDone("move_cavity_wall: the wall has no surface"));
     };
@@ -97,7 +105,9 @@ pub fn move_cavity_wall(solid: &Shape, wall: &Face, by: &Vec3) -> Result<Shape> 
         .get()
         .map_err(|_| Error::NotDone("move_cavity_wall: an empty solid"))?;
     let centre = occt_gp::Pnt::new(0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1));
-    let reach = 2.0 * ((x1 - x0).hypot(y1 - y0).hypot(z1 - z0) + by.magnitude());
+    let moved_centre = centre.transformed(trsf);
+    let shift_dist = centre.distance(&moved_centre);
+    let reach = 2.0 * ((x1 - x0).hypot(y1 - y0).hypot(z1 - z0) + shift_dist);
 
     let mut def = Defeaturing::new();
     def.set_shape(solid.clone());
@@ -115,14 +125,14 @@ pub fn move_cavity_wall(solid: &Shape, wall: &Face, by: &Vec3) -> Result<Shape> 
     let (v0, a0) = volume_area(solid)?;
     let (v1, a1) = volume_area(&cut(
         &filled,
-        &enclosed(&surf, &Vec3::new(0.0, 0.0, 0.0), reach, &centre)?,
+        &enclosed_trsf(&surf, &Trsf::new(), reach, &centre)?,
     )?)?;
     if (v1 - v0).abs() > 1e-9 * v0.abs().max(1.0) || (a1 - a0).abs() > 1e-9 * a0.max(1.0) {
         return Err(Error::NotDone(
             "move_cavity_wall: the wall does not bound a cavity its surface encloses",
         ));
     }
-    let moved = cut(&filled, &enclosed(&surf, by, reach, &centre)?)?;
+    let moved = cut(&filled, &enclosed_trsf(&surf, trsf, reach, &moved_centre)?)?;
     let mut solids = Vec::new();
     let mut ex = Explorer::find(&moved, ShapeEnum::Solid);
     while ex.more() {

@@ -355,7 +355,18 @@ impl ChFi3dFilBuilder {
             return Err(Error::NotDone("no active contours with radius set"));
         }
 
-        match build_fillet(&self.base.my_shape, &active_specs) {
+        let expanded = match crate::chfi3d::chain::expand_fillet_chains(
+            &self.base.my_shape,
+            &active_specs,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.base.my_last_error = Some(ErrorStatus::Error);
+                return Err(e);
+            }
+        };
+
+        match build_fillet(&self.base.my_shape, &expanded) {
             Ok((shape, hist)) => {
                 self.base.my_r_shape = Some(shape);
                 self.base.my_history = hist;

@@ -41,6 +41,10 @@ impl MakePipeShell {
         self.my_pipe.set_discrete()
     }
 
+    pub fn set_rotation_minimizing_twist(&mut self, twist: f64) -> Result<()> {
+        self.my_pipe.set_rotation_minimizing_twist(twist)
+    }
+
     pub fn set_mode_fixed(&mut self, axe: &Ax2) -> Result<()> {
         self.my_pipe.set_fixed(axe)
     }
