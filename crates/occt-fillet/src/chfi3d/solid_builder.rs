@@ -3222,8 +3222,6 @@ fn build_cylinder_rim(
             let z_center = z_edge;
             let c_tor = orig.translated(&Vec3::from_dir(&zdir).scaled(z_center));
             let tor_ax3 = Ax3::new(c_tor, zdir, xdir)?;
-            let tor = ToroidalSurface::new(tor_ax3, r_inner, r)?;
-            let hs_tor = Arc::new(Surface::Torus(tor));
             let arc_c = p_at(r_inner, z_center);
             let arc_ax2 = Ax2::new(arc_c, ydir.reversed(), xdir)?;
             let arc_circ = Circ::new(arc_ax2, r)?;
@@ -3232,13 +3230,21 @@ fn build_cylinder_rim(
             } else {
                 (-FRAC_PI_2, 0.0, iv_inner, iv_outer)
             };
-            let e_seam = mb.curve_edge(
-                ia,
-                ib,
-                Arc::new(Curve::Circle(Circle::from_circ(&arc_circ))),
-                t_a,
-                t_b,
-            )?;
+            let arc_curve = Arc::new(Curve::Circle(Circle::from_circ(&arc_circ)));
+            let hs_tor = if r_inner < r {
+                // Spindle torus (R_major < r_minor): use exact SurfaceOfRevolution of the outer
+                // quarter-circle arc so the inner self-intersecting spindle sheet never exists.
+                let trim = occt_geom::TrimmedCurve::new(arc_curve.clone(), t_a, t_b, true, true)?;
+                let rev = occt_geom::SurfaceOfRevolution::new(
+                    Arc::new(Curve::Trimmed(trim)),
+                    &occt_gp::Ax1::new(c_tor, zdir),
+                );
+                Arc::new(Surface::Revolution(rev))
+            } else {
+                let tor = ToroidalSurface::new(tor_ax3, r_inner, r)?;
+                Arc::new(Surface::Torus(tor))
+            };
+            let e_seam = mb.curve_edge(ia, ib, arc_curve, t_a, t_b)?;
             let mut mw = MakeWire::new();
             if is_top {
                 mw.add_edge(e_outer)?;
