@@ -197,10 +197,81 @@ impl FaceFace {
             }
         }
 
-        let s1 = bt::surface_transformed(&face1)?
+        let s1_orig = bt::surface_transformed(&face1)?
             .ok_or(Error::NoSuchObject("FaceFace: null surface 1"))?;
-        let s2 = bt::surface_transformed(&face2)?
+        let s2_orig = bt::surface_transformed(&face2)?
             .ok_or(Error::NoSuchObject("FaceFace: null surface 2"))?;
+
+        // Far-from-origin local-frame shift: when both faces sit far from the origin (> 1e3),
+        // quadric implicit equations (Ax^2 + ... + J = 0) lose up to ~11 digits in J ~ |O|^2.
+        // Translating both surfaces to the origin preserves UV parameterizations identically
+        // and restores full f64 precision in IntPatch / QuadQuadGeo.
+        let mut far_shift: Option<occt_gp::Vec3> = None;
+        {
+            let mut bb = occt_bnd::BndBox::new();
+            let _ = occt_extrema2::brep_bnd::add(face1.as_shape(), &mut bb);
+            let _ = occt_extrema2::brep_bnd::add(face2.as_shape(), &mut bb);
+            if !bb.is_void() && !bb.is_whole() {
+                if let Ok((x0, y0, z0, x1, y1, z1)) = bb.get() {
+                    let cx = 0.5 * (x0 + x1);
+                    let cy = 0.5 * (y0 + y1);
+                    let cz = 0.5 * (z0 + z1);
+                    if cx.is_finite()
+                        && cy.is_finite()
+                        && cz.is_finite()
+                        && cx.abs().max(cy.abs()).max(cz.abs()) > 1.0e3
+                    {
+                        far_shift = Some(occt_gp::Vec3::new(cx, cy, cz));
+                    }
+                }
+            }
+        }
+        let (s1, s2) = if let Some(sh) = far_shift {
+            let mut tr_to = occt_gp::Trsf::new();
+            tr_to.set_translation(&occt_gp::Vec3::new(-sh.x(), -sh.y(), -sh.z()));
+            match (s1_orig.transformed(&tr_to), s2_orig.transformed(&tr_to)) {
+                (Ok(ts1), Ok(ts2)) => {
+                    for p2s in &mut self.my_list_of_pnts {
+                        let p = *p2s.value();
+                        let (u1, v1, u2, v2) = p2s.parameters();
+                        p2s.set_value(&Pnt::new(p.x() - sh.x(), p.y() - sh.y(), p.z() - sh.z()), u1, v1, u2, v2);
+                    }
+                    (Arc::new(ts1), Arc::new(ts2))
+                }
+                _ => {
+                    far_shift = None;
+                    (s1_orig.clone(), s2_orig.clone())
+                }
+            }
+        } else {
+            (s1_orig.clone(), s2_orig.clone())
+        };
+        let unshift_results = |seq: &mut Vec<Curve3d>,
+                               pnts: &mut Vec<PntOn2Faces>,
+                               sh_opt: Option<occt_gp::Vec3>|
+         -> Result<()> {
+            let Some(sh) = sh_opt else {
+                return Ok(());
+            };
+            let mut tr_back = occt_gp::Trsf::new();
+            tr_back.set_translation(&sh);
+            for ic in seq.iter_mut() {
+                if let Some(c) = ic.curve() {
+                    let tc = Arc::new(c.transformed(&tr_back)?);
+                    ic.set_curve(Some(tc));
+                }
+            }
+            for p2f in pnts.iter_mut() {
+                let mut pf1 = p2f.p1().clone();
+                let q1 = *pf1.pnt();
+                pf1.set_pnt(Pnt::new(q1.x() + sh.x(), q1.y() + sh.y(), q1.z() + sh.z()));
+                let mut pf2 = p2f.p2().clone();
+                let q2 = *pf2.pnt();
+                pf2.set_pnt(Pnt::new(q2.x() + sh.x(), q2.y() + sh.y(), q2.z() + sh.z()));
+                *p2f = PntOn2Faces::new(pf1, pf2);
+            }
+            Ok(())
+        };
 
         let is_f1_quad = matches!(
             type1,
@@ -229,8 +300,10 @@ impl FaceFace {
                 &mut self.my_seq_of_curve,
                 &mut self.my_tangent_faces,
             )?;
-            self.my_hs1 = Some(hs1);
-            self.my_hs2 = Some(hs2);
+            self.my_hs1 = Some(GeomAdaptorSurface::with_bounds(&s1_orig, u1, u2, v1, v2, 0.0, 0.0)?);
+            let (u1b, u2b, v1b, v2b) = ctx.uv_bounds(&face2)?;
+            self.my_hs2 = Some(GeomAdaptorSurface::with_bounds(&s2_orig, u1b, u2b, v1b, v2b, 0.0, 0.0)?);
+            unshift_results(&mut self.my_seq_of_curve, &mut self.my_pnts, far_shift)?;
             self.my_is_done = true;
             if !self.my_tangent_faces && b_reverse {
                 for ic in &mut self.my_seq_of_curve {
@@ -309,6 +382,7 @@ impl FaceFace {
                     self.my_seq_of_curve.push(a_curve);
                 }
                 self.compute_tol_reached3d(&hs1, &hs2, ctx)?;
+                unshift_results(&mut self.my_seq_of_curve, &mut self.my_pnts, far_shift)?;
                 if b_reverse {
                     for ic in &mut self.my_seq_of_curve {
                         let c1 = ic.first_curve2d().cloned();
@@ -338,6 +412,37 @@ impl FaceFace {
             )? {
                 self.my_seq_of_curve.extend(curves);
                 self.compute_tol_reached3d(&hs1, &hs2, ctx)?;
+                unshift_results(&mut self.my_seq_of_curve, &mut self.my_pnts, far_shift)?;
+                if b_reverse {
+                    for ic in &mut self.my_seq_of_curve {
+                        let c1 = ic.first_curve2d().cloned();
+                        let c2 = ic.second_curve2d().cloned();
+                        ic.set_first_curve2d(c2);
+                        ic.set_second_curve2d(c1);
+                    }
+                }
+                self.my_is_done = true;
+                return Ok(());
+            }
+        }
+
+        // Shared-apex non-coaxial obtuse cones: upstream OCCT's QuadQuadGeo::cone_cone reverses
+        // the second axis when dot(d1, d2) < 0, finding only positive-vs-negative nappe lines and
+        // missing positive-vs-positive nappe intersections. Solve all valid nappe pairs directly.
+        if type1 == SurfaceType::Cone
+            && type2 == SurfaceType::Cone
+            && !f1.as_shape().is_same(f2.as_shape())
+        {
+            if let Some(curves) = intersect_shared_apex_obtuse_cones(
+                &hs1,
+                &hs2,
+                self.my_tol,
+                self.my_approx1,
+                self.my_approx2,
+            )? {
+                self.my_seq_of_curve.extend(curves);
+                self.compute_tol_reached3d(&hs1, &hs2, ctx)?;
+                unshift_results(&mut self.my_seq_of_curve, &mut self.my_pnts, far_shift)?;
                 if b_reverse {
                     for ic in &mut self.my_seq_of_curve {
                         let c1 = ic.first_curve2d().cloned();
@@ -408,7 +513,7 @@ impl FaceFace {
             for i in 1..=nb_lin {
                 lines.push(self.my_intersector.line(i)?.clone());
             }
-            snap_tangent_wline_endpoints(&mut lines, &hs1, &hs2, &face1, &face2, tol_arc, ctx)?;
+            snap_tangent_wline_endpoints(&mut lines, &hs1, &hs2, &face1, &face2, tol_arc, far_shift, ctx)?;
             clean_tangent_zones(&mut lines, &hs1, &hs2, &face1, &face2, tol_arc, ctx)?;
             for line in &lines {
                 self.make_curve(line, &hs1, &hs2, &mut dom1, &mut dom2, tol_arc, ctx)?;
@@ -450,6 +555,11 @@ impl FaceFace {
                     PntOn2Faces::new(pf2, pf1)
                 };
                 self.my_pnts.push(p2f);
+            }
+            unshift_results(&mut self.my_seq_of_curve, &mut self.my_pnts, far_shift)?;
+            if far_shift.is_some() {
+                self.my_hs1 = Some(GeomAdaptorSurface::with_bounds(&s1_orig, u1f, u1l, v1f, v1l, 0.0, 0.0)?);
+                self.my_hs2 = Some(GeomAdaptorSurface::with_bounds(&s2_orig, u2f, u2l, v2f, v2l, 0.0, 0.0)?);
             }
         }
         Ok(())
@@ -3301,6 +3411,7 @@ fn snap_tangent_wline_endpoints(
     face1: &Face,
     face2: &Face,
     tol_arc: f64,
+    far_shift: Option<occt_gp::Vec3>,
     ctx: &mut Context,
 ) -> Result<()> {
     let nb_wlines = lines.iter().filter(|l| matches!(l, PatchLine::W(_))).count();
@@ -3559,7 +3670,10 @@ fn snap_tangent_wline_endpoints(
             let mut ex = occt_topo::Explorer::find(f.as_shape(), occt_topo::ShapeEnum::Vertex);
             while ex.more() {
                 let v = occt_topo::Vertex::from_shape_unchecked(ex.current().clone());
-                let p = bt::pnt(&v);
+                let mut p = bt::pnt(&v);
+                if let Some(sh) = far_shift {
+                    p = Pnt::new(p.x() - sh.x(), p.y() - sh.y(), p.z() - sh.z());
+                }
                 if !face_verts.iter().any(|q| q.distance(&p) <= 1.0e-9) {
                     face_verts.push(p);
                 }
@@ -3947,6 +4061,172 @@ fn wline_ref_point(wl: &occt_intss::intpatch::wline::WLine, is_start: bool, end:
         ref_idx = if is_start { ref_idx + 1 } else { ref_idx - 1 };
     }
     *wl.point(ref_idx).value()
+}
+
+fn intersect_shared_apex_obtuse_cones(
+    hs1: &GeomAdaptorSurface,
+    hs2: &GeomAdaptorSurface,
+    tol: f64,
+    approx1: bool,
+    approx2: bool,
+) -> Result<Option<Vec<Curve3d>>> {
+    let c1 = hs1.cone()?;
+    let c2 = hs2.cone()?;
+    let apex1 = c1.apex();
+    let apex2 = c2.apex();
+    if apex1.distance(&apex2) > tol.max(1.0e-7) {
+        return Ok(None);
+    }
+    let d1 = occt_gp::Vec3::from_dir(c1.axis().direction());
+    let d2 = occt_gp::Vec3::from_dir(c2.axis().direction());
+    let dot12 = d1.dot(&d2);
+    if dot12 >= 0.0 {
+        return Ok(None);
+    }
+    let cr = d1.crossed(&d2);
+    let cr_norm = cr.magnitude();
+    if cr_norm <= precision::angular() {
+        return Ok(None);
+    }
+    let n_perp = occt_gp::Vec3::new(cr.x() / cr_norm, cr.y() / cr_norm, cr.z() / cr_norm);
+    let denom = 1.0 - dot12 * dot12;
+    if denom <= 1.0e-18 {
+        return Ok(None);
+    }
+
+    let sa1 = c1.semi_angle();
+    let sa2 = c2.semi_angle();
+    let (sin1, cos1) = sa1.sin_cos();
+    let (sin2, cos2) = sa2.sin_cos();
+    if sin1.abs() <= 1.0e-12 || sin2.abs() <= 1.0e-12 {
+        return Ok(None);
+    }
+    let v_apex1 = -c1.ref_radius() / sin1;
+    let v_apex2 = -c2.ref_radius() / sin2;
+    let (u1f, u1l, v1f, v1l) = (
+        hs1.first_u_parameter(),
+        hs1.last_u_parameter(),
+        hs1.first_v_parameter(),
+        hs1.last_v_parameter(),
+    );
+    let (u2f, u2l, v2f, v2l) = (
+        hs2.first_u_parameter(),
+        hs2.last_u_parameter(),
+        hs2.first_v_parameter(),
+        hs2.last_v_parameter(),
+    );
+    let apex = Pnt::new(
+        0.5 * (apex1.x() + apex2.x()),
+        0.5 * (apex1.y() + apex2.y()),
+        0.5 * (apex1.z() + apex2.z()),
+    );
+
+    let x1 = occt_gp::Vec3::from_dir(c1.position().x_direction());
+    let y1 = occt_gp::Vec3::from_dir(c1.position().y_direction());
+    let x2 = occt_gp::Vec3::from_dir(c2.position().x_direction());
+    let y2 = occt_gp::Vec3::from_dir(c2.position().y_direction());
+
+    let nappe_range = |vf: f64, vl: f64, va: f64, s: f64| -> Option<(f64, f64)> {
+        let (t_lo, t_hi) = if s > 0.0 {
+            ((vf - va).max(0.0), vl - va)
+        } else {
+            ((va - vl).max(0.0), va - vf)
+        };
+        if t_hi - t_lo > tol {
+            Some((t_lo, t_hi))
+        } else {
+            None
+        }
+    };
+
+    let wrap_u = |u_raw: f64, uf: f64, ul: f64| -> Option<f64> {
+        let tau = std::f64::consts::TAU;
+        let mut u = elclib::in_period(u_raw, uf, uf + tau);
+        if u > ul + 1.0e-7 && u - tau >= uf - 1.0e-7 {
+            u -= tau;
+        }
+        if u >= uf - 1.0e-7 && u <= ul + 1.0e-7 {
+            Some(u.clamp(uf, ul))
+        } else {
+            None
+        }
+    };
+
+    let mut curves = Vec::new();
+    for s1 in [1.0_f64, -1.0_f64] {
+        let Some((t1_lo, t1_hi)) = nappe_range(v1f, v1l, v_apex1, s1) else {
+            continue;
+        };
+        for s2 in [1.0_f64, -1.0_f64] {
+            let Some((t2_lo, t2_hi)) = nappe_range(v2f, v2l, v_apex2, s2) else {
+                continue;
+            };
+            let t_lo = t1_lo.max(t2_lo);
+            let t_hi = t1_hi.min(t2_hi);
+            let len = t_hi - t_lo;
+            if len <= tol {
+                continue;
+            }
+            let rhs1 = s1 * cos1;
+            let rhs2 = s2 * cos2;
+            let a = (rhs1 - rhs2 * dot12) / denom;
+            let b = (rhs2 - rhs1 * dot12) / denom;
+            let g_par = occt_gp::Vec3::new(
+                a * d1.x() + b * d2.x(),
+                a * d1.y() + b * d2.y(),
+                a * d1.z() + b * d2.z(),
+            );
+            let rem2 = 1.0 - g_par.square_magnitude();
+            if rem2 <= 1.0e-12 {
+                continue;
+            }
+            let h = rem2.sqrt();
+            for sgn in [1.0_f64, -1.0_f64] {
+                let g = occt_gp::Vec3::new(
+                    g_par.x() + sgn * h * n_perp.x(),
+                    g_par.y() + sgn * h * n_perp.y(),
+                    g_par.z() + sgn * h * n_perp.z(),
+                );
+                let g_dir = occt_gp::Dir::new(g.x(), g.y(), g.z())?;
+                let u1_raw = (s1 * g.dot(&y1) / sin1).atan2(s1 * g.dot(&x1) / sin1);
+                let u2_raw = (s2 * g.dot(&y2) / sin2).atan2(s2 * g.dot(&x2) / sin2);
+                let (Some(u1), Some(u2)) = (wrap_u(u1_raw, u1f, u1l), wrap_u(u2_raw, u2f, u2l)) else {
+                    continue;
+                };
+                let p0 = Pnt::new(
+                    apex.x() + t_lo * g.x(),
+                    apex.y() + t_lo * g.y(),
+                    apex.z() + t_lo * g.z(),
+                );
+                let l3: HCurve = Arc::new(Curve::Line(Line::new(occt_gp::Ax1::new(p0, g_dir))));
+                let c3d: HCurve = Arc::new(Curve::Trimmed(TrimmedCurve::new(l3, 0.0, len, true, true)?));
+                let pc1: Option<HCurve2d> = if approx1 {
+                    let l2: HCurve2d = Arc::new(Curve2d::Line(Line2d::new(occt_gp::Ax2d::new(
+                        Pnt2d::new(u1, v_apex1 + s1 * t_lo),
+                        Dir2d::new(0.0, s1)?,
+                    ))));
+                    Some(Arc::new(Curve2d::Trimmed(TrimmedCurve2d::new(l2, 0.0, len, true, true)?)))
+                } else {
+                    None
+                };
+                let pc2: Option<HCurve2d> = if approx2 {
+                    let l2: HCurve2d = Arc::new(Curve2d::Line(Line2d::new(occt_gp::Ax2d::new(
+                        Pnt2d::new(u2, v_apex2 + s2 * t_lo),
+                        Dir2d::new(0.0, s2)?,
+                    ))));
+                    Some(Arc::new(Curve2d::Trimmed(TrimmedCurve2d::new(l2, 0.0, len, true, true)?)))
+                } else {
+                    None
+                };
+                curves.push(Curve3d::new(Some(c3d), pc1, pc2, 0.0, 0.0));
+            }
+        }
+    }
+    if curves.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(curves))
+    }
 }
 
 #[cfg(test)]

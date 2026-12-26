@@ -417,14 +417,15 @@ impl EdgeFace {
             sa.first_v_parameter(),
             sa.last_v_parameter(),
         );
-        let c_tr: occt_geom::HCurve = std::sync::Arc::new(occt_geom::Curve::Trimmed(
-            occt_geom::TrimmedCurve::new(curve, atf, atl, true, true)?,
-        ));
-        let the_curve = GeomAdaptorCurve::new(&c_tr)?;
         let surf_h = bt::surface_transformed(self.my_face.as_ref().unwrap())?
             .ok_or(crate::error::Error::NoSuchObject("EdgeFace::CheckTouch: null surface"))?;
+        let (curve_use, surf_use) = shift_curve_surface_if_far(&curve, &surf_h, 0.5 * (atf + atl));
+        let c_tr: occt_geom::HCurve = std::sync::Arc::new(occt_geom::Curve::Trimmed(
+            occt_geom::TrimmedCurve::new(curve_use, atf, atl, true, true)?,
+        ));
+        let the_curve = GeomAdaptorCurve::new(&c_tr)?;
         let the_surf = SurfaceAdaptor::Geom(occt_geom::GeomAdaptorSurface::with_bounds(
-            &surf_h, u1f, u1l, v1f, v1l, 0.0, 0.0,
+            &surf_use, u1f, u1l, v1f, v1l, 0.0, 0.0,
         )?);
         let ext = ExtCS::with_ranges(&the_curve, &the_surf, atf, atl, u1f, u1l, v1f, v1l, tol, tol)?;
 
@@ -506,12 +507,13 @@ impl EdgeFace {
         let surf_h = bt::surface_transformed(self.my_face.as_ref().unwrap())?
             .ok_or(crate::error::Error::NoSuchObject("EdgeFace::CheckTouchVertex: null surface"))?;
         let (u1f, u1l, v1f, v1l) = occt_geom::GeomSurface::bounds(surf_h.as_ref());
+        let (curve_use, surf_use) = shift_curve_surface_if_far(&curve, &surf_h, atm);
         let c_tr: occt_geom::HCurve = std::sync::Arc::new(occt_geom::Curve::Trimmed(
-            occt_geom::TrimmedCurve::new(curve, atf, atl, true, true)?,
+            occt_geom::TrimmedCurve::new(curve_use, atf, atl, true, true)?,
         ));
         let the_curve = GeomAdaptorCurve::new(&c_tr)?;
         let the_surf = SurfaceAdaptor::Geom(occt_geom::GeomAdaptorSurface::with_bounds(
-            &surf_h, u1f, u1l, v1f, v1l, 0.0, 0.0,
+            &surf_use, u1f, u1l, v1f, v1l, 0.0, 0.0,
         )?);
         let ext = ExtCS::with_ranges(&the_curve, &the_surf, atf, atl, u1f, u1l, v1f, v1l, tol, tol)?;
         if !ext.is_done() || ext.is_parallel()? {
@@ -548,6 +550,27 @@ impl EdgeFace {
         }
         Ok(None)
     }
+}
+
+fn shift_curve_surface_if_far(
+    curve: &occt_geom::HCurve,
+    surf: &occt_geom::HSurface,
+    t_mid: f64,
+) -> (occt_geom::HCurve, occt_geom::HSurface) {
+    if let Ok(pm) = occt_geom::GeomCurve::d0(curve.as_ref(), t_mid) {
+        if pm.x().is_finite()
+            && pm.y().is_finite()
+            && pm.z().is_finite()
+            && pm.x().abs().max(pm.y().abs()).max(pm.z().abs()) > 1.0e3
+        {
+            let mut tr = occt_gp::Trsf::new();
+            tr.set_translation(&occt_gp::Vec3::new(-pm.x(), -pm.y(), -pm.z()));
+            if let (Ok(sc), Ok(ss)) = (curve.transformed(&tr), surf.transformed(&tr)) {
+                return (std::sync::Arc::new(sc), std::sync::Arc::new(ss));
+            }
+        }
+    }
+    (curve.clone(), surf.clone())
 }
 
 fn is_coplanar(curve: &CurveAdaptor, surface: &SurfaceAdaptor) -> Result<bool> {
