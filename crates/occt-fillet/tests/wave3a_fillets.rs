@@ -526,3 +526,60 @@ fn diag_crowned_bar_wider() {
     assert!((vol3 - 339.573197287).abs() < 1e-4, "vol3={vol3}");
 }
 
+#[test]
+fn sphere_cyl_off_axis_pole_touch() {
+    use occt_bop::{Cut, Fuse};
+    use occt_geom::GeomCurve;
+    use occt_prim::api::MakeOneAxis;
+
+    let dz = Dir::new(0.0, 0.0, 1.0).unwrap();
+    let dx = Dir::new(1.0, 0.0, 0.0).unwrap();
+    let sph = MakeOneAxis::sphere_axes(Ax2::new(Pnt::new(0.0, 0.0, 0.0), dz, dx).unwrap(), 10.0)
+        .solid()
+        .unwrap()
+        .clone()
+        .into_shape();
+    let cyl = MakeOneAxis::cylinder_axes(
+        Ax2::new(Pnt::new(4.0, 0.0, -14.0), dz, dx).unwrap(),
+        3.0,
+        28.0,
+    )
+    .solid()
+    .unwrap()
+    .clone()
+    .into_shape();
+
+    for (label, base) in [
+        ("cut", Cut::new(sph.clone(), cyl.clone()).shape().clone()),
+        ("fuse", Fuse::new(sph.clone(), cyl.clone()).shape().clone()),
+    ] {
+        // Pick the upper intersection edge near (7, 0, sqrt(51))
+        let target = Pnt::new(7.0, 0.0, 51.0_f64.sqrt());
+        let mut best_e = None;
+        let mut best_d = f64::INFINITY;
+        let mut ex = Explorer::find(&base, ShapeEnum::Edge);
+        while ex.more() {
+            let e = to_edge(ex.current()).unwrap().clone();
+            if let Ok((Some(c), t0, t1)) = bt::curve_transformed(&e) {
+                if let Ok(pm) = c.d0(0.5 * (t0 + t1)) {
+                    if pm.z() > 5.0 {
+                        let d0 = c.d0(t0).unwrap().distance(&target);
+                        let d1 = c.d0(t1).unwrap().distance(&target);
+                        let d = d0.min(d1);
+                        if d < best_d {
+                            best_d = d;
+                            best_e = Some(e);
+                        }
+                    }
+                }
+            }
+            ex.next();
+        }
+        let mut mk = MakeFillet::new(base);
+        mk.add_radius(1.0, best_e.as_ref().unwrap());
+        mk.build();
+        assert!(mk.is_done(), "[{label}] failed: {:?}", mk.last_error());
+    }
+}
+
+

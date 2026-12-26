@@ -3152,6 +3152,23 @@ pub(crate) fn attach_accurate_pcurve_on_face_uv(
         let s = i as f64 / (n - 1) as f64;
         let t = t1 + s * (t2 - t1);
         let mut uv = proj_near(&c3.d0(t)?, pts.last().copied())?;
+        // On a Sphere, `u = atan2(y, x)` is indeterminate at the exact poles `v = ±π/2`;
+        // take the limiting longitude `u` from just inside the curve domain.
+        if matches!(surf, Surface::Sphere(_))
+            && (uv.y().abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-4
+        {
+            let eps_p = ((t2 - t1) * 1e-5).max(1e-7);
+            let t_in = if i == 0 {
+                (t1 + eps_p).min(t2)
+            } else if i + 1 == n {
+                (t2 - eps_p).max(t1)
+            } else {
+                t
+            };
+            if let Ok(uv_in) = proj_near(&c3.d0(t_in)?, pts.last().copied()) {
+                uv = Pnt2d::new(uv_in.x(), uv.y());
+            }
+        }
         if let Some(prev) = pts.last().copied() {
             let mut u = uv.x();
             let mut v = uv.y();
@@ -3202,8 +3219,15 @@ pub(crate) fn attach_accurate_pcurve_on_face_uv(
     for i in 0..n {
         let t = knots[i];
         let eps = ((t2 - t1) * 1e-5).max(1e-8);
-        let tm = (t - eps).max(t1);
-        let tp = (t + eps).min(t2);
+        let at_sphere_pole = matches!(surf, Surface::Sphere(_))
+            && (pts[i].y().abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-4;
+        let (tm, tp) = if at_sphere_pole && i == 0 {
+            ((t1 + eps).min(t2), (t1 + 2.0 * eps).min(t2))
+        } else if at_sphere_pole && i + 1 == n {
+            ((t2 - 2.0 * eps).max(t1), (t2 - eps).max(t1))
+        } else {
+            ((t - eps).max(t1), (t + eps).min(t2))
+        };
         let uvm = proj_near(&c3.d0(tm)?, Some(pts[i]))?;
         let uvp = proj_near(&c3.d0(tp)?, Some(pts[i]))?;
         let mut du = uvp.x() - uvm.x();
@@ -5087,11 +5111,17 @@ fn apply_closed_extruded_wall_on_surface_direct(
         let target_verts = if is_f1 { &vp1s } else { &vp2s };
         let mut pcurve_attached_local: HashMap<usize, bool> = HashMap::new();
 
+        enum WireItem {
+            Edge(Edge),
+            PoleDegen { pole_v: Vertex, v_pole: f64 },
+        }
+
         let mut it_w = TIterator::new(old_f.as_shape(), false, false);
         while it_w.more() {
             let w_child = it_w.value();
             let w_ori = w_child.orientation();
             let nw = bb.make_wire();
+            let mut items: Vec<WireItem> = Vec::new();
             let mut it_e = TIterator::new(w_child, false, false);
             while it_e.more() {
                 if let Ok(oe) = to_edge(it_e.value()) {
@@ -5101,14 +5131,35 @@ fn apply_closed_extruded_wall_on_surface_direct(
                     {
                         let want_rev =
                             (oe.as_shape().orientation() == Orientation::Reversed) ^ *seg_rev;
-                        bb.add(
-                            &nw,
-                            &ne.oriented(if want_rev {
-                                Orientation::Reversed
-                            } else {
-                                Orientation::Forward
-                            }),
-                        )?;
+                        items.push(WireItem::Edge(ne.oriented(if want_rev {
+                            Orientation::Reversed
+                        } else {
+                            Orientation::Forward
+                        })));
+                    } else if is_f1 && brep_tool::degenerated(&oe) {
+                        let (ov0, _) = top_exp::vertices(&oe, false);
+                        let p_pole = brep_tool::pnt(&ov0);
+                        if let Some(vp_hit) = target_verts
+                            .iter()
+                            .find(|v| brep_tool::pnt(v).distance(&p_pole) < 1e-4)
+                        {
+                            let (pc_opt, fp, _, _) = brep_tool::curve_on_surface(&oe, old_f);
+                            let v_pole = pc_opt
+                                .and_then(|pc| pc.d0(fp).ok())
+                                .map(|uv| uv.y())
+                                .unwrap_or(if p_pole.z() >= sph_orig.z() {
+                                    std::f64::consts::FRAC_PI_2
+                                } else {
+                                    -std::f64::consts::FRAC_PI_2
+                                });
+                            items.push(WireItem::PoleDegen {
+                                pole_v: vp_hit.clone(),
+                                v_pole,
+                            });
+                        } else {
+                            copy_edge_pcurves(&bb, &oe, old_f, &nf)?;
+                            items.push(WireItem::Edge(oe));
+                        }
                     } else {
                         let (ov0, ov1) = top_exp::vertices(&oe, false);
                         let p_ov0 = brep_tool::pnt(&ov0);
@@ -5124,13 +5175,20 @@ fn apply_closed_extruded_wall_on_surface_direct(
                             .find(|(_, p)| p.distance(&p_ov1) < 1e-3)
                             .map(|(k, _)| target_verts[k].clone());
                         if rep0.is_some() || rep1.is_some() {
+                            let nv0 = rep0.unwrap_or(ov0);
+                            let nv1 = rep1.unwrap_or(ov1);
+                            // When a blend rail vertex reaches a sphere pole (e.g. off-axis
+                            // cylinder whose offset reaches the sphere axis), the short seam
+                            // segment from the pole collapses to zero length — omit it cleanly!
+                            if brep_tool::pnt(&nv0).distance(&brep_tool::pnt(&nv1)) < 1e-4 {
+                                it_e.next();
+                                continue;
+                            }
                             let key = oe.as_shape().tshape_addr();
                             let (te, ot0, ot1, nt0, nt1) =
                                 if let Some(cached) = shared_edge_cache.get(&key) {
                                     cached.clone()
                                 } else {
-                                    let nv0 = rep0.unwrap_or(ov0);
-                                    let nv1 = rep1.unwrap_or(ov1);
                                     let built = retrim_edge_3d(&oe, &nv0, &nv1)?;
                                     shared_edge_cache.insert(key, built.clone());
                                     built
@@ -5151,14 +5209,72 @@ fn apply_closed_extruded_wall_on_surface_direct(
                                 )?;
                                 ent.insert(true);
                             }
-                            bb.add(&nw, &te.oriented(oe.as_shape().orientation()))?;
+                            items.push(WireItem::Edge(te.oriented(oe.as_shape().orientation())));
                         } else {
                             copy_edge_pcurves(&bb, &oe, old_f, &nf)?;
-                            bb.add(&nw, &oe)?;
+                            items.push(WireItem::Edge(oe));
                         }
                     }
                 }
                 it_e.next();
+            }
+
+            let n_items = items.len();
+            let edge_uv_end = |e: &Edge, at_end: bool| -> Option<Pnt2d> {
+                let (pc_opt, fp, lp, _) = brep_tool::curve_on_surface(e, &nf);
+                let pc = pc_opt?;
+                let rev = e.as_shape().orientation() == Orientation::Reversed;
+                let t = if at_end != rev { lp } else { fp };
+                pc.d0(t).ok()
+            };
+            for idx in 0..n_items {
+                match &items[idx] {
+                    WireItem::Edge(e) => {
+                        bb.add(&nw, e)?;
+                    }
+                    WireItem::PoleDegen { pole_v, v_pole } => {
+                        let e_before = match &items[(idx + n_items - 1) % n_items] {
+                            WireItem::Edge(pe) => Some(pe),
+                            _ => None,
+                        };
+                        let e_after = match &items[(idx + 1) % n_items] {
+                            WireItem::Edge(ne) => Some(ne),
+                            _ => None,
+                        };
+                        let p_pole = brep_tool::pnt(pole_v);
+                        let mut ua_opt: Option<f64> = None;
+                        let mut ub_opt: Option<f64> = None;
+                        for cand in [e_before, e_after].into_iter().flatten() {
+                            let (vf, vl) = top_exp::vertices(cand, true);
+                            if brep_tool::pnt(&vl).distance(&p_pole) < 1e-4 && ua_opt.is_none() {
+                                ua_opt = edge_uv_end(cand, true).map(|uv| uv.x());
+                            }
+                            if brep_tool::pnt(&vf).distance(&p_pole) < 1e-4 && ub_opt.is_none() {
+                                ub_opt = edge_uv_end(cand, false).map(|uv| uv.x());
+                            }
+                        }
+                        let (ua, ub) = (ua_opt.unwrap_or(2.0 * PI), ub_opt.unwrap_or(0.0));
+                        let span_u = (ub - ua).abs();
+                        if span_u > 1e-8 {
+                            let de = bb.make_edge(None, TOL);
+                            bb.degenerated(&de, true)?;
+                            bb.add(&de, &pole_v.oriented(Orientation::Forward))?;
+                            bb.add(&de, &pole_v.oriented(Orientation::Reversed))?;
+                            let pc2d = Arc::new(Curve2d::BSpline(BSplineCurve2d::new(
+                                vec![Pnt2d::new(ua, *v_pole), Pnt2d::new(ub, *v_pole)],
+                                vec![0.0, span_u],
+                                vec![2, 2],
+                                1,
+                                false,
+                            )?));
+                            bb.update_edge_pcurve_face(&de, Some(pc2d), &nf, TOL)?;
+                            bb.range_face(&de, &nf, 0.0, span_u)?;
+                            bb.same_parameter(&de, true)?;
+                            bb.same_range(&de, true)?;
+                            bb.add(&nw, &de)?;
+                        }
+                    }
+                }
             }
             nw.set_closed(true);
             bb.add(&nf, &nw.oriented(w_ori))?;
