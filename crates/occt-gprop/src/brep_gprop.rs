@@ -506,26 +506,36 @@ fn full_props(
     // however small its own scale (see `vinert_full::adaptive`).
     let mut budgets = Vec::with_capacity(faces.len());
     let mut unsigned = 0.0;
+    let mut signed = 0.0;
     for f in &faces {
         face.load_face(f)?;
-        let (u, b) = if f.nb_children() == 0 {
+        let (u, sg, b) = if f.nb_children() == 0 {
             crate::vinert_full::face_estimate(kind, &mut face, None, loc)?
         } else {
             dom.init_face(f);
             crate::vinert_full::face_estimate(kind, &mut face, Some(&mut dom), loc)?
         };
         unsigned += u;
+        signed += sg;
         budgets.push(b);
     }
-    let floor = eps * unsigned / faces.len().max(1) as f64;
+    // Compensate for Green's-theorem cancellation between positive and negative boundary
+    // contributions so the net volume/area error stays within `eps` of the signed total.
+    let cancel = if signed.abs() > 1e-30 {
+        (unsigned / signed.abs()).clamp(1.0, 64.0)
+    } else {
+        1.0
+    };
+    let face_eps = eps / (2.0 * cancel);
+    let floor = face_eps * unsigned / faces.len().max(1) as f64;
     for (f, mut budget) in faces.iter().zip(budgets) {
         budget.floor = floor;
         face.load_face(f)?;
         let (fp, err) = if f.nb_children() == 0 {
-            crate::vinert_full::face_props(kind, &mut face, None, loc, eps, l, &budget)?
+            crate::vinert_full::face_props(kind, &mut face, None, loc, face_eps, l, &budget)?
         } else {
             dom.init_face(f);
-            crate::vinert_full::face_props(kind, &mut face, Some(&mut dom), loc, eps, l, &budget)?
+            crate::vinert_full::face_props(kind, &mut face, Some(&mut dom), loc, face_eps, l, &budget)?
         };
         error += err;
         props.add(&fp, 1.0)?;

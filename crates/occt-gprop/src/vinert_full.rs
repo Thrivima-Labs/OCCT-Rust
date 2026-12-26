@@ -311,10 +311,10 @@ pub(crate) fn face_estimate(
     surf: &mut GFace,
     mut dom: Option<&mut Domain>,
     p0: Pnt,
-) -> Result<(f64, Budget)> {
+) -> Result<(f64, f64, Budget)> {
     let rule = Rule::new(7).ok_or(Error::NotDone("Gauss-Kronrod tables"))?;
     let (u_min, _, _, _) = surf.bounds();
-    let (mut unsigned, mut budget) = (0.0, Budget::default());
+    let (mut unsigned, mut signed, mut budget) = (0.0, 0.0, Budget::default());
     let mut more = match &mut dom {
         None => true,
         Some(d) => {
@@ -335,7 +335,8 @@ pub(crate) fn face_estimate(
         let surf_ref: &GFace = surf;
         let mut outer = |t: f64| -> Result<V> {
             let (p2d, v2d) = surf_ref.d12d(t)?;
-            let (u_max, coeff) = (p2d.x(), v2d.y().abs());
+            let (u_max, coeff_s) = (p2d.x(), v2d.y());
+            let coeff = coeff_s.abs();
             let mut out = [0.0; N];
             out[1] = coeff;
             if u_max - u_min < 1e-9 || coeff <= precision::angular() {
@@ -343,16 +344,23 @@ pub(crate) fn face_estimate(
             }
             let mut inner = |u: f64| -> Result<V> {
                 let f = integrands(kind, surf_ref, p0, u, p2d.y())?;
-                Ok(std::array::from_fn(|k| if k == 0 { f[N - 1] } else { 0. }))
+                Ok(std::array::from_fn(|k| match k {
+                    0 => f[N - 1],
+                    2 => f[0],
+                    _ => 0.,
+                }))
             };
             for (a, b, _) in surf_ref.u_pieces(u_min, u_max)? {
-                out[0] += coeff * rule.apply(&mut inner, a, b)?.0[0].abs();
+                let iv = rule.apply(&mut inner, a, b)?.0;
+                out[0] += coeff * iv[0].abs();
+                out[2] += coeff_s * iv[2];
             }
             Ok(out)
         };
         for (a, b, _) in t_pieces {
             let (v, _) = rule.apply(&mut outer, a, b)?;
             unsigned += v[0].abs();
+            signed += v[2];
             budget.v_variation += v[1].abs();
         }
         more = match &mut dom {
@@ -363,7 +371,7 @@ pub(crate) fn face_estimate(
             }
         };
     }
-    Ok((unsigned, budget))
+    Ok((unsigned, signed, budget))
 }
 
 /// Knot spans an adaptive integration starts from over a piece: as many as the piece covers, up
