@@ -501,12 +501,15 @@ impl WorkerCache {
             timings.insert("total_ms".to_string(), json!(lookup_ms));
             timings.insert("bodies_reused".to_string(), json!(bodies_sent));
             timings.insert("bodies_unchanged".to_string(), json!(bodies_sent));
+        } else if let Some(obj) = resp.as_object_mut() {
+            obj.insert("cache".to_string(), json!("hit"));
+            obj.insert("regen_ms".to_string(), json!(0.0));
         }
         self.studio_hits.fetch_add(1, Ordering::Relaxed);
         Some(resp)
     }
 
-    fn put_studio_by_key(&self, key: u128, resp: Value) {
+    pub(crate) fn put_studio_by_key(&self, key: u128, resp: Value) {
         let bytes = estimate_json_bytes(&resp);
         let mut l1 = self.studio.lock().unwrap_or_else(|p| p.into_inner());
         l1.insert(key, resp, bytes);
@@ -1551,11 +1554,15 @@ fn build_worker_response_inner(
     let t_total = Instant::now();
     let eval_res = eval_studio_for_worker_with_solved(tab_kind, solved_sketches);
     if !eval_res.eligible {
-        return json!({
+        let resp = json!({
             "eligible": false,
             "fallback_reason": eval_res.fallback_reason.unwrap_or_else(|| "ineligible".to_string()),
             "regen_ms": round2(eval_res.regen_ms),
         });
+        if let (Some(c), Some(key)) = (cache, studio_key) {
+            c.put_studio_by_key(key, resp.clone());
+        }
+        return resp;
     }
 
     let t_output = Instant::now();
@@ -1613,11 +1620,15 @@ fn build_worker_response_inner(
                     bodies_json.push(built.json);
                 }
                 Err(reason) => {
-                    return json!({
+                    let resp = json!({
                         "eligible": false,
                         "fallback_reason": reason,
                         "regen_ms": round2(eval_res.regen_ms),
                     });
+                    if let Some(key) = studio_key {
+                        c.put_studio_by_key(key, resp.clone());
+                    }
+                    return resp;
                 }
             }
         } else {
@@ -2443,6 +2454,30 @@ mod tests {
         assert_eq!(r2_hit["result"]["timings"]["cache"], "hit");
         let r1_miss = build_worker_response_cached(&st1, "draft", &cache);
         assert_eq!(r1_miss["result"]["timings"]["cache"], "miss");
+    }
+
+    #[test]
+    fn level1_negative_cache_skips_repeat_eval_for_ineligible_studio() {
+        let cache = WorkerCache::with_limits(8 * 1024 * 1024, 32, 8 * 1024 * 1024, 64);
+        let ineligible_studio = json!({
+            "type": "part_studio",
+            "variables": {},
+            "features": {
+                "imp": {
+                    "id": "imp", "name": "Import", "order": "a", "kind": "import",
+                    "params": {}
+                }
+            }
+        });
+        let r1 = build_worker_response_cached(&ineligible_studio, "standard", &cache);
+        assert_eq!(r1["eligible"], false);
+        assert!(r1.get("cache").is_none());
+
+        let r2 = build_worker_response_cached(&ineligible_studio, "standard", &cache);
+        assert_eq!(r2["eligible"], false);
+        assert_eq!(r2["cache"], "hit");
+        assert_eq!(r2["regen_ms"], 0.0);
+        assert_eq!(cache.stats().studio_hits, 1);
     }
 
     /// A motion sweep's solid has free-form faces (helicoids here): its volume must read as

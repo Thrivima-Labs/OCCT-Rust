@@ -636,15 +636,22 @@ fn handle_worker_rebuild(state: &Arc<ServerState>, body: &[u8]) -> (u16, &'stati
     let timeout = Duration::from_millis(req_timeout_ms).min(state.timeout);
     let cache = Arc::clone(&state.worker_cache);
 
-    run_worker_rebuild_task(state, studio, quality, timeout, move |st, q| {
-        build_worker_response_cached_with_key_and_solved(
-            &st,
-            &q,
-            solved_sketches.as_ref(),
-            studio_key,
-            &cache,
-        )
-    })
+    run_worker_rebuild_task(
+        state,
+        studio,
+        quality,
+        timeout,
+        Some(studio_key),
+        move |st, q| {
+            build_worker_response_cached_with_key_and_solved(
+                &st,
+                &q,
+                solved_sketches.as_ref(),
+                studio_key,
+                &cache,
+            )
+        },
+    )
 }
 
 #[cfg(test)]
@@ -684,7 +691,7 @@ where
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
     let timeout = Duration::from_millis(req_timeout_ms).min(state.timeout);
-    run_worker_rebuild_task(state, studio, quality, timeout, worker_fn)
+    run_worker_rebuild_task(state, studio, quality, timeout, None, worker_fn)
 }
 
 fn run_worker_rebuild_task<F>(
@@ -692,6 +699,7 @@ fn run_worker_rebuild_task<F>(
     studio: Value,
     quality: String,
     timeout: Duration,
+    studio_key: Option<u128>,
     worker_fn: F,
 ) -> (u16, &'static str, Value)
 where
@@ -753,15 +761,15 @@ where
                 s.worker_fallbacks += 1;
                 s.timeouts += 1;
             }
-            (
-                200,
-                "OK",
-                json!({
-                    "eligible": false,
-                    "fallback_reason": "timeout",
-                    "regen_ms": elapsed_ms,
-                }),
-            )
+            let resp = json!({
+                "eligible": false,
+                "fallback_reason": "timeout",
+                "regen_ms": elapsed_ms,
+            });
+            if let Some(key) = studio_key {
+                state.worker_cache.put_studio_by_key(key, resp.clone());
+            }
+            (200, "OK", resp)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             {
