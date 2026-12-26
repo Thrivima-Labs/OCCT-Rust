@@ -947,23 +947,8 @@ fn find_face_triangulation<'a>(
     mesh_res: &'a MeshResult,
     face: &Face,
 ) -> Option<(&'a Triangulation, Option<Trsf>)> {
-    let taddr = face.as_shape().tshape_addr();
-    let (pf, tri_opt) = mesh_res
-        .faces
-        .iter()
-        .find(|(pf, _)| pf.as_shape().tshape_addr() == taddr)?;
-    let tri = tri_opt.as_ref()?;
-    let rel_trsf = if face.location().is_equal(pf.location()) {
-        None
-    } else {
-        let rel = face.location().multiplied(&pf.location().inverted());
-        if rel.is_identity() {
-            None
-        } else {
-            Some(*rel.transformation())
-        }
-    };
-    Some((tri, rel_trsf))
+    let (fi, moved) = mesh_res.occurrence_of(face)?;
+    Some((mesh_res.triangulation_of(fi)?, moved))
 }
 
 /// Extract a polyline for `edge`, preferring the exact triangulation vertices
@@ -983,7 +968,7 @@ fn extract_edge_polyline(
         .get(&key)
         .or_else(|| edge_poly_by_tshape.get(&key.0))
     {
-        if let (Some((pf, Some(tri))), Some((me, polys))) = (
+        if let (Some((_, Some(tri))), Some((me, polys))) = (
             mesh_res.faces.get(fi),
             mesh_res
                 .edge_polys_by_face
@@ -992,12 +977,11 @@ fn extract_edge_polyline(
         ) {
             if let Some(poly) = polys.first() {
                 if poly.nodes.len() >= 2 {
-                    let rel_trsf = if edge.location().is_equal(me.location())
-                        && me.location().is_equal(pf.location())
-                    {
+                    // the nodes are where the meshed edge is, whatever the place of its face
+                    let rel_trsf = if edge.location().is_equal(me.location()) {
                         None
                     } else {
-                        let rel = edge.location().multiplied(&pf.location().inverted());
+                        let rel = edge.location().multiplied(&me.location().inverted());
                         if rel.is_identity() {
                             None
                         } else {

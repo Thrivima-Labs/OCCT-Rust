@@ -14,7 +14,7 @@ use occt_brepadaptor::brep::BRepAdaptorSurface;
 use occt_brepadaptor::wire_explorer::WireExplorer;
 use occt_brepbuilder::make_face::MakeFace;
 use occt_brepbuilder2::brep_lib::regularity::encode_regularity;
-use occt_brepbuilder2::brep_lib::same_parameter::same_parameter_edge_ext;
+use occt_brepbuilder2::brep_lib::same_parameter::{same_parameter_edge, same_parameter_edge_ext};
 use occt_brepbuilder2::find_surface::find_plane;
 use occt_brepbuilder2::find_surface::make_face_wire;
 use occt_brepbuilder2::reshape::ReShape;
@@ -32,13 +32,13 @@ use occt_gp::{Dir2d, Pnt, Pnt2d};
 use occt_topo::brep::tool;
 use occt_topo::top_abs::{Orientation, ShapeEnum};
 use occt_topo::top_exp::{self, Explorer};
-use occt_topo::top_tools::IndexedDataMapOfShapeListOfShape;
+use occt_topo::top_tools::{IndexedDataMapOfShape, IndexedDataMapOfShapeListOfShape};
 use occt_topo::topods::{self, Builder, Edge, Face, Iterator as TIterator, Shape, Shell, Vertex, Wire};
 
 use crate::compatible_wires::CompatibleWires;
 use crate::enums::ThruSectionErrorStatus;
 use crate::generator::Generator;
-use crate::helpers::{edge_to_bspline, orient_closed_solid_shell, tshape_key};
+use crate::helpers::{edge_to_bspline, orient_closed_solid_shell, shape_key, ShapeKey};
 use crate::{Error, Result};
 
 /// `PreciseUpar` in `BRepOffsetAPI_ThruSections.cxx`.
@@ -179,7 +179,7 @@ pub struct ThruSections {
     my_last: Shape,
     my_shape: Shape,
     my_done: bool,
-    my_edge_face: HashMap<usize, Shape>,
+    my_edge_face: HashMap<ShapeKey, Shape>,
     my_param_type: ParametrizationType,
     my_deg_max: i32,
     my_continuity: GeomShape,
@@ -189,8 +189,8 @@ pub struct ThruSections {
     my_nb_edges_in_section: usize,
     my_d_egen1: bool,
     my_d_egen2: bool,
-    my_edge_new_indices: HashMap<usize, Vec<usize>>,
-    my_vertex_index: HashMap<usize, i32>,
+    my_edge_new_indices: HashMap<ShapeKey, Vec<usize>>,
+    my_vertex_index: HashMap<ShapeKey, i32>,
     my_generator: Option<Generator>,
 }
 
@@ -342,7 +342,7 @@ impl ThruSections {
 
     pub fn generated_face(&self, edge: &Shape) -> Shape {
         self.my_edge_face
-            .get(&tshape_key(edge))
+            .get(&shape_key(edge))
             .cloned()
             .unwrap_or_default()
     }
@@ -471,19 +471,19 @@ impl ThruSections {
                                     let (nvf, nvl) = top_exp::vertices(&a_new_edge, false);
                                     if nvf.as_shape().is_same(vf.as_shape()) {
                                         self.my_vertex_index
-                                            .entry(tshape_key(vf.as_shape()))
+                                            .entry(shape_key(vf.as_shape()))
                                             .or_insert(a_sign * inde as i32);
                                     }
                                     if nvl.as_shape().is_same(vl.as_shape()) {
                                         self.my_vertex_index
-                                            .entry(tshape_key(vl.as_shape()))
+                                            .entry(shape_key(vl.as_shape()))
                                             .or_insert(a_sign * -(inde as i32));
                                     }
                                 }
                             }
                         }
                         self.my_edge_new_indices
-                            .insert(tshape_key(an_edge.as_shape()), i_list);
+                            .insert(shape_key(an_edge.as_shape()), i_list);
                     }
                     itw.next();
                 }
@@ -498,13 +498,13 @@ impl ThruSections {
                     inde += 1;
                     if let Ok(an_edge) = topods::edge(explo.current()) {
                         self.my_edge_new_indices
-                            .insert(tshape_key(an_edge.as_shape()), vec![inde]);
+                            .insert(shape_key(an_edge.as_shape()), vec![inde]);
                         let (v1, v2) = top_exp::vertices(&an_edge, false);
                         self.my_vertex_index
-                            .entry(tshape_key(v1.as_shape()))
+                            .entry(shape_key(v1.as_shape()))
                             .or_insert(inde as i32);
                         self.my_vertex_index
-                            .entry(tshape_key(v2.as_shape()))
+                            .entry(shape_key(v2.as_shape()))
                             .or_insert(-(inde as i32));
                         last_edge = an_edge;
                     }
@@ -605,7 +605,7 @@ impl ThruSections {
                     let idx = vf_map.find_index(&vd);
                     if idx > 0 {
                         for f in vf_map.find_from_index(idx) {
-                            faces2.push(tshape_key(f));
+                            faces2.push(shape_key(f));
                         }
                     }
                 } else {
@@ -613,7 +613,7 @@ impl ThruSections {
                     let idx = ef_map.find_index(&r2);
                     if idx > 0 {
                         for f in ef_map.find_from_index(idx) {
-                            faces2.push(tshape_key(f));
+                            faces2.push(shape_key(f));
                         }
                     }
                 }
@@ -623,9 +623,9 @@ impl ThruSections {
                     let idx = vf_map.find_index(&vd);
                     if idx > 0 {
                         for f in vf_map.find_from_index(idx) {
-                            if faces2.contains(&tshape_key(f)) {
+                            if faces2.contains(&shape_key(f)) {
                                 self.my_edge_face
-                                    .insert(tshape_key(e1.as_shape()), f.clone());
+                                    .insert(shape_key(e1.as_shape()), f.clone());
                                 break;
                             }
                         }
@@ -635,9 +635,9 @@ impl ThruSections {
                     let idx = ef_map.find_index(&r1);
                     if idx > 0 {
                         for f in ef_map.find_from_index(idx) {
-                            if faces2.contains(&tshape_key(f)) {
+                            if faces2.contains(&shape_key(f)) {
                                 self.my_edge_face
-                                    .insert(tshape_key(e1.as_shape()), f.clone());
+                                    .insert(shape_key(e1.as_shape()), f.clone());
                                 break;
                             }
                         }
@@ -859,7 +859,7 @@ impl ThruSections {
             bb.add(new_w1.as_shape(), edge1.reversed().as_shape())?;
             bb.add(new_w2.as_shape(), edge2.reversed().as_shape())?;
             self.my_edge_face
-                .insert(tshape_key(&first_edge), face.into_shape());
+                .insert(shape_key(&first_edge), face.into_shape());
         }
 
         if u_closed && w1_point && w2_point {
@@ -882,27 +882,23 @@ impl ThruSections {
         self.my_done = true;
 
         // SameParameter pass
-        let mut vertex_tol_map: HashMap<usize, (Vertex, f64)> = HashMap::new();
+        let mut vertex_tol_map: IndexedDataMapOfShape<f64> = IndexedDataMapOfShape::new();
         let mut explo = Explorer::new(&self.my_shape, ShapeEnum::Edge, ShapeEnum::Shape);
         while explo.more() {
-            if let Ok(cur_edge) = topods::edge(explo.current()) {
-                let _ = bb.same_range(&cur_edge, false);
-                let _ = bb.same_parameter(&cur_edge, false);
-                let tol = tool::tolerance_edge(&cur_edge);
-                if self.my_mutable_input {
-                    let _ = same_parameter_edge_ext(&cur_edge, tol, false);
-                } else if let Ok((_, new_tol)) = same_parameter_edge_ext(&cur_edge, tol, true) {
-                    if new_tol > 0.0 {
-                        let (v1, v2) = top_exp::vertices(&cur_edge, false);
-                        for v in [v1, v2] {
-                            if !v.as_shape().is_null() {
-                                let k = tshape_key(v.as_shape());
-                                let entry = vertex_tol_map.entry(k).or_insert((v.clone(), new_tol));
-                                if entry.1 < new_tol {
-                                    entry.1 = new_tol;
-                                }
-                            }
-                        }
+            let cur_edge = topods::edge(explo.current())?;
+            bb.same_range(&cur_edge, false)?;
+            bb.same_parameter(&cur_edge, false)?;
+            let tol = tool::tolerance_edge(&cur_edge);
+            if self.my_mutable_input {
+                same_parameter_edge(&cur_edge, tol)?;
+            } else {
+                let (_, new_tol) = same_parameter_edge_ext(&cur_edge, tol, true)?;
+                if new_tol > 0.0 {
+                    let (v1, v2) = top_exp::vertices(&cur_edge, false);
+                    for v in [v1, v2].iter().filter(|v| !v.is_null()) {
+                        let at = vertex_tol_map.add(v.as_shape(), new_tol);
+                        let most = vertex_tol_map.change_from_index(at);
+                        *most = most.max(new_tol);
                     }
                 }
             }
@@ -911,10 +907,12 @@ impl ThruSections {
 
         if !self.my_mutable_input && !vertex_tol_map.is_empty() {
             let mut reshaper = ReShape::new();
-            for (_, (v, new_tol)) in vertex_tol_map {
+            for i in 1..=vertex_tol_map.extent() {
+                let v = topods::vertex(vertex_tol_map.find_key(i))?;
+                let new_tol = *vertex_tol_map.find_from_index(i);
                 if tool::tolerance_vertex(&v) < new_tol {
                     let nv = v.empty_copied();
-                    let _ = bb.update_vertex_tol(&nv, new_tol);
+                    bb.update_vertex_tol(&nv, new_tol)?;
                     reshaper.replace(v.as_shape(), nv.as_shape());
                 }
             }

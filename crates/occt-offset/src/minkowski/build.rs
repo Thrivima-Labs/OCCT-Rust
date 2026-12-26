@@ -158,8 +158,7 @@ impl Maker<'_> {
         let mut ex = Explorer::find(f.as_shape(), ShapeEnum::Edge);
         while ex.more() {
             if let Ok(e) = Edge::try_from(ex.current().clone()) {
-                let _ = sfe.fix_add_pcurve_face(&e, &f, false, self.etol);
-                let _ = sfe.fix_same_parameter_face(&e, &f, self.etol);
+                crate::shell_builders::add_exact_pcurve(sfe, &e, &f, self.etol);
             }
             ex.next();
         }

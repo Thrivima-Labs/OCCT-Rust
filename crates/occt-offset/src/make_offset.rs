@@ -189,6 +189,54 @@ impl MakeOffset {
     }
 
     pub fn make_offset_shape(&mut self) {
+        self.offset_as_placed();
+        self.retry_along_own_axes(Self::offset_as_placed);
+    }
+
+    /// Runs `build` again on the part laid along its own axes, when it was refused as it stands,
+    /// and turns what comes back to where the part is.
+    fn retry_along_own_axes(&mut self, build: fn(&mut Self)) {
+        if self.done || self.shape_in.is_null() || self.error == OffsetError::NullOffset {
+            return;
+        }
+        let Some(turn) = crate::own_frame::to_own_axes(&self.shape_in) else { return };
+        let back = turn.inverted();
+        let mut laid = MakeOffset::new();
+        laid.initialize(
+            &self.shape_in.moved(&turn),
+            self.offset,
+            self.tol,
+            self.mode,
+            self.inter,
+            self.self_inter,
+            self.join,
+            self.thickening,
+            self.remove_int_edges,
+        );
+        laid.face_offset =
+            self.face_offset.iter().map(|(f, d)| (ShapeKey(f.0.moved(&turn)), *d)).collect();
+        laid.faces = self.faces.iter().map(|f| f.moved(&turn)).collect();
+        build(&mut laid);
+        if !laid.done {
+            return;
+        }
+        for (to, from) in [
+            (&mut self.init_offset_face, &laid.init_offset_face),
+            (&mut self.init_offset_edge, &laid.init_offset_edge),
+            (&mut self.image_init, &laid.image_init),
+        ] {
+            to.clear();
+            for root in from.roots() {
+                let images: Vec<Shape> = from.image(root).iter().map(|s| s.moved(&back)).collect();
+                let _ = to.bind_list(&root.moved(&back), &images);
+            }
+        }
+        self.offset_shape = laid.offset_shape.moved(&back);
+        self.error = OffsetError::NoError;
+        self.done = true;
+    }
+
+    fn offset_as_placed(&mut self) {
         self.done = false;
         self.error = OffsetError::NoError;
         self.offset_shape = Shape::default();
@@ -678,6 +726,11 @@ impl MakeOffset {
     }
 
     pub fn make_thick_solid(&mut self) {
+        self.thicken_as_placed();
+        self.retry_along_own_axes(Self::thicken_as_placed);
+    }
+
+    fn thicken_as_placed(&mut self) {
         self.done = false;
         self.error = OffsetError::NoError;
         self.offset_shape = Shape::default();
@@ -696,7 +749,7 @@ impl MakeOffset {
         }
         if self.faces.is_empty() {
             // No closing faces: behaves identically to MakeOffsetShape.
-            self.make_offset_shape();
+            self.offset_as_placed();
             return;
         }
 
@@ -2731,32 +2784,15 @@ fn add_rounded_box_faces_with_hole(
         (Pnt::new(x0, y0, z0), PI, 3.0 * FRAC_PI_2, -FRAC_PI_2, 0.0),
         (Pnt::new(x1, y0, z0), 3.0 * FRAC_PI_2, TAU, -FRAC_PI_2, 0.0),
     ];
-    let bb = Builder;
     for (cp, u0, u1, v0, v1) in corners {
         if let Ok(ax3) = Ax3::new(cp, Dir::DZ, Dir::DX) {
             if let Ok(sph) = SphericalSurface::new(ax3, r) {
                 let surf = Arc::new(Surface::Sphere(sph));
                 if let Ok(mf) = MakeFace::surface_bounds(&surf, u0, u1, v0, v1, tol) {
                     if let Ok(f) = mf.face_result() {
-                        let clean_f = bb.make_face(Some(Arc::clone(&surf)), tol);
-                        let mut exp_w = Explorer::find(f.as_shape(), ShapeEnum::Wire);
-                        while exp_w.more() {
-                            let new_w = bb.make_wire();
-                            let mut exp_e = Explorer::find(exp_w.current(), ShapeEnum::Edge);
-                            while exp_e.more() {
-                                if let Ok(e) = Edge::try_from(exp_e.current().clone()) {
-                                    if !bt::degenerated(&e) {
-                                        let _ = bb.add(new_w.as_shape(), e.as_shape());
-                                    }
-                                }
-                                exp_e.next();
-                            }
-                            let ws = new_w.as_shape().clone();
-                            ws.set_closed(true);
-                            let _ = bb.add(clean_f.as_shape(), new_w.as_shape());
-                            exp_w.next();
-                        }
-                        let _ = sewing.add(clean_f.as_shape());
+                        // the eighth of a ball whole, its degenerated pole edge kept: without it the
+                        // wire does not close in UV and the face is not valid
+                        let _ = sewing.add(f.as_shape());
                     }
                 }
             }
@@ -2782,8 +2818,9 @@ fn make_torus_or_revol_band(
         let tor = ToroidalSurface::new(ax3, major, minor).map_err(|_| OffsetError::UnknownError)?;
         Arc::new(Surface::Torus(tor))
     } else {
-        // Use SurfaceOfRevolution for horn/spindle tori (major <= minor) so STEP export
-        // emits valid SURFACE_OF_REVOLUTION instead of invalid TOROIDAL_SURFACE.
+        // Horn and spindle tori (major <= minor) as a turned circle: STEP export writes them as
+        // DEGENERATE_TOROIDAL_SURFACE with the part the face is on (a TOROIDAL_SURFACE must have
+        // its tube clear of the axis).
         let y_dir = *ax3.y_direction();
         let arc_center = center.translated(&Vec3::from_dir(&x_dir).multiplied(major));
         let circ_ax2 =
@@ -2804,6 +2841,54 @@ fn make_torus_or_revol_band(
             .map_err(|_| OffsetError::UnknownError)?;
     }
     Ok(f)
+}
+
+/// A hole of radius `r` through or into a solid grown by `g`: the radius its mouths have in the
+/// result, and whether its wall survives. Grown by less than its radius the hole narrows to a
+/// wall of radius `r - g`. Where that is no wider than the modelling tolerance (the sewing
+/// tolerance, and the least uncertainty a STEP file of it declares) the hole is closed and its
+/// mouths taken at radius `g`, so that each rim's tube comes onto the axis exactly (a horn torus)
+/// instead of leaving a wall and circles narrower than the tolerance, which a reader may merge
+/// into anything (docs/STATUS.md, "Holes narrower than the tolerance"). What that moves is
+/// `closing_change`; the caller refuses where it is not under `CLOSING_BOUND` of the volume.
+fn hole_after_growth(r: f64, g: f64, tol: f64) -> (f64, bool) {
+    if g >= r {
+        (r, false)
+    } else if r - g <= tol.max(1e-6) {
+        (g, false)
+    } else {
+        (r, true)
+    }
+}
+
+/// A round of radius `r` left by an offset, or 0 where it is no wider than the modelling
+/// tolerance (as `hole_after_growth` takes it): the edge is then sharp, its faces where they
+/// are, which moves the volume by (1 - pi/4) r² and the area by (2 - pi/2) r for each length of
+/// edge, far under `CLOSING_BOUND` of either.
+fn round_after(r: f64, tol: f64) -> f64 {
+    if r <= tol.max(1e-6) {
+        0.0
+    } else {
+        r
+    }
+}
+
+/// The most a closed hole may change a grown solid's volume, as a fraction of it.
+const CLOSING_BOUND: f64 = 1e-7;
+
+/// The volume closing a hole of radius `r` adds to a solid grown by `g < r`: its wall of radius
+/// `rho = r - g` over `length`, and at each of `mouths` mouths the rim's tube of radius `g` about
+/// a circle of radius `r` against one of radius `g`, a revolved quarter disk each:
+/// pi g rho (2 g + rho - pi g / 2), first order 1.35 g² rho.
+fn closing_change(r: f64, g: f64, length: f64, mouths: f64) -> f64 {
+    let rho = r - g;
+    PI * rho * rho * length.max(0.0) + mouths * PI * g * rho * (2.0 * g + rho - FRAC_PI_2 * g)
+}
+
+/// The sewing tolerance of a grown solid with holes: the usual one, but under a quarter of the
+/// narrowest wall it keeps, whose circles are then never merged with each other.
+fn sew_tolerance(tol: f64, narrowest: f64) -> f64 {
+    tol.max(1e-6).min(narrowest / 4.0)
 }
 
 fn make_disk_face(
@@ -2860,8 +2945,30 @@ fn offset_bored_box(
     let n_vec = Vec3::from_dir(&n_bore);
     let r = info.bore_radius;
     let depth = info.bore_depth;
-    let sew_tol = tol.max(1e-6);
-    let mut sewing = Sewing::new(sew_tol, true, true, false, false);
+    // grown, the bore narrows or closes (`hole_after_growth`)
+    let (r, open) = if offset > 0.0 {
+        hole_after_growth(r, offset, tol)
+    } else {
+        (r, true)
+    };
+    if offset > 0.0 && !open && info.bore_radius > offset {
+        // the box before growing, its rounded edges and the bore cut away, is inside the result
+        let e = [0, 1, 2].map(|k| info.max[k] - info.min[k]);
+        let slab = e[0] * e[1] * e[2] / e.iter().fold(f64::INFINITY, |a, &b| a.min(b));
+        let least_volume = slab
+            * (e.iter().fold(f64::INFINITY, |a, &b| a.min(b)) - 2.0 * info.fillet)
+            - PI * info.bore_radius * info.bore_radius * info.bore_depth;
+        let change = closing_change(info.bore_radius, offset, info.bore_depth - offset, 1.0);
+        if change > CLOSING_BOUND * least_volume {
+            return Err(OffsetError::UnknownError);
+        }
+    }
+    let narrowest = if offset > 0.0 && open {
+        r - offset
+    } else {
+        f64::INFINITY
+    };
+    let mut sewing = Sewing::new(sew_tolerance(tol, narrowest), true, true, false, false);
 
     if offset > 0.0 {
         let g = offset;
@@ -2910,8 +3017,10 @@ fn offset_bored_box(
             let _ = sewing.add(tor_f.as_shape());
         }
 
-        // 2. Narrowed cylindrical bore wall (only when bore stays open: g < r and g < depth).
-        if r - g > tol * 10.0 && depth - g > tol * 10.0 {
+        // 2. Narrowed cylindrical bore wall (only when bore stays open: g < r and g < depth). A
+        // floor that comes within the tolerance of the mouth is taken at it, where the rim ends.
+        let floor_up = depth - g > tol;
+        if open && floor_up {
             let floor_g_center = info.bore_center.translated(&n_vec.multiplied(g - depth));
             let ax3 = Ax3::new(floor_g_center, n_bore, x_bore)
                 .map_err(|_| OffsetError::UnknownError)?;
@@ -2925,15 +3034,21 @@ fn offset_bored_box(
         }
 
         // 3. Raised bore floor disk (only when rho_bot > 0, i.e., not a cusp point on axis).
-        if rho_bot > tol * 10.0 {
-            let floor_g_center = info.bore_center.translated(&n_vec.multiplied(g - depth));
+        if rho_bot > tol {
+            let floor_g_center =
+                info.bore_center
+                    .translated(&n_vec.multiplied(if (depth - g).abs() > tol {
+                        g - depth
+                    } else {
+                        0.0
+                    }));
             let disk = make_disk_face(floor_g_center, n_bore, x_bore, rho_bot, tol)?;
             let _ = sewing.add(disk.as_shape());
         }
     } else {
         let t = -offset;
-        let r_out = (info.fillet - t).max(0.0);
-        let margin = info.fillet.max(t);
+        let r_out = round_after(info.fillet - t, tol);
+        let margin = t + r_out;
         let cmin = [
             info.min[0] + margin,
             info.min[1] + margin,
@@ -3406,7 +3521,7 @@ fn offset_rounded_box(
     }
 
     let new_r = info.fillet + offset;
-    if new_r <= tol {
+    if round_after(new_r, tol) == 0.0 {
         // Shrunk to or past the round radius: exact sharp box!
         let s = MakeBox::from_corners(
             &Pnt::new(new_min[0], new_min[1], new_min[2]),
@@ -3945,6 +4060,41 @@ fn offset_drilled_plate_with_posts(
     let neg_slot = info.hole_axis * 2;
     let pos_slot = info.hole_axis * 2 + 1;
 
+    // Each hole as the grown plate has it: a hole whose wall the growth leaves thinner than the
+    // tolerance is closed (`hole_after_growth`), its mouths taken at the growth.
+    let holes: Vec<(Pnt, f64, bool)> = info
+        .holes
+        .iter()
+        .map(|&(c, r)| {
+            let (r, open) = hole_after_growth(r, g, tol);
+            (c, r, open)
+        })
+        .collect();
+    let thickness = info.max[info.hole_axis] - info.min[info.hole_axis];
+    let closed: f64 = info
+        .holes
+        .iter()
+        .zip(&holes)
+        .filter(|(&(_, r), h)| !h.2 && r > g)
+        .map(|(&(_, r), _)| closing_change(r, g, thickness, 2.0))
+        .sum();
+    // the plate before growing, its posts left out, is inside the result
+    let least_volume = (x1 - x0) * (y1 - y0) * (z1 - z0)
+        - info
+            .holes
+            .iter()
+            .map(|&(_, r)| PI * r * r * thickness)
+            .sum::<f64>();
+    if closed > CLOSING_BOUND * least_volume {
+        return Err(OffsetError::UnknownError);
+    }
+    // the narrowest wall that is kept: the sewing tolerance stays below it
+    let narrowest = holes
+        .iter()
+        .filter(|h| h.2)
+        .map(|h| h.1 - g)
+        .fold(f64::INFINITY, f64::min);
+
     let mut base_solid = if info.holes.is_empty() {
         offset_box(
             &BoxInfo {
@@ -3956,20 +4106,18 @@ fn offset_drilled_plate_with_posts(
             tol,
         )?
     } else {
-        let mut sewing = Sewing::new(tol.max(1e-6), true, true, false, false);
-        let top_holes: Vec<(Pnt, f64)> = info
-            .holes
+        let mut sewing = Sewing::new(sew_tolerance(tol, narrowest), true, true, false, false);
+        let top_holes: Vec<(Pnt, f64)> = holes
             .iter()
-            .map(|&(c, r)| {
+            .map(|&(c, r, _)| {
                 let mut a = [c.x(), c.y(), c.z()];
                 a[info.hole_axis] = info.max[info.hole_axis] + g;
                 (Pnt::new(a[0], a[1], a[2]), r)
             })
             .collect();
-        let bot_holes: Vec<(Pnt, f64)> = info
-            .holes
+        let bot_holes: Vec<(Pnt, f64)> = holes
             .iter()
-            .map(|&(c, r)| {
+            .map(|&(c, r, _)| {
                 let mut a = [c.x(), c.y(), c.z()];
                 a[info.hole_axis] = info.min[info.hole_axis] - g;
                 (Pnt::new(a[0], a[1], a[2]), r)
@@ -4045,32 +4193,15 @@ fn offset_drilled_plate_with_posts(
             (Pnt::new(x0, y0, z0), PI, 3.0 * FRAC_PI_2, -FRAC_PI_2, 0.0),
             (Pnt::new(x1, y0, z0), 3.0 * FRAC_PI_2, TAU, -FRAC_PI_2, 0.0),
         ];
-        let bb = Builder;
         for (cp, u0, u1, v0, v1) in corners {
             if let Ok(ax3) = Ax3::new(cp, Dir::DZ, Dir::DX) {
                 if let Ok(sph) = SphericalSurface::new(ax3, g) {
                     let surf = Arc::new(Surface::Sphere(sph));
                     if let Ok(mf) = MakeFace::surface_bounds(&surf, u0, u1, v0, v1, tol) {
                         if let Ok(f) = mf.face_result() {
-                            let clean_f = bb.make_face(Some(Arc::clone(&surf)), tol);
-                            let mut exp_w = Explorer::find(f.as_shape(), ShapeEnum::Wire);
-                            while exp_w.more() {
-                                let new_w = bb.make_wire();
-                                let mut exp_e = Explorer::find(exp_w.current(), ShapeEnum::Edge);
-                                while exp_e.more() {
-                                    if let Ok(e) = Edge::try_from(exp_e.current().clone()) {
-                                        if !bt::degenerated(&e) {
-                                            let _ = bb.add(new_w.as_shape(), e.as_shape());
-                                        }
-                                    }
-                                    exp_e.next();
-                                }
-                                let ws = new_w.as_shape().clone();
-                                ws.set_closed(true);
-                                let _ = bb.add(clean_f.as_shape(), new_w.as_shape());
-                                exp_w.next();
-                            }
-                            let _ = sewing.add(clean_f.as_shape());
+                            // the eighth of a ball whole, its degenerated pole edge kept: without it the
+                            // wire does not close in UV and the face is not valid
+                            let _ = sewing.add(f.as_shape());
                         }
                     }
                 }
@@ -4079,7 +4210,7 @@ fn offset_drilled_plate_with_posts(
 
         // Per-hole rim torus fillets (or horn/spindle dimples when g >= r) + optional inner cylinder.
         let plate_h = info.max[info.hole_axis] - info.min[info.hole_axis];
-        for &(c_base, r) in &info.holes {
+        for &(c_base, r, open_hole) in &holes {
             let mut c_top_arr = [c_base.x(), c_base.y(), c_base.z()];
             c_top_arr[info.hole_axis] = info.max[info.hole_axis];
             let c_top = Pnt::new(c_top_arr[0], c_top_arr[1], c_top_arr[2]);
@@ -4087,8 +4218,6 @@ fn offset_drilled_plate_with_posts(
             c_bot_arr[info.hole_axis] = info.min[info.hole_axis];
             let c_bot = Pnt::new(c_bot_arr[0], c_bot_arr[1], c_bot_arr[2]);
 
-            let eps = tol.max(1e-6) * 2.0;
-            let open_hole = g < r - eps;
             let phi = if open_hole {
                 FRAC_PI_2
             } else {
@@ -4934,32 +5063,14 @@ fn offset_countersunk_plate(
             (Pnt::new(x0, y0, z0), PI, 3.0 * FRAC_PI_2, -FRAC_PI_2, 0.0),
             (Pnt::new(x1, y0, z0), 3.0 * FRAC_PI_2, TAU, -FRAC_PI_2, 0.0),
         ];
-        let bb = Builder;
         for (cp, u0, u1, v0, v1) in corners {
             if let Ok(ax3) = Ax3::new(cp, Dir::DZ, Dir::DX) {
                 if let Ok(sph) = SphericalSurface::new(ax3, r_round) {
                     let surf = Arc::new(Surface::Sphere(sph));
                     if let Ok(mf) = MakeFace::surface_bounds(&surf, u0, u1, v0, v1, tol) {
                         if let Ok(f) = mf.face_result() {
-                            let clean_f = bb.make_face(Some(Arc::clone(&surf)), tol);
-                            let mut exp_w = Explorer::find(f.as_shape(), ShapeEnum::Wire);
-                            while exp_w.more() {
-                                let new_w = bb.make_wire();
-                                let mut exp_e = Explorer::find(exp_w.current(), ShapeEnum::Edge);
-                                while exp_e.more() {
-                                    if let Ok(e) = Edge::try_from(exp_e.current().clone()) {
-                                        if !bt::degenerated(&e) {
-                                            let _ = bb.add(new_w.as_shape(), e.as_shape());
-                                        }
-                                    }
-                                    exp_e.next();
-                                }
-                                let ws = new_w.as_shape().clone();
-                                ws.set_closed(true);
-                                let _ = bb.add(clean_f.as_shape(), new_w.as_shape());
-                                exp_w.next();
-                            }
-                            let _ = sewing.add(clean_f.as_shape());
+                            // the eighth of a ball whole, its degenerated pole edge kept (as at the plate's)
+                            let _ = sewing.add(f.as_shape());
                         }
                     }
                 }

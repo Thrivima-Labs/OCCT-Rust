@@ -33,12 +33,28 @@ Polyhedron::from_loops(loops: &[Vec<V3>]) -> Result<Polyhedron, String>  // corn
 Polyhedron::cuboid(lo: V3, hi: V3) -> Polyhedron
 Polyhedron::prism(frame: &planar::Frame, profile: &[P2], z0: f64, z1: f64) -> Result<Polyhedron, String>
 Polyhedron::check(&self) -> Result<(), String>            // closed, convex, faces planar
+// a blank of revolution about z less what a convex polyhedron passes through (gear cutting)
+pub fn cut_revolved_blank(blank: &poly::RevolvedBlank, tool: &poly::Polyhedron, motion: &CompoundMotion,
+                          t0: f64, t1: f64) -> Result<Shape, EnvelopeError>;
+pub fn cut_revolved_blank_report(/* same */) -> Result<(Shape, assemble::Report), EnvelopeError>;
+pub struct poly::RevolvedBlank { profile: Vec<[f64; 2]> /* (ρ, z) polygon, turned about z */ }
+RevolvedBlank::sd(&self, x: V3) -> f64                    // signed distance, negative inside
 // a blank of revolution about z cut by a worm's thread turning in mesh with it, over whole turns
 pub fn sweep_hob(h: &hob::Hob) -> Result<Shape, EnvelopeError>;
 pub fn sweep_hob_report(h: &hob::Hob) -> Result<(Shape, assemble::Report), EnvelopeError>;
 pub struct hob::Worm { axis_y, axis_z, lead_per_radian, r_root, r_tip, r_pitch, half_width,
                        flank_angle, x0, x1: f64 }      // axis along x through (0, axis_y, axis_z)
 pub struct hob::Hob { worm: Worm, teeth: usize, blank: Vec<[f64; 2]> /* (ρ, z) polygon */, t0, t1: f64 }
+// the same by a worm on a cone (a spiroid gear), or on a cylinder, the contact charted along the worm
+pub fn sweep_tapered_hob(h: &hob_taper::TaperedHob) -> Result<Shape, EnvelopeError>;
+pub fn sweep_tapered_hob_report(/* same */) -> Result<(Shape, assemble::Report), EnvelopeError>;
+pub struct hob_taper::TaperedWorm { axis_y, axis_z, lead_per_radian, r_pitch /* at x = 0 */, taper_angle,
+                       below, above, half_width, flank_angle, x0, x1: f64 }
+pub struct hob_taper::TaperedHob { worm: TaperedWorm, teeth, blank, t0, t1 }   // From<&hob::Hob>
+// the solid the worm's thread itself passes through, cut off at x0 and x1, seen from the gear
+pub fn sweep_thread(s: &thread_sweep::ThreadSweep) -> Result<Shape, EnvelopeError>;
+pub fn sweep_thread_report(/* same */) -> Result<(Shape, assemble::Report), EnvelopeError>;
+pub struct thread_sweep::ThreadSweep { worm: TaperedWorm, teeth: usize, t0, t1: f64 }
 
 // the motion: plain numbers, steps applied in order, one parameter t
 CompoundMotion::new().turn(origin: V3, axis: V3, rate: f64)   // turn by rate·t about the line
@@ -73,6 +89,10 @@ impl occt_motion::RigidMotion for CompoundMotion { /* pose, twist, twist_d1, ste
 CompoundMotion::twist_d1(&self, t) -> ((V3, V3), (V3, V3))      // (ω, v₀), (ω̇, v̇₀)
 CompoundMotion::composed(&self) -> Option<occt_motion::Composed>
 CompoundMotion::speed_bound(&self, x: V3, tmax: f64) -> f64
+// proved from the steps alone, for |t| ≤ tmax and every point within `slack`:
+CompoundMotion::body_speed_bound(&self, p: V3, slack: f64, tmax: f64) -> f64          // |d/dt M(t)p|
+CompoundMotion::pull_back_bounds(&self, x: V3, slack: f64, tmax: f64) -> (f64, f64, f64) // |ṗ|, |p̈|, |p⃛| of M(t)⁻¹x
+EnvelopeError::with_note(self, note: &str) -> EnvelopeError
 ```
 
 ## Method
@@ -81,7 +101,20 @@ CompoundMotion::speed_bound(&self, x: V3, tmax: f64) -> f64
   the corners' paths (exact arcs), the sides' envelopes (the foot of the perpendicular from the
   instantaneous centre, fitted), the end poses' sides; cut at every crossing, each piece classified by
   the exact membership test, kept loops built into planar faces (several pieces become a compound)
-  and extruded. Workpieces spanned by the tool are combined section by section.
+  and extruded. Workpieces spanned by the tool are combined section by section. Under a steady
+  turn (one turn about a line square to the plane, as `simplified()` leaves coaxial turns) every
+  path and envelope is a circle about the centre, taken by angle as an exact arc. Candidates that
+  run over each other along a stretch (the far corners of a tool symmetric about a line through
+  the centre share a circle) are cut where each one's ends lie on the other (analytic curves that
+  agree along an interval agree as far as both run), and the later one's repeated stretch is
+  dropped; it used to be refused.
+- **Steady motions** (`api.rs`): a tool this crate reads (prism, ring torus, convex polyhedron) is
+  swept by its own route first, exact or fitted to 1e-10 of the size; under a steady motion (a
+  slide, a turn or a screw, however composed: `occt_motion`'s classifier) any other closed B-rep
+  tool, and whatever these routes refuse, goes to `occt_solidsweep::sweep_solid` over the steady
+  form's range. That route fits to 1e-9 (profiles) and 1e-7 (envelope edges) of the size and
+  certifies the volume to 1e-6: through it a box turned about an outside axis came 1.2e-9 and a
+  torus slid along its axis 7.7e-8 from their closed forms, against 1e-13 here, hence the order.
 - **Canal** (`canal.rs`): a ring torus is a ball swept round a circle, so its sweep is `Σ ⊕ B_r` with
   `Σ` the surface the spine circle sweeps, `σ(θ, t) = M(t) c(θ)`. The envelope is closed-form: the
   offsets `σ ± r n` and the half-tori at the end poses, glued into a closed *raw boundary* with an exact
@@ -157,16 +190,24 @@ surface ≤ 9e-10, curve ≤ 4.5e-8 absolute, edge tolerance ≤ 1e-7).
 | ring torus with simple conical points | the raw boundary is built (blown up); the crossed tumbles are still refused at a swallowtail tip beside the conical point whose continuation is not accurate enough |
 | ring torus whose sheets cross at small angles (down to sin ≈ 1e-6) | built when the crossing is certified in space (`near-orthogonal` tumbles) |
 | blank of revolution hobbed by a worm whose flanks' contact stays finite over the blank (worm wheel) | built, matches two kernels to 1e-9 |
-| hob whose flanks' contact runs off to infinity across the blank (helicon) | refused |
+| hob whose flanks' contact runs off to infinity across the blank (helicon), worm on a cone (spiroid) | built (`hob_taper`), the volume within 2e-9 of an integral that uses no envelopes |
+| face gear whose teeth the worm just begins to undercut at a rim of the blank (the public spiroid with a taper of 2.7° to 3.9°; those tried from 1° to 2.6° and from 4° to 5° build) | refused: the flank's cusp leaves a sliver (8e-5 wide at 3°) that the trimming's side steps pass over |
+| hob whose flanks' two contacts meet inside the blank (a face gear far from `teeth · lead = axis_y`) | refused (`Unsupported`) |
 | convex polyhedron, any compound motion (tumbling cube, prisms under crossed axes) | built when every step is vouched for; the tumbling cube passes |
-| a face sliding in its own plane at an instant (straight bevel pinion tooth at mid-mesh) | refused (`Unsupported`, names the time) |
-| hypoid pinion tooth | refused: the sheets of its long edges run nearly along each other, and a crossing piece cannot be classified |
-| non-convex polyhedra, spiroid gears, tapered threads | refused (`Unsupported`) |
+| convex polyhedron cutting a blank of revolution (`cut_revolved_blank`: bevel and hypoid gears) | built when every step is vouched for; tool parts certified never to reach the blank are not swept; the hypoid passes |
+| a face sliding in its own plane at an instant, on a part that reaches the work (`sweep_polyhedron` of the whole bevel tooth) | refused (`Unsupported`, names the time) |
+| a worm's thread, straight or tapered, with its ends, swept as a solid in mesh (`sweep_thread`) | built where every crossing's end can be placed; the public case's volume within 5e-9 of an integral that uses no envelopes |
+| the same where two contacts with the gear meet on the thread (tried: `teeth` 24 or 40 for `axis_y = 30`, `axis_y = 28`, a left-hand lead) | refused (`Unsupported`) |
+| the same where a crossing's end is not certain to 1e-8 of the size (tried: x to 38 or 45 for 30..40, 1.3 turns, 0.2 to 1.2 turns, a taper of −3° with a pitch radius of 10) | refused, names the place |
+| non-convex polyhedra | refused (`Unsupported`) |
 
 ## Tests
 
-`cargo test --release -p occt-envelope`: 39 pass (the torus tumble at tube ×1.105; the tumbling cube, directly and through
-`sweep_solid` from a box; a cube slid aslant in closed form; the bevel tooth's refusal; worm wheel against the two-kernel mean, coaxial turns, near-orthogonal and the tube ×1.1 tumbles included) — known volumes for prisms turned about a corner and
+`cargo test --release -p occt-envelope`: 77 pass, 4 studies ignored (a cylinder under a steady turn through occt-solidsweep; the pulled-back derivatives against differences and their proved bounds; a centred box turned about an outside axis, one
+turn and coaxial turns, and the same overlap through the general planar route, against the closed
+form; the torus tumble at tube ×1.105, and at ×1.11, ×1.13, ×1.15 on
+the fine scan; the bevel and hypoid gears cut from their blanks; the tumbling cube, directly and through
+`sweep_solid` from a box; a cube slid aslant in closed form; the bevel tooth's refusal; worm wheel against the two-kernel mean, coaxial turns, near-orthogonal and the tube ×1.1 tumbles included; the ranges of `bounds.rs` against points, and what they prove about 300 random worms against dense samples; a thread's sweep: its raw boundary closed, its contact conditions at boundary points found by bisection, a node left out noticed, volumes) — known volumes for prisms turned about a corner and
 about an outside axis, a plate cut by a turning bar (compound of two solids), a torus slid along its
 axis (volume and area to 1e-8, also through `sweep_solid` from an `occt-prim` torus), the motion's
 second derivative, the sheets' closed-form derivatives, the conical-point layout of the crossed tumble
@@ -186,17 +227,28 @@ two-kernel consensus to 1e-9 (optimised builds only: about 3 minutes unoptimised
 | swept/tumbling-torus-crossed-reverse | refused (a trimming-curve piece classifies inconsistently) | 1.0 s |
 | swept/tumbling-torus-near-orthogonal, -thick | built (unsettled; agree with leancad to 2e-11 / 5e-11 through STEP) | 1 s |
 | swept/worm-wheel-hobbed-by-its-worm | pass (volume 8.8e-10, area 1.5e-9 from the two-kernel mean, through STEP) | 7 s |
-| swept/helicon-face-gear-hobbed-by-its-worm | refused (flank contact runs off to infinity across the ring) | 0.1 s |
+| swept/helicon-face-gear-hobbed-by-its-worm | built (volume 18610.422485, area 13235.171772; the integral without envelopes gives 18610.422486) | 4.3 s |
+| swept/spiroid-face-gear-hobbed-by-its-worm | built (volume 19123.820577, area 13497.013349; the integral gives 19123.820574) | 4.4 s |
+| swept/tapered-thread-turned-once-in-mesh | built (volume 4167.161063, area 3530.255920 through STEP; the integral gives 4167.161042) | 4.1 s |
 | swept/plus-cut-wheel (planar, prism Boolean) | pass | 0.6 s (was 9.7 s) |
 | swept/tumbling-cube | pass (volume 2.6e-10, area 6.0e-10 from the two-kernel consensus, through STEP) | 1.2 s |
-| swept/straight-bevel-gear-cut-by-its-pinion | refused (a face slides in its own plane at t = 0) | 0.2 s |
-| swept/hypoid-gear-cut-by-its-pinion | refused (a crossing piece on an edge sheet cannot be classified) | 0.8 s |
+| swept/straight-bevel-gear-cut-by-its-pinion | built (unsettled: volume 11803.804464, area 5510.103282; integrating the membership test along lines gives 11803.81) | 0.7 s |
+| swept/hypoid-gear-cut-by-its-pinion | pass (volume 4.1e-10, area 1.0e-9 from the two-kernel consensus, through STEP) | 3.0 s |
 
 Times come from a shared machine under load (load average 12 to 20 on 16 cores). The tip charts
 and the exact solves on soft crossing segments cost about 0.3 to 1 s per tumbling case. Planar
 classification asks only the sign of the swept set's signed distance. Its scan over `t` is
 certified by `CompoundMotion::speed_bound` (a bound on the pulled-back point's speed), so where
 the distance is positive it steps ahead as far as the bound proves the distance stays positive.
+
+A hobbed gear's test (`thread.rs`, `Thread::reaches`) used to be the least of 96 samples a turn of
+the worm, each dip refined: a dip between two samples could be missed, and a swept point kept. It
+is now proved: carried through the frame the two axes stand still in, a point is clear of the thread
+over a window of `t` where one of the thread's bounding functions stays positive, by its value and
+slope in the middle and a bound on its second derivative; other windows are halved. A point that
+cannot be settled refuses the solid (`Doubts`). On the worm wheel every sampled answer had been
+right (all 11,180 "not reached" ones proved, and the STEP file is unchanged byte for byte); the
+proof costs less than the samples did (4.8 s of CPU for the case against 6.1 s, side by side).
 
 ## Robustness round the public numbers
 
@@ -213,21 +265,90 @@ it now fits polynomials in the distance to the end by least squares to nodes thr
 dense, each weighted by its accuracy in space, and compares degrees 4 and 3. Both build now,
 and a fine scan of the torus tumble over tube ×1.08 … ×1.1075 in steps of 0.0025 (volumes by
 `volume_properties_eps` 1e-9) has volume third differences constant at 6.4e-8 to 1e-9 and area
-third differences at −1.0e-7 to 4e-9: no step in the curve where the trimming changes. Tube
-×1.1035 and beyond (×1.11 included) still refuse, the end uncertain to 1.1e-8 against 1e-8:
-there the accurate nodes span only a factor 4.4 in distance, their error growing as 1/r². A
-blown-up system for the end, `(F(m + r e) − F(m − r e)) / r = 0` in a chart across the glue,
-would grow only as 1/r. `a_tube_past_the_bench_builds_on_its_smooth_curve` locks in ×1.105.
+third differences at −1.0e-7 to 4e-9: no step in the curve where the trimming changes. Past it
+the margin was thin: ×1.1095, ×1.11, ×1.12 and ×1.13 refused, the end uncertain to 1.0–1.1e-8
+against 1e-8, and ×1.14, ×1.15 refused classifying a piece.
+
+*The blown-up system does not apply there.* These ends are where the envelope's cuspidal edge
+meets the end pose's characteristic, on the G1 glue to the end cap: one patch parameter runs to
+the glue as r², the other as r. The two sheets' tangent planes agree along the whole glue, so the
+first-order blown-up system `(F(m + r e) − F(m − r e)) / r` vanishes at every glue point, not only
+at the end: it does not fix the end, and its nodes' error still grows as 1/r².
+
+*The cause, and the fix.* The crossing's run on that pair of patches starts at a periodic seam a
+few thousandths from the end, so the accurate nodes spanned only a factor 4.4 in distance. Nodes
+now walk on past the run's start, across sides whose formula carries on into the glued patch
+(checked in space to 1e-12 of the size), on the same branch (no jump wider than the stride), out to
+r = 0.05; the fit is degree 5 against degree 4 over 16 times the lowest node's distance (of the
+degree/span pairs tried, the smallest worst uncertainty: 5.1e-10). Ends across ×1.08 … ×1.15 are
+now placed to 6.3e-10 or better, a sixteenth of the 1e-8 allowed.
+
+*×1.14 and ×1.15* refused for another reason: the canal's membership test sampled the path (4000
+times, a margin of 1.25 on the sampled twist), and put a sheet point 7e-10 outside. It is now
+certified: a walk over t stepping by f/V (Lipschitz, V bounding the pulled-back point's speed) or,
+where longer, by a tangent parabola whose bend is bounded by c₂ = V²·max(1/r, 2/s) + A (the
+circle-distance Hessian's eigenvalues are 0, 1/ρ and (s − R)/(ρ s); A bounds the pulled-back
+point's acceleration), capped at s/(2V). That cost 2.7–3.2 s per tumble against 1.7 s.
+
+*Cheaper, and proved throughout.* The twist maxima behind V and A were sampled (4000 times, a
+margin of 1.25): not a proof. `CompoundMotion::pull_back_bounds(x, slack, tmax)` now bounds |ṗ|,
+|p̈| and |p⃛| of p = M(t)⁻¹x from the steps alone (M⁻¹ as a compound motion; each turn adds
+|ω|d to the speed, ω²d + 2|ω|V to the acceleration, |ω|³d + 3ω²V + 3|ω|A to the jerk). The torus
+walk uses the local speed over a window W, |ṗ(t)| + A·W, in both steps, the window doubling while
+the proved step fills it. The polyhedron walk has each face's exact bend n_j·p̈(t) and, over a
+window, f_j(t + τ) ≥ f + f′τ + (n_j·p̈ − J·W)τ²/2; near the tangential minima classification asks
+about, that is the minimum's own bend. Trimming also asks each sample's verdict at each normal
+step once (it asked up to four times). Optimised builds, same results to the last digit:
+
+| case | before (round 6) | now |
+|---|---|---|
+| tumbling-torus-half-turn | 0.93 s | 0.60 s |
+| tumbling-torus-thin | 2.62 s | 1.88 s |
+| tumbling-torus | 2.17 s | 1.66 s |
+| tumbling-cube | 1.70 s | 1.24 s |
+| hypoid (cut) | 2.16 s | 1.20 s |
+| straight bevel (cut) | 0.58 s | 0.43 s |
+
+(the hypoid's walk steps 1.35M → 0.19M, its membership calls 35.6k → 11.9k; the SSI no longer
+pairs the blank's triangles with each other, the blank being one embedded surface
+(`RawShell::embedded`), nor seeds from triangles farther outside the blank than eight mean
+edges.)
+
+*Pose cache, face boxes once.* Profiles of the slowest cases (one thread) put 27% of a
+tumbling torus in the canal sheets' frames, each evaluation recomputing every step's sine and
+cosine. `CompoundMotion::turns_at(t)` gives each step's `(sin, cos)`, and `apply_d1_with` /
+`apply_vec_with` use them through `rotate_vec_sc`, the arithmetic `rotate_vec` itself ends in:
+the canal keeps the poses per thread by `t`'s bits (one context at a time, cleared at 16384), since
+a surface fit's rows run over the spine angle and each visits the same times: counted on the
+half and full turns, 1.7M and 10.5M frames need 0.65M and 1.9M poses (a one-pose cache missed
+82% and 70%). Its outputs are the same to the bit (tori half, thin, torus, full; hypoid, cube, worm wheel compared whole). Face boxes are
+computed once per face. Not done: the worm wheel's face boxes are dominated by golden-section
+refinements (about 80k, some 4.8M curve points), because near-flat coordinates sampled at
+rounding noise make many samples local extremes. Skipping them needs a proved bound on the
+coordinate's bend between samples, or the box stops being exact. Caching the 257 samples per
+edge for its other side saves 1.5%.
+
+The scan over ×1.08 … ×1.15 in steps of 0.0025 (29 tubes, `volume_properties_eps` 1e-9) all build:
 
 | tube × | volume | area |
 |---|---|---|
 | 1.0800 | 27.691343612899 | 61.643142181335 |
-| 1.0850 | 27.845646148372 | 61.798920749816 |
 | 1.0900 | 28.000338389055 | 61.954906206755 |
-| 1.0950 | 28.155420851126 | 62.111097723244 |
 | 1.1000 | 28.310894048705 | 62.267494481946 |
 | 1.1050 | 28.466758493911 | 62.424095695923 |
 | 1.1075 | 28.544837593877 | 62.502472731314 |
+| 1.1100 | 28.623014696914 | 62.580900593984 |
+| 1.1125 | 28.701289866497 | 62.659379189490 |
+| 1.1200 | 28.936704407564 | 62.895118472500 |
+| 1.1300 | 29.251967225006 | 63.210142376261 |
+| 1.1400 | 29.568807165581 | 63.525966843592 |
+| 1.1500 | 29.887228219041 | 63.842586686693 |
+
+Volume third differences over the 29 lie in 6.19e-8 … 6.47e-8, area third differences in
+−1.05e-7 … −7.4e-8: one smooth curve, no step where the trimming changes.
+
+`a_tube_past_the_bench_builds_on_its_smooth_curve` locks in ×1.105, and
+`tubes_to_one_fifteen_build_on_the_scan` ×1.11, ×1.13 and ×1.15 against this table.
 
 The sweep found three refusals with general causes, now fixed:
 
@@ -237,9 +358,302 @@ The sweep found three refusals with general causes, now fixed:
 
 `tumbles_round_their_public_numbers` locks the first two in.
 
+## Crossed tumbles (round 8)
+
+*Cuspidal edges and tips from their own equations* (`canal/cusp.rs`). An offset sheet
+`x = σ + k n` keeps σ's normal, so `x_θ × x_t = D n` with `D = (x_θ × x_t)·n` closed-form
+(`sheet_jac`). The cuspidal edge is `D = 0` (a simple zero: the sheet's orientation flips across
+it). A swallowtail tip is where the Jacobian's kernel `κ` is tangent to the edge: `∇D·κ = 0`.
+Tips solve by Newton with `D` at 1e-16 and the tangency at 1e-10 (∇D by differences, step 1e-6:
+closed-form second derivatives would remove that floor). Forward: two tips on the inner sheet
+away from the conical point, at (θ, t) = (0.32514344, 0.27496233) and (2.97299855, 0.62270863);
+the crossings' polynomial continuation had put them 6e-8 (θ) and 1e-7 (v) off. Reverse: six on
+the inner sheet and one on the outer (the probe test, `--ignored`, lists them). Not yet used by
+the build.
+
+*Forward builds.* Its refusal at a tip beside the conical point was a side error, not accuracy:
+the face is a sliver (1.1e-6 across its chart, in a cell 0.04 wide, its crossing hugging the
+cusp), and the graph chart's side was set from a probe placed by the cell's size, which missed
+the face. The side now comes from the face's own loop. 8 tip faces; surface error 6.2e-10, curve
+1.0e-9, edges 1e-7; volume 16.610999701619 (gprop, eps 1e-9) against 16.61099981025777 through
+STEP in the harness (1.1e-7 apart, within the bound area × curve error ≈ 8e-8 to 1e-7). 30–55 s,
+most of it the graded tip fits. Tightening (4× and 16×, the test-only `assemble::FIT_SCALE` in the
+ignored study `forward_crossed_tumble_tightening`) is refused: the graded
+graph-chart fits stall at 1.9e-10 and 4.7e-11 past 5000 × 150 spans. So forward is accurate to
+about 1e-7, not 1e-9; better needs the cusp-regular chart below.
+
+*Reverse.* A crossing next to a tip was traced twice (a continuation came back across the glue
+it left by; tips 6e-7 apart), which kept the tip cell refusing at every size. Duplicates are now
+dropped (`ssi::same_curve`), decided from the crossing equations rather than from how near the
+polylines run (two true crossings can run 1e-5 apart, the sides of a sliver): at nodes of one
+trace the parameter the crossing moves fastest along is fixed, the square system is solved from
+both traces, and Kantorovich's bounds (β = ‖J⁻¹‖, L the Jacobian's Lipschitz constant, residual
+r: each solution within 2βr of a root, roots at least 2/(βL) apart) say one root or two. A node
+where they cannot (β²Lr > 1/4) decides nothing. One root is a regular point of the crossing set,
+on one branch, so two traces through it are one branch; a node saying two and none saying one
+makes two curves; anything else is refused. On reverse the double trace runs wholly next to the
+tip (β 1e6 to 2e7 at its inner nodes): it is decided at its glue end (β 8e4, d 4e-11 against
+δ 4e-9 and a uniqueness radius 6e-7). L is measured by differences (over 1e-7 along each
+parameter, both ways) and doubled, not bounded: the test is strong numerical evidence, not a
+proof. The polylines' own test (each within 1e-3, normalised, of the other along its whole
+length) only rejects; ends that differ by up to that much are the junction step's to settle
+(below), not this test's. Tests: the double trace on reverse, two crossings 1e-5 apart kept as
+two, one traced twice taken as one, and crossings 1e-12 apart (too near tangent) refused.
+
+*Reverse's junction (round 9).* The next refusal was "a crossing curve on patch 16 ends inside it
+(curve 22 side 0 at (8.0922, 0.1863))": curve 22 runs from the tip at (θ 1.8311, t 1.0781) to the
+glue at u = 8.13617, and the curve it goes on as across the glue (curve 24, patches 16–21) had
+placed that end 5.8e-8 (normalised) away. Both are certified roots: next to the tip the equations
+are ill conditioned (β ≈ 8e4), and the march's tolerance, 1e-12 of the size, leaves β times that
+in the parameters (the point in space is fixed far better). Where a continuation turns out to
+double a curve traced before, the junction is now solved on the glue from the crossing's own
+equations (`ssi::junction`: the three equations and the side's parameter, Newton then polishing
+down to the evaluation noise, accepted when Kantorovich's test passes, β²Lr ≤ 1/4 with L measured
+by differences and doubled (numerical evidence, as above),
+and the point in space is placed to `NODE_ACCURACY`), and both curves take it, carried across the
+glue the way the exit was. On the reverse tumble curve 22's end moves 5.8e-11 and curve 24's
+5.8e-8. (Solving every glue end again this way moved the tumbling cube's ends by up to 6e-11, and
+a continuation's degenerate end then found no accurate solutions: only the junctions that two
+traces disagree on are touched.) Test: on the reverse trace every two curves meeting on a patch
+meet to 1e-13 (they were 5.8e-8 apart).
+
+*Reverse's next obstacle: a run wholly next to a tip.* Reverse now refuses at "a piece of a
+trimming curve on patch 1 cannot be classified anywhere along its length". Curve 28 is a sheet's
+crossing with itself on patch 1 (sheet −1, the outer patch row), 3.7e-3 long, from a swallowtail
+tip at (5.71534, 0.86974) to the glue v = 0.87031 with patch 2 (it goes on as curve 2, patches
+1–2). It hugs the cuspidal edge the whole way: D (the normalised cusp function) is 1e-6 to 1e-5
+along it, and the classification probes 1e-5 to 6.4e-4 (normalised) off it fall on both sides of
+`D = 0`. Every verdict is None for one reason: the normal step is bounded by a quarter of the
+distance to the crossing's other sheet, and for a sheet's crossing with itself that other sheet is
+the same patch, so the foot search (`trim::sheet_distance`, Gauss–Newton from the partner
+pre-image, which is only 1.4e-3 away in u) slides onto the probe's own point and returns 1e-16.
+Two ways on, both tried far enough to know what is left:
+- *Inherit along the crossing.* Side 0 (patch 1's own image) runs into curve 2's side 0 at a
+  point inside patch 1, where exactly two runs end with agreeing tangents: the kept side runs on
+  across the joint, and inheriting curve 2's verdict there classifies it ((−1, true)). Side 1 (the
+  partner image) ends on patch 1's side, where its continuation is on patch 2, so inheriting there
+  needs the glue's map between the two patches' verdicts (classification is per patch now). The
+  working code is kept outside the tree (a5-scratch/trim_inherit.rs), not committed, because it
+  does not settle the run alone.
+- *Measure the other sheet properly.* For a crossing of a patch with itself, the foot must stay
+  on the partner's piece: Gauss–Newton held to a parameter ball round the partner pre-image
+  smaller than half its distance to the probe's, refusing a foot on the ball's rim. That is the
+  general fix (it also covers the side-1 run). With the cusp-aligned chart below it also makes
+  the probes well conditioned: across `b` (off the edge) the sheet is regular.
+
+*Union, intersection, difference* need reverse. Not tried in occt-bop yet.
+
+*The chart regular across the cusp* (the next step for accuracy). On a cusp-adjacent face, use
+`(a, b) ↦ (θ, t) = c(a) + b m(a)` with `c` the traced edge (`D = 0`, solved exactly) and `m` a
+transversal. The sheet is analytic in `(a, b)`, rank one only on `b = 0`, which bounds the box and
+touches the face only at the tip. Evaluation is direct (no inversion, unlike the graph chart,
+whose Newton inversion is what costs seconds per tip face), and the box never crosses the cusp,
+so no point has a second pre-image in it.
+
+*Helicon and tapered worms.* n5 (round 8) found a chart without the pole: parametrise a flank's
+contact by the axial position `x` instead of θ. The flank is a helicoid of lead
+`l = 1/(1 − s κ τ)` (`κ` the cone's taper, `τ = tan 20°`). At given `(x, r)`,
+`A cos θ + B sin θ = D` with `A = s τ x − n_x r`, `B = x / r`, `D = n_x (a − N l)`, `n_x = 1 − s κ τ`.
+So `θ = atan2(B, A) ± acos(D / hypot(A, B))`, and `n_y = 0` is `x = ∞`. n5 writes it
+(`hob_taper.rs`) for `κ = 0` too. The tip edge's active set at the pole is a half-line on one
+side, not the interval between contacts (above).
+
+## Fit size and the triangles (round 9)
+
+*Fits refined where they are needed.* Every face away from a tip was fitted on a uniform grid
+refined by doubling (`fit::fit_surface`): one hard place, such as the side of a sheet cell next to
+a conical point's blown-up wedges, cost spans across the whole face in both directions. The
+forward crossed tumble's STEP file was 31 MB for 68 faces (313077 poles), and the benchmark's
+measurer took 31 s of CPU over it (its limit is 30 s). Faces are now fitted by
+`fit::fit_surface_local`: breakpoints start as the union of what curve fits along five lines each
+way need, and the surface's own failing spans are split from there (`fit_surface_graded`). Same
+tolerance, same checks. Forward, spans per face (u × v), before → after:
+
+| face | patch | before | after |
+|---|---|---|---|
+| 22 | 9 (sheet cell) | 328 × 336 | 92 × 101 |
+| 3 | 3 (sheet cell) | 196 × 336 | 49 × 84 |
+| 1 | 1 | 136 × 40 | 72 × 20 |
+| 23 | 10 | 146 × 32 | 83 × 16 |
+| 51 | 26 | 94 × 52 | 56 × 26 |
+| 38, 57, 12, 5 | tip charts | 98 × 152, 84 × 152, 70 × 76, 61 × 76 | unchanged (8 × 8 each since round 10, below) |
+
+Total 313077 → 100473 poles; STEP 30.9 → 10.1 MB; the measurer 30.8 → 14.6 s CPU; volume
+16.61099981025777 → 16.610999810120692 (1.4e-10 apart, within the fit tolerance); build 31 → 21 s
+wall. The crate's tests run in 56 s instead of 244 s. What is left is the tip charts (four faces,
+about 52000 poles): the graded graph-chart fits need 152 spans across the chart next to the tip,
+which is the cusp-aligned chart's job (below, under Crossed tumbles).
+
+*The triangles do not close (not the solid's fault, mostly).* Run without a STEP path, the harness
+grades a runner's STL, joining vertices on equal single-precision coordinates. Forward's STL has
+6 unmatched edges: two triangular holes, each exactly one tip face (faces 7 and 14, the slivers
+1.1e-6 across their charts). occt-mesh gives them no triangulation: their three vertices are nearly
+collinear, so the nodes of their boundary span 1.3e-14 across in the chart's w, the range splitter
+measures 1.4e-14 across in space, under `Precision::PConfusion`, and refuses the face
+(`STATUS_FAILURE`). Meshed alone they fail the same way. (The faces are kept outside the tree,
+a5-scratch/fwd/face7.step and face14.step.) A second cause shows on the tumbling cube (194
+unmatched edges, though it passes by its STEP file): occt-io's `write_stl_binary` drops every
+triangle with `|cross| ≤ 1e-12`, also when its three vertices are distinct, which opens the mesh
+along zero-area slivers the mesher made. Keeping them (vertices distinct, normal from the cross
+product) closes the cube's STL but for one folded sliver face (2 edges used twice each way).
+Of the 88 swept cases that pass, 37 have open STLs this way, envelope or not (box-slid-any-way
+among them, STL volume 1002.7 against 812.0), so this is the mesher and the writer, not the
+envelope.
+
+## Cusp-aligned charts at the tips (round 10)
+
+*The chart.* The graph charts (round 1) made the tip faces regular, but the sheet over them is a
+height that goes as the distance to the tip to the power 4/3: their fits were graded towards the
+tip and still took up to 98 × 152 spans (52000 poles for the forward tumble's four), and asked to
+fit 4 times tighter one needed 5364 × 152 and refused. A tip face now gets the patch's own
+parameters sheared along the cuspidal edge through its tip (`chart::Shear`): with the split line
+`uv[axis] = at`, `(a, b) ↦ uv[axis] = sa·a`, `uv[1−axis] = g(sa·a) + sb·b`, where `g` is the
+edge, the root of the patch's cusp function at each `a` (bracketed outwards from the edge's
+tangent at the tip, closed by regula falsi to the rounding; the root depends on `a` alone). The
+signs put the face on `b ≥ 0` and keep the patch's orientation. The sheet is analytic in `(a, b)`.
+Its parametrisation is singular on `b = 0` only, which bounds the face's box and meets the face
+at the tip alone (the tip, the crossing's end, sits up to 1e-6 off the edge: a box may cross it
+by that much, and a cusp, unlike a fold, gives no point a second pre-image there). The split line
+keeps the crossing's other pre-image out of the box, and the box is checked to hold no second
+cuspidal edge (the cusp function keeps one sign on a 17 × 16 grid off `b = 0`). Points are
+evaluated directly, without Newton's method; edges map into the chart from the patch's
+parameters, and their pcurves are fitted with the error measured in space.
+
+The cusp function is a new `Patch::cusp`, closed-form where it is given: the canal's sheets (`D`
+of `canal/cusp.rs`), their sub-rectangles, and the wedges round the conical points (the sheet's
+`D` at the point the wedge maps to: off the conical point a wedge is a regular reparametrisation
+of the sheet, so the two have one cuspidal edge). A patch without one keeps the graph chart.
+
+*The split line across the crossing.* Two of the forward tumble's tips lie in wedges (patches 4
+and 6), where the crossing runs almost along `ρ` (direction `(6.9e-4, −0.02)` in `(s, ρ)`). The
+split line was the first separating parameter line tried, `s = const`, nearly along the crossing:
+faces 7 and 14 were slivers 1.1e-6 across between the two, which the mesher refused (the STL's
+six open edges, round 9), and the cuspidal edge, tangent to the crossing at the tip, ran along the
+line, so it was no graph over the line's normal. At a tip the line most across the crossing (the
+larger of the two pre-images' least extents along it) is now taken first.
+
+*Forward crossed tumble, before → after:*
+
+| | round 9 | round 10 |
+|---|---|---|
+| tip faces, spans (u × v) | 61 × 76, 35 × 19, 70 × 76, 37 × 19, 98 × 152, 84 × 152 and two smaller | 8 × 8 each (eight faces) |
+| poles | 100473 | 54038 |
+| STEP file | 10.1 MB | 5.63 MB |
+| build (wall, `meshprobe`) | 20 s | 3.9 s |
+| faces without a triangulation | 2 (7, 14) | 0 |
+| volume (harness/mass, STEP) | 16.610999810120692 | 16.610999810154574 |
+
+*Tighter.* The crate's `forward_crossed_tumble_tightening` study (fit tolerances ÷ k, volume and
+area by occt-gprop at eps 1e-9) now builds at every k:
+
+| k | volume | area | surface error | curve error |
+|---|---|---|---|---|
+| 1 | 16.610999810540 | 79.331896410944 | 5.7e-10 | 1.0e-9 |
+| 4 | 16.610999810909 | 79.331896411117 | 1.8e-10 | 1.0e-9 |
+| 16 | 16.610999810895 | 79.331896411651 | 4.1e-11 | 1.0e-9 |
+
+(In round 9, k = 4 and 16 refused at the graded tip fits.) The volume moves 3.7e-10 from k = 1 to
+16 and 1.4e-11 from 4 to 16. The curve error stays at 1.0e-9 absolute (1e-10 of the size): the
+trimming curves' fits escalate their tolerance where the traced crossing next to a degenerate end
+is known no better, and the report gives what was measured.
+
+*The measurer's time.* The benchmark's `harness/mass` timed face by face (one thread, a copy of the
+harness with a timer, machine load 14 on 16 cores): 12.8 s in all for the round-10 file against
+17.5 s for round 9's in the same run. The tip faces are out of the top ten. What is left is the
+sheet faces beside the conical points' cells: face 22 (92 × 101 spans, 2.9 s) and face 3 (49 × 84,
+2.2 s). Their own curve fits disagree across the face: on face 22, lines in `v` need 84 spans at
+the cell's side and 16 to 27 past `u = 14.5`, lines in `u` 27 at `v = 0` and 89 next to the
+cell's row. That is the conical point's `1/distance` curvature, a corner singularity that a
+tensor-product grid pays for across the whole face. So the STEP file is still over 5 MB and the
+measurer over 5 s; the next step there is to cut such faces where their line fits disagree by a
+large factor (more faces, fewer poles), or to widen the conical cells.
+
+Tests: the swallowtail's normal form `(u, −4v³ − 2uv, 3v⁴ + uv²)` (edge `u = −6v²`, crossing
+`u = −2v²`): the chart follows the edge to 1e-15, the face lies on `b ≥ 3.9v²`, the chart
+round-trips and keeps the orientation, and its sheet is fitted on at most 16 × 16 spans to 1e-13.
+A split line along the edge gets no chart. On the forward tumble: under 60000 poles, every face
+meshed.
+
+## Hollow bodies: one shell per boundary part
+
+A full turn can sweep a thick hollow body. The near-orthogonal tumbles (−180° to 180°) do: the
+tube's circle sweeps a closed surface, and thickening it by r gives an outer boundary round a void.
+The trimmed faces then fall into two closed parts that share no edge (6 and 4 faces there). Before
+this they were put into one shell, so the in-memory solid failed the checker with `NotConnected`
+(Shell on Shell, Shell on Solid). It passed the bench only because the STEP reader rebuilds the
+shells.
+
+The assembly now gives each connected part of the faces its own shell, connected through edges that
+are one TShape. With more than one part it assigns their roles from the geometry, never from the
+face counts. Each part's shell is classified against the infinite point and against a point of
+every other part. Because the swept set of a connected tool under a continuous motion is connected,
+exactly one part must hold all the others, and no part may lie inside an inner one (that would be a
+separate solid in a void). The others are voids.
+
+The faces are oriented by one rule for the whole boundary, so either every shell faces the right way
+or every one is reversed. If the outer shell holds the infinite point, all of them are reversed
+together. A mix is refused. As a last certificate, every shell of the result must be connected
+through shared edges (`shells_connected`), and a result that is not is refused. The near-orthogonal
+tumble's volume is unchanged (13.512480204729 by occt-gprop at 1e-9). It is now one solid with an
+outer shell and a void, valid under occt-check as built (test
+`a_hollow_swept_body_is_one_solid_with_a_connected_shell_per_boundary`).
+
+## Reverse crossed tumble and exact envelope Booleans (round 11)
+
+*Verdict inheritance along regular joins (`ssi::Join`, `trim::inherit_verdicts`).* On the reverse
+crossed tumble, curve 28 (a self-crossing on patch 1 hugging the cuspidal edge) could not be
+classified by off-curve probes on patch 1 alone, while its continuation across the glue (curve 2)
+is well-conditioned. `ssi::trace_all` now records every glue continuation (`Traced::joins`), and
+`trim::inherit_verdicts` propagates verdicts across regular joins (unique continuation, no third
+curve crossing at the node, regular transversal sheets, matching curve tangents and surface frames),
+refusing if two classified sides ever disagree. Recorded crossing events also join loop pieces up
+to `EVENT_GAP = 1e-5` normalized next to cuspidal edges, with vertex tolerances covering the
+measured 3D gap.
+
+*Region-masked fits and stretched charts over near-singular valleys (`fit::Region`, `patch::Pinch`,
+`chart::Stretch`).* Where the spine's swept surface is nearly singular (`|σ_θ × σ_t|` small along a
+valley, `canal::near_singular_points`), the offset sheet's normal turns steeply on the scale
+`se = |N|/|J e|`, blowing up tensor-product B-spline grids to over 1400 × 1800 spans. Faces are now
+checked against `tol` only on cells meeting their trimmed region (`fit::fit_surface_local_on`), and
+faces over or near a pinch are offered an `asinh`-stretched chart (`chart::Stretch`) in the pinch's
+principal directions `(d, e)`.
+
+*Double-tip self-crossing lenses (`assemble::split_lines`).* Curve 25 on patch 17 joins two
+swallowtail tips at `(7.3033, 0.4003)` and `(7.7215, 0.4537)`, forming an eye-shaped hole inside
+one face with no single global separating parameter line. `split_lines` now detects all tips of a
+self-crossing and, where no global line separates the two pre-images, places a local separating
+parameter line through each tip. Both tips get `Shear` charts (8 × 8 spans each), no face holds
+both pre-images, `occt-check::Analyzer` passes (`valid = true`), `harness/mass` drops from 64 s to
+~3 s, and its STEP volume (`13.789847360777`) and area (`66.748390283531`) agree with `occt-gprop`
+(`13.789847360875` / `66.748390284248`) to 1e-11 relative.
+
+*Exact canal Booleans and tangential saddle snapping (`sweep_canal_boolean`, `ssi::snap_saddles`).*
+Intersecting the fitted 68-face and 160-face B-spline solids via `occt-bop` exceeded 120 s.
+`sweep_canal_boolean` combines two canal sweeps directly on their closed-form `RawShell`s with the
+exact combined membership oracle (`Op::Fuse`, `Op::Common`, `Op::Cut`), allowing multiple disjoint
+solids (`assemble::solid_from_raw_boolean` / `shells_to_shape`). Because both sweeps share the
+initial torus at `t = 0`, eight pairs of envelope sheets meet at tangential saddle points
+(`n_a × n_b = 0`) where 4×4 crossing Newton has a `√ε` floor. `ssi::snap_saddles` solves the
+5-equation tangency system `[P_a − P_b, n_a·P_{b,u}, n_a·P_{b,v}] = 0` by Gauss–Newton to `1e-12`
+and inserts the exact saddle node into both curves. All four crossed cases build valid closed B-reps
+in 6–11 s:
+
+| Case | Time | STEP | Solids / Shells / Faces | Volume (harness, STEP) | Area (harness, STEP) |
+|---|---|---|---|---:|---:|
+| `tumbling-torus-crossed-forward` | 2.0 s | 5.6 MB | 1 / 1 / 68 | 16.610999810155 | 79.331896409545 |
+| `tumbling-torus-crossed-reverse` | 6.8 s | 9.3 MB | 1 / 1 / 160 | 13.789847360777 | 66.748390283531 |
+| `tumbling-torus-crossed-union` | 10.2 s | 12 MB | 1 / 2 / 226 | 25.784268145712 | 109.216276562519 |
+| `tumbling-torus-crossed-intersection` | 11.0 s | 7.9 MB | 1 / 1 / 195 | 4.616579023555 | 36.864010133426 |
+| `tumbling-torus-crossed-difference` | 9.9 s | 11 MB | 4 / 4 / 225 | 11.994420785697 | 78.854772182781 |
+
+Inclusion–exclusion through STEP holds to 5.5e-11 relative in volume (`union + intersection` vs
+`forward + reverse`, and `difference + intersection` vs `forward`) and 1.0e-11 relative in area.
+An independent slice-quadrature checker (`slices.rs`, using no B-rep or envelope) confirms the
+reverse volume.
+
 ## Open
 
-- The crossed tumbles. Their degenerate ends are now placed, with nodes and uncertainty measured in
+- The crossed tumbles: see the section above. Their degenerate ends are now placed, with nodes and uncertainty measured in
   space. But the swallowtail is thin (crossing angle about 0.1·ρ), and its crossing hugs the
   cuspidal edges along its whole length. There the sheet's parameters are fixed only to about
   √ε, the guide polynomial misses by 1e-7, and the faces beside it are near-singular well outside
@@ -255,13 +669,58 @@ The sweep found three refusals with general causes, now fixed:
   while the gear turns) and every sheet is closed-form: flank at contact
   `l t* = p_x − n_x (p_y − N l)/n_y`, tip edge between its two contacts, tip torus. Sheets carried
   past the blank end on free sides (`RawShell::free`), checked outside it by bisected chord tests.
-  The helicon's flanks have a curve `n_y = 0` across the ring where the contact runs to infinity.
-  Splitting the flank there is not enough (tried: the strips beside it can be dropped, the sheet
-  leaves through the ring's outer radius): where that curve meets the tip edge, the flank's sheet
-  near one point covers the edge's whole path, so the tip edge's ribbon jumps from `[t_c, ∞)` to
-  `(−∞, t_c]` and has to be glued to the flank blown up at that point, as the canal's conical
-  points are. Spiroid and tapered threads need tapered worms, bevel and hypoid the polyhedral
-  sheets below.
+  The helicon's flanks have a curve `n_y = 0` across the ring where the contact runs to infinity
+  in this chart, and the tip edge's active set turns from a bounded interval into a half-line.
+- Hobbing charted along the worm (`hob_taper`). In the frame the two axes stand still in, the
+  thread's velocity relative to the gear, `V = x̂ × (p − A) − ẑ × p / N`, does not depend on `t`,
+  so a point `(x, r, θ)` about the worm's axis bounds the sweep or not whatever the time, and `t`
+  follows from the thread's phase. At given `(x, r)` every contact is `A cos θ + B sin θ = D`: the
+  tip cone's `g_c = −(κ a + (x + κ r) cos θ) / N`, a flank's `g_f` (module doc), `κ` the taper's
+  tangent, zero for a helicon. Where `n_y = 0` is only `x = ∞`. A tip edge is active where
+  `g_f · g_c ≤ 0`, the arcs of its circle between neighbouring zeros on which the signs differ:
+  always bounded. The chart is cut along `x` where a zero enters or leaves the part of the circle
+  that reaches the blank, and where the arc shrinks to a point (both flanks' zeros pass the tip's
+  at the same `x`, since on the tip's contact their `tan φ` terms add up to `g_c`). Checked
+  against 400 boundary points of each gear found by bisection on the thread's clearance alone, and
+  in the tests against 1,408 slot ends found by a search over `ψ` alone: none off its condition. A
+  wheel round its worm has contacts that turn back along the worm; those stay with `hob`, and `sweep_hob`
+  tries the one and then the other.
+- The integral the two gears are checked by. Round the gear's circle `(ρ, z)` the thread covers the
+  angles `ψ + (x − l θ − ξ) / (l N)` over the world angles `ψ` where it passes, so a slot's width is
+  the difference of a maximum and a minimum in one variable, and the volume
+  `∫ (2π − N w) ρ dρ dz`. No envelope enters.
+  Bevel and hypoid need the polyhedral sheets below.
+- What the two charts along the worm rest on is proved, not sampled (`bounds.rs`): that a flank's
+  two contacts exist and stay apart all over the stretch (ranges of `A² + B² − D²`, the pieces
+  halved until each tells), and in what order the ends of a tip edge's arcs come. These pass each
+  other only at zeros of closed-form functions of `x`; a stretch has none where the function's
+  range leaves out zero, one where its slope's range does and its ends' signs differ, and is halved
+  otherwise. A double zero settles nothing and refuses the gear.
+- A thread swept as a solid (`thread_sweep`). The tool is a box in the coordinates it is made in,
+  so its raw boundary is a graph: nodes where a contact passes a corner, or an edge at a pose, and
+  the corners at the two poses; arcs between them, each between exactly two sheets; and the
+  sheets' pieces are the loops the arcs close into, cut by chords into Coons patches (module doc).
+  The nodes are zeros of closed-form functions of one variable, and the same bounds prove that
+  none is missing. Still sampled: that a Coons patch keeps its orientation (17 × 17 points), and
+  that a chord stays inside its polygon (64 points).
+- The integral a swept thread is checked by. At `(ρ, z)` the thread is on the gear's circle where
+  `ψ` and `t` put it there, and covers the angles `ψ − t / N`. Each connected stretch of such
+  `(ψ, t)` covers one interval, from the least to the greatest; the volume is
+  `∫ ρ |their union| dρ dz`. It has square-root ends wherever another edge of the thread begins to
+  bound a stretch, so it is split at those `z` and `ρ`, found by bisection. For a thread that hardly
+  turns the volume is known (1347.644713498) and the integral gives it to 7.5e-9; before it was split
+  at every such place it was off by 7e-7, more than the kernel it was to check. For the public case it
+  gives 4167.161042, the kernel 4167.161064 (5.1e-9 apart); the others tried agree as well (cut off at
+  x = 36: 7.4e-9, a taper of 8° with a pitch radius of 4: 5.0e-9, no taper: 1e-10).
+- Of 30 threads drawn at random round the public numbers (taper 1° to 8°, flanks 12° to 26°, 0.3 to 1.6
+  turns) 22 build, their volumes and areas within the noise of a count over 60,000 lines (some 2e-3).
+  The other 8 are refused where sheets cross: the end of a crossing on a glue (4), too small an angle
+  between two sheets (2), a trimming curve that does not classify alike along its length (2).
+- The area of the public thread, 3530.255920, has only a coarse check without envelopes: counting where
+  a million lines spread evenly over space cross the boundary, by the membership test alone (Crofton),
+  gives 3510.8 and 3520.0 with steps of 0.1 and 0.05 along the lines, 3529.2 ± 0.9 taken on to none
+  (3e-4 apart). To all its digits it agrees with the one other kernel that publishes it (leancad,
+  3530.255919).
 - Polyhedral tools (`poly`). Seen from the tool a body point moves at `W = ω_b × p + v_b`; face
   `j` bounds the swept solid where `g_j = W · n_j = 0`, a segment across it (linear in `p`), an
   edge where its faces' `g` differ in sign, a vertex where its faces' do. The events are a
@@ -273,15 +732,36 @@ The sweep found three refusals with general causes, now fixed:
   corners, takes seeds near them only where the second sheet resolvably changes sides, and
   classification falls back to longer normal steps where the shortest cannot be told from the
   other sheet. Membership: `min_t max_j (n_j · M(t)⁻¹x − d_j)`, walked in steps over which some
-  face's tangent parabola (bend bounded by the sampled twist and its rate) proves it stays
-  positive. Sampling missed narrow dips (an edge's two passes close together by its pinch point)
+  face's lower parabola (its exact bend at t less the certified jerk over a window, or the
+  certified bound on |p̈|) proves it stays positive. Sampling missed narrow dips (an edge's two passes close together by its pinch point)
   and misclassified pieces; Lipschitz steps were 20–40 times slower, since the minima are
   tangential.
+- Gear cutting (`cut_revolved_blank`). The raw boundary is the blank's shell (hob's quartered
+  revolution patches) and the sheets of the tool's faces, edges and corners that ever reach the
+  blank; membership is "in the blank, outside the swept set" and `RawShell::work_sd` lets trim
+  settle pieces outside the blank without stepping near the sheets that cross them. A part is
+  certified clear (σ = size/64: points sampled to σ, paths stepped by at most 2σ in space, every
+  sample farther than 2σ + its own spacing from the blank; end poses farther than the spacing),
+  so it is not swept and its events cannot arise. The step is bounded in space: Δt = 2σ / V with
+  V = `CompoundMotion::body_speed_bound` (a proved bound on the world speed of every point within
+  the sample spacing of a sample, from the steps alone); a part that would need more than 1e6
+  steps is swept rather than taken as clear. Sides left without a partner lie on clear parts and are
+  free, each checked outside the blank by bisected chords. Faces through the centre of a
+  spherical motion sweep their contact line onto a whole edge at once: the face's sheet hands
+  over to the edge's there.
 - The straight bevel pinion: at t = 0 the motion turns about the line of contact (ω_b ∥ the
-  tooth's end faces' normal), so those faces slide in their own plane; at that pose a face itself
-  bounds the solid, to third order alongside its own sheet, and the edges' exposed stretches
-  swap. Building it needs that face as a sheet of its own at the instant (a planar patch glued to
-  the edge sheets on either side), not a contact line's limit.
-- The hypoid pinion: the gear's turn slides the tooth nearly along its length, so the sheets of
-  its long edges cross each other at small angles along whole stretches; a piece of one crossing
-  is left with no step that tells it from the partner sheet.
+  tooth's end faces' normal), so those faces slide in their own plane. Along that line the face
+  sheet stays regular across t* (a cubic inflection), but the face at t* touches the neighbouring
+  sheets tangentially, so sweeping the whole tooth is still refused. In the gear case these end
+  faces never reach the blank (spherical motion keeps distances from the apex), so the cut leaves
+  them out and builds. A tool whose sliding face does reach the work still needs the face as a
+  sheet of its own at the instant (a planar patch glued to the edge sheets either side).
+- The hypoid pinion now passes through the cut. What it needed, all general: the finest normal
+  step at which all three samples of a trimming piece agree settles it (a longer step reached
+  past a third sheet a hair beside the curve, where two near-parallel edge sheets cross the
+  blank's face); a crossing that runs into a collapsed side ends on it (snapping to a corner of
+  both had run the curve along the side, parameters that do not move in space, which no curve fit
+  follows); and collapsed sides join loops in stretches split where kept pieces end on them. Its
+  degenerate ends are placed to 4.8e-10. No crossing needed a march along a small-angle
+  stretch: the smallest angles (sin down to 1.7e-6) are where two sheets born at one point leave
+  it, which the shared-corner handling above already covers.

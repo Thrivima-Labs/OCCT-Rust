@@ -385,3 +385,147 @@ fn raster_sweep_starting_in_its_own_cavity() {
         "Common {vc} + Cut {vr} != block {vb}"
     );
 }
+
+/// The dome's stock, the cutter where a turn starts, and the piece that turn sweeps (as the dome's
+/// first batch of cuts had them, written to 15 digits). The piece's face swept by the boundary of
+/// the cutter's leading face touches the cutter's corner torus along that boundary circle; the
+/// walk's section line between the two runs up to 4.5e-4 across the contact while staying within
+/// 2e-7 of both surfaces, so OCCT's existing-edge test (the line's middle on the circle within a
+/// few tolerances) took it for a new edge. With the circle it bounded a sliver face some 1e-6 mm²
+/// in area that no shell closes: the two tools' fuse came out empty, and the Cut by both kept the
+/// turn's material as a second solid (353414.076, as in OCCT 8.0.2). The strip between the line
+/// and the circle lies on both surfaces within tolerance, so the line is the circle; cutting the
+/// tools one after the other gives 353222.699871.
+#[test]
+fn dome_cutter_and_its_turn_cut_at_once() {
+    let all = occt_topo::brep_tools::read(include_str!("data/dome_cutter_and_its_turn.brep"))
+        .unwrap()
+        .shape;
+    let mut it = occt_topo::topods::Iterator::new(&all, true, true);
+    let stock = it.value().clone();
+    it.next();
+    let mut tools = Vec::new();
+    while it.more() {
+        tools.push(it.value().clone());
+        it.next();
+    }
+    assert_eq!(tools.len(), 2);
+    let solids = |s: &Shape| {
+        let mut n = 0;
+        let mut ex = occt_topo::top_exp::Explorer::find(s, occt_topo::ShapeEnum::Solid);
+        while ex.more() {
+            n += 1;
+            ex.next();
+        }
+        n
+    };
+    let op = occt_bop::Cut::new_multi(vec![stock.clone()], tools.clone());
+    assert!(op.is_done());
+    let out = op.shape().clone();
+    assert!(is_valid(&out), "Cut invalid");
+    assert_eq!(solids(&out), 1);
+    let v = volume(&out);
+    assert!((v - 353_222.699_871).abs() <= 1e-9 * v, "volume {v}");
+    let fused = occt_bop::Fuse::new(tools[0].clone(), tools[1].clone())
+        .shape()
+        .clone();
+    assert!(is_valid(&fused), "Fuse invalid");
+    assert_eq!(solids(&fused), 1);
+    let both = volume(&tools[0]) + volume(&tools[1]);
+    let common = volume(occt_bop::Common::new(tools[0].clone(), tools[1].clone()).shape());
+    assert!(
+        (volume(&fused) - (both - common)).abs() <= 1e-6 * both,
+        "fuse {}",
+        volume(&fused)
+    );
+}
+
+/// The opposite of `dome_cutter_and_its_turn_cut_at_once`: two faces crossing at a shallow angle
+/// (1e-3), not touching, where the section line ends on both vertices of a real edge that runs
+/// beside it. The plate's top is bounded above by an arc from (-1, 0) to (1, 0) rising 0.01 at
+/// its middle; the box's bottom, tilted about the x axis, crosses the top along y = 0, between the
+/// arc's vertices. The arc is no contact of the two faces (it leaves the tilted plane by up to
+/// 1e-5), so the section must stay an edge of its own: the Common is the wedge under y = 0, whose
+/// volume is tan(1e-3), and none of its edges reaches towards the arc.
+#[test]
+fn shallow_crossing_beside_an_edge_keeps_its_own_section() {
+    use occt_prim::api::MakeBox;
+    use occt_prim::prism::MakePrism;
+    let (theta, s): (f64, f64) = (1e-3, 0.01);
+    let r = (1.0 + s * s) / (2.0 * s);
+    let c = Pnt::new(0.0, s - r, 0.0);
+    let arc = Circle::new(Ax2::new(c, Dir::DZ, Dir::DX).unwrap(), r).unwrap();
+    let (a_b, a_a) = ((r - s).atan2(1.0), (r - s).atan2(-1.0));
+    let line = |p: (f64, f64), q: (f64, f64)| {
+        MakeEdge::from_points(&Pnt::new(p.0, p.1, 0.0), &Pnt::new(q.0, q.1, 0.0))
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone()
+    };
+    let edges = vec![
+        MakeEdge::curve_params(&Arc::new(Curve::Circle(arc)), a_b, a_a)
+            .unwrap()
+            .edge()
+            .unwrap()
+            .clone(),
+        line((-1.0, 0.0), (-1.0, -1.0)),
+        line((-1.0, -1.0), (1.0, -1.0)),
+        line((1.0, -1.0), (1.0, 0.0)),
+    ];
+    let wire = MakeWire::from_edges(&edges).unwrap();
+    let plane = Arc::new(Surface::Plane(Plane::new(
+        Ax3::new(Pnt::new(0.0, 0.0, 0.0), Dir::DZ, Dir::DX).unwrap(),
+    )));
+    let face = MakeFace::surface_wire(&plane, wire.wire().unwrap(), true).unwrap();
+    let plate = MakePrism::new(
+        face.face_result().unwrap().as_shape(),
+        &Vec3::new(0.0, 0.0, -1.0),
+        false,
+        true,
+    )
+    .unwrap()
+    .shape;
+    let phi = 2.0 * (1.0 / r).asin();
+    let plate_volume = 2.0 + r * r * (phi - phi.sin()) / 2.0;
+    assert!(
+        (volume(&plate) - plate_volume).abs() <= 1e-9,
+        "plate {}",
+        volume(&plate)
+    );
+    let block = MakeBox::from_corners(&Pnt::new(-2.0, -2.0, 0.0), &Pnt::new(2.0, 2.0, 1.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+    let mut turn = Trsf::default();
+    turn.set_rotation(&Ax1::new(Pnt::new(0.0, 0.0, 0.0), Dir::DX), theta);
+    let tilted = Transform::new(&block, &turn, true)
+        .unwrap()
+        .shape()
+        .unwrap()
+        .clone();
+
+    let common = Common::new(plate.clone(), tilted.clone()).shape().clone();
+    assert!(is_valid(&common), "Common invalid");
+    let v = volume(&common);
+    assert!((v - theta.tan()).abs() <= 1e-6 * theta.tan(), "common {v}");
+    let mut ex = occt_topo::top_exp::Explorer::find(&common, occt_topo::ShapeEnum::Edge);
+    while ex.more() {
+        let e = Edge::from_shape_unchecked(ex.current().clone());
+        let (cu, t1, t2) = occt_topo::brep::tool::curve_transformed(&e).unwrap();
+        let m = occt_geom::GeomCurve::value(cu.unwrap().as_ref(), 0.5 * (t1 + t2)).unwrap();
+        assert!(
+            m.y() <= 1e-7,
+            "an edge of the Common bulges to y = {}",
+            m.y()
+        );
+        ex.next();
+    }
+    let cut = Cut::new(plate, tilted).shape().clone();
+    assert!(is_valid(&cut), "Cut invalid");
+    let vc = volume(&cut);
+    assert!(
+        (vc - (plate_volume - theta.tan())).abs() <= 1e-9,
+        "cut {vc}"
+    );
+}

@@ -187,23 +187,33 @@ struct Tw {
     v0: V3,
 }
 
+/// With `Ṙ = [ω]× R` the body twist is `(Rᵀω, Rᵀ(ω × c + v₀))` and its derivative
+/// `(Rᵀω̇, Rᵀ(ω̇ × c + v̇₀))` (the terms in `ω × …` cancel).
+fn body_twist(motion: &CompoundMotion, t: f64) -> Tw {
+    let back = |a: V3| sub(motion.inverse(t, a), motion.inverse(t, [0.0; 3]));
+    let ((w, v0), (dw, dv0)) = motion.twist_d1(t);
+    let c = motion.apply(t, [0.0; 3]);
+    Tw { wb: back(w), vb: back(add(cross(w, c), v0)), dwb: back(dw), dvb: back(add(cross(dw, c), dv0)), w, v0 }
+}
+
+/// `ṗ` and `p̈` for `p = M(t)⁻¹x` seen from the moving tool, from the body twist at `t`:
+/// `ṗ = −(ω_b × p + v_b)`, `p̈ = −(ω̇_b × p + ω_b × ṗ + v̇_b)` (`Tw`'s `dwb`, `dvb` are the
+/// derivatives of the body-frame `ω_b`, `v_b`).
+fn pull_d2(tw: &Tw, p: V3) -> (V3, V3) {
+    let dp = scale(add(cross(tw.wb, p), tw.vb), -1.0);
+    let ddp = scale(add(add(cross(tw.dwb, p), cross(tw.wb, dp)), tw.dvb), -1.0);
+    (dp, ddp)
+}
+
+/// `ṗ` at `t` for `p = M(t)⁻¹x` seen from the moving tool: `−(ω_b × p + v_b)`.
+pub(crate) fn pull_velocity(motion: &CompoundMotion, t: f64, p: V3) -> V3 {
+    let tw = body_twist(motion, t);
+    scale(add(cross(tw.wb, p), tw.vb), -1.0)
+}
+
 impl Kin {
-    fn back(&self, t: f64, a: V3) -> V3 {
-        sub(self.motion.inverse(t, a), self.motion.inverse(t, [0.0; 3]))
-    }
-    /// With `Ṙ = [ω]× R` the body twist is `(Rᵀω, Rᵀ(ω × c + v₀))` and its derivative
-    /// `(Rᵀω̇, Rᵀ(ω̇ × c + v̇₀))` (the terms in `ω × …` cancel).
     fn tw(&self, t: f64) -> Tw {
-        let ((w, v0), (dw, dv0)) = self.motion.twist_d1(t);
-        let c = self.motion.apply(t, [0.0; 3]);
-        Tw {
-            wb: self.back(t, w),
-            vb: self.back(t, add(cross(w, c), v0)),
-            dwb: self.back(t, dw),
-            dvb: self.back(t, add(cross(dw, c), dv0)),
-            w,
-            v0,
-        }
+        body_twist(&self.motion, t)
     }
     /// `g_j(p) = W(p) · n_j` and its time derivative.
     fn g(&self, tw: &Tw, j: usize, p: V3) -> (f64, f64) {
@@ -316,20 +326,37 @@ impl Patch for EdgeSheet {
     }
 }
 
-/// The membership value `min_t max_j f_j(t)` over `[t0, t1]` as far as its sign, where
-/// `fd(t)` gives every `f_j(t)` with its slope and every `f_j` bends at most `c2` (`|f_j''| ≤
-/// c2`): a walk from `t0` that steps, at `t`, as far as some `f_j` provably stays positive on
-/// its tangent parabola (`f_j + min(0, f_j' w) − c2 w² / 2 > 0`), so that no dip is missed
-/// however narrow (a point by where an edge's sweep crosses itself is passed by the edge at two
-/// nearby times), and returns the first negative value met. Next to a tangential minimum the
-/// steps stay as long as the minimum is wide. Steps are at least 1e-14 of the span (where `g`
-/// is that close to zero its sign cannot matter). Returns the least value met otherwise.
-pub(crate) fn min_sign_over_t(fd: &dyn Fn(f64, &mut Vec<(f64, f64)>), t0: f64, t1: f64, c2: f64) -> f64 {
+/// The membership value `min_t max_j f_j(t)` over `[t0, t1]` as far as its sign: a walk from
+/// `t0` that steps, at `t`, as far as some `f_j` provably stays positive, so that no dip is
+/// missed however narrow (a point by where an edge's sweep crosses itself is passed by the edge
+/// at two nearby times), and returns the first negative value met; the least value met otherwise.
+///
+/// `fd(t)` gives every `f_j(t)` with its first and second derivatives `(f, d, a)`; every `f_j`
+/// has `|f_j''| ≤ acc` and `|f_j'''| ≤ jerk` over the range. Over a window `[t, t + W]`,
+/// `f_j'' ≥ a − jerk·W`, so `f_j(t + τ) ≥ f + d τ − c τ²/2` with `c = max(0, jerk·W − a)`; and
+/// always `f_j(t + τ) ≥ f + d τ − acc τ²/2`. The step is where the better of the two first
+/// reaches zero (the windowed one only within its window; windows double while the step fills
+/// them). Near the tangential minima classification asks about (a point a hair off the swept
+/// boundary), `a` is the minimum's own bend, so steps stay as long as the minimum is wide.
+/// Steps are at least 1e-14 of the span (where `f` is that close to zero its sign cannot
+/// matter).
+pub(crate) fn min_sign_over_t(fd: &dyn Fn(f64, &mut Vec<(f64, f64, f64)>), t0: f64, t1: f64, acc: f64, jerk: f64) -> f64 {
     let span = t1 - t0;
     let floor = 1e-14 * span;
     let mut best = f64::INFINITY;
     let mut t = t0;
     let mut buf = Vec::new();
+    let mut win = span / 64.0;
+    // the first positive root of f + d τ − c τ² / 2 (f > 0), infinite where there is none
+    let root = |f: f64, d: f64, c: f64| -> f64 {
+        if c > 0.0 {
+            (d + (d * d + 2.0 * c * f).sqrt()) / c
+        } else if d < 0.0 {
+            f / -d
+        } else {
+            f64::INFINITY
+        }
+    };
     loop {
         fd(t, &mut buf);
         let v = buf.iter().map(|x| x.0).fold(f64::NEG_INFINITY, f64::max);
@@ -340,17 +367,30 @@ pub(crate) fn min_sign_over_t(fd: &dyn Fn(f64, &mut Vec<(f64, f64)>), t0: f64, t
         if t >= t1 {
             return best;
         }
-        // the longest step over which one of the positive f_j stays positive
         let mut w: f64 = 0.0;
-        for &(f, d) in &buf {
-            if f <= 0.0 {
-                continue;
+        for &(f, d, _) in &buf {
+            if f > 0.0 {
+                w = w.max(root(f, d, acc));
             }
-            // f + min(0, d) w − c2 w² / 2 = 0
-            let dm = d.min(0.0);
-            let wj = if c2 > 0.0 { 2.0 * f / (-dm + (dm * dm + 2.0 * c2 * f).sqrt()) } else if dm < 0.0 { f / -dm } else { span };
-            w = w.max(wj);
         }
+        let mut big = win.max(w.min(span));
+        for _ in 0..6 {
+            let mut ok: f64 = 0.0;
+            for &(f, d, a) in &buf {
+                if f > 0.0 {
+                    ok = ok.max(root(f, d, (jerk * big - a).max(0.0)).min(big));
+                }
+            }
+            w = w.max(ok);
+            if ok < big {
+                break;
+            }
+            big *= 2.0;
+        }
+        if !w.is_finite() {
+            w = span;
+        }
+        win = w.min(span);
         t = (t + (0.999 * w).max(floor)).min(t1);
     }
 }
@@ -447,9 +487,68 @@ enum Class {
     CapEdge(usize, usize),
 }
 
+/// A workpiece of revolution about the z axis: the solid the polygon `profile`, in `(ρ, z)`
+/// with `ρ ≥ 0`, sweeps round the axis (a gear blank).
+#[derive(Clone, Debug)]
+pub struct RevolvedBlank {
+    pub profile: Vec<[f64; 2]>,
+}
+
+impl RevolvedBlank {
+    /// The signed distance to the blank (negative inside); 1-Lipschitz.
+    pub fn sd(&self, x: V3) -> f64 {
+        crate::hob::blank_sd(&self.profile, x)
+    }
+}
+
 /// The raw boundary of what a convex polyhedron fills under `motion` over `[t0, t1]`, with its
 /// mesh grids.
 pub fn raw_shell(tool: &Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<(RawShell<'static>, Vec<(usize, usize)>), String> {
+    raw_shell_with(tool, motion, t0, t1, None)
+}
+
+/// Points of a convex polygon (corners in order) such that every point of it is within `sigma`
+/// of one: a grid on each triangle of the fan from the first corner.
+fn polygon_samples(c: &[V3], sigma: f64) -> Vec<V3> {
+    let mut out = vec![c[0]];
+    for i in 1..c.len().saturating_sub(1) {
+        let (a, b, d) = (c[0], c[i], c[i + 1]);
+        let longest = norm(sub(b, a)).max(norm(sub(d, a))).max(norm(sub(d, b)));
+        let n = ((longest / sigma).ceil() as usize).max(1);
+        for p in 0..=n {
+            for q in 0..=(n - p) {
+                let (u, v) = (p as f64 / n as f64, q as f64 / n as f64);
+                out.push(add(a, add(scale(sub(b, a), u), scale(sub(d, a), v))));
+            }
+        }
+    }
+    out
+}
+
+/// The raw boundary of a workpiece of revolution less what a convex polyhedron passes through
+/// under `motion` over `[t0, t1]`, with its mesh grids: the blank's shell and the tool's sheets,
+/// less those of the tool's faces, edges and corners whose every path over the motion stays
+/// clear of the blank (certified: their points are sampled to within σ, the paths at steps over
+/// which they move at most σ, and every sample stays farther than 2σ from the blank). The
+/// sheets' sides left without a partner lie on such parts, outside the blank: free (checked).
+/// The membership test: in the blank and outside the swept set.
+pub fn raw_shell_cut(
+    blank: &RevolvedBlank,
+    tool: &Polyhedron,
+    motion: &CompoundMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<(RawShell<'static>, Vec<(usize, usize)>), String> {
+    raw_shell_with(tool, motion, t0, t1, Some(blank))
+}
+
+fn raw_shell_with(
+    tool: &Polyhedron,
+    motion: &CompoundMotion,
+    t0: f64,
+    t1: f64,
+    blank: Option<&RevolvedBlank>,
+) -> Result<(RawShell<'static>, Vec<(usize, usize)>), String> {
     if t1 <= t0 {
         return Err("the motion's range is empty".into());
     }
@@ -513,6 +612,49 @@ pub fn raw_shell(tool: &Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64) -
     if vmax <= 1e-12 * tsize {
         return Err("the motion does not move the tool".into());
     }
+    let (motion2, tmax2) = (motion.clone(), t0.abs().max(t1.abs()));
+    // which parts of the tool never reach the blank (none without one)
+    let nfaces = tool.faces.len();
+    let (mut clear_face, mut clear_edge, mut clear_vertex) = (vec![false; nfaces], vec![false; edges.len()], vec![false; vx.len()]);
+    let mut clear_cap = [vec![false; nfaces], vec![false; nfaces]];
+    if let Some(bl) = blank {
+        let sigma = tsize / 64.0;
+        // every point of the part within `sig` of a sample, and every time within half a step of
+        // one: steps of 2σ / V, V a certified bound on the world speed of any point of the part
+        // (`body_speed_bound`, taken at each sample with `sig` added to its distances), keep every
+        // point's path within σ + sig of a sample's place at a step, all of which are farther
+        // than 2σ + sig from the blank. The step is bounded in space, not in t.
+        let tmax = t0.abs().max(t1.abs());
+        let swept_clear = |pts: &[V3], sig: f64| {
+            let speed = pts.iter().map(|&p| motion.body_speed_bound(p, sig, tmax)).fold(0.0, f64::max);
+            let n = (span_of(t0, t1) * speed / (2.0 * sigma.max(1e-300))).ceil().max(1.0);
+            // too many steps to check: not certified clear, so swept
+            if n.is_nan() || n > 1e6 {
+                return false;
+            }
+            let n = n as usize;
+            (0..=n).all(|k| {
+                let t = t0 + (t1 - t0) * k as f64 / n as f64;
+                pts.iter().all(|&p| bl.sd(motion.apply(t, p)) > 2.0 * sigma + sig)
+            })
+        };
+        let pose_clear = |pts: &[V3], sig: f64, t: f64| pts.iter().all(|&p| bl.sd(motion.apply(t, p)) > sig + 1e-9 * tsize);
+        for (j, f) in tool.faces.iter().enumerate() {
+            let c: Vec<V3> = f.iter().map(|&v| vx[v]).collect();
+            let pts = polygon_samples(&c, sigma);
+            clear_face[j] = swept_clear(&pts, sigma);
+            clear_cap[0][j] = pose_clear(&pts, sigma, t0);
+            clear_cap[1][j] = pose_clear(&pts, sigma, t1);
+        }
+        for (e, &(a, b, _, _)) in edges.iter().enumerate() {
+            let n = ((norm(sub(vx[b], vx[a])) / sigma).ceil() as usize).max(1);
+            let pts: Vec<V3> = (0..=n).map(|i| add(vx[a], scale(sub(vx[b], vx[a]), i as f64 / n as f64))).collect();
+            clear_edge[e] = swept_clear(&pts, sigma);
+        }
+        for v in 0..vx.len() {
+            clear_vertex[v] = swept_clear(&[vx[v]], 0.0);
+        }
+    }
     // a face moving in its own plane over a stretch of time sweeps no envelope of its own: such
     // motions are planar (for an instant it is an event, found below)
     let slides_at = |j: usize, t: f64| {
@@ -520,6 +662,9 @@ pub fn raw_shell(tool: &Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64) -
         tool.faces[j].iter().map(|&v| kin.g(&tw, j, vx[v]).0.abs()).fold(0.0, f64::max) <= 1e-9 * vmax
     };
     for j in 0..planes.len() {
+        if clear_face[j] {
+            continue;
+        }
         for k in 0..=200 {
             let t = t0 + (t1 - t0) * k as f64 / 200.0;
             if slides_at(j, t) && slides_at(j, t + 1e-3 * (t1 - t0) * if k < 200 { 1.0 } else { -1.0 }) {
@@ -532,6 +677,9 @@ pub fn raw_shell(tool: &Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64) -
     let mut events: Vec<f64> = Vec::new();
     let span0 = t1 - t0;
     for (j, f) in tool.faces.iter().enumerate() {
+        if clear_face[j] {
+            continue;
+        }
         for (i, &v) in f.iter().enumerate() {
             let p = vx[v];
             let r = roots(&|t| kin.g(&kin.tw(t), j, p).0, t0, t1, n_ev, vmax, "a face's contact line through one of its corners")?;
@@ -549,7 +697,10 @@ pub fn raw_shell(tool: &Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64) -
             events.extend(r);
         }
     }
-    for &(a, b, j, k) in &edges {
+    for (e, &(a, b, j, k)) in edges.iter().enumerate() {
+        if clear_edge[e] {
+            continue;
+        }
         let (p0, p1) = (vx[a], vx[b]);
         let h = |t: f64| {
             let tw = kin.tw(t);
@@ -626,6 +777,9 @@ pub fn raw_shell(tool: &Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64) -
         let nt = (((tb - ta) * wmax / 0.02).max((tb - ta) * vmax / size / 0.01).ceil() as usize).clamp(2, 400);
         // face sheets: the loop edge where g turns from negative to positive is `a`
         for (j, f) in tool.faces.iter().enumerate() {
+            if clear_face[j] {
+                continue;
+            }
             let m = f.len();
             let gs: Vec<f64> = f.iter().map(|&v| kin.g(&tw, j, vx[v]).0).collect();
             let mut a = None;
@@ -653,6 +807,9 @@ pub fn raw_shell(tool: &Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64) -
         }
         // edge sheets: the exposed intervals
         for (e, &(a, b, j, k)) in edges.iter().enumerate() {
+            if clear_edge[e] {
+                continue;
+            }
             let (p0, p1) = (vx[a], vx[b]);
             let mut br: Vec<(f64, End)> = vec![(0.0, End::V0), (1.0, End::V1)];
             for fj in [j, k] {
@@ -688,6 +845,9 @@ pub fn raw_shell(tool: &Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64) -
     for (ti, tc, sigma) in [(0usize, t0, -1.0f64), (ns, t1, 1.0)] {
         let tw = kin.tw(tc);
         for (j, f) in tool.faces.iter().enumerate() {
+            if clear_cap[usize::from(ti != 0)][j] {
+                continue;
+            }
             let m = f.len();
             let gs: Vec<f64> = f.iter().map(|&v| sigma * kin.g(&tw, j, vx[v]).0).collect();
             // the clipped polygon's boundary: (point, class of the piece that starts there)
@@ -759,49 +919,198 @@ pub fn raw_shell(tool: &Polyhedron, motion: &CompoundMotion, t0: f64, t1: f64) -
     }
     // pair the sides of each class by their ends
     let tolm = 1e-8 * size;
+    let mut free: Vec<(usize, Side)> = Vec::new();
     let mut classes: Vec<_> = pending.into_iter().collect();
     classes.sort_by_key(|(c, _)| format!("{c:?}"));
+    let mut left: Vec<(Class, Pending)> = Vec::new();
     for (class, mut list) in classes {
         while let Some(x) = list.pop() {
             let found = list.iter().position(|y| {
                 (norm(sub(x.xs, y.xs)) <= tolm && norm(sub(x.xe, y.xe)) <= tolm) || (norm(sub(x.xs, y.xe)) <= tolm && norm(sub(x.xe, y.xs)) <= tolm)
             });
             let Some(i) = found else {
-                return Err(format!("the tool's sheets do not close: a side of class {class:?} has no partner (from {:?} to {:?})", x.xs, x.xe));
+                left.push((class, x));
+                continue;
             };
             let y = list.swap_remove(i);
             let flip = norm(sub(x.xs, y.xs)) > tolm;
             glue.push(Glue { pa: x.patch, a: x.side, pb: y.patch, b: y.side, flip });
         }
     }
+    // a face's contact line that sweeps onto one of its edges whole at an event (it runs
+    // through both corners at once: faces through the apex of a spherical motion) hands the
+    // face's sheet over to the edge's there, or takes it back
+    let face_edge = |c: Class, d: Class| match (c, d) {
+        (Class::FaceTime(j, s), Class::EdgeTime(e, s2)) | (Class::EdgeTime(e, s2), Class::FaceTime(j, s)) => {
+            s == s2 && (edges[e].2 == j || edges[e].3 == j)
+        }
+        _ => false,
+    };
+    let mut rest: Vec<(Class, Pending)> = Vec::new();
+    while let Some((cx, x)) = left.pop() {
+        let found = left.iter().position(|(cy, y)| {
+            face_edge(cx, *cy)
+                && ((norm(sub(x.xs, y.xs)) <= tolm && norm(sub(x.xe, y.xe)) <= tolm) || (norm(sub(x.xs, y.xe)) <= tolm && norm(sub(x.xe, y.xs)) <= tolm))
+        });
+        match found {
+            Some(i) => {
+                let (_, y) = left.swap_remove(i);
+                let flip = norm(sub(x.xs, y.xs)) > tolm;
+                glue.push(Glue { pa: x.patch, a: x.side, pb: y.patch, b: y.side, flip });
+            }
+            None => rest.push((cx, x)),
+        }
+    }
+    for (class, x) in rest {
+        // past the blank: a side of a part that never reaches it, left free
+        if let Some(bl) = blank {
+            if side_clear(&*patches[x.patch], x.side, &|y| bl.sd(y)) {
+                free.push((x.patch, x.side));
+                continue;
+            }
+        }
+        return Err(format!("the tool's sheets do not close: a side of class {class:?} has no partner (from {:?} to {:?})", x.xs, x.xe));
+    }
     let k2 = kin.clone();
-    // t ↦ n_j · M(t)⁻¹x − d_j, with p = M(t)⁻¹x moving at ṗ = −(ω_b × p + v_b) seen from the
-    // tool, bends at most |p̈| ≤ |ω̇_b| |p| + |ω_b| |ṗ| + |v̇_b|, with |p| = |x − c(t)| (c(t) the
-    // tool frame's origin in the world); the twist's sizes from the samples above, with a margin
-    // for between them
-    let (wb_max, vb_max, dwb_max, dvb_max, c_max) = (wb_max * 1.25, vb_max * 1.25, dwb_max * 1.25, dvb_max * 1.25, c_max * 1.25);
+    // t ↦ n_j · M(t)⁻¹x − d_j, with p = M(t)⁻¹x seen from the tool: its derivatives are n_j · ṗ
+    // and n_j · p̈ (exact, from the body twist at t), and it bends at most |p̈| and its bend
+    // changes at most |p⃛|, both bounded from the motion's steps (`pull_back_bounds`)
+    let mut size = size;
+    let mut embedded = 0..0;
+    if let Some(bl) = blank {
+        // the blank's shell joins the tool's
+        let mut sh = crate::hob::Shell::default();
+        let bsize = bl.profile.iter().map(|q| 2.0 * q[0].hypot(q[1])).fold(0.0, f64::max);
+        size = size.max(bsize);
+        let unit = size / 400.0;
+        let n_along = |len: f64| ((len / unit).ceil() as usize).clamp(4, 64);
+        crate::hob::blank_shell(&mut sh, &bl.profile, 96, &n_along)?;
+        let off = patches.len();
+        embedded = off..off + sh.patches.len();
+        patches.extend(sh.patches);
+        grids.extend(sh.grids);
+        glue.extend(sh.glue.into_iter().map(|g| Glue { pa: g.pa + off, pb: g.pb + off, ..g }));
+        free.extend(sh.free.into_iter().map(|(p, sd)| (p + off, sd)));
+    }
+    let blank_profile = blank.map(|b| b.profile.clone());
+    let work_sd: Option<Box<dyn Fn(V3) -> f64 + Sync>> = blank.map(|b| {
+        let pr = b.profile.clone();
+        Box::new(move |x: V3| crate::hob::blank_sd(&pr, x)) as Box<dyn Fn(V3) -> f64 + Sync>
+    });
     let inside = move |x: V3| {
-        let pm = norm(x) + c_max;
-        let c2 = dwb_max * pm + wb_max * (wb_max * pm + vb_max) + dvb_max;
-        min_sign_over_t(
-            &|t, out: &mut Vec<(f64, f64)>| {
+        // in the blank and outside the swept set (outside the blank, nothing more to ask)
+        let bsd = match &blank_profile {
+            Some(pr) => {
+                let b = crate::hob::blank_sd(pr, x);
+                if b >= 0.0 {
+                    return b;
+                }
+                Some(b)
+            }
+            None => None,
+        };
+        // bounds on |n_j · p̈| and |n_j · p⃛| for every face (unit normals): certified over the range
+        let (_, acc, jerk) = motion2.pull_back_bounds(x, 0.0, tmax2);
+        let swept = min_sign_over_t(
+            &|t, out: &mut Vec<(f64, f64, f64)>| {
                 let p = k2.motion.inverse(t, x);
                 let tw = k2.tw(t);
-                let dp = scale(add(cross(tw.wb, p), tw.vb), -1.0);
+                let (dp, ddp) = pull_d2(&tw, p);
                 out.clear();
-                out.extend(k2.planes.iter().map(|(n, d)| (dot(*n, p) - d, dot(*n, dp))));
+                out.extend(k2.planes.iter().map(|(n, d)| (dot(*n, p) - d, dot(*n, dp), dot(*n, ddp))));
             },
             t0,
             t1,
-            c2,
-        )
+            acc,
+            jerk,
+        );
+        match bsd {
+            Some(b) => b.max(-swept),
+            None => swept,
+        }
     };
-    Ok((RawShell { patches, glue, inside: Box::new(inside), size, free: Vec::new(), collapsed }, grids))
+    Ok((RawShell { patches, glue, inside: Box::new(inside), size, free, collapsed, work_sd, embedded }, grids))
+}
+
+fn span_of(t0: f64, t1: f64) -> f64 {
+    (t1 - t0).abs()
+}
+
+/// Whether side `side` of `p` stays outside a set whose signed distance is `sd` (1-Lipschitz):
+/// between samples, both ends farther from it than twice their chord, bisected until they are
+/// (or the side is found in it).
+fn side_clear(p: &dyn Patch, side: Side, sd: &dyn Fn(V3) -> f64) -> bool {
+    let d = p.domain();
+    let at = |f: f64| match side {
+        Side::U0 => p.eval(d[0], d[2] + f * (d[3] - d[2])),
+        Side::U1 => p.eval(d[1], d[2] + f * (d[3] - d[2])),
+        Side::V0 => p.eval(d[0] + f * (d[1] - d[0]), d[2]),
+        Side::V1 => p.eval(d[0] + f * (d[1] - d[0]), d[3]),
+    };
+    let k = 64;
+    let mut stack: Vec<(f64, f64, V3, V3, u32)> = Vec::new();
+    let mut prev = at(0.0);
+    for i in 1..=k {
+        let f = i as f64 / k as f64;
+        let x = at(f);
+        stack.push((f - 1.0 / k as f64, f, prev, x, 0));
+        prev = x;
+    }
+    while let Some((f0, f1, x0, x1, depth)) = stack.pop() {
+        let chord = norm(sub(x1, x0));
+        let (d0, d1) = (sd(x0), sd(x1));
+        if d0 > 2.0 * chord && d1 > 2.0 * chord {
+            continue;
+        }
+        if d0.is_nan() || d1.is_nan() || d0 <= 0.0 || d1 <= 0.0 || depth >= 24 {
+            return false;
+        }
+        let fm = 0.5 * (f0 + f1);
+        let xm = at(fm);
+        stack.push((f0, fm, x0, xm, depth + 1));
+        stack.push((fm, f1, xm, x1, depth + 1));
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The membership walk's derivatives and bounds: `ṗ`, `p̈` of `p = M(t)⁻¹x` from the body
+    /// twist against central differences, and `pull_back_bounds` and `body_speed_bound` at least
+    /// what is seen (speed, acceleration and jerk by differences over the range) for a compound
+    /// motion with turns about skew lines and a slide.
+    #[test]
+    fn pulled_back_derivatives_and_their_bounds() {
+        let m = CompoundMotion::new()
+            .turn([0.0, 12.0, 0.0], [1.0, 0.0, 0.0], 1.0)
+            .slide([0.3, -0.2, 0.5])
+            .turn([1.0, 0.0, 0.0], [0.0, 0.3, 1.0], 7.0 / 15.0);
+        let (t0, t1, tmax) = (-1.2, 1.2, 1.2);
+        for x in [[30.0, 2.0, 14.0], [-5.0, 8.0, 1.0], [0.0, 0.0, 0.0]] {
+            let p = |t: f64| m.inverse(t, x);
+            let d2 = |t: f64| pull_d2(&body_twist(&m, t), p(t));
+            let (v, a, j) = m.pull_back_bounds(x, 0.0, tmax);
+            let h = 1e-3;
+            let (mut sv, mut sa, mut sj) = (0.0f64, 0.0f64, 0.0f64);
+            for k in 0..=400 {
+                let t = t0 + (t1 - t0) * k as f64 / 400.0;
+                let (dp, ddp) = d2(t);
+                let fd1 = scale(sub(p(t + h), p(t - h)), 0.5 / h);
+                let fd2 = scale(add(sub(p(t + h), scale(p(t), 2.0)), p(t - h)), 1.0 / (h * h));
+                assert!(norm(sub(dp, fd1)) < 1e-5 * (1.0 + norm(dp)), "ṗ {dp:?} vs {fd1:?}");
+                assert!(norm(sub(ddp, fd2)) < 1e-4 * (1.0 + norm(ddp)), "p̈ {ddp:?} vs {fd2:?}");
+                sv = sv.max(norm(dp));
+                sa = sa.max(norm(ddp));
+                sj = sj.max(norm(scale(sub(d2(t + h).1, d2(t - h).1), 0.5 / h)));
+                // the world speed of the body point at p(t)
+                let ws = norm(sub(m.apply(t + h, p(t)), m.apply(t - h, p(t)))) * 0.5 / h;
+                assert!(ws <= m.body_speed_bound(p(t), 0.0, tmax) * (1.0 + 1e-6), "body speed {ws}");
+            }
+            assert!(sv <= v && sa <= a && sj <= j * (1.0 + 1e-6), "seen {sv} {sa} {sj}, bounds {v} {a} {j}");
+        }
+    }
 
     pub(crate) fn cube(c: V3, a: f64) -> Polyhedron {
         let h = 0.5 * a;
@@ -843,7 +1152,7 @@ mod tests {
         }
         let inside = move |x: V3| pl.iter().map(|(n, d)| dot(*n, x) - d).fold(f64::NEG_INFINITY, f64::max);
         let grids = vec![(4, 4); patches.len()];
-        let raw = RawShell { patches, glue, inside: Box::new(inside), size: 3f64.sqrt(), free: Vec::new(), collapsed };
+        let raw = RawShell { patches, glue, inside: Box::new(inside), size: 3f64.sqrt(), free: Vec::new(), collapsed, work_sd: None, embedded: 0..0 };
         let (s, rep) = crate::assemble::solid_from_raw(&raw, &grids).unwrap();
         assert_eq!(rep.faces, 24);
         let v = occt_gprop::brep_gprop::volume_properties(&s, false, false).unwrap().mass();
@@ -919,9 +1228,78 @@ mod tests {
         Polyhedron::from_loops(&loops).unwrap().check().unwrap();
     }
 
+    /// The bench's bevel pinion tooth: the frustum of the pyramid with apex O over a trapezoid
+    /// square to g = (2, 0, 1)/√5 at 15√5, cut square to g at 15√5 − 12 and 15√5 + 2.
+    fn bevel_tooth() -> Polyhedron {
+        let r5 = 5f64.sqrt();
+        let (g, d) = ([2.0 / r5, 0.0, 1.0 / r5], [-1.0 / r5, 0.0, 2.0 / r5]);
+        let s = 15.0 * r5;
+        let tan = 20f64.to_radians().tan();
+        let trap: Vec<V3> = [(2.5, -1.0), (2.5, 1.0), (-2.5, 1.0), (-2.5, -1.0)]
+            .iter()
+            .map(|&(u, w): &(f64, f64)| [g[0] * s + d[0] * u, w * (std::f64::consts::FRAC_PI_2 - u * tan), g[2] * s + d[2] * u])
+            .collect();
+        let near: Vec<V3> = trap.iter().map(|&c| scale(c, (s - 12.0) / s)).collect();
+        let far: Vec<V3> = trap.iter().map(|&c| scale(c, (s + 2.0) / s)).collect();
+        let mut loops = vec![near.clone(), far.clone()];
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            loops.push(vec![near[i], near[j], far[j], far[i]]);
+        }
+        Polyhedron::from_loops(&loops).unwrap()
+    }
+
+    /// The bench's bevel blank: the quadrilateral s·g + u·d turned about z.
+    fn bevel_blank() -> RevolvedBlank {
+        let r5 = 5f64.sqrt();
+        let s = 15.0 * r5;
+        let at = |s: f64, u: f64| [(2.0 * s - u) / r5, (s + 2.0 * u) / r5];
+        RevolvedBlank { profile: vec![at(s, -2.0), at(s, 6.0), at(s - 10.0, 6.0), at(s - 10.0, -2.0 * (s - 10.0) / s)] }
+    }
+
+    /// brep-bench `swept/hypoid-gear-cut-by-its-pinion`: the bevel tooth turned by φ about z,
+    /// under turns about skew axes, cut from the blank. cad-kernel and cadrs agree on
+    /// 11792.24646125 / 5510.28426344 (to 5.9e-10 and 2.1e-9). Locks in: classifying pieces
+    /// outside the blank without stepping near the sheets crossing them, the finest step that
+    /// settles a piece alike, crossings ended on a collapsed side, and stretches of collapsed
+    /// sides in loops.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn the_hypoid_gear_cut_by_its_pinion() {
+        let phi = (24.0 / (75.0 - 5.0 * 5f64.sqrt())).asin();
+        let (c, sn) = (phi.cos(), phi.sin());
+        let mut tool = bevel_tooth();
+        for v in &mut tool.vertices {
+            *v = [c * v[0] - sn * v[1], sn * v[0] + c * v[1], v[2]];
+        }
+        let m = CompoundMotion::new().turn([0.0, 12.0, 0.0], [1.0, 0.0, 0.0], 1.0).turn([0.0; 3], [0.0, 0.0, 1.0], 7.0 / 15.0);
+        let a = 70f64.to_radians();
+        let (s, rep) = crate::cut_revolved_blank_report(&bevel_blank(), &tool, &m, -a, a).unwrap();
+        let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+        let ar = occt_gprop::brep_gprop::surface_properties_eps(&s, 1e-9, false).unwrap().0.mass();
+        let (ev, ea) = (11792.24646125, 5510.28426344);
+        assert!((v - ev).abs() < 1e-8 * ev, "volume {v} vs {ev} ({rep:?})");
+        assert!((ar - ea).abs() < 1e-8 * ea, "area {ar} vs {ea} ({rep:?})");
+    }
+
+    /// brep-bench `swept/straight-bevel-gear-cut-by-its-pinion` (unsettled): the tooth's end
+    /// faces slide in their own planes at mid-mesh, but never reach the blank (certified), so
+    /// the cut is built without them. No second kernel's number yet: integrating the membership
+    /// test along lines through the tooth space (spacing 0.1, the same check puts the hypoid
+    /// 1e-6 from its consensus) gives 11803.81 against 11803.8045 built.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn the_straight_bevel_gear_cut_by_its_pinion() {
+        let m = CompoundMotion::new().turn([0.0; 3], [1.0, 0.0, 0.0], 1.0).turn([0.0; 3], [0.0, 0.0, 1.0], 0.5);
+        let a = 60f64.to_radians();
+        let (s, rep) = crate::cut_revolved_blank_report(&bevel_blank(), &bevel_tooth(), &m, -a, a).unwrap();
+        let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+        assert!((v - 11803.8045).abs() < 2e-3, "volume {v} ({rep:?})");
+    }
+
     /// brep-bench `swept/straight-bevel-gear-cut-by-its-pinion`: at t = 0 the tooth turns about
     /// the line of contact, square to its end faces, which then slide in their own planes; the
-    /// arrangement there is not built, and the sweep says so.
+    /// arrangement there is not built, and the sweep of the whole tooth says so.
     #[test]
     fn an_instant_of_a_face_sliding_in_its_plane_is_refused() {
         let r5 = 5f64.sqrt();

@@ -11,6 +11,15 @@
 //! tori. At least one of the two must be a surface of revolution; pairs of quadrics keep their analytic
 //! path.
 //!
+//! A surface of revolution whose basis curve leaves the meridian plane (the seam circle of a ball-end
+//! cutter swung about an axis across it, say) still has a meridian: each point of the basis curve turns
+//! on the circle of its distance from the axis, at its height, so the meridian is the image of the basis
+//! curve under p -> (|radial(p)|, h(p)), with the same parameter. It has no closed form; it is fitted by a
+//! C1 piecewise cubic Hermite B-spline through exact values and derivatives, each span checked against
+//! the exact image to a thousandth of the tolerance, and the crossings found on it are refined by Newton's
+//! method on the exact images. The circles are placed through the exact image, and their pcurves on such
+//! a surface are still exact: the iso-line v = w, whose u origin is the angle of the basis point at w.
+//!
 //! Where the meridians cross at high order the 2D intersector reports a cluster of roots, all within
 //! tolerance of both curves. A cluster is one contact, and the signed distance between the meridians on
 //! either side of it says what the contact is: a change of sign is a crossing, put where the sign changes
@@ -91,6 +100,145 @@ impl Axis {
 struct Meridian {
     curve: HCurve2d,
     rev: Option<(V3, f64)>,
+    /// The basis curve, when `curve` is only a fit of its image (it leaves the meridian plane).
+    image_of: Option<HCurve>,
+}
+
+impl Meridian {
+    /// The meridian's point and derivative at `s`: from the basis curve when the 2D curve is a fit.
+    fn d1(&self, a: &Axis, s: f64, tol: f64) -> Option<(Pnt2d, (f64, f64))> {
+        match &self.image_of {
+            Some(c) => image_d1(c, a, s, tol).ok().flatten(),
+            None => self.curve.d1(s).ok().map(|d| (d.p, (d.d1.x(), d.d1.y()))),
+        }
+    }
+    /// The unit radial direction of the basis point at `s`, when it varies along the meridian.
+    fn radial_at(&self, a: &Axis, s: f64) -> Option<V3> {
+        let c = self.image_of.as_ref()?;
+        let r = a.radial(v(c.value(s).ok()?.coord()));
+        let n = norm(r);
+        (n > 0.0).then(|| scale(r, 1.0 / n))
+    }
+}
+
+/// The image of basis point `t` in the meridian half-plane (rho, h) and its derivative; None on the axis.
+fn image_d1(c: &HCurve, a: &Axis, t: f64, tol: f64) -> Result<Option<(Pnt2d, (f64, f64))>> {
+    let d = c.d1(t)?;
+    let p = v(d.p.coord());
+    let r = a.radial(p);
+    let rho = norm(r);
+    if rho <= tol {
+        return Ok(None);
+    }
+    let dp = v(d.d1.coord());
+    Ok(Some((
+        Pnt2d::new(rho, a.h(p)),
+        (dot(r, dp) / rho, dot(dp, a.z)),
+    )))
+}
+
+/// The meridian of a basis curve that leaves the meridian plane, on [lo, hi]: a C1 cubic Hermite fit of
+/// its image (a cubic B-spline with double knots), each span checked against the exact image at interior
+/// points to `tol` / 1000 (spans halved until they pass). None if the curve comes within `tol` of the axis
+/// (the image has a corner there) or the fit needs more than 4096 spans.
+fn image_meridian(c: &HCurve, a: &Axis, lo: f64, hi: f64, tol: f64) -> Result<Option<Curve2d>> {
+    const MAX_SPANS: usize = 4096;
+    const CHECKS: usize = 7;
+    let eps = tol * 1.0e-3;
+    // Start from the basis curve's own pieces (a B-spline's knots), at least eight spans.
+    let mut breaks: Vec<f64> = vec![lo];
+    if let Curve::BSpline(bs) = c.as_ref() {
+        breaks.extend(bs.knots().iter().copied().filter(|&k| k > lo && k < hi));
+    }
+    breaks.push(hi);
+    let mut start: Vec<f64> = Vec::new();
+    for w in breaks.windows(2) {
+        let n = (8.0 * (w[1] - w[0]) / (hi - lo)).ceil().max(1.0) as usize;
+        for i in 0..n {
+            start.push(w[0] + (w[1] - w[0]) * i as f64 / n as f64);
+        }
+    }
+    start.push(hi);
+
+    let hermite =
+        |t0: f64, m0: (Pnt2d, (f64, f64)), t1: f64, m1: (Pnt2d, (f64, f64))| -> [Pnt2d; 4] {
+            let k = (t1 - t0) / 3.0;
+            [
+                m0.0,
+                Pnt2d::new(m0.0.x() + k * m0.1 .0, m0.0.y() + k * m0.1 .1),
+                Pnt2d::new(m1.0.x() - k * m1.1 .0, m1.0.y() - k * m1.1 .1),
+                m1.0,
+            ]
+        };
+    let bezier = |b: &[Pnt2d; 4], u: f64| -> (f64, f64) {
+        let w = 1.0 - u;
+        let c = [w * w * w, 3.0 * w * w * u, 3.0 * w * u * u, u * u * u];
+        (
+            (0..4).map(|i| c[i] * b[i].x()).sum(),
+            (0..4).map(|i| c[i] * b[i].y()).sum(),
+        )
+    };
+
+    let mut knots = vec![lo];
+    let mut poles: Vec<Pnt2d> = Vec::new();
+    let Some(mut m_lo) = image_d1(c, a, lo, tol)? else {
+        return Ok(None);
+    };
+    // Spans still to fit, last first, so they come off the stack in order.
+    let mut todo: Vec<(f64, f64)> = start.windows(2).rev().map(|w| (w[0], w[1])).collect();
+    let mut spans = 0usize;
+    let mut t_lo = lo;
+    while let Some((t0, t1)) = todo.pop() {
+        debug_assert!(t0 == t_lo);
+        let Some(m1) = image_d1(c, a, t1, tol)? else {
+            return Ok(None);
+        };
+        let b = hermite(t0, m_lo, t1, m1);
+        let mut fits = true;
+        for i in 1..=CHECKS {
+            let u = i as f64 / (CHECKS + 1) as f64;
+            let Some((e, _)) = image_d1(c, a, t0 + (t1 - t0) * u, tol)? else {
+                return Ok(None);
+            };
+            let (x, y) = bezier(&b, u);
+            if (x - e.x()).hypot(y - e.y()) > eps {
+                fits = false;
+                break;
+            }
+        }
+        if !fits {
+            let mid = 0.5 * (t0 + t1);
+            if !(mid > t0 && mid < t1) || todo.len() + spans >= MAX_SPANS {
+                return Ok(None);
+            }
+            todo.push((mid, t1));
+            todo.push((t0, mid));
+            continue;
+        }
+        spans += 1;
+        if spans > MAX_SPANS {
+            return Ok(None);
+        }
+        // A C1 join: the pole on the knot is the weighted mean of its neighbours, so it drops out with
+        // the knot's multiplicity lowered to 2 (one C1 interval for the 2D intersector, not one per span).
+        if poles.is_empty() {
+            poles.push(b[0]);
+        }
+        poles.extend_from_slice(&b[1..3]);
+        knots.push(t1);
+        m_lo = m1;
+        t_lo = t1;
+    }
+    let Some(m_hi) = image_d1(c, a, hi, tol)? else {
+        return Ok(None);
+    };
+    poles.push(m_hi.0);
+    let mut mults = vec![2; knots.len()];
+    mults[0] = 4;
+    *mults.last_mut().unwrap() = 4;
+    Ok(Some(Curve2d::BSpline(BSplineCurve2d::new(
+        poles, knots, mults, 3, false,
+    )?)))
 }
 
 /// The common axis of two surfaces when one is a surface of revolution and the other turns about the same
@@ -146,6 +294,7 @@ fn meridian(
         Ok(Some(Meridian {
             curve: Arc::new(Curve2d::Trimmed(t)),
             rev: None,
+            image_of: None,
         }))
     };
     // The sense of a quadric's axis along the common one.
@@ -251,7 +400,16 @@ fn meridian(
             }
             let x = scale(x, 1.0 / norm(x));
             let Some(m) = plane_curve(c, a, x, tol)? else {
-                return Ok(None);
+                // Off the meridian plane: the meridian is the image of the basis curve, fitted.
+                let (lo, hi) = if c.is_periodic() { (v1, v2) } else { (f, l) };
+                if !(hi > lo) {
+                    return Ok(None);
+                }
+                return Ok(image_meridian(c, a, lo, hi, tol)?.map(|m| Meridian {
+                    curve: Arc::new(m),
+                    rev: Some((x, sg)),
+                    image_of: Some(c.clone()),
+                }));
             };
             // Its points stay on one side of the axis, or a parallel could be missed (found at -rho).
             let Some(mut me) = trimmed(m, v1, v2)? else {
@@ -369,6 +527,9 @@ pub(crate) struct Parallel {
     pub rho: f64,
     pub s1: f64,
     pub s2: f64,
+    /// On a surface of revolution whose basis curve leaves the meridian plane: the radial direction of the
+    /// basis point at the crossing (the u origin of the parallel's iso-line), per face.
+    pub xr: [Option<V3>; 2],
 }
 
 /// The signed distance from `p` to meridian `c` near parameter `t0` (Newton projection, on `c`'s range),
@@ -406,6 +567,48 @@ fn signed_distance(c: &HCurve2d, p: Pnt2d, t0: f64) -> Option<(f64, f64)> {
     Some((s, t))
 }
 
+/// Do the meridians run within `tol` of each other along some stretch? Two consecutive samples of `c1` (of
+/// 17) and the point between them within `tol` of `c2` (projected from the nearest of 65 samples of `c2`).
+fn run_together(c1: &HCurve2d, c2: &HCurve2d, tol: f64) -> bool {
+    const N1: usize = 16;
+    const N2: usize = 64;
+    let (f1, l1) = (c1.first_parameter(), c1.last_parameter());
+    let (f2, l2) = (c2.first_parameter(), c2.last_parameter());
+    let samples: Vec<(f64, Pnt2d)> = (0..=N2)
+        .filter_map(|j| {
+            let t = f2 + (l2 - f2) * j as f64 / N2 as f64;
+            c2.value(t).ok().map(|p| (t, p))
+        })
+        .collect();
+    let near = |s: f64| -> bool {
+        let Ok(p) = c1.value(s) else {
+            return false;
+        };
+        let Some(&(t0, _)) = samples
+            .iter()
+            .min_by(|a, b| a.1.square_distance(&p).total_cmp(&b.1.square_distance(&p)))
+        else {
+            return false;
+        };
+        signed_distance(c2, p, t0).is_some_and(|(d, _)| d.abs() <= tol)
+    };
+    let mut prev: Option<f64> = None;
+    for i in 0..=N1 {
+        let s = f1 + (l1 - f1) * i as f64 / N1 as f64;
+        if near(s) {
+            if let Some(sp) = prev {
+                if near(0.5 * (sp + s)) {
+                    return true;
+                }
+            }
+            prev = Some(s);
+        } else {
+            prev = None;
+        }
+    }
+    false
+}
+
 /// The parallels along which the faces (surfaces `s1`, `s2`, UV bounds `b1`, `b2`) meet, or None when this
 /// path does not apply (no common axis, a meridian not converted, the meridians coincide over an interval).
 pub(crate) fn parallels(
@@ -421,6 +624,11 @@ pub(crate) fn parallels(
     let (Some(m1), Some(m2)) = (meridian(s1, b1, &a, tol)?, meridian(s2, b2, &a, tol)?) else {
         return Ok(None);
     };
+    // A tangent zone goes to the walk; with a fitted meridian, find it on samples first, as the 2D
+    // intersector takes long to find two long fitted curves coincident.
+    if (m1.image_of.is_some() || m2.image_of.is_some()) && run_together(&m1.curve, &m2.curve, tol) {
+        return Ok(None);
+    }
     let inter = InterCurveCurve::new(&m1.curve, &m2.curve, tol)?;
     if !inter.is_done() || inter.nb_segments() > 0 {
         return Ok(None);
@@ -506,7 +714,21 @@ pub(crate) fn parallels(
             // At the end of a meridian: the root itself.
             _ => cl[cl.len() / 2],
         };
-        let p = c1.value(s)?;
+        // A fitted meridian: refine the crossing on the exact images, and place the circle through them.
+        let fitted = m1.image_of.is_some() || m2.image_of.is_some();
+        let (s, t) = if fitted {
+            refine(&m1, &m2, &a, s, t, tol)
+        } else {
+            (s, t)
+        };
+        let p = if fitted {
+            match m1.d1(&a, s, tol) {
+                Some((p, _)) => p,
+                None => continue,
+            }
+        } else {
+            c1.value(s)?
+        };
         if p.x() <= tol {
             // On the axis: a point, not a circle.
             continue;
@@ -516,9 +738,57 @@ pub(crate) fn parallels(
             rho: p.x(),
             s1: s,
             s2: t,
+            xr: [m1.radial_at(&a, s), m2.radial_at(&a, t)],
         });
     }
     Ok(Some((a, out, [m1.rev, m2.rev])))
+}
+
+/// Newton's method on the exact meridians for the crossing near (s, t): M1(s) = M2(t). Kept only where it
+/// converges to a smaller gap inside both ranges; at a near-tangent crossing (the Jacobian nearly singular)
+/// the bisected crossing stands.
+fn refine(m1: &Meridian, m2: &Meridian, a: &Axis, s: f64, t: f64, tol: f64) -> (f64, f64) {
+    let gap = |s: f64, t: f64| -> Option<(f64, f64, (f64, f64), (f64, f64))> {
+        let (p1, d1) = m1.d1(a, s, tol)?;
+        let (p2, d2) = m2.d1(a, t, tol)?;
+        Some((p1.x() - p2.x(), p1.y() - p2.y(), d1, d2))
+    };
+    let (r1, l1) = (m1.curve.first_parameter(), m1.curve.last_parameter());
+    let (r2, l2) = (m2.curve.first_parameter(), m2.curve.last_parameter());
+    let Some((gx, gy, ..)) = gap(s, t) else {
+        return (s, t);
+    };
+    let g0 = gx.hypot(gy);
+    let (mut cs, mut ct) = (s, t);
+    for _ in 0..20 {
+        let Some((fx, fy, d1, d2)) = gap(cs, ct) else {
+            return (s, t);
+        };
+        if fx.hypot(fy) == 0.0 {
+            break;
+        }
+        // [d1 | -d2] (ds, dt) = -(fx, fy)
+        let det = -d1.0 * d2.1 + d2.0 * d1.1;
+        if det.abs() <= 1.0e-6 * d1.0.hypot(d1.1) * d2.0.hypot(d2.1) {
+            return (s, t);
+        }
+        let ds = (fx * d2.1 - fy * d2.0) / det;
+        let dt = (fx * d1.1 - fy * d1.0) / det;
+        let (ns, nt) = (cs + ds, ct + dt);
+        if !(ns >= r1 && ns <= l1 && nt >= r2 && nt <= l2) {
+            return (s, t);
+        }
+        let done = ds.abs() <= 1.0e-15 * (1.0 + cs.abs()) && dt.abs() <= 1.0e-15 * (1.0 + ct.abs());
+        cs = ns;
+        ct = nt;
+        if done {
+            break;
+        }
+    }
+    match gap(cs, ct) {
+        Some((fx, fy, ..)) if fx.hypot(fy) < g0 => (cs, ct),
+        _ => (s, t),
+    }
 }
 
 /// The circle of parallel `p` about axis `a`, its x direction `x` (perpendicular to the axis).

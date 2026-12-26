@@ -27,6 +27,7 @@ use occt_blend::chfids::ChamfMethod;
 use occt_bop::{Common, Cut, Fuse};
 use occt_brepadaptor::{BRepAdaptorCurve, BRepAdaptorSurface};
 use occt_brepbuilder::MakeSolid;
+use occt_brepbuilder2::modifier::Unplaced;
 use occt_check::Analyzer;
 use occt_classify::brep_class3d::SolidClassifier;
 use occt_geom::geom2d::{BezierCurve2d, Circle2d, Curve2d, Line2d};
@@ -34,7 +35,7 @@ use occt_geom::{BezierCurve, Circle, Curve, CurveType, GeomSurface, Line, Plane,
 use occt_gp::{
     elslib, precision, Ax1, Ax2, Ax2d, Ax3, Circ, Dir, Dir2d, Lin, Lin2d, Pln, Pnt, Pnt2d, Vec3,
 };
-use occt_gprop::brep_gprop;
+use occt_gprop::VolumeMemo;
 use occt_prim::api::MakeBox;
 use occt_prim::prism::MakePrism;
 use occt_prim::MakeRevol;
@@ -48,6 +49,7 @@ use occt_topo::{
     IndexedMapOfShape, Location, Orientation, Shape, ShapeEnum, Vertex,
 };
 
+use crate::chfi3d::corner_network;
 use crate::chfi3d::rolling_ball::{
     apply_closed_chamfer_direct, apply_closed_rolling_ball_direct,
     apply_concave_crease_into_rounds_direct, apply_open_rolling_ball_direct,
@@ -326,11 +328,69 @@ struct PreparedSpec {
     geom: PreparedGeom,
 }
 
-/// Compute signed volume of a closed shape.
+thread_local! {
+    /// The face shares of the solids measured while `run_general_ops` runs: each step changes a
+    /// few faces of the solid and keeps the rest, which need not be integrated again.
+    static VOLUMES: std::cell::RefCell<Option<VolumeMemo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps a `VOLUMES` memo while it lives, unless an outer one already does.
+struct VolumesInScope(bool);
+
+impl VolumesInScope {
+    fn enter() -> VolumesInScope {
+        VOLUMES.with(|m| {
+            let mut m = m.borrow_mut();
+            let fresh = m.is_none();
+            if fresh {
+                *m = Some(VolumeMemo::new(occt_gp::gp::ORIGIN));
+            }
+            VolumesInScope(fresh)
+        })
+    }
+}
+
+impl Drop for VolumesInScope {
+    fn drop(&mut self) {
+        if self.0 {
+            VOLUMES.with(|m| *m.borrow_mut() = None);
+        }
+    }
+}
+
+/// The signed volume of a closed shape, its faces integrated about the origin (`VolumeMemo`):
+/// the same number with or without a memo in scope.
 fn shape_volume(s: &Shape) -> f64 {
-    brep_gprop::volume_properties(s, false, false)
-        .map(|g| g.mass())
+    VOLUMES
+        .with(|m| match m.borrow_mut().as_mut() {
+            Some(memo) => memo.volume(s),
+            None => VolumeMemo::new(occt_gp::gp::ORIGIN).volume(s),
+        })
         .unwrap_or(0.0)
+}
+
+/// How much larger `after` is than `before`, measured on the faces they do not share.
+fn volume_between(before: &Shape, after: &Shape) -> Result<f64> {
+    let faces = |s: &Shape| {
+        let mut m = IndexedMapOfShape::new();
+        top_exp::map_shapes(s, ShapeEnum::Face, &mut m);
+        m
+    };
+    let (old, new) = (faces(before), faces(after));
+    let of = |a: &IndexedMapOfShape, b: &IndexedMapOfShape| -> Result<f64> {
+        let bb = BRepBuilder;
+        let all = bb.make_compound();
+        for i in 1..=a.extent() {
+            if !b.contains(a.find_key(i)) {
+                bb.add(all.as_shape(), a.find_key(i))?;
+            }
+        }
+        // (from the same origin for both: neither compound is located)
+        occt_gprop::brep_gprop::volume_properties_full(all.as_shape(), 1e-9, false)
+            .map(|v| v.0.mass())
+            .map_err(|_| Error::NotDone("a solid's volume could not be measured"))
+    };
+    Ok(of(&new, &old)? - of(&old, &new)?)
 }
 
 /// Unwrap a single-solid Compound returned by `occt_bop` into its Solid.
@@ -3618,15 +3678,9 @@ fn build_step_tool(
             let mut blend_face = revol.generated(blend_edge.as_shape()).into_iter().next();
 
             if !*is_full {
-                let (baked_tool, fmap) = bake_non_identity_locations(&tool)?;
-                tool = baked_tool;
-                if let Some(ref bf) = blend_face {
-                    let mut k = bf.clone();
-                    k.set_orientation(Orientation::Forward);
-                    if let Some(mapped) = fmap.seek(&k) {
-                        blend_face = Some(mapped.clone());
-                    }
-                }
+                let flat = without_placements(&tool)?;
+                tool = flat.shape().clone();
+                blend_face = blend_face.map(|f| flat.copy_of(&f).unwrap_or(f));
             }
 
             if shape_volume(&tool) < 0.0 {
@@ -3665,33 +3719,56 @@ fn advance_history_shapes(
     *tracked = next;
 }
 
-/// Rebuild a solid/shape baking every accumulated `Location` directly into unique
-/// identity-location TShapes (vertices, edges, wires, faces, shells, solids).
-///
-/// This decouples prisms created with `MakePrism(..., copy = false)` whose top and bottom
-/// caps share one `TShape` with different `Location` translations, so `occt_bop` always
-/// sees distinct identity-location faces and edges.
-fn bake_non_identity_locations(s: &Shape) -> Result<(Shape, IndexedDataMapOfShape<Shape>)> {
-    let mut has_loc = !s.location().is_identity();
-    if !has_loc {
-        let mut ex = occt_topo::Explorer::find(s, ShapeEnum::Face);
-        while ex.more() {
-            if !ex.current().location().is_identity() {
-                has_loc = true;
-                break;
+/// The tools below are swept solids, whose ends share one body.
+fn without_placements(s: &Shape) -> Result<Unplaced> {
+    Unplaced::new(s).map_err(|e| Error::Message(e.to_string()))
+}
+
+/// The solid to work on: its locations baked in, and edges that are not marked as running along their curves on
+/// the faces at the same parameters (a prism's over a B-spline are not) made to. The Booleans do that to their
+/// arguments; a round that needs none keeps the edges beside it as they are.
+fn ready_to_round(s: &Shape) -> Result<(Shape, IndexedDataMapOfShape<Shape>)> {
+    let unmarked = |s: &Shape| -> Result<Vec<Edge>> {
+        let mut m = IndexedMapOfShape::new();
+        top_exp::map_shapes(s, ShapeEnum::Edge, &mut m);
+        let mut out = Vec::new();
+        for i in 1..=m.extent() {
+            let e = to_edge(m.find_key(i))?;
+            let marked = brep_tool::same_range(&e) && brep_tool::same_parameter(&e);
+            if !marked && !brep_tool::degenerated(&e) {
+                out.push(e);
             }
-            ex.next();
         }
+        Ok(out)
+    };
+    let any = !unmarked(s)?.is_empty();
+    let out = rebuilt(s, any)?;
+    if any {
+        let apart = |_| Error::NotDone("the solid's edges do not run along their curves on its faces");
+        for e in unmarked(&out.0)? {
+            occt_brepbuilder2::brep_lib::same_range(&e, 1e-5).map_err(apart)?;
+        }
+        occt_brepbuilder2::brep_lib::same_parameter_shape(&out.0, 1e-5, false).map_err(apart)?;
     }
-    if !has_loc {
-        let mut ex = occt_topo::Explorer::find(s, ShapeEnum::Edge);
-        while ex.more() {
-            if !ex.current().location().is_identity() {
-                has_loc = true;
-                break;
-            }
-            ex.next();
-        }
+    Ok(out)
+}
+
+/// The solid with new vertices, edges and faces where any of them is placed, or `anyway`.
+fn rebuilt(s: &Shape, anyway: bool) -> Result<(Shape, IndexedDataMapOfShape<Shape>)> {
+    let mut has_loc = anyway || !s.location().is_identity();
+    // A face or an edge may also lie where its own surface or curve is placed: a Boolean's result keeps the place
+    // of a prism's moved cap there.
+    let mut ex = occt_topo::Explorer::find(s, ShapeEnum::Face);
+    while !has_loc && ex.more() {
+        let f = to_face(ex.current())?;
+        has_loc = !f.location().is_identity() || !brep_tool::surface(&f).1.is_identity();
+        ex.next();
+    }
+    let mut ex = occt_topo::Explorer::find(s, ShapeEnum::Edge);
+    while !has_loc && ex.more() {
+        let e = to_edge(ex.current())?;
+        has_loc = !e.location().is_identity() || !brep_tool::curve(&e).1.is_identity();
+        ex.next();
     }
     let mut face_map: IndexedDataMapOfShape<Shape> = IndexedDataMapOfShape::new();
     if !has_loc {
@@ -5106,14 +5183,9 @@ fn build_tangent_chain_tool(
                 let raw_last = revol.last_shape().cloned();
                 let raw_bf = revol.generated(blend_edge.as_shape()).into_iter().next();
 
-                let (mut seg_solid, fmap) = bake_non_identity_locations(revol.shape())?;
-                let map_f = |opt: Option<Shape>| -> Option<Shape> {
-                    opt.map(|s| {
-                        let mut k = s.clone();
-                        k.set_orientation(Orientation::Forward);
-                        fmap.seek(&k).cloned().unwrap_or(s)
-                    })
-                };
+                let flat = without_placements(revol.shape())?;
+                let mut seg_solid = flat.shape().clone();
+                let map_f = |opt: Option<Shape>| opt.map(|s| flat.copy_of(&s).unwrap_or(s));
                 let f_first = map_f(raw_first);
                 let f_last = map_f(raw_last);
                 let bf_opt = map_f(raw_bf);
@@ -5353,20 +5425,19 @@ fn apply_direct_mod_tracks(
     gen_tracks: &mut [(Shape, Vec<Shape>)],
     mod_tracks: &mut [(Shape, Vec<Shape>)],
     mod_pairs: &[(Shape, Shape)],
+    gone: Option<&Shape>,
 ) {
+    // A face may have fallen into several.
     let lookup = |s: &Shape| -> Vec<Shape> {
-        for (old_f, new_f) in mod_pairs {
-            if s.is_same(old_f) {
-                return vec![new_f.clone()];
-            }
-        }
-        Vec::new()
+        let of = mod_pairs.iter().filter(|(old_f, _)| s.is_same(old_f));
+        of.map(|(_, new_f)| new_f.clone()).collect()
     };
+    let gone = |s: &Shape| gone.is_some_and(|f| s.is_same(f));
     for (_, shapes) in gen_tracks {
-        advance_history_shapes(shapes, lookup, |_| false);
+        advance_history_shapes(shapes, lookup, gone);
     }
     for (_, shapes) in mod_tracks {
-        advance_history_shapes(shapes, lookup, |_| false);
+        advance_history_shapes(shapes, lookup, gone);
     }
 }
 
@@ -5504,11 +5575,125 @@ fn merge_swallowed_tiny_face_specs(prepared: &mut Vec<PreparedSpec>) {
     }
 }
 
+/// Build the concave constant-radius fillets that meet each other at sharp corners, and the chains
+/// of edges in line, concave or convex, that go from face to face, each connected group at once
+/// (`corner_network`), take them off `prepared` and put their faces on the tracks. Gives the volume
+/// of `current` when it changed.
+///
+/// A chain, or a group between planes, that the network turns down goes on to the steps below, whose
+/// tool solids meet along planes there. Between curved faces they do not (their flat ends would stay in the
+/// result): there the refusal is the answer.
+fn round_corner_networks(
+    unwrapped: &Shape,
+    current: &mut Shape,
+    prepared: &mut Vec<PreparedSpec>,
+    gen_tracks: &mut Vec<(Shape, Vec<Shape>)>,
+    mod_tracks: &mut [(Shape, Vec<Shape>)],
+) -> Result<Option<f64>> {
+    let radius = |sp: &PreparedSpec, convex: bool| -> Option<f64> {
+        let OpParams::Fillet { r1, r2, variable: false, .. } = sp.op else { return None };
+        let ours = match sp.geom {
+            PreparedGeom::PlanarPlanar { swallowed_tiny_face, is_convex, .. } => {
+                is_convex == convex && !swallowed_tiny_face
+            }
+            PreparedGeom::PlanarCylinderLine { is_convex, .. }
+            | PreparedGeom::AxisymmetricCircle { is_convex, .. }
+            | PreparedGeom::RollingBall { is_convex, .. } => is_convex == convex,
+        };
+        (ours && r1 == r2).then_some(r1)
+    };
+    let count = |convex| prepared.iter().filter(|sp| radius(sp, convex).is_some()).count();
+    if count(false) < 2 && count(true) < 2 {
+        return Ok(None);
+    }
+    // The same edges on `current`, whose locations are baked in.
+    let (mut before, mut after) = (IndexedMapOfShape::new(), IndexedMapOfShape::new());
+    top_exp::map_shapes(unwrapped, ShapeEnum::Edge, &mut before);
+    top_exp::map_shapes(current, ShapeEnum::Edge, &mut after);
+    if before.extent() != after.extent() {
+        return Ok(None);
+    }
+    let on_current = |e: &Edge| match before.find_index(e.as_shape()) {
+        0 => None,
+        i => Some(after.find_key(i).clone()),
+    };
+    let mut networks = Vec::new();
+    for convex in [false, true] {
+        let (mut wanted, mut which, mut others) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, sp) in prepared.iter().enumerate() {
+            let Some(e) = on_current(&sp.orig_edge) else { return Ok(None) };
+            match radius(sp, convex) {
+                Some(r) => {
+                    wanted.push((e, r));
+                    which.push(i);
+                }
+                None => others.push(e),
+            }
+        }
+        for net in corner_network::networks(current, &wanted, &others, convex)? {
+            let edges: Vec<(Shape, f64)> = net.edges.iter().map(|&k| wanted[k].clone()).collect();
+            let specs: Vec<usize> = net.edges.iter().map(|&k| which[k]).collect();
+            networks.push((net, edges, specs));
+        }
+    }
+    if networks.is_empty() {
+        return Ok(None);
+    }
+    let (mut corners_before, mut corners_after) = (IndexedMapOfShape::new(), IndexedMapOfShape::new());
+    top_exp::map_shapes(unwrapped, ShapeEnum::Vertex, &mut corners_before);
+    top_exp::map_shapes(current, ShapeEnum::Vertex, &mut corners_after);
+    let mut vol: Option<f64> = None;
+    let mut built: Vec<usize> = Vec::new();
+    for (net, edges, specs) in networks {
+        let out = match corner_network::round_network(current, &edges, net.convex) {
+            Ok(out) => out,
+            Err(_) if net.optional => continue,
+            Err(e) => return Err(e),
+        };
+        let vol_before = vol.unwrap_or_else(|| shape_volume(current));
+        let vol_after = shape_volume(&out.solid);
+        let mut grown = if net.convex { vol_before - vol_after } else { vol_after - vol_before };
+        if grown <= 1e-12 {
+            // On trimmed splines the quick volume may be off by more than a round is worth.
+            if let Ok(more) = volume_between(current, &out.solid) {
+                grown = if net.convex { -more } else { more };
+            }
+        }
+        if !grown.is_finite() || grown <= 1e-12 {
+            if net.optional {
+                continue;
+            }
+            return Err(Error::NotDone("concave fillet/chamfer did not add material"));
+        }
+        apply_direct_mod_tracks(gen_tracks, mod_tracks, &out.modified, out.gone.as_ref());
+        for (&i, blend) in specs.iter().zip(&out.blends) {
+            built.push(i);
+            gen_tracks.push((prepared[i].orig_edge.as_shape().clone(), blend.clone()));
+        }
+        for (v, patch) in out.patches {
+            let v = match corners_after.find_index(&v) {
+                0 => v,
+                i => corners_before.find_key(i).clone(),
+            };
+            gen_tracks.push((v, vec![patch]));
+        }
+        vol = Some(vol_after);
+        *current = out.solid;
+    }
+    let mut i = 0;
+    prepared.retain(|_| {
+        i += 1;
+        !built.contains(&(i - 1))
+    });
+    Ok(vol)
+}
+
 /// Core sequential analytical & rolling-ball solid fillet/chamfer engine.
 fn run_general_ops(
     input: &Shape,
     raw_specs: Vec<(Edge, OpParams)>,
 ) -> Result<(Shape, FilletHistory)> {
+    let _volumes = VolumesInScope::enter();
     let mut prepared = prepare_specs(input, raw_specs)?;
     for sp in &prepared {
         if matches!(sp.op, OpParams::Chamfer { section: Some(_), .. })
@@ -5565,10 +5750,8 @@ fn run_general_ops(
         }
     }
 
-    let steps = plan_execution_steps(&prepared);
-
     let unwrapped = unwrap_single_solid(input.clone())?;
-    let (mut current, baked_faces) = bake_non_identity_locations(&unwrapped)?;
+    let (mut current, baked_faces) = ready_to_round(&unwrapped)?;
     let mut gen_tracks: Vec<(Shape, Vec<Shape>)> = Vec::new();
     let mut mod_tracks: Vec<(Shape, Vec<Shape>)> = Vec::new();
 
@@ -5591,7 +5774,9 @@ fn run_general_ops(
 
     // The volume of `current`, when a step has just measured it as its result: the next step starts from the
     // same solid, so it takes the number instead of integrating the volume again.
-    let mut current_vol: Option<f64> = None;
+    let mut current_vol: Option<f64> =
+        round_corner_networks(&unwrapped, &mut current, &mut prepared, &mut gen_tracks, &mut mod_tracks)?;
+    let steps = plan_execution_steps(&prepared);
     for step in &steps {
         let vol_before = match current_vol.take() {
             Some(v) => v,
@@ -5632,7 +5817,7 @@ fn run_general_ops(
                 if !*is_convex && vol_after <= vol_before + 1e-12 {
                     return Err(Error::NotDone("concave rolling-ball fillet/chamfer did not add material"));
                 }
-                apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                 for &sp_idx in spec_indices {
                     gen_tracks.push((prepared[sp_idx].orig_edge.as_shape().clone(), blends.clone()));
                 }
@@ -5671,7 +5856,7 @@ fn run_general_ops(
                         && ((*is_convex && vol_after < vol_before - 1e-12)
                             || (!*is_convex && vol_after > vol_before + 1e-12));
                     if vol_ok {
-                        apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                        apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                         for &sp_idx in spec_indices {
                             gen_tracks.push((
                                 prepared[sp_idx].orig_edge.as_shape().clone(),
@@ -5700,7 +5885,7 @@ fn run_general_ops(
                 {
                     let vol_after = shape_volume(&next);
                     if vol_after.is_finite() && vol_after > vol_before + 1e-12 {
-                        apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                        apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                         gen_tracks.push((sp.orig_edge.as_shape().clone(), blends));
                         current_vol = Some(vol_after);
                         current = next;
@@ -5799,7 +5984,7 @@ fn run_general_ops(
                     if !is_convex && vol_after <= vol_before + 1e-12 {
                         return Err(Error::NotDone("concave variable-radius fillet did not add material"));
                     }
-                    apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs);
+                    apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                     gen_tracks.push((sp.orig_edge.as_shape().clone(), blends));
                     current_vol = Some(vol_after);
                     current = next;
@@ -6252,8 +6437,7 @@ pub(crate) fn build_general_variable_chamfer(
             "variable-distance chamfer on this edge",
         ));
     };
-    let unwrapped = unwrap_single_solid(input.clone())?;
-    let (current, _) = bake_non_identity_locations(&unwrapped)?;
+    let current = unwrap_single_solid(input.clone())?;
     let vol_before = shape_volume(&current);
 
     let refused = || {

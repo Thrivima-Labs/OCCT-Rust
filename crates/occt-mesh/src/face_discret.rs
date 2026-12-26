@@ -29,6 +29,7 @@ use crate::delaun::Delaun;
 use crate::ds::{DataStructureOfDelaun, MeshEdge, OrientedEdge};
 use crate::geom_tool::{cells_count, square_deflection_of_segment};
 use crate::mesh_tool::erase_free_links;
+use crate::rim_cover::cover_rim;
 use crate::range_splitter::{RangeSplitter, SplitterKind};
 use crate::vertex_tool::{DegreeOfFreedom, MeshVertex};
 
@@ -635,6 +636,8 @@ impl FaceMesher {
             }
         }
 
+        crate::tidy::merge_flat_triangles(&nodes, &mut triangles);
+
         face.triangulation = Some(Triangulation {
             nodes,
             uv_nodes,
@@ -656,6 +659,7 @@ pub fn discretize_faces(model: &mut ModelData, params: &Parameters) -> bool {
         let indices = &mut edges[pc.edge_idx].pcurves[pc.pcurve_idx].indices;
         indices[..pc.nodes.len()].copy_from_slice(&pc.nodes);
     }
+    crate::tidy::part_shared_chords(model);
     true
 }
 
@@ -666,6 +670,21 @@ fn discretize_face(
     face_idx: usize,
     params: &Parameters,
 ) -> Vec<PCurveNodes> {
+    let mut found = mesh_face(face, edges, face_idx, params);
+    if face.is_set(STATUS_REUSED) || face.surface.is_none() {
+        return found;
+    }
+    if let Some(on_rim) = cover_rim(face, edges, face_idx) {
+        face.status &= !STATUS_FAILURE;
+        found = on_rim
+            .into_iter()
+            .map(|(edge_idx, pcurve_idx, nodes)| PCurveNodes { edge_idx, pcurve_idx, nodes })
+            .collect();
+    }
+    found
+}
+
+fn mesh_face(face: &mut FaceData, edges: &[EdgeData], face_idx: usize, params: &Parameters) -> Vec<PCurveNodes> {
     if face.is_set(STATUS_FAILURE) || face.is_set(STATUS_REUSED) {
         return Vec::new();
     }

@@ -16,7 +16,7 @@ use occt_gp::{precision, Pnt, Vec3};
 use occt_inttools::tools::Tools as IntTools;
 use occt_inttools::{Context, Curve3d, FaceFace};
 use occt_topo::brep::tool as bt;
-use occt_topo::Builder;
+use occt_topo::{Builder, Explorer};
 use occt_topo::{Face, ShapeEnum};
 
 use crate::bopalgo::pave_filler::{GlueEnum, PaveFiller};
@@ -666,9 +666,12 @@ impl PaveFiller {
                     }
 
                     // Check existing ON/IN pave block
-                    if let Some((pb_out, mut tol_new)) = self.is_existing_pave_block_tree(
-                        &pb, &ic, tol_r3d, &mpb_on_in, &pb_tree, &mpb_common,
-                    ) {
+                    if let Some((pb_out, mut tol_new)) = self
+                        .is_existing_pave_block_tree(&pb, &ic, tol_r3d, &mpb_on_in, &pb_tree, &mpb_common)
+                        .or_else(|| {
+                            self.is_existing_tangent_strip(&pb, &ic, tol_r3d, &mpb_on_in, &pb_tree, &f1, &f2)
+                        })
+                    {
                         let in_f1 = self
                             .ds()
                             .face_info(nf1)
@@ -1098,6 +1101,149 @@ impl PaveFiller {
             }
         }
         found
+    }
+
+    /// Departure from OCCT: a section pave block whose ends are on an existing ON/IN edge (its vertices, or on it
+    /// within tolerance), the two running side by side, is that edge when the whole edge lies on both faces'
+    /// surfaces and the strip between them does too, within tolerance: the faces
+    /// touch along it (a tangential contact, such as the leading-face boundary of a swept cutter against the cutter
+    /// itself), so the walk's line and the edge are two drawings of one contact. OCCT's test (the curve's middle on
+    /// the edge within a few tolerances) misses them there, since a curve on two tangent surfaces may stray far
+    /// across the contact while staying within tolerance of both, and the two edges then bound a sliver face that
+    /// the solid builders cannot close. Points of the curve are paired with their nearest points on the edge; the
+    /// strip passes when the points a quarter, half and three quarters across each pair are within the tolerance of
+    /// both faces' surfaces. The tolerance is the geometry's own (curve, edge, faces), never the tangential one: an
+    /// edge running beside the section line of two faces that cross, however shallowly, leaves one of the surfaces
+    /// by more than that (`occt-bop/tests/tangent_tori.rs::shallow_crossing_beside_an_edge_keeps_its_own_section`).
+    /// Returns the edge's own largest distance from the two surfaces as its new tolerance.
+    #[allow(clippy::too_many_arguments)]
+    fn is_existing_tangent_strip(
+        &mut self,
+        pb: &PaveBlockHandle,
+        ic: &Curve3d,
+        tol_r3d: f64,
+        mpb_on_in: &IndexedPbSet,
+        pb_tree: &BoxTree,
+        f1: &Face,
+        f2: &Face,
+    ) -> Option<(PaveBlockHandle, f64)> {
+        let (t1, t2) = pb.borrow().range();
+        let (nv11, nv12) = pb.borrow().indices();
+        if nv11 == nv12 {
+            return None;
+        }
+        let c3d = ic.curve()?;
+        let mut bx = BndBox::new();
+        for k in 0..=8 {
+            bx.add_pnt(&c3d.d0(t1 + (t2 - t1) * k as f64 / 8.0).ok()?);
+        }
+        bx.enlarge(tol_r3d);
+        let mut selected = Vec::new();
+        pb_tree.select_box(&BvhBox3::from_bnd(&bx)?, &mut selected);
+        for sel in selected {
+            let cand = mpb_on_in.get(sel as usize).clone();
+            let (nv21, nv22) = cand.borrow().indices();
+            let ne = cand.borrow().edge();
+            if ne < 0 {
+                continue;
+            }
+            let Some(sp) = self.ds().shape(ne).as_edge() else {
+                continue;
+            };
+            // Each end is one of the edge's vertices, or on the edge within its vertex's and the curve's
+            // tolerances (OCCT's own test for the ends).
+            let mut ends_on = true;
+            for (nv, t) in [(nv11, t1), (nv12, t2)] {
+                if nv == nv21 || nv == nv22 {
+                    continue;
+                }
+                let tol_v = self
+                    .ds()
+                    .shape(nv)
+                    .as_vertex()
+                    .map(|v| bt::tolerance_vertex(&v))
+                    .unwrap_or(0.0);
+                let p = c3d.d0(t).ok()?;
+                if !matches!(
+                    self.context.compute_pe(&p, tol_v.max(tol_r3d), &sp),
+                    Ok((0, _, _))
+                ) {
+                    ends_on = false;
+                }
+            }
+            if !ends_on {
+                continue;
+            }
+            let Ok((Some(ce), _, _)) = bt::curve_transformed(&sp) else {
+                continue;
+            };
+            let (Ok(Some(s1)), Ok(Some(s2))) =
+                (bt::surface_transformed(f1), bt::surface_transformed(f2))
+            else {
+                return None;
+            };
+            // The geometry's own tolerances only (the section curve's, the edge's and the faces'), not the
+            // tangential tolerance in `tol_r3d`: that one grows as two faces cross at a shallower angle (3e-4 for
+            // planes 1e-3 apart), and within it a shallow crossing would pass for a contact.
+            let tol = ic
+                .tolerance()
+                .max(bt::tolerance_edge(&sp))
+                .max(bt::tolerance_face(f1))
+                .max(bt::tolerance_face(f2))
+                + self.options.fuzzy_value();
+            let dist_to = |p: &Pnt, surf: &occt_geom::HSurface| -> Option<f64> {
+                occt_extrema::ext_ps::ProjectPointOnSurf::new(p, surf)
+                    .ok()
+                    .filter(|pr| pr.nb_points() > 0)
+                    .and_then(|pr| pr.lower_distance().ok())
+            };
+            // The edge, end to end, is on both surfaces: it is itself a contact of the two faces.
+            let (cf, cl) = cand.borrow().range();
+            let mut dev: f64 = 0.0;
+            let mut ok = true;
+            for k in 0..=8 {
+                let e = ce.d0(cf + (cl - cf) * k as f64 / 8.0).ok()?;
+                for surf in [&s1, &s2] {
+                    match dist_to(&e, surf) {
+                        Some(d) if d <= tol => dev = dev.max(d),
+                        _ => ok = false,
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            'samples: for k in 1..8 {
+                let q = c3d.d0(t1 + (t2 - t1) * k as f64 / 8.0).ok()?;
+                let Ok(Some(te)) = self.context.project_point_on_edge(&q, &sp) else {
+                    ok = false;
+                    break;
+                };
+                let e = ce.d0(te).ok()?;
+                let d = Vec3::from_points(&e, &q);
+                // (The surfaces themselves: the strip may lie a little outside one face's parameter box.)
+                for (w, surf) in [
+                    (0.25, &s1),
+                    (0.25, &s2),
+                    (0.5, &s1),
+                    (0.5, &s2),
+                    (0.75, &s1),
+                    (0.75, &s2),
+                ] {
+                    match dist_to(&e.translated(&d.multiplied(w)), surf) {
+                        Some(dist) if dist <= tol => {}
+                        _ => {
+                            ok = false;
+                            break 'samples;
+                        }
+                    }
+                }
+            }
+            if ok {
+                return Some((cand, dev.max(bt::tolerance_edge(&sp))));
+            }
+        }
+        None
     }
 
     pub(crate) fn get_stick_vertices_indexed(
@@ -1622,6 +1768,58 @@ impl PaveFiller {
         }
     }
 
+    /// Whether a curve that lies in both faces up to its end `m` runs out there on the edge of one of them.
+    ///
+    /// `is_valid_point_for_faces` places the point in each face's parameter plane. Where the curve comes to the
+    /// edge at a shallow angle (the faces near tangent to each other), the point lies on the edge to within its
+    /// tolerance and still beside its curve in the plane, and is called outside. Without a vertex at the end the
+    /// curve has no block, and all of it was dropped, without a word (in OCCT as well).
+    #[allow(clippy::too_many_arguments)]
+    fn runs_out_on_a_rim(
+        &mut self,
+        ic: &Curve3d,
+        pb: &PaveBlockHandle,
+        ts: [f64; 2],
+        m: usize,
+        f1: &Face,
+        f2: &Face,
+        tol: f64,
+    ) -> bool {
+        // the stretch that needs the end: to the pave next to it, or the other end
+        let block = pb.borrow();
+        let others = block.ext_paves().iter().map(|p| p.parameter()).filter(|t| *t != ts[m]);
+        let next = others.min_by(|a, b| (a - ts[m]).abs().total_cmp(&(b - ts[m]).abs())).unwrap_or(ts[1 - m]);
+        let (a, b) = (next.min(ts[m]), next.max(ts[m]));
+        if !self.context.is_valid_block_for_faces(a, b, ic, f1, f2, tol).unwrap_or(false) {
+            return false;
+        }
+        let Some(p) = ic.curve().and_then(|c| c.d0(ts[m]).ok()) else { return false };
+        [f1, f2].into_iter().all(|f| {
+            self.context.is_valid_point_for_face(&p, f, tol).unwrap_or(false) || self.is_on_rim(&p, f, tol)
+        })
+    }
+
+    /// Whether a point lies on an edge of the face, to within the edge's tolerance and the point's own.
+    fn is_on_rim(&mut self, p: &Pnt, f: &Face, tol: f64) -> bool {
+        let mut ex = Explorer::find(f.as_shape(), ShapeEnum::Edge);
+        while ex.more() {
+            let e = occt_topo::Edge::try_from(ex.current().clone());
+            ex.next();
+            let Ok(e) = e else { continue };
+            if bt::degenerated(&e) {
+                continue;
+            }
+            let near = |q: Pnt| q.distance(p) <= tol + bt::tolerance_edge(&e);
+            let at = self.context.project_point_on_edge(p, &e).ok().flatten();
+            if let (Some(t), Ok((Some(c), _, _))) = (at, bt::curve_transformed(&e)) {
+                if c.d0(t).is_ok_and(near) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn put_bound_pave_on_curve(
         &mut self,
         f1: &Face,
@@ -1655,7 +1853,8 @@ impl PaveFiller {
             let valid = self
                 .context
                 .is_valid_point_for_faces(&ps[m], f1, f2, tol_r3d)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || self.runs_out_on_a_rim(&ic, &pb, ts, m, f1, f2, tol_r3d);
             if !valid {
                 continue;
             }

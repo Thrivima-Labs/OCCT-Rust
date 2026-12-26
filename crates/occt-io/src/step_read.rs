@@ -1184,6 +1184,32 @@ impl<'a> StepContext<'a> {
             )?)));
         }
 
+        // a torus whose tube reaches its axis: the whole of it, as Geom_ToroidalSurface is (OCCT's
+        // reader also leaves select_outer to the face's bounds)
+        if let Some(args) = ent.simple_args("DEGENERATE_TOROIDAL_SURFACE") {
+            let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
+                IoError::ParseError(format!(
+                    "#{id} DEGENERATE_TOROIDAL_SURFACE missing placement"
+                ))
+            })?;
+            let major_r = args.get(2).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!(
+                    "#{id} DEGENERATE_TOROIDAL_SURFACE missing major_radius"
+                ))
+            })? * self.scale;
+            let minor_r = args.get(3).and_then(StepVal::as_real).ok_or_else(|| {
+                IoError::ParseError(format!(
+                    "#{id} DEGENERATE_TOROIDAL_SURFACE missing minor_radius"
+                ))
+            })? * self.scale;
+            let ax2 = self.axis2(ax_id)?;
+            return Ok(Arc::new(Surface::Torus(ToroidalSurface::new(
+                Ax3::from_ax2(&ax2),
+                major_r,
+                minor_r,
+            )?)));
+        }
+
         if let Some(args) = ent.simple_args("TOROIDAL_SURFACE") {
             let ax_id = args.get(1).and_then(StepVal::as_ref).ok_or_else(|| {
                 IoError::ParseError(format!("#{id} TOROIDAL_SURFACE missing placement"))
@@ -2902,45 +2928,58 @@ fn build_wire_and_pcurves(face_fwd: &Face, surf: &HSurface, raw_edges: &[Edge]) 
 
         // Pass 3B: Chain non-seam edges continuously around periodic surfaces (OCCT #1841 & #1861),
         // including exact CCW orientation resolution across U-singular poles (spheres / cones).
-        if n_edges >= 2 && (u_per || v_per) {
-            // Anchor at a seam edge if present; otherwise at edge 0.
-            let anchor = edges
-                .iter()
-                .position(|e| counts.get(&e.tshape_addr()).copied().unwrap_or(0) >= 2)
-                .unwrap_or(0);
+        let chain_periodic = || {
+            if n_edges >= 2 && (u_per || v_per) {
+                // Anchor at a seam edge if present; otherwise at edge 0.
+                let anchor = edges
+                    .iter()
+                    .position(|e| counts.get(&e.tshape_addr()).copied().unwrap_or(0) >= 2)
+                    .unwrap_or(0);
 
-            for step in 0..(n_edges - 1) {
-                let prev_idx = (anchor + step) % n_edges;
-                let cur_idx = (anchor + step + 1) % n_edges;
-                let prev_e = &edges[prev_idx];
-                let cur_e = &edges[cur_idx];
-                if counts.get(&cur_e.tshape_addr()).copied().unwrap_or(0) >= 2 {
-                    continue;
-                }
-                let (Some((_, prev_end)), Some((cur_start, _))) = (
-                    oriented_edge_uv_endpoints(prev_e, face_fwd),
-                    oriented_edge_uv_endpoints(cur_e, face_fwd),
-                ) else {
-                    continue;
-                };
+                for step in 0..(n_edges - 1) {
+                    let prev_idx = (anchor + step) % n_edges;
+                    let cur_idx = (anchor + step + 1) % n_edges;
+                    let prev_e = &edges[prev_idx];
+                    let cur_e = &edges[cur_idx];
+                    if counts.get(&cur_e.tshape_addr()).copied().unwrap_or(0) >= 2 {
+                        continue;
+                    }
+                    let (Some((_, prev_end)), Some((cur_start, _))) = (
+                        oriented_edge_uv_endpoints(prev_e, face_fwd),
+                        oriented_edge_uv_endpoints(cur_e, face_fwd),
+                    ) else {
+                        continue;
+                    };
 
-                let shift_u = if u_per && u_span > 0.0 {
-                    if is_u_singular(surf, prev_end.x(), prev_end.y()) {
-                        // At a U-singular pole (e.g. sphere north/south pole, cone apex),
-                        // CCW boundary traversal moves LEFT (decreasing U) when approaching the
-                        // pole from below (v increasing), and RIGHT (increasing U) when approaching
-                        // from above (v decreasing).
-                        let prev_in = oriented_edge_uv_at(prev_e, face_fwd, 0.9).unwrap_or(prev_end);
-                        let v_pole = prev_end.y();
-                        let du_mod = unwrap_periodic_delta(cur_start.x() - prev_end.x(), u_span);
-                        if prev_in.y() < v_pole - 1e-7 {
-                            // Approaching pole from below -> move LEFT: target du in (-u_span, 0).
-                            if du_mod.abs() < 1e-5 {
-                                let cur_in =
-                                    oriented_edge_uv_at(cur_e, face_fwd, 0.1).unwrap_or(cur_start);
-                                let du_in = unwrap_periodic_delta(cur_in.x() - prev_in.x(), u_span);
-                                if du_in.abs() < 1e-3 {
-                                    ((prev_end.x() - cur_start.x()) / u_span).round() * u_span
+                    let shift_u = if u_per && u_span > 0.0 {
+                        if is_u_singular(surf, prev_end.x(), prev_end.y()) {
+                            // At a U-singular pole (e.g. sphere north/south pole, cone apex),
+                            // CCW boundary traversal moves LEFT (decreasing U) when approaching the
+                            // pole from below (v increasing), and RIGHT (increasing U) when approaching
+                            // from above (v decreasing).
+                            let prev_in =
+                                oriented_edge_uv_at(prev_e, face_fwd, 0.9).unwrap_or(prev_end);
+                            let v_pole = prev_end.y();
+                            let du_mod = unwrap_periodic_delta(cur_start.x() - prev_end.x(), u_span);
+                            if prev_in.y() < v_pole - 1e-7 {
+                                // Approaching pole from below -> move LEFT: target du in (-u_span, 0).
+                                if du_mod.abs() < 1e-5 {
+                                    let cur_in = oriented_edge_uv_at(cur_e, face_fwd, 0.1)
+                                        .unwrap_or(cur_start);
+                                    let du_in =
+                                        unwrap_periodic_delta(cur_in.x() - prev_in.x(), u_span);
+                                    if du_in.abs() < 1e-3 {
+                                        ((prev_end.x() - cur_start.x()) / u_span).round() * u_span
+                                    } else {
+                                        let mut du = cur_start.x() - prev_end.x();
+                                        while du >= -1e-9 {
+                                            du -= u_span;
+                                        }
+                                        while du < -u_span - 1e-9 {
+                                            du += u_span;
+                                        }
+                                        (prev_end.x() + du) - cur_start.x()
+                                    }
                                 } else {
                                     let mut du = cur_start.x() - prev_end.x();
                                     while du >= -1e-9 {
@@ -2951,24 +2990,25 @@ fn build_wire_and_pcurves(face_fwd: &Face, surf: &HSurface, raw_edges: &[Edge]) 
                                     }
                                     (prev_end.x() + du) - cur_start.x()
                                 }
-                            } else {
-                                let mut du = cur_start.x() - prev_end.x();
-                                while du >= -1e-9 {
-                                    du -= u_span;
-                                }
-                                while du < -u_span - 1e-9 {
-                                    du += u_span;
-                                }
-                                (prev_end.x() + du) - cur_start.x()
-                            }
-                        } else if prev_in.y() > v_pole + 1e-7 {
-                            // Approaching pole from above -> move RIGHT: target du in (0, u_span).
-                            if du_mod.abs() < 1e-5 {
-                                let cur_in =
-                                    oriented_edge_uv_at(cur_e, face_fwd, 0.1).unwrap_or(cur_start);
-                                let du_in = unwrap_periodic_delta(cur_in.x() - prev_in.x(), u_span);
-                                if du_in.abs() < 1e-3 {
-                                    ((prev_end.x() - cur_start.x()) / u_span).round() * u_span
+                            } else if prev_in.y() > v_pole + 1e-7 {
+                                // Approaching pole from above -> move RIGHT: target du in (0, u_span).
+                                if du_mod.abs() < 1e-5 {
+                                    let cur_in = oriented_edge_uv_at(cur_e, face_fwd, 0.1)
+                                        .unwrap_or(cur_start);
+                                    let du_in =
+                                        unwrap_periodic_delta(cur_in.x() - prev_in.x(), u_span);
+                                    if du_in.abs() < 1e-3 {
+                                        ((prev_end.x() - cur_start.x()) / u_span).round() * u_span
+                                    } else {
+                                        let mut du = cur_start.x() - prev_end.x();
+                                        while du <= 1e-9 {
+                                            du += u_span;
+                                        }
+                                        while du > u_span + 1e-9 {
+                                            du -= u_span;
+                                        }
+                                        (prev_end.x() + du) - cur_start.x()
+                                    }
                                 } else {
                                     let mut du = cur_start.x() - prev_end.x();
                                     while du <= 1e-9 {
@@ -2980,68 +3020,59 @@ fn build_wire_and_pcurves(face_fwd: &Face, surf: &HSurface, raw_edges: &[Edge]) 
                                     (prev_end.x() + du) - cur_start.x()
                                 }
                             } else {
-                                let mut du = cur_start.x() - prev_end.x();
-                                while du <= 1e-9 {
-                                    du += u_span;
-                                }
-                                while du > u_span + 1e-9 {
-                                    du -= u_span;
-                                }
-                                (prev_end.x() + du) - cur_start.x()
+                                ((prev_end.x() - cur_start.x()) / u_span).round() * u_span
                             }
                         } else {
                             ((prev_end.x() - cur_start.x()) / u_span).round() * u_span
                         }
                     } else {
-                        ((prev_end.x() - cur_start.x()) / u_span).round() * u_span
-                    }
-                } else {
-                    0.0
-                };
+                        0.0
+                    };
 
-                let shift_v = if v_per && v_span > 0.0 {
-                    ((prev_end.y() - cur_start.y()) / v_span).round() * v_span
-                } else {
-                    0.0
-                };
+                    let shift_v = if v_per && v_span > 0.0 {
+                        ((prev_end.y() - cur_start.y()) / v_span).round() * v_span
+                    } else {
+                        0.0
+                    };
 
-                shift_edge_pcurve_on_face(cur_e, face_fwd, shift_u, shift_v);
-            }
-
-            // If the wire has no seam edges, normalize the entire closed UV loop uniformly into
-            // the principal domain [uf, ul] x [vf, vl] when its midpoint falls outside.
-            if !has_seams {
-                let mut u_min = f64::INFINITY;
-                let mut u_max = f64::NEG_INFINITY;
-                let mut v_min = f64::INFINITY;
-                let mut v_max = f64::NEG_INFINITY;
-                for e in edges {
-                    if let Some((s, t)) = oriented_edge_uv_endpoints(e, face_fwd) {
-                        u_min = u_min.min(s.x()).min(t.x());
-                        u_max = u_max.max(s.x()).max(t.x());
-                        v_min = v_min.min(s.y()).min(t.y());
-                        v_max = v_max.max(s.y()).max(t.y());
-                    }
+                    shift_edge_pcurve_on_face(cur_e, face_fwd, shift_u, shift_v);
                 }
-                if u_min.is_finite() && v_min.is_finite() {
-                    let u_mid = 0.5 * (u_min + u_max);
-                    let v_mid = 0.5 * (v_min + v_max);
-                    let du_all = if u_per && u_span > 0.0 && (u_mid < uf - 1e-9 || u_mid > ul + 1e-9)
-                    {
-                        -((u_mid - uf) / u_span).floor() * u_span
-                    } else {
-                        0.0
-                    };
-                    let dv_all = if v_per && v_span > 0.0 && (v_mid < vf - 1e-9 || v_mid > vl + 1e-9)
-                    {
-                        -((v_mid - vf) / v_span).floor() * v_span
-                    } else {
-                        0.0
-                    };
-                    if du_all.abs() > 1e-9 || dv_all.abs() > 1e-9 {
-                        for e in edges {
-                            shift_edge_pcurve_on_face(e, face_fwd, du_all, dv_all);
-                        }
+            }
+        };
+
+        chain_periodic();
+
+        // If the wire has no seam edges, normalize the entire closed UV loop uniformly into
+        // the principal domain [uf, ul] x [vf, vl] when its midpoint falls outside.
+        if n_edges >= 2 && (u_per || v_per) && !has_seams {
+            let mut u_min = f64::INFINITY;
+            let mut u_max = f64::NEG_INFINITY;
+            let mut v_min = f64::INFINITY;
+            let mut v_max = f64::NEG_INFINITY;
+            for e in edges {
+                if let Some((s, t)) = oriented_edge_uv_endpoints(e, face_fwd) {
+                    u_min = u_min.min(s.x()).min(t.x());
+                    u_max = u_max.max(s.x()).max(t.x());
+                    v_min = v_min.min(s.y()).min(t.y());
+                    v_max = v_max.max(s.y()).max(t.y());
+                }
+            }
+            if u_min.is_finite() && v_min.is_finite() {
+                let u_mid = 0.5 * (u_min + u_max);
+                let v_mid = 0.5 * (v_min + v_max);
+                let du_all = if u_per && u_span > 0.0 && (u_mid < uf - 1e-9 || u_mid > ul + 1e-9) {
+                    -((u_mid - uf) / u_span).floor() * u_span
+                } else {
+                    0.0
+                };
+                let dv_all = if v_per && v_span > 0.0 && (v_mid < vf - 1e-9 || v_mid > vl + 1e-9) {
+                    -((v_mid - vf) / v_span).floor() * v_span
+                } else {
+                    0.0
+                };
+                if du_all.abs() > 1e-9 || dv_all.abs() > 1e-9 {
+                    for e in edges {
+                        shift_edge_pcurve_on_face(e, face_fwd, du_all, dv_all);
                     }
                 }
             }
@@ -3062,29 +3093,78 @@ fn build_wire_and_pcurves(face_fwd: &Face, surf: &HSurface, raw_edges: &[Edge]) 
     }
     wire.set_closed(true);
 
-    // Sanity-check seam pcurve pairing: if a wire with seams has negative TotCross2D, swap seam
-    // pcurve1/pcurve2 (and rebuild degenerated pole edges) so the UV loop is CCW.
+    // Sanity-check seam pcurve pairing: if a wire with seams has negative TotCross2D or a periodic
+    // UV jump at a seam, swap seam pcurve1/pcurve2, re-chain periodic non-seam edges to match the
+    // swapped seam, and rebuild degenerated pole edges so the UV loop is closed and CCW.
     if !is_plane && has_seams {
+        let max_uv_gap = |es: &[Edge]| -> f64 {
+            let mut g = 0.0f64;
+            let n = es.len();
+            for i in 0..n {
+                if let (Some((_, p1)), Some((p2, _))) = (
+                    oriented_edge_uv_endpoints(&es[i], face_fwd),
+                    oriented_edge_uv_endpoints(&es[(i + 1) % n], face_fwd),
+                ) {
+                    g = g.max(p1.distance(&p2));
+                }
+            }
+            g
+        };
         let (wd, _) = WireData::from_wire(&wire, true, true);
         let cross = tot_cross_2d(&wd, face_fwd);
-        if cross < -1e-6 {
-            let mut swapped = HashSet::new();
-            for e in edges {
-                let addr = e.tshape_addr();
-                if counts.get(&addr).copied().unwrap_or(0) >= 2 && swapped.insert(addr) {
-                    let e_fwd = e.oriented(Orientation::Forward);
-                    let e_rev = e.oriented(Orientation::Reversed);
-                    let (pc1, f, l, _) = bt::curve_on_surface(&e_fwd, face_fwd);
-                    let (pc2, _, _, _) = bt::curve_on_surface(&e_rev, face_fwd);
-                    if let (Some(c1), Some(c2)) = (pc1, pc2) {
-                        let _ = Builder.update_edge_pcurves_face(
-                            &e_fwd,
-                            Some(c2),
-                            Some(c1),
-                            face_fwd,
-                            precision::confusion(),
-                        );
-                        let _ = Builder.range_face(&e_fwd, face_fwd, f, l);
+        let gap_before = max_uv_gap(&final_edges);
+        let periodic_jump = (u_per && u_span > 0.0 && gap_before > 0.5 * u_span)
+            || (v_per && v_span > 0.0 && gap_before > 0.5 * v_span);
+        if cross < -1e-6 || periodic_jump {
+            let swap_seams = || {
+                let mut swapped = HashSet::new();
+                for e in edges {
+                    let addr = e.tshape_addr();
+                    if counts.get(&addr).copied().unwrap_or(0) >= 2 && swapped.insert(addr) {
+                        let e_fwd = e.oriented(Orientation::Forward);
+                        let e_rev = e.oriented(Orientation::Reversed);
+                        let (pc1, f, l, _) = bt::curve_on_surface(&e_fwd, face_fwd);
+                        let (pc2, _, _, _) = bt::curve_on_surface(&e_rev, face_fwd);
+                        if let (Some(c1), Some(c2)) = (pc1, pc2) {
+                            let _ = Builder.update_edge_pcurves_face(
+                                &e_fwd,
+                                Some(c2),
+                                Some(c1),
+                                face_fwd,
+                                precision::confusion(),
+                            );
+                            let _ = Builder.range_face(&e_fwd, face_fwd, f, l);
+                        }
+                    }
+                }
+            };
+            swap_seams();
+            if edges.len() >= 2 && (u_per || v_per) {
+                let anchor = edges
+                    .iter()
+                    .position(|e| counts.get(&e.tshape_addr()).copied().unwrap_or(0) >= 2)
+                    .unwrap_or(0);
+                for step in 0..(edges.len() - 1) {
+                    let prev_e = &edges[(anchor + step) % edges.len()];
+                    let cur_e = &edges[(anchor + step + 1) % edges.len()];
+                    if counts.get(&cur_e.tshape_addr()).copied().unwrap_or(0) >= 2 {
+                        continue;
+                    }
+                    if let (Some((_, prev_end)), Some((cur_start, _))) = (
+                        oriented_edge_uv_endpoints(prev_e, face_fwd),
+                        oriented_edge_uv_endpoints(cur_e, face_fwd),
+                    ) {
+                        let su = if u_per && u_span > 0.0 {
+                            ((prev_end.x() - cur_start.x()) / u_span).round() * u_span
+                        } else {
+                            0.0
+                        };
+                        let sv = if v_per && v_span > 0.0 {
+                            ((prev_end.y() - cur_start.y()) / v_span).round() * v_span
+                        } else {
+                            0.0
+                        };
+                        shift_edge_pcurve_on_face(cur_e, face_fwd, su, sv);
                     }
                 }
             }
@@ -3093,6 +3173,20 @@ fn build_wire_and_pcurves(face_fwd: &Face, surf: &HSurface, raw_edges: &[Edge]) 
             for e in &final_edges {
                 Builder.add(wire.as_shape(), e.as_shape())?;
             }
+            wire.set_closed(true);
+        }
+    }
+
+    // Insert degenerated edges where a non-planar patch boundary collapses to a single 3D point
+    // (covers both U- and V-singular sides of open B-spline patches, not just U-closed surfaces).
+    if !is_plane {
+        let mut sfw = occt_shapefix::wire::ShapeFixWire::from_wire_face(
+            &wire,
+            face_fwd,
+            precision::confusion(),
+        );
+        if sfw.fix_degenerated() {
+            wire = sfw.wire();
             wire.set_closed(true);
         }
     }

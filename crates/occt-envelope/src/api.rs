@@ -8,6 +8,9 @@
 //! * any other convex solid bounded by planes, or a convex prism under a motion that is not
 //!   planar for it: [`crate::poly`] (face, edge and vertex sheets) and the same pipeline.
 //!
+//! Under a steady motion (a slide, a turn or a screw, however composed) any other closed B-rep
+//! tool, and anything these routes refuse, goes to `occt_solidsweep`'s steady route.
+//!
 //! Anything else is refused with [`EnvelopeError::Unsupported`], whose message says what was
 //! found, so a user interface can show it as it is.
 
@@ -245,16 +248,40 @@ fn tool_for(tool: &Shape, motion: &CompoundMotion) -> Result<Tool, EnvelopeError
 /// The motion is any composition of turns about fixed lines and slides
 /// ([`CompoundMotion`]); what is handled depends on the tool (see the module's notes).
 pub fn sweep_solid(tool: &Shape, motion: &CompoundMotion, t0: f64, t1: f64) -> Result<Shape, EnvelopeError> {
-    let motion = &motion.simplified();
-    if motion.steps.is_empty() {
+    let simple = &motion.simplified();
+    if simple.steps.is_empty() {
         // the steps cancel: the tool stays where it is
         return Ok(tool.clone());
     }
-    match tool_for(tool, motion)? {
-        Tool::Prism(p) => sweep_prism(&p, motion, t0, t1),
-        Tool::Torus(c) => sweep_canal(&c, motion, t0, t1),
-        Tool::Polyhedron(p) => sweep_polyhedron(&p, motion, t0, t1),
+    // A tool this crate reads (a prism, a ring torus, a convex polyhedron) is swept here first:
+    // these routes are exact or fitted to 1e-10 of the size, measured. A steady motion (a slide,
+    // a turn or a screw, however composed) goes to the steady route (`occt_solidsweep`) for any
+    // other closed B-rep tool, and for what these routes refuse; it fits to 1e-9 (profiles) and
+    // 1e-7 (envelope edges) of the size and certifies the volume to 1e-6. Measured on a box turned
+    // about an outside axis and a torus slid along its axis: 1.2e-9 and 7.7e-8 from the closed
+    // forms there, 1e-13 here.
+    let own = tool_for(tool, simple).and_then(|k| match k {
+        Tool::Prism(p) => sweep_prism(&p, simple, t0, t1),
+        Tool::Torus(c) => sweep_canal(&c, simple, t0, t1),
+        Tool::Polyhedron(p) => sweep_polyhedron(&p, simple, t0, t1),
+    });
+    let e = match own {
+        Ok(s) => return Ok(s),
+        Err(e) => e,
+    };
+    match steady_route(tool, motion, t0, t1) {
+        Some(Ok(s)) => Ok(s),
+        Some(Err(se)) => Err(e.with_note(&format!("the steady route refused too: {se}"))),
+        None => Err(e),
     }
+}
+
+/// The steady route (`occt_solidsweep`) for a motion that is a slide, a turn or a screw: `None`
+/// for any other motion.
+fn steady_route(tool: &Shape, motion: &CompoundMotion, t0: f64, t1: f64) -> Option<Result<Shape, occt_solidsweep::SweepError>> {
+    let form = occt_motion::RigidMotion::steady(motion)?;
+    let (a, b) = form.range(t0, t1);
+    Some(occt_solidsweep::sweep_solid(tool, &occt_solidsweep::Motion::from(form.motion), a, b))
 }
 
 /// `work` combined by `op` with what `tool` fills under `motion` over `t ∈ [t0, t1]` (a
@@ -392,15 +419,31 @@ mod tests {
 
     #[test]
     fn refuses_what_it_does_not_handle() {
+        // a cylinder under turns about crossed lines: not steady, and no route of this crate
         let tool = MakeOneAxis::cylinder(1.0, 2.0).solid().unwrap().into_shape();
-        let m = CompoundMotion::new().turn([5.0, 0.0, 0.0], [1.0, 1.0, 1.0], 1.0);
+        let m = CompoundMotion::new().turn([5.0, 0.0, 0.0], [1.0, 1.0, 1.0], 1.0).turn([0.0; 3], [0.0, 0.0, 1.0], 0.5);
         match sweep_solid(&tool, &m, 0.0, 1.0) {
             Err(EnvelopeError::Unsupported(msg)) => assert!(msg.contains("torus"), "{msg}"),
             other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
         }
-        // a prism under a motion that tips its direction
-        let tool = MakeBox::new(1.0, 1.0, 1.0).solid().unwrap().into_shape();
-        assert!(matches!(sweep_solid(&tool, &m, 0.0, 1.0), Err(EnvelopeError::Unsupported(_))));
+    }
+
+    /// A steady motion of a tool this crate does not read goes to the steady route: a cylinder
+    /// (radius 1, height 2) turned by 1 rad about a parallel line 5 away. Each circle about the
+    /// line meets the disk in one arc, which the turn widens by 1, so the area is π + (6² − 4²)/2;
+    /// coaxial turns simplify to the same turn. The steady route fits to 1e-9 of the size.
+    #[test]
+    fn a_cylinder_under_a_steady_turn_goes_to_the_steady_route() {
+        let tool = MakeOneAxis::cylinder(1.0, 2.0).solid().unwrap().into_shape();
+        let expect = 2.0 * (PI + 10.0);
+        for m in [
+            CompoundMotion::new().turn([5.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0),
+            CompoundMotion::new().turn([5.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.5).turn([5.0, 0.0, 0.0], [0.0, 0.0, 1.0], -0.5),
+        ] {
+            let s = sweep_solid(&tool, &m, 0.0, 1.0).unwrap();
+            let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-10, false, false).unwrap().0.mass();
+            assert!((v - expect).abs() < 1e-8 * expect, "{v} vs {expect}");
+        }
     }
 
     /// A box under turns about crossed axes is read as a convex polyhedron (no reading as a

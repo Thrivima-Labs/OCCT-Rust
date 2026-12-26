@@ -129,6 +129,10 @@ pub(crate) struct ContactCurve {
     pub wrap: V2,
     /// The boundary roots the curve starts and ends on (open curves).
     pub ends: [Option<Root>; 2],
+    /// The frame the curve is a characteristic curve of, when it is not the one it is evaluated
+    /// with: a face that slides within itself at an end instant, whose curve there is the limit
+    /// of its curves from inside, the characteristic curve of the twist's rate.
+    pub own: Option<Frame>,
 }
 
 impl ContactCurve {
@@ -169,7 +173,7 @@ impl ContactCurve {
         let len = norm2(c);
         let m = [-c[1] / len, c[0] / len];
         let p0 = lerp2(a, b, w);
-        solve_along(f, fr, p0, m, 0.5 * len).unwrap_or(p0)
+        solve_along(f, self.own.as_ref().unwrap_or(fr), p0, m, 0.5 * len).unwrap_or(p0)
     }
 
     /// The parameter of the curve's point `uv`, near the parameter `hint`: the inverse of
@@ -260,6 +264,27 @@ pub(crate) fn contact_edge(tool: &Tool, fr: &Frame, ei: usize) -> bool {
     })
 }
 
+/// Whether `g ≡ 0` along edge `ei` on face `fi` (one side of the edge), the face itself not
+/// sliding within itself: the face's characteristic set runs along the edge, whatever the face on
+/// its other side does (a half torus cut along a meridian whose plane holds the motion's axis,
+/// against the flat cut that leads or trails whole). Taken as [`contact_edge`] takes it.
+pub(crate) fn contact_side(tool: &Tool, fr: &Frame, ei: usize, fi: usize) -> bool {
+    let e = &tool.edges[ei];
+    if e.degenerate || inert(tool, fr, fi) {
+        return false;
+    }
+    let f = &tool.faces[fi];
+    e.sides.iter().filter(|(sf, _)| *sf == fi).any(|(_, pc)| {
+        (0..=8).all(|k| {
+            let t = e.t0 + (e.t1 - e.t0) * (0.03 + 0.94 * k as f64 / 8.0);
+            let uv = uv_on(pc, t);
+            let g = contact_gn(f, fr, uv[0], uv[1]);
+            let vel = norm(fr.velocity(e.point(t)));
+            g.is_finite() && g.abs() <= 1e-10 * vel.max(1e-300 + 1e-12 * tool.scale)
+        })
+    })
+}
+
 /// The distance from point `p` to edge `e`: golden-section refinement around every one of 64
 /// samples that is nearer than its neighbours, so exact to rounding for a point near the edge.
 /// Every local minimum is refined, not only the nearest sample: on a closed edge the two end
@@ -320,7 +345,7 @@ pub(crate) fn boundary_roots(tool: &Tool, fr: &Frame, fi: usize) -> Vec<Root> {
                 continue;
             }
             let m = 256;
-            let on_contact = contact_edge(tool, fr, ei);
+            let on_contact = contact_side(tool, fr, ei, fi);
             let gt = |t: f64| {
                 let uv = uv_on(pc, t);
                 if on_contact {
@@ -379,6 +404,9 @@ pub(crate) fn boundary_roots(tool: &Tool, fr: &Frame, fi: usize) -> Vec<Root> {
 
 /// Whether the motion slides face `fi` within itself (`g ≡ 0`: a plane along a slide, a surface of
 /// revolution about a turn's axis…): it has no characteristic curve and sweeps nothing new.
+/// Taken where `|n̂·V̂|` is at most [`crate::envelope::INERT_COS`] at every sample: such a face
+/// moves off itself by at most that fraction of the distance the motion carries it (1e-10 of
+/// the slide), far below any tolerance; any more and it leads or trails, and its sliver is built.
 pub(crate) fn inert(tool: &Tool, fr: &Frame, fi: usize) -> bool {
     let f = &tool.faces[fi];
     let [u0, u1, v0, v1] = f.ub;
@@ -390,7 +418,7 @@ pub(crate) fn inert(tool: &Tool, fr: &Frame, fi: usize) -> bool {
             let (p, _, _) = f.d1(u, v);
             let g = contact_gn(f, fr, u, v);
             let vel = norm(fr.velocity(p)).max(1e-300);
-            if g.is_finite() && g.abs() > 1e-10 * vel {
+            if g.is_finite() && g.abs() > crate::envelope::INERT_COS * vel {
                 return false;
             }
         }
@@ -846,7 +874,7 @@ fn clip(
     // right: the curve is cut there.
     let on_edges: Vec<usize> = (0..tool.edges.len())
         .filter(|&ei| {
-            tool.edges[ei].sides.iter().any(|(sf, _)| *sf == fi) && contact_edge(tool, fr, ei)
+            tool.edges[ei].sides.iter().any(|(sf, _)| *sf == fi) && contact_side(tool, fr, ei, fi)
         })
         .collect();
     let on_tol = 1e-9 * tool.scale;
@@ -873,6 +901,7 @@ fn clip(
             closed: true,
             wrap,
             ends: [None, None],
+            own: None,
         });
         return;
     }
@@ -1095,6 +1124,7 @@ fn clip(
                 closed: false,
                 wrap: [0.0, 0.0],
                 ends,
+                own: None,
             });
         }
     }

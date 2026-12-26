@@ -745,6 +745,13 @@ impl NewtonMinimum {
                 return;
             }
             let values = vp.values().unwrap();
+            // A Hessian with a NaN or infinite entry has no smallest eigenvalue (`Min` finds no index, where
+            // OCCT reads out of range): the function failed there, as a false `values_hessian` would say.
+            if values.as_slice().iter().any(|v| !v.is_finite()) {
+                self.done = false;
+                self.status = Status::FunctionError;
+                return;
+            }
             self.min_eigen_value = values[values.min()];
             if self.min_eigen_value < self.ctol {
                 self.convex = false;

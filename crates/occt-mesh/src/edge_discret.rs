@@ -14,7 +14,7 @@ use occt_extrema2::curve::AdCurve;
 use occt_extrema2::locate_ext_pc::LocateExtPC;
 use occt_geom::geom2d::{GeomCurve2d, HCurve2d};
 use occt_geom::{CurveType, GeomSurface, HSurface, Surface, SurfaceType};
-use occt_gp::{precision, Pnt, Pnt2d, Vec3, XYZ};
+use occt_gp::{precision, Pnt, Pnt2d, TrsfForm, Vec3, XYZ};
 use occt_topo::brep::tool as bt;
 use occt_topo::top_abs::{Orientation, ShapeEnum};
 use occt_topo::top_exp::{self, Explorer};
@@ -26,8 +26,13 @@ use crate::data::{
 use crate::error::{Error, Result};
 use crate::shape_tool::{check_and_update_flags, compute_edge_deflection};
 
-/// Wrapper around `BRepAdaptorCurve` converted to `CurveAdaptor` for `GCPnts`.
+/// `BRepAdaptorCurve` as the `CurveAdaptor` `GCPnts` samples. The bare curve will do only where the edge is not
+/// placed: an edge used again somewhere else (the far end of a prism) has its interior points there too, not only
+/// its vertices.
 fn to_curve_adaptor(c: &BRepAdaptorCurve) -> CurveAdaptor {
+    if c.trsf().form() != TrsfForm::Identity {
+        return CurveAdaptor::BRep(Box::new(c.clone()));
+    }
     if c.is_curve_on_surface() {
         if let Some(cos) = c.curve_on_surface() {
             return CurveAdaptor::OnSurface(Box::new(cos.clone()));

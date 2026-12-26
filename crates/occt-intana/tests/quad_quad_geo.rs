@@ -31,7 +31,13 @@ fn eval(op: &str, i: &mut In) -> R {
         }
         "cyl_sph" => {
             let (a, b) = (i.cyl(), i.sph());
-            QuadQuadGeo::cylinder_sphere(&a, &b, i.f())
+            let tol = i.f();
+            // Inside the departure's domain (the centre within `tol` of the axis; docs/STATUS.md)
+            // occt-rs takes the centre as on the axis and radii within `tol` as equal, where OCCT
+            // compares exactly. Those cases are checked here with tolerance 0, which is OCCT's own
+            // rule, and the domain itself in tests/cylinder_sphere_tolerant.rs.
+            let departs = occt_gp::Lin::new(*a.axis()).distance(b.location()) <= tol;
+            QuadQuadGeo::cylinder_sphere(&a, &b, if departs { 0.0 } else { tol })
         }
         "sph_sph" => {
             let (a, b) = (i.sph(), i.sph());

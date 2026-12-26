@@ -127,14 +127,8 @@ impl ShapeFixEdge {
         is_seam: bool,
         prec: f64,
     ) -> bool {
-        let trans_surf = if loc.is_identity() {
-            surface.clone()
-        } else {
-            let mut s = (**surface).clone();
-            let _ = s.transform(loc.transformation());
-            Arc::new(s)
-        };
-        let mut sas = ShapeAnalysisSurface::new(trans_surf);
+        let mut sas = placed_analysis(surface, loc);
+        self.projector.forget();
         self.fix_add_pcurve_sas(edge, surface, loc, is_seam, &mut sas, prec)
     }
 
@@ -180,7 +174,7 @@ impl ShapeFixEdge {
         } else {
             bt::tolerance_edge(edge)
         };
-        let (Some(c3d), _, first, last) = bt::curve(edge) else {
+        let Ok((Some(c3d), first, last)) = bt::curve_transformed(edge) else {
             self.status |= encode_status(Status::Fail1);
             return false;
         };
@@ -198,7 +192,7 @@ impl ShapeFixEdge {
             } else {
                 bt::tolerance_vertex(&v2)
             };
-            self.projector.init_surface(sas.surface().clone(), preci);
+            self.projector.init_analysis(sas, preci);
             let Some(proj) = self.projector.perform(&c3d, first, last, tol_first, tol_last) else {
                 self.status |= encode_status(Status::Fail2);
                 self.status |= encode_status(Status::Done1);
@@ -704,4 +698,14 @@ pub(crate) fn temp_same_range(edge: &Edge, tolerance: f64) {
     let b = Builder;
     let _ = b.range(edge, current_first, current_last, false);
     let _ = b.same_range(edge, true);
+}
+
+/// The analysis of a surface where the face stands.
+pub(crate) fn placed_analysis(surface: &HSurface, loc: &Location) -> ShapeAnalysisSurface {
+    if loc.is_identity() {
+        return ShapeAnalysisSurface::new(surface.clone());
+    }
+    let mut s = (**surface).clone();
+    let _ = s.transform(loc.transformation());
+    ShapeAnalysisSurface::new(Arc::new(s))
 }

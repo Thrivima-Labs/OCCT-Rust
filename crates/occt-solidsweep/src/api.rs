@@ -78,6 +78,17 @@ fn partial(
     t1: f64,
 ) -> Result<(Shape, bool)> {
     let mut fr = *fr;
+    // a slide shorter than the tolerance the pieces are sewn with (at least 1e-6 of the tool's
+    // size) leaves walls the sewing would close up: refused, rather than a solid built from them
+    if let Frame::Linear { d, .. } = fr {
+        let dist = norm(d) * (t1 - t0);
+        if dist <= 1e-6 * tl.scale {
+            return Err(SweepError::BadMotion(format!(
+                "the slide moves the tool by {dist:.1e}, within the tolerance its faces are sewn with ({:.1e}); the swept solid is the tool itself to that tolerance",
+                1e-6 * tl.scale
+            )));
+        }
+    }
     if let Frame::Axial { o, a, k, .. } = fr {
         // On the axis the paths shrink to points (a turn) or to lines (a screw), and axial
         // coordinates are singular there. A screw is then swept in global helical coordinates,
@@ -325,7 +336,7 @@ fn within(
     }
     let r = through(workpiece, &tl, &fr, t0, t1);
     crate::timing::mark("through route");
-    match r.map(|s| (s, false)) {
+    match r {
         Err(SweepError::NotThrough(why)) => {
             partial(tool, &tl, motion, &fr, t0, t1).map_err(|e| match e {
                 SweepError::Envelope(env) => SweepError::Envelope(format!("{why}; and {env}")),
@@ -338,7 +349,7 @@ fn within(
 
 /// The through route: the steady sweep of the shadow, when the motion carries the tool wholly
 /// through the workpiece.
-fn through(workpiece: &Shape, tl: &Tool, fr: &Frame, t0: f64, t1: f64) -> Result<Shape> {
+fn through(workpiece: &Shape, tl: &Tool, fr: &Frame, t0: f64, t1: f64) -> Result<(Shape, bool)> {
     let fr = *fr;
     let wp =
         Tool::new(workpiece).map_err(|e| SweepError::BadTool(format!("the workpiece: {e}")))?;
@@ -556,18 +567,24 @@ fn through(workpiece: &Shape, tl: &Tool, fr: &Frame, t0: f64, t1: f64) -> Result
     };
 
     let sh = build_shadow(tl, fr, window)?;
-    // A screw swept more than a turn must not lay the shadow over itself.
-    if let Frame::Axial { k, .. } = fr {
+    let prof = fit_profile(&sh)?;
+    // A screw swept more than a turn lays the shadow over itself when the shadow is taller than
+    // the lead (bounded by its pieces' poles, which hold each piece in their hull): successive
+    // turns overlap, and the sweep is the comb of one period of the shadow's copies.
+    if let (Frame::Axial { k, .. }, Order::Height(zl, zh)) = (fr, &order) {
         if k != 0.0 && sb - sa > 2.0 * PI {
-            let (wl, wh) = sh.extent(1);
-            if wh - wl >= (2.0 * PI * k).abs() {
-                return Err(SweepError::Envelope(
-                    "successive turns of the screw overlap inside the workpiece, so its groove runs into itself".into(),
-                ));
+            let (pl, ph) = prof.pole_extent(1);
+            let lead = (2.0 * PI * k).abs();
+            if ph - pl >= lead - 1e-9 * scale {
+                // the band [c, c + lead] reaches the workpiece's bottom at `a`, its top at `b`
+                let c = pl;
+                let (x0, x1) = ((zl - (c + lead)) / k, (zh - c) / k);
+                let (a, b) = (x0.min(x1), x0.max(x1));
+                let s = crate::profile::comb_solid(&fr, &prof, lead, c, a, b, scale)?;
+                return Ok((s, true));
             }
         }
     }
-    let prof = fit_profile(&sh)?;
     if std::env::var_os("OCCT_SWEEP_DEBUG").is_some() {
         eprintln!(
             "sweep_within: window {window:?} orbit range [{sa}, {sb}] loops {} arcs {:?} profile area {} moment {}",
@@ -578,7 +595,7 @@ fn through(workpiece: &Shape, tl: &Tool, fr: &Frame, t0: f64, t1: f64) -> Result
         );
     }
     let _ = cons::<&str>;
-    steady_solid(&fr, &prof, sa, sb)
+    Ok((steady_solid(&fr, &prof, sa, sb)?, false))
 }
 
 /// Whether every wire of every face closes: each edge's end (as the wire runs) meets some edge's
@@ -639,7 +656,10 @@ fn loops_close(shape: &Shape) -> bool {
 /// instant other than an end (faces kept in their own planes throughout sweep planar regions).
 ///
 /// A motion with breaks ([`RigidMotion::breaks`]: a path of a line and an arc) is swept piece by
-/// piece, each smooth piece by its own route, and the pieces are united. The union is certified
+/// piece, each smooth piece by its own route, and the pieces are united. So is one that stops
+/// turning for an instant ([`RigidMotion::stops`]: an inflection under a following frame), but
+/// only when the tool has a face that the bare slide there keeps within itself (a flat side
+/// along the path); any other tool is swept through the stop in one piece. The union is certified
 /// against the same flux: `vol(tool) + Σ (vol(piece) − vol(tool))`, which it reaches only when no
 /// point is passed through in two pieces. Should that fail, the whole range is tried on the
 /// general route.
@@ -650,14 +670,50 @@ pub fn sweep_solid_general(
     t1: f64,
 ) -> Result<Shape> {
     check_range(t0, t1)?;
-    let breaks = motion.breaks(t0, t1);
+    let (breaks, prepared) = cuts(tool, motion, t0, t1)?;
     if breaks.is_empty() {
+        if let Some((healed, tl)) = prepared {
+            // the tool, healed and analysed, is the one the general route sweeps
+            return general_sweep(&healed, &tl, motion, t0, t1);
+        }
         return smooth_sweep(tool, motion, t0, t1);
     }
     match pieces_sweep(tool, motion, t0, t1, &breaks) {
         Ok(s) => Ok(s),
         Err(e) => smooth_sweep(tool, motion, t0, t1).map_err(|_| e),
     }
+}
+
+/// The instants at which [`sweep_solid_general`] cuts the motion of `tool` over `[t0, t1]` into
+/// pieces, in order: the motion's breaks ([`RigidMotion::breaks`]), and those of its stops
+/// ([`RigidMotion::stops`]) at which a face of the tool that does not keep to its own plane
+/// throughout slides within itself.
+pub fn general_cuts(tool: &Shape, motion: &dyn RigidMotion, t0: f64, t1: f64) -> Result<Vec<f64>> {
+    check_range(t0, t1)?;
+    Ok(cuts(tool, motion, t0, t1)?.0)
+}
+
+/// A tool healed, and its analysis.
+type Prepared = (Shape, Tool);
+
+/// [`general_cuts`], with the healed tool and its analysis when they were needed.
+fn cuts(
+    tool: &Shape,
+    motion: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<(Vec<f64>, Option<Prepared>)> {
+    let mut breaks = motion.breaks(t0, t1);
+    let stops = motion.stops(t0, t1);
+    if stops.is_empty() {
+        return Ok((breaks, None));
+    }
+    let healed = crate::tool::healed(tool)?;
+    let tl = Tool::new(&healed)?;
+    breaks.extend(crate::general::stops_to_cut(&tl, motion, t0, t1, &stops)?);
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup_by(|x, y| (*x - *y).abs() <= 1e-12 * (1.0 + x.abs()));
+    Ok((breaks, Some((healed, tl))))
 }
 
 /// One smooth range: steady when it is, otherwise the general route.
@@ -669,20 +725,176 @@ fn smooth_sweep(tool: &Shape, motion: &dyn RigidMotion, t0: f64, t1: f64) -> Res
         let placed = tool.moved(&occt_topo::Location::new(&sp.base.trsf()));
         return sweep_solid(&placed, &Motion::from(sp.motion), sp.a, sp.b);
     }
-    crate::timing::start();
     let tool = &crate::tool::healed(tool)?;
     let tl = Tool::new(tool)?;
+    general_sweep(tool, &tl, motion, t0, t1)
+}
+
+/// The general route for a smooth range of `tool`, healed, analysed as `tl`.
+fn general_sweep(
+    tool: &Shape,
+    tl: &Tool,
+    motion: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<Shape> {
+    crate::timing::start();
     let tool_volume = occt_gprop::volume_properties_eps(tool, 1e-10, false, false)
         .map_err(|e| SweepError::BadTool(format!("volume: {e}")))?
         .0
         .mass()
         .abs();
-    let s = crate::general::general_solid(&tl, motion, t0, t1, tool_volume)?;
+    let s = match crate::general::general_solid(tl, motion, t0, t1, tool_volume) {
+        Ok(s) => s,
+        Err(SweepError::Envelope(why)) => {
+            let mut built = None;
+            if let Some(ap) = motion.axis_plane(t0, t1) {
+                match cell_sweep(tool, tl, motion, t0, t1, tool_volume, ap) {
+                    Ok(Some(s)) => built = Some(s),
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(match e {
+                            SweepError::Envelope(c) => SweepError::Envelope(format!(
+                                "{why}; splitting the tool on the motion's axis plane: {c}"
+                            )),
+                            other => other,
+                        })
+                    }
+                }
+            }
+            if let Some(s) = built {
+                s
+            } else {
+                match crate::fold::sweep_split_and_unite(tool, tl, motion, t0, t1, tool_volume) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => return Err(SweepError::Envelope(why)),
+                    Err(e) => {
+                        return Err(match e {
+                            SweepError::Envelope(c) => SweepError::Envelope(format!(
+                                "{why}; trimming folds / splitting self-crossings: {c}"
+                            )),
+                            other => other,
+                        })
+                    }
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    };
     crate::tolerance::honest(&s)?;
     crate::timing::mark("tolerances");
     crate::valid::check(&s, "the swept solid")?;
     crate::timing::mark("checked");
     Ok(s)
+}
+
+/// Split `tool` on the motion's body-fixed axis plane into two cells, sweep them together sharing
+/// the sheets of the cut curves, unite the swept cells by selection, and certify the union against
+/// independent slice quadrature. Returns `Ok(None)` when the plane does not divide the tool.
+fn cell_sweep(
+    tool: &Shape,
+    tl: &Tool,
+    motion: &dyn RigidMotion,
+    t0: f64,
+    t1: f64,
+    tool_volume: f64,
+    ap: occt_motion::AxisPlane,
+) -> Result<Option<Shape>> {
+    use occt_brepbuilder::MakeFace;
+    use occt_geom::{HSurface, Plane, Surface};
+    use occt_gp::{Ax3, Dir};
+    use occt_topo::top_exp::Explorer;
+    use occt_topo::ShapeEnum;
+    use std::sync::Arc;
+
+    let q = from_pnt(&ap.point);
+    let n = unit(from_dir(&ap.normal));
+    let (lo, hi) = tl.extent_along(n);
+    let d0 = dot(q, n);
+    if lo >= d0 - 1e-6 * tl.scale || hi <= d0 + 1e-6 * tl.scale {
+        return Ok(None);
+    }
+
+    // Center a cutting plane face on the projection of the tool's centroid onto the axis plane.
+    let pts = tl.samples(6);
+    let mut mid = [0.0; 3];
+    for p in &pts {
+        mid = add(mid, *p);
+    }
+    mid = mul(mid, 1.0 / pts.len().max(1) as f64);
+    let center = sub(mid, mul(n, dot(sub(mid, q), n)));
+    let e = 3.0 * tl.scale;
+    let dir_n = Dir::new(n[0], n[1], n[2]).map_err(cons("axis plane normal"))?;
+    let plane: HSurface = Arc::new(Surface::Plane(Plane::new(Ax3::from_pnt_dir(
+        pnt(center),
+        dir_n,
+    ))));
+    let cut = MakeFace::surface_bounds(&plane, -e, e, -e, e, 1e-7 * tl.scale)
+        .map_err(cons("axis plane face"))?
+        .face_result()
+        .map_err(cons("axis plane face"))?
+        .clone()
+        .into_shape();
+
+    // Split `tool` once with the plane face so the two cells share their cut edges topologically.
+    let mut sp = occt_bop::SplitterApi::new();
+    sp.set_arguments(vec![tool.clone()]);
+    sp.set_tools(vec![cut]);
+    sp.build();
+    if !sp.is_done() || sp.has_errors() {
+        return Err(SweepError::Construction(
+            "could not split the tool on the motion's axis plane".into(),
+        ));
+    }
+    let mut cells = Vec::new();
+    let mut ex = Explorer::find(sp.shape(), ShapeEnum::Solid);
+    while ex.more() {
+        cells.push(ex.current().clone());
+        ex.next();
+    }
+    if cells.len() != 2 {
+        return Ok(None);
+    }
+    let v0 = occt_gprop::volume_properties_eps(&cells[0], 1e-10, false, false)
+        .map_err(cons("cell volume"))?
+        .0
+        .mass()
+        .abs();
+    let v1 = occt_gprop::volume_properties_eps(&cells[1], 1e-10, false, false)
+        .map_err(cons("cell volume"))?
+        .0
+        .mass()
+        .abs();
+    if ((v0 + v1) - tool_volume).abs() > 1e-6 * tool_volume {
+        return Err(SweepError::Accuracy(
+            "the two halves of the tool split on the axis plane do not sum to the tool's volume"
+                .into(),
+        ));
+    }
+    let tl0 = Tool::new(&cells[0])?;
+    let tl1 = Tool::new(&cells[1])?;
+    let swept = crate::general::general_cells(&[&tl0, &tl1], motion, t0, t1, &[v0, v1])?;
+
+    // Slice direction: the fixed axis of the planar rotation (motion's angular velocity direction).
+    let mut best_w = [0.0; 3];
+    let mut best_n = 0.0;
+    for k in 0..16 {
+        let t = t0 + (t1 - t0) * (k as f64 + 0.5) / 16.0;
+        let w = motion.twist(t).w;
+        let nw = norm(w);
+        if nw > best_n {
+            best_n = nw;
+            best_w = w;
+        }
+    }
+    let slice_dir = if best_n > 1e-12 {
+        unit(best_w)
+    } else {
+        unit(perpendicular(motion.pose(t0).rotate(n)))
+    };
+
+    let united = crate::union::union_cells(&swept[0], &swept[1], slice_dir)?;
+    Ok(Some(united))
 }
 
 /// The pieces between `breaks`, each swept on its own, united and certified (see
@@ -915,7 +1127,10 @@ pub fn sweep_cut_general(
         let (a, b) = f.range(t0, t1);
         return sweep_cut(workpiece, tool, &Motion::from(f.motion), a, b);
     }
-    let swept = sweep_solid_general(tool, motion, t0, t1)?;
+    let swept = match crate::ball_path::try_sweep_within(workpiece, tool, motion, t0, t1) {
+        Some(res) => res?,
+        None => sweep_solid_general(tool, motion, t0, t1)?,
+    };
     let mut op = occt_bop::Cut::new(workpiece.clone(), swept);
     op.build();
     if !op.is_done() {

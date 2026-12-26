@@ -255,3 +255,30 @@ fn step_thin_lens_spherical_cap_frame() {
         "small spherical cap should have reoriented sphere frame away from seam/equator"
     );
 }
+
+#[test]
+fn step_read_collapsed_bspline_inserts_degenerated_edge() {
+    use occt_brepbuilder::MakeFace;
+    use occt_geom::{BSplineSurface, HSurface, Surface};
+
+    // Triangular B-spline patch whose u=1 boundary collapses to the apex (0, 0, 10):
+    // read_step must restore its degenerated UV edge and preserve its surface area (50.0).
+    let poles = vec![
+        Pnt::new(0.0, 0.0, 0.0),
+        Pnt::new(0.0, 0.0, 10.0),
+        Pnt::new(10.0, 0.0, 0.0),
+        Pnt::new(0.0, 0.0, 10.0),
+    ];
+    let bs = BSplineSurface::new(&poles, 2, &[0.0, 1.0], &[0.0, 1.0], &[2, 2], &[2, 2], 1, 1, false, false).unwrap();
+    let hs: HSurface = Arc::new(Surface::BSpline(bs));
+    let f_top = MakeFace::surface(&hs, 1e-7).unwrap().face_result().unwrap().as_shape().clone();
+
+    let step = write_step(&f_top, "collapsed_patch").expect("write_step collapsed_patch");
+    let imp = read_step(step.as_bytes()).expect("read_step collapsed_patch");
+    let a_orig = occt_gprop::surface_properties_eps(&f_top, 1e-7, false).unwrap().0.mass().abs();
+    let a_imp = occt_gprop::surface_properties_eps(&imp.shape, 1e-7, false).unwrap().0.mass().abs();
+    assert!(
+        (a_imp - a_orig).abs() / a_orig < 1e-5,
+        "collapsed B-spline patch area mismatch: orig={a_orig}, imp={a_imp}"
+    );
+}

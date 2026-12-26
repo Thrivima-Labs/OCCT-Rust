@@ -25,6 +25,58 @@ pub trait Patch: Sync + Send {
     fn derivs(&self, _u: f64, _v: f64) -> Option<(V3, V3)> {
         None
     }
+    /// A function that vanishes exactly on the patch's cuspidal edges (where its
+    /// parametrisation drops to rank one) and changes sign across them, smooth there, in closed
+    /// form: an offset sheet's `(Pu × Pv)·n / (|Pu||Pv|)` in any parametrisation of the sheet.
+    /// `None` where the patch has none to give.
+    fn cusp(&self, _u: f64, _v: f64) -> Option<f64> {
+        None
+    }
+    /// The places where the patch's parametrisation is pinched ([`Pinch`]). An offset sheet
+    /// `σ ± r n` has one wherever the spine's swept surface is nearly singular, `|σθ × σt|`
+    /// small but not zero: its normal `n = N/|N|` turns through a large angle within
+    /// `|N| / |J e|` of the place along each direction `e` (`J` the derivative of `N`), so the
+    /// sheet's derivatives there are the domain's size over those scales. A face over such a
+    /// place is fitted in a chart that stretches it ([`crate::chart::Stretch`]).
+    fn pinches(&self) -> Vec<Pinch> {
+        Vec::new()
+    }
+}
+
+/// A pinched place of a patch's parametrisation: the point `(u0, v0)`, and two directions of
+/// the parameter plane (`d` of the slowest change, `e` across it, unit, `det[d e] > 0`) with the
+/// scales `sd ≥ se` over which the patch turns through a large angle along each. With `J` of
+/// rank near one the place is a valley along `d` (`sd` large) more than a point.
+#[derive(Clone, Copy, Debug)]
+pub struct Pinch {
+    pub u0: f64,
+    pub v0: f64,
+    pub d: [f64; 2],
+    pub e: [f64; 2],
+    pub sd: f64,
+    pub se: f64,
+}
+
+impl Pinch {
+    /// The pinch of `n = N/|N|` at a place where `N` (smallest there) has the derivatives
+    /// `nu`, `nv` along the parameters.
+    pub fn from_jacobian(u0: f64, v0: f64, n: f64, nu: V3, nv: V3) -> Pinch {
+        let (a, b, c) = (crate::motion::dot(nu, nu), crate::motion::dot(nu, nv), crate::motion::dot(nv, nv));
+        // eigenvalues of [[a, b], [b, c]]
+        let h = (0.25 * (a - c) * (a - c) + b * b).sqrt();
+        let (lmax, lmin) = (0.5 * (a + c) + h, (0.5 * (a + c) - h).max(0.0));
+        let e = if b.abs() > 1e-300 * (a + c) { unit2([b, lmax - a]) } else if a >= c { [1.0, 0.0] } else { [0.0, 1.0] };
+        let mut d = [-e[1], e[0]];
+        if d[0] * e[1] - d[1] * e[0] < 0.0 {
+            d = [-d[0], -d[1]];
+        }
+        Pinch { u0, v0, d, e, sd: n / lmin.sqrt().max(1e-300), se: n / lmax.sqrt().max(1e-300) }
+    }
+}
+
+fn unit2(x: [f64; 2]) -> [f64; 2] {
+    let l = x[0].hypot(x[1]);
+    [x[0] / l, x[1] / l]
 }
 
 /// A side of a patch's rectangle.
@@ -93,6 +145,13 @@ pub struct RawShell<'a> {
     /// nothing, closed by themselves. A trimmed face that runs along one has a degenerate edge
     /// there.
     pub collapsed: Vec<(usize, Side)>,
+    /// Where the solid is a workpiece less a sweep: the workpiece's signed distance (negative
+    /// inside, 1-Lipschitz). Nothing farther outside it than a classification's step can bound
+    /// the solid, so pieces there are settled without stepping near the sheets that cross them.
+    pub work_sd: Option<Box<dyn Fn(V3) -> f64 + Sync + 'a>>,
+    /// Patches that make an embedded surface of their own (a workpiece's valid closed shell):
+    /// none of them crosses another, so the SSI does not look for crossings among them.
+    pub embedded: std::ops::Range<usize>,
 }
 
 /// A triangulation of the raw boundary with glued vertices shared.

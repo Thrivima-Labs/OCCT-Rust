@@ -33,6 +33,44 @@ use occt_topo::{
 };
 
 use crate::brep_offset;
+
+/// Attach a high-accuracy pcurve for `e` on `f`: for curved elementary surfaces
+/// (sphere, cylinder, cone, torus) use `ProjLib_ProjectedCurve` (`perform_by_proj_lib`)
+/// directly so circular arcs on corner spheres keep < 1e-11 precision instead of
+/// `ShapeConstruct_ProjectCurveOnSurface`'s 23-point sampled cubic spline.
+pub(crate) fn add_exact_pcurve(sfe: &mut ShapeFixEdge, e: &Edge, f: &Face, tol: f64) {
+    let (surf_opt, loc) = bt::surface(f);
+    if let Some(surf) = surf_opt {
+        let is_curved_elem = matches!(
+            &*surf,
+            Surface::Sphere(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Torus(_)
+        );
+        if is_curved_elem {
+            if let Ok((Some(c3d), first, last)) = bt::curve_transformed(e) {
+                let s_placed = if loc.is_identity() {
+                    surf.clone()
+                } else if let Ok(ts) = surf.transformed(loc.transformation()) {
+                    Arc::new(ts)
+                } else {
+                    surf.clone()
+                };
+                sfe.projector_mut().init_surface(s_placed, tol);
+                if let Some(mut c2d) = sfe.projector_mut().perform_by_proj_lib(&c3d, first, last) {
+                    if let occt_geom::geom2d::Curve2d::Trimmed(tc) = c2d.as_ref() {
+                        c2d = tc.basis_curve().clone();
+                    }
+                    let e_fwd = e.oriented(Orientation::Forward);
+                    let _ = Builder.update_edge_pcurve_face(&e_fwd, Some(c2d), f, tol);
+                    let _ = Builder.range_face(&e_fwd, f, first, last);
+                    let _ = sfe.fix_same_parameter_face(e, f, tol);
+                    return;
+                }
+            }
+        }
+    }
+    let _ = sfe.fix_add_pcurve_face(e, f, false, tol);
+    let _ = sfe.fix_same_parameter_face(e, f, tol);
+}
 use crate::enums::{JoinType, OffsetStatus};
 use crate::error::OffsetError;
 use crate::offset2d::{
@@ -1077,7 +1115,6 @@ fn build_convex_prism_arc(
     }
 
     // 4. Per-vertex vertical cylinder fillets + top & bottom spherical corner patches.
-    let bb = Builder;
     for i in 0..m {
         let prev = (i + m - 1) % m;
         let delta = wrap_ccw_pos(n2s[i].angle() - n2s[prev].angle());
@@ -1098,7 +1135,8 @@ fn build_convex_prism_arc(
             }
         }
 
-        // Top & bottom spherical corner patches (drop degenerated pole edge).
+        // Top & bottom spherical corner patches, each with its degenerated pole edge: without it the
+        // wire does not close in UV and the face is not valid.
         for (z_pos, v0, v1) in [(z1, 0.0, FRAC_PI_2), (z0, -FRAC_PI_2, 0.0)] {
             let ax_s = Ax3::new(frame.unproject(p, z_pos), zdir, x_start)
                 .map_err(|_| OffsetError::UnknownError)?;
@@ -1106,25 +1144,7 @@ fn build_convex_prism_arc(
             let surf_s: Arc<Surface> = Arc::new(Surface::Sphere(sph));
             if let Ok(mf) = MakeFace::surface_bounds(&surf_s, 0.0, delta, v0, v1, edge_tol) {
                 if let Ok(f) = mf.face_result() {
-                    let clean_f = bb.make_face(Some(Arc::clone(&surf_s)), edge_tol);
-                    let mut exp_w = Explorer::find(f.as_shape(), ShapeEnum::Wire);
-                    while exp_w.more() {
-                        let new_w = bb.make_wire();
-                        let mut exp_e = Explorer::find(exp_w.current(), ShapeEnum::Edge);
-                        while exp_e.more() {
-                            if let Ok(e) = Edge::try_from(exp_e.current().clone()) {
-                                if !bt::degenerated(&e) {
-                                    let _ = bb.add(new_w.as_shape(), e.as_shape());
-                                }
-                            }
-                            exp_e.next();
-                        }
-                        let ws = new_w.as_shape().clone();
-                        ws.set_closed(true);
-                        let _ = bb.add(clean_f.as_shape(), new_w.as_shape());
-                        exp_w.next();
-                    }
-                    let _ = sewing.add(clean_f.as_shape());
+                    let _ = sewing.add(f.as_shape());
                 }
             }
         }
@@ -2709,8 +2729,7 @@ pub(crate) fn offset_convex_polyhedron_arc(
         let mut exp_e = Explorer::find(f.as_shape(), ShapeEnum::Edge);
         while exp_e.more() {
             if let Ok(e) = Edge::try_from(exp_e.current().clone()) {
-                let _ = sfe.fix_add_pcurve_face(&e, f, false, edge_tol);
-                let _ = sfe.fix_same_parameter_face(&e, f, edge_tol);
+                add_exact_pcurve(sfe, &e, f, edge_tol);
             }
             exp_e.next();
         }

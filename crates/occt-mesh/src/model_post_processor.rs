@@ -82,5 +82,6 @@ pub fn post_process_model(model: &ModelData) -> MeshResult {
         face_edge_polygons,
         edge_polys_by_face,
         free_edge_polys,
+        occurrences: model.occurrences.clone(),
     }
 }

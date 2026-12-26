@@ -499,6 +499,118 @@ fn refine(knots: &[f64], mut split: Vec<bool>) -> Vec<f64> {
     next
 }
 
+/// Fits `f(u, v)` over the box with breakpoints refined only where the function needs them: they
+/// start as the union of what curve fits along five lines each way need (from eight uniform
+/// spans, refined span by span), and the surface's own failing spans are split from there
+/// ([`fit_surface_graded`]). A uniform grid refined by doubling (as [`fit_surface`]) pays for one
+/// hard place across the whole box, in both directions.
+pub fn fit_surface_local(f: &(dyn Fn(f64, f64) -> [f64; 3] + Sync), (ua, ub): (f64, f64), (va, vb): (f64, f64), tol: f64) -> Result<SurfaceFit, FitError> {
+    fit_surface_local_on(f, (ua, ub), (va, vb), tol, None)
+}
+
+/// [`fit_surface_local`] held to `tol` only on the cells of its grid that meet `region` (and
+/// their neighbours): a trimmed face's surface is used only inside the face, and its box may
+/// hold, in a corner the trimming cut away, a place where the sheet's parametrisation is pinched
+/// (next to a point where the spine's swept surface is nearly singular, the offset sheet sweeps
+/// a strip of the tube round it over a hundredth of the parameter box) that the face never
+/// reaches.
+pub fn fit_surface_local_on(
+    f: &(dyn Fn(f64, f64) -> [f64; 3] + Sync),
+    (ua, ub): (f64, f64),
+    (va, vb): (f64, f64),
+    tol: f64,
+    region: Option<&Region>,
+) -> Result<SurfaceFit, FitError> {
+    let merge = |mut ks: Vec<f64>, a: f64, b: f64| {
+        ks.sort_by(|x, y| x.total_cmp(y));
+        ks.dedup_by(|x, y| (*x - *y).abs() <= 1e-12 * (b - a));
+        ks
+    };
+    let (mut uk, _) = uniform_knots(ua, ub, 8, 1);
+    let (mut vk, _) = uniform_knots(va, vb, 8, 1);
+    for k in 0..5 {
+        let y = va + (vb - va) * k as f64 / 4.0;
+        if let Ok(c) = fit_curve::<3>(&|x| f(x, y), ua, ub, 0.5 * tol, 8) {
+            uk.extend(c.knots);
+        }
+        let x = ua + (ub - ua) * k as f64 / 4.0;
+        if let Ok(c) = fit_curve::<3>(&|y| f(x, y), va, vb, 0.5 * tol, 8) {
+            vk.extend(c.knots);
+        }
+    }
+    fit_surface_graded_on(f, merge(uk, ua, ub), merge(vk, va, vb), tol, region)
+}
+
+/// A trimmed face's region in its parameter plane: its loops as closed polylines (dense enough
+/// that the face's boundary lies within the fit's tolerance of them in space, which the edge
+/// tolerances measure anyway).
+pub struct Region {
+    pub loops: Vec<Vec<[f64; 2]>>,
+}
+
+impl Region {
+    /// Which cells of the grid `uk × vk` meet the region, row-major by u span: those a boundary
+    /// segment's box touches and those whose centre is inside (even–odd over all loops), and
+    /// their neighbours.
+    pub fn cells(&self, uk: &[f64], vk: &[f64]) -> Vec<bool> {
+        let (nu, nv) = (uk.len() - 1, vk.len() - 1);
+        let mut m = vec![false; nu * nv];
+        // the span holding x (clamped)
+        let span = |ks: &[f64], x: f64| -> usize {
+            let n = ks.len() - 1;
+            match ks.binary_search_by(|k| k.total_cmp(&x)) {
+                Ok(i) => i.min(n - 1),
+                Err(i) => i.saturating_sub(1).min(n - 1),
+            }
+        };
+        for lp in &self.loops {
+            for k in 0..lp.len() {
+                let (p, q) = (lp[k], lp[(k + 1) % lp.len()]);
+                let (a0, a1) = (span(uk, p[0].min(q[0])), span(uk, p[0].max(q[0])));
+                let (b0, b1) = (span(vk, p[1].min(q[1])), span(vk, p[1].max(q[1])));
+                for a in a0..=a1 {
+                    for b in b0..=b1 {
+                        m[a * nv + b] = true;
+                    }
+                }
+            }
+        }
+        for b in 0..nv {
+            let y = 0.5 * (vk[b] + vk[b + 1]);
+            let mut xs: Vec<f64> = Vec::new();
+            for lp in &self.loops {
+                for k in 0..lp.len() {
+                    let (p, q) = (lp[k], lp[(k + 1) % lp.len()]);
+                    if (p[1] <= y) != (q[1] <= y) {
+                        xs.push(p[0] + (y - p[1]) / (q[1] - p[1]) * (q[0] - p[0]));
+                    }
+                }
+            }
+            xs.sort_by(|x, y| x.total_cmp(y));
+            for a in 0..nu {
+                let x = 0.5 * (uk[a] + uk[a + 1]);
+                if xs.iter().filter(|&&c| c < x).count() % 2 == 1 {
+                    m[a * nv + b] = true;
+                }
+            }
+        }
+        let mut g = m.clone();
+        for a in 0..nu {
+            for b in 0..nv {
+                if m[a * nv + b] {
+                    for (da, db) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)] {
+                        let (x, y) = (a as i64 + da, b as i64 + db);
+                        if x >= 0 && y >= 0 && (x as usize) < nu && (y as usize) < nv {
+                            g[x as usize * nv + y as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        g
+    }
+}
+
 /// Breakpoints on [a, b] graded towards `at` (one of the ends or a point inside): `base` uniform
 /// spans, and spans halving towards `at` down to `finest` of the range, each within a factor of
 /// two of its neighbours.
@@ -526,11 +638,18 @@ pub fn graded_knots(a: f64, b: f64, base: usize, at: f64, finest: f64) -> Vec<f6
 /// For a surface smooth but at a point or along a line of its box, where a uniform grid would
 /// need a step everywhere as fine as the worst place asks: the knots start graded towards the
 /// singular place ([`graded_knots`]) and the failing spans are split where they fail.
-pub fn fit_surface_graded(
+pub fn fit_surface_graded(f: &(dyn Fn(f64, f64) -> [f64; 3] + Sync), uk: Vec<f64>, vk: Vec<f64>, tol: f64) -> Result<SurfaceFit, FitError> {
+    fit_surface_graded_on(f, uk, vk, tol, None)
+}
+
+/// [`fit_surface_graded`] held to `tol` only on the cells that meet `region` (see
+/// [`fit_surface_local_on`]); the error it returns is the largest on those cells.
+pub fn fit_surface_graded_on(
     f: &(dyn Fn(f64, f64) -> [f64; 3] + Sync),
     mut uk: Vec<f64>,
     mut vk: Vec<f64>,
     tol: f64,
+    region: Option<&Region>,
 ) -> Result<SurfaceFit, FitError> {
     let p = DEGREE;
     // a value that cannot be had fails its check
@@ -621,8 +740,12 @@ pub fn fit_surface_graded(
         let mut err: f64 = 0.0;
         let mut su = vec![false; nu_spans];
         let mut sv = vec![false; nv_spans];
+        let needed = region.map(|r| r.cells(&uk, &vk));
         for a in 0..nu_spans {
             for b in 0..nv_spans {
+                if needed.as_ref().is_some_and(|m| !m[a * nv_spans + b]) {
+                    continue;
+                }
                 let (eu, ev, e) = errs[a][b];
                 err = err.max(eu).max(ev).max(e);
                 if eu > tol {
@@ -694,6 +817,24 @@ mod tests {
                 let u = 3.0 * k as f64 / 29.0 * 0.999;
                 let v = 6.0 * l as f64 / 29.0 * 0.999;
                 assert!(dist(&s.eval(u, v), &f(u, v)) < 1e-10, "{u} {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn fits_a_surface_restricted_to_a_region_ignoring_an_outside_spike() {
+        // a sharp Gaussian spike in the corner (0.95, 0.95) outside the triangle (0,0)-(1,0)-(0,1)
+        let f = |u: f64, v: f64| {
+            let r2 = (u - 0.95).powi(2) + (v - 0.95).powi(2);
+            [u, v, 0.2 * u * v + (-r2 / 1e-6).exp()]
+        };
+        let region = Region { loops: vec![vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]] };
+        let s = fit_surface_local_on(&f, (0.0, 1.0), (0.0, 1.0), 1e-10, Some(&region)).unwrap();
+        assert!(s.uknots.len() <= 20 && s.vknots.len() <= 20, "{} x {} spans", s.uknots.len() - 1, s.vknots.len() - 1);
+        for k in 0..=20 {
+            for l in 0..=(20 - k) {
+                let (u, v) = (k as f64 / 20.0, l as f64 / 20.0);
+                assert!(dist(&s.eval(u, v), &f(u, v)) < 1e-9, "at ({u}, {v})");
             }
         }
     }

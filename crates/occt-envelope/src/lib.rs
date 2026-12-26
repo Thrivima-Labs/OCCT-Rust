@@ -14,7 +14,11 @@
 //! * [`sweep_prism`] / [`sweep_prism_with`], [`sweep_canal`] / [`sweep_canal_report`] and
 //!   [`sweep_polyhedron`] / [`sweep_polyhedron_report`] ([`poly::Polyhedron`]) take the tool as
 //!   numbers; [`sweep_hob`] / [`sweep_hob_report`] cut a blank of revolution with a worm's
-//!   thread turning in mesh with it ([`hob::Hob`]).
+//!   thread turning in mesh with it ([`hob::Hob`]); [`sweep_thread`] / [`sweep_thread_report`]
+//!   sweep the thread itself, straight or tapered ([`thread_sweep::ThreadSweep`]);
+//!   [`cut_revolved_blank`] / [`cut_revolved_blank_report`] cut a blank of revolution
+//!   ([`poly::RevolvedBlank`]) with a convex polyhedron under any compound motion (bevel and
+//!   hypoid gears cut by a pinion's tooth).
 //! * The motion is plain data: [`CompoundMotion::new`]`().turn(origin, axis, rate).slide(v)…`,
 //!   applied in order, every step driven by the same `t` (a gear pair is two turns whose rates are
 //!   in the gear ratio). Any rigid motion given as a placement and velocity at `t` fits the same
@@ -81,15 +85,18 @@
 //! * Prisms of polygons under planar motions: reliable (exact arcs and fitted envelope curves).
 //! * Ring tori under any compound motion whose envelope has transversal self-crossings,
 //!   swallowtail tips, and simple conical points: built when every step can be vouched for.
-//! * Blanks of revolution hobbed by a worm ([`hob`]) whose flanks' contact stays finite over the
-//!   blank (worm wheels).
-//! * Convex polyhedra under any compound motion ([`poly`]): the tumbling cube.
-//! * Refused: other tool shapes (non-convex polyhedra, tapered worms), a face sliding in its own
-//!   plane at an instant (a bevel pinion's tooth centred on the line of contact, at mid-mesh),
-//!   polyhedral sheets that run along each other (a hypoid tooth sliding along its length: their
-//!   crossings cannot be classified), hobs whose flanks' contact runs off to infinity over the
-//!   blank (helicons), small-angle crossings not certified in space, conical points too near an
-//!   end pose or degenerate, and ends of crossings whose continuation is not accurate to 1e-6.
+//! * Blanks of revolution hobbed by a worm: worm wheels ([`hob`]), and helicon and spiroid face
+//!   gears ([`hob_taper`]).
+//! * A worm's thread itself, straight or tapered, with its two ends ([`thread_sweep`]): built where
+//!   every crossing's end can be placed.
+//! * Convex polyhedra under any compound motion ([`poly`]): the tumbling cube; cutting a blank of
+//!   revolution, where the parts of the tool certified never to reach the blank are not swept:
+//!   the straight bevel and hypoid gears.
+//! * Refused: other tool shapes (non-convex polyhedra), a face sliding in its own
+//!   plane at an instant on a part that is swept (the whole bevel pinion tooth at mid-mesh),
+//!   hobs whose flanks' two contacts meet inside the blank, small-angle
+//!   crossings not certified in space, conical points too near an end pose or degenerate, and
+//!   ends of crossings whose continuation is not placed to 1e-8 of the size.
 //!
 //! Diagnostics: `ENVELOPE_DEBUG=1` prints the trace, trim and fit steps with timings;
 //! `ENVELOPE_CHECK=n` compares every patch's trimmed faces with the oracle on an n×n grid.
@@ -99,16 +106,21 @@
 
 pub mod api;
 pub mod assemble;
+mod bounds;
 pub mod brep;
 pub mod canal;
 pub mod chart;
 pub mod fit;
 pub mod hob;
+pub mod hob_taper;
 pub mod motion;
 pub mod patch;
 pub mod planar;
 pub mod poly;
+pub mod slices;
 pub mod ssi;
+mod thread;
+pub mod thread_sweep;
 pub mod trim;
 
 pub use api::{recognize, sweep_solid, sweep_solid_with, Tool};
@@ -143,6 +155,18 @@ impl fmt::Display for EnvelopeError {
 }
 
 impl std::error::Error for EnvelopeError {}
+
+impl EnvelopeError {
+    /// The same refusal with `note` added to its message.
+    pub fn with_note(self, note: &str) -> Self {
+        match self {
+            EnvelopeError::Unsupported(s) => EnvelopeError::Unsupported(format!("{s} ({note})")),
+            EnvelopeError::Topology(s) => EnvelopeError::Topology(format!("{s} ({note})")),
+            EnvelopeError::Approximation(s) => EnvelopeError::Approximation(format!("{s} ({note})")),
+            EnvelopeError::Kernel(s) => EnvelopeError::Kernel(format!("{s} ({note})")),
+        }
+    }
+}
 
 impl From<planar::PlanarError> for EnvelopeError {
     fn from(e: planar::PlanarError) -> Self {
@@ -240,17 +264,16 @@ pub fn sweep_canal(tool: &canal::CanalTool, motion: &CompoundMotion, t0: f64, t1
     sweep_canal_report(tool, motion, t0, t1).map(|x| x.0)
 }
 
-/// [`sweep_canal`] with what the construction measured.
-pub fn sweep_canal_report(
+fn canal_raw<'a>(
     tool: &canal::CanalTool,
     motion: &CompoundMotion,
     t0: f64,
     t1: f64,
-) -> Result<(Shape, assemble::Report), EnvelopeError> {
+) -> Result<(patch::RawShell<'a>, Vec<(usize, usize)>), EnvelopeError> {
     if t1 <= t0 {
         return Err(EnvelopeError::Unsupported("the motion's range is empty".into()));
     }
-    let motion = &motion.simplified();
+    let motion = motion.simplified();
     if motion.steps.is_empty() {
         return Err(EnvelopeError::Unsupported("the motion's steps cancel: the tool does not move".into()));
     }
@@ -264,8 +287,83 @@ pub fn sweep_canal_report(
         let ratio = (size / tool.r).max(1.0);
         (nth, nt, ((8.0 + ratio.sqrt()) as usize).clamp(12, 64))
     };
-    let (raw, grids) = canal::raw_shell(tool, motion, t0, t1, &base).map_err(EnvelopeError::Unsupported)?;
+    canal::raw_shell(tool, &motion, t0, t1, &base).map_err(EnvelopeError::Unsupported)
+}
+
+/// [`sweep_canal`] with what the construction measured.
+pub fn sweep_canal_report(
+    tool: &canal::CanalTool,
+    motion: &CompoundMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<(Shape, assemble::Report), EnvelopeError> {
+    let (raw, grids) = canal_raw(tool, motion, t0, t1)?;
     assemble::solid_from_raw(&raw, &grids)
+}
+
+/// Combines two canal sweeps by `op` (`Fuse`, `Common`, or `Cut`: `a` against `b`) directly on
+/// their exact closed-form raw boundaries.
+pub fn sweep_canal_boolean(
+    a: (&canal::CanalTool, &CompoundMotion, f64, f64),
+    b: (&canal::CanalTool, &CompoundMotion, f64, f64),
+    op: Op,
+) -> Result<Shape, EnvelopeError> {
+    sweep_canal_boolean_report(a, b, op).map(|x| x.0)
+}
+
+/// [`sweep_canal_boolean`] with what the construction measured.
+pub fn sweep_canal_boolean_report(
+    a: (&canal::CanalTool, &CompoundMotion, f64, f64),
+    b: (&canal::CanalTool, &CompoundMotion, f64, f64),
+    op: Op,
+) -> Result<(Shape, assemble::Report), EnvelopeError> {
+    let (mut ra, mut ga) = canal_raw(a.0, a.1, a.2, a.3)?;
+    let (rb, gb) = canal_raw(b.0, b.1, b.2, b.3)?;
+    let na = ra.patches.len();
+    ra.patches.extend(rb.patches);
+    ga.extend(gb);
+    for g in rb.glue {
+        ra.glue.push(patch::Glue { pa: g.pa + na, a: g.a, pb: g.pb + na, b: g.b, flip: g.flip });
+    }
+    for (p, s) in rb.free {
+        ra.free.push((p + na, s));
+    }
+    for (p, s) in rb.collapsed {
+        ra.collapsed.push((p + na, s));
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in &ra.patches {
+        let d = p.domain();
+        for u in [d[0], 0.5 * (d[0] + d[1]), d[1]] {
+            for v in [d[2], 0.5 * (d[2] + d[3]), d[3]] {
+                let x = p.eval(u, v);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(x[k]);
+                    hi[k] = hi[k].max(x[k]);
+                }
+            }
+        }
+    }
+    let size = motion::norm(motion::sub(hi, lo)).max(ra.size).max(rb.size);
+    let in_a = ra.inside;
+    let in_b = rb.inside;
+    let inside: Box<dyn Fn(V3) -> f64 + Sync> = match op {
+        Op::Fuse => Box::new(move |x| if in_a(x) < 0.0 || in_b(x) < 0.0 { -1.0 } else { 1.0 }),
+        Op::Common => Box::new(move |x| if in_a(x) < 0.0 && in_b(x) < 0.0 { -1.0 } else { 1.0 }),
+        Op::Cut => Box::new(move |x| if in_a(x) < 0.0 && in_b(x) >= 0.0 { -1.0 } else { 1.0 }),
+    };
+    let raw = patch::RawShell {
+        patches: ra.patches,
+        glue: ra.glue,
+        inside,
+        size,
+        free: ra.free,
+        collapsed: ra.collapsed,
+        work_sd: None,
+        embedded: 0..0,
+    };
+    assemble::solid_from_raw_boolean(&raw, &ga)
 }
 
 /// The solid a convex polyhedron fills under any rigid motion over `t ∈ [t0, t1]` (see
@@ -289,6 +387,37 @@ pub fn sweep_polyhedron_report(
     assemble::solid_from_raw(&raw, &grids)
 }
 
+/// A blank of revolution about z less everything a convex polyhedron passes through under
+/// `motion` over `[t0, t1]`: a gear blank cut by its mate's tooth as a generating cutter cuts.
+/// Only the tool's parts that ever reach the blank are swept (their sheets, and the blank's
+/// shell, make the raw boundary; see [`poly::raw_shell_cut`]), so a face that never reaches it
+/// may do anything there, sliding in its own plane included.
+pub fn cut_revolved_blank(
+    blank: &poly::RevolvedBlank,
+    tool: &poly::Polyhedron,
+    motion: &CompoundMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<Shape, EnvelopeError> {
+    cut_revolved_blank_report(blank, tool, motion, t0, t1).map(|x| x.0)
+}
+
+/// [`cut_revolved_blank`] with what the construction measured.
+pub fn cut_revolved_blank_report(
+    blank: &poly::RevolvedBlank,
+    tool: &poly::Polyhedron,
+    motion: &CompoundMotion,
+    t0: f64,
+    t1: f64,
+) -> Result<(Shape, assemble::Report), EnvelopeError> {
+    let motion = &motion.simplified();
+    if motion.steps.is_empty() {
+        return Err(EnvelopeError::Unsupported("the motion's steps cancel: the tool does not move".into()));
+    }
+    let (raw, grids) = poly::raw_shell_cut(blank, tool, motion, t0, t1).map_err(EnvelopeError::Unsupported)?;
+    assemble::solid_from_raw(&raw, &grids)
+}
+
 /// A blank of revolution about z less everything a cylindrical worm's thread passes through as
 /// the worm turns `t` about its axis (along x) and the blank `t / teeth` about z, over whole
 /// turns of the blank: a worm wheel or face gear cut by its worm as a hob cuts (see [`hob`]).
@@ -296,10 +425,44 @@ pub fn sweep_hob(h: &hob::Hob) -> Result<Shape, EnvelopeError> {
     sweep_hob_report(h).map(|x| x.0)
 }
 
+/// Cuts a blank of revolution with the thread of a worm on a cone turning in mesh with it (a
+/// spiroid gear): [`hob_taper::TaperedHob`].
+pub fn sweep_tapered_hob(h: &hob_taper::TaperedHob) -> Result<Shape, EnvelopeError> {
+    sweep_tapered_hob_report(h).map(|x| x.0)
+}
+
+/// [`sweep_tapered_hob`] with what the construction measured.
+pub fn sweep_tapered_hob_report(h: &hob_taper::TaperedHob) -> Result<(Shape, assemble::Report), EnvelopeError> {
+    let (raw, grids, doubts) = hob_taper::raw_shell(h).map_err(EnvelopeError::Unsupported)?;
+    let built = assemble::solid_from_raw(&raw, &grids)?;
+    doubts.none().map_err(EnvelopeError::Topology)?;
+    Ok(built)
+}
+
+/// The solid a stretch of a worm's thread passes through as it turns in mesh with a gear, seen from
+/// the gear: [`thread_sweep::ThreadSweep`].
+pub fn sweep_thread(s: &thread_sweep::ThreadSweep) -> Result<Shape, EnvelopeError> {
+    sweep_thread_report(s).map(|x| x.0)
+}
+
+/// [`sweep_thread`] with what the construction measured.
+pub fn sweep_thread_report(s: &thread_sweep::ThreadSweep) -> Result<(Shape, assemble::Report), EnvelopeError> {
+    let (raw, grids, doubts) = thread_sweep::raw_shell(s).map_err(EnvelopeError::Unsupported)?;
+    let built = assemble::solid_from_raw(&raw, &grids)?;
+    doubts.none().map_err(EnvelopeError::Topology)?;
+    Ok(built)
+}
+
 /// [`sweep_hob`] with what the construction measured.
 pub fn sweep_hob_report(h: &hob::Hob) -> Result<(Shape, assemble::Report), EnvelopeError> {
-    let (raw, grids) = hob::raw_shell(h).map_err(EnvelopeError::Unsupported)?;
-    assemble::solid_from_raw(&raw, &grids)
+    // where a flank's contact runs off to infinity in the angle round the worm, the chart along the
+    // worm may hold it
+    let (raw, grids, doubts) = hob::raw_shell(h)
+        .or_else(|why| hob_taper::raw_shell(&h.into()).map_err(|other| format!("{why}; charted along the worm: {other}")))
+        .map_err(EnvelopeError::Unsupported)?;
+    let built = assemble::solid_from_raw(&raw, &grids)?;
+    doubts.none().map_err(EnvelopeError::Topology)?;
+    Ok(built)
 }
 
 #[cfg(test)]
@@ -424,6 +587,232 @@ mod tests {
         }
     }
 
+    /// The forward crossed tumble was refused at a swallowtail's tip beside its conical point:
+    /// the face there is a sliver (1.1e-6 across its chart, in a cell 0.04 wide), the probe that
+    /// set its graph chart's side was placed by the cell's size and missed it, and the chart took
+    /// the far side of the crossing (1678 of 1681 grid points unevaluable). The side now comes
+    /// from the face's own loop. It builds, every surface and curve fitted to its tolerance.
+    ///
+    /// Its tips' faces had graph charts graded towards the tip (up to 98 × 152 spans each, 52000
+    /// poles for four), and two were slivers between the crossing and a split line nearly along
+    /// it, which the mesher refused. Split across the crossing and fitted over cusp-aligned
+    /// charts, each tip face takes 8 × 8 spans and every face meshes.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn the_forward_crossed_tumble_builds() {
+        // the benchmark's own number, not 1/√2
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let (l, a) = (45f64.to_radians(), 20f64.to_radians());
+        let (q, u) = ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()]);
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, -1.0);
+        let (s, rep) = sweep_canal_report(&tool, &m, -100f64.to_radians(), 100f64.to_radians()).unwrap();
+        assert!(rep.max_surface_error <= 1e-9 && rep.max_curve_error <= 1e-8, "{rep:?}");
+        let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-6, false, false).unwrap().0.mass();
+        assert!((v - 16.610999701619).abs() < 1e-5 * v, "volume {v} ({rep:?})");
+        // its faces' poles: 313077 when every face but those at the tips was fitted on a uniform
+        // grid refined by doubling (a 31 MB STEP file the benchmark's measurer took 31 s over)
+        let mut poles = 0;
+        let mut ex = occt_topo::top_exp::Explorer::find(&s, occt_topo::ShapeEnum::Face);
+        while ex.more() {
+            let f = occt_topo::Face::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            if let (Some(sf), _) = occt_topo::brep::tool::surface(&f) {
+                if let occt_geom::Surface::BSpline(b) = &*sf {
+                    poles += b.nb_u_poles() * b.nb_v_poles();
+                }
+            }
+        }
+        assert!(poles < 60_000, "{poles} poles");
+        let mesh = occt_mesh::IncrementalMesh::new(&s, 5e-3, false, 0.2);
+        let mut ex = occt_topo::top_exp::Explorer::find(&s, occt_topo::ShapeEnum::Face);
+        let mut k = 0;
+        while ex.more() {
+            let f = occt_topo::Face::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            assert!(mesh.result().triangulation_for_face(&f).is_some(), "face {k} has no triangulation");
+            k += 1;
+        }
+    }
+
+    /// On the reverse crossed tumble a continuation came back across the glue it had left by and
+    /// traced a crossing next to a swallowtail's tip again (6e-7 from the first at the tip), and
+    /// the two tips so close refused every tip cell. The second trace is dropped, as the same
+    /// root of the crossing equations at the nodes where they are well conditioned, and no two of
+    /// the curves kept are one.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn the_reverse_crossed_tumble_traces_each_crossing_once() {
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let (l, a) = (45f64.to_radians(), 20f64.to_radians());
+        let (q, u) = ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()]);
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, 1.0).simplified();
+        let (t0, t1) = (-100f64.to_radians(), 100f64.to_radians());
+        // the mesh sweep_canal_report takes
+        let nt = ((96.0 * (t1 - t0)) as usize).clamp(64, 1024);
+        let base = |size: f64| (192, nt, ((8.0 + (size / tool.r).max(1.0).sqrt()) as usize).clamp(12, 64));
+        let (raw, grids) = canal::raw_shell(&tool, &m, t0, t1, &base).unwrap();
+        let mesh = patch::mesh(&raw, &grids).unwrap();
+        ssi::DROPPED.with(|n| n.set(0));
+        let curves = ssi::trace_all(&raw, &mesh).unwrap();
+        assert!(ssi::DROPPED.with(|n| n.get()) >= 1);
+        for i in 0..curves.len() {
+            for j in i + 1..curves.len() {
+                assert_eq!(ssi::same_curve(&raw, &curves[i], &curves[j]), Ok(false), "curves {i} and {j}");
+            }
+        }
+        // where two curves meet on a patch (a crossing going on across a glue of its other sheet)
+        // they meet exactly: the junction is solved once, on the glue, and both take it (the
+        // double trace's end and the curve it doubled were placed 5.8e-8 apart, normalised)
+        let images = |c: &ssi::Traced| {
+            let (q0, q1) = (c.q[0], *c.q.last().unwrap());
+            [(c.pa, [q0[0], q0[1]]), (c.pb, [q0[2], q0[3]]), (c.pa, [q1[0], q1[1]]), (c.pb, [q1[2], q1[3]])]
+        };
+        let mut meetings = 0;
+        for i in 0..curves.len() {
+            for j in i + 1..curves.len() {
+                for (p, x) in images(&curves[i]) {
+                    for (r, y) in images(&curves[j]) {
+                        let d = raw.patches[p].domain();
+                        let gap = ((x[0] - y[0]) / (d[1] - d[0])).hypot((x[1] - y[1]) / (d[3] - d[2]));
+                        if p == r && gap < 1e-6 {
+                            assert!(gap < 1e-13, "curves {i} and {j} meet on patch {p} {gap:.1e} apart");
+                            meetings += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(meetings > 0);
+    }
+
+    /// The reverse crossed tumble builds as one valid closed solid: its verdict inheritance
+    /// classifies the cusp-hugging run on patch 1, its stretched chart avoids the tensor-grid
+    /// blowup across the spine's near-singular valley, and splitting both swallowtail tips of its
+    /// internal self-crossing lens on patch 17 eliminates the dual-pre-image hole so STEP readers
+    /// agree with occt-gprop to 1e-11.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn the_reverse_crossed_tumble_builds() {
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let (l, a) = (45f64.to_radians(), 20f64.to_radians());
+        let (q, u) = ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()]);
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, 1.0);
+        let (s, rep) = sweep_canal_report(&tool, &m, -100f64.to_radians(), 100f64.to_radians()).unwrap();
+        assert!(rep.max_surface_error <= 1e-9 && rep.max_curve_error <= 2e-9 && rep.max_edge_tolerance <= 1e-6, "{rep:?}");
+        assert!(occt_check::Analyzer::new(&s, true).and_then(|a| a.is_valid_shape()).unwrap(), "valid solid");
+        let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+        let ar = occt_gprop::brep_gprop::surface_properties_eps(&s, 1e-9, false).unwrap().0.mass();
+        assert!((v - 13.789847360875).abs() < 1e-9 * v, "volume {v} ({rep:?})");
+        assert!((ar - 66.748390284248).abs() < 1e-9 * ar, "area {ar} ({rep:?})");
+        let mut poles = 0;
+        let mut ex = occt_topo::top_exp::Explorer::find(&s, occt_topo::ShapeEnum::Face);
+        while ex.more() {
+            let f = occt_topo::Face::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            if let (Some(sf), _) = occt_topo::brep::tool::surface(&f) {
+                if let occt_geom::Surface::BSpline(b) = &*sf {
+                    poles += b.nb_u_poles() * b.nb_v_poles();
+                }
+            }
+        }
+        assert!(poles < 120_000, "{poles} poles");
+    }
+
+    /// The crossed pair's union, intersection and difference built directly on their closed-form
+    /// envelopes (`sweep_canal_boolean_report`): all three are valid solids/compounds and satisfy
+    /// inclusion–exclusion in both volume and area against the forward and reverse sweeps to 1e-9.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn the_crossed_tumble_booleans_satisfy_inclusion_exclusion() {
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let (l, a) = (45f64.to_radians(), 20f64.to_radians());
+        let (q, u) = ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()]);
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
+        let ma = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, -1.0);
+        let mb = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, 1.0);
+        let (t0, t1) = (-100f64.to_radians(), 100f64.to_radians());
+        let measure = |op: Op| {
+            let (s, rep) = sweep_canal_boolean_report((&tool, &ma, t0, t1), (&tool, &mb, t0, t1), op).unwrap();
+            assert!(rep.max_surface_error <= 1e-9 && rep.max_edge_tolerance <= 1e-6, "{op:?}: {rep:?}");
+            assert!(occt_check::Analyzer::new(&s, true).and_then(|a| a.is_valid_shape()).unwrap(), "{op:?}: valid");
+            let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-8, false, false).unwrap().0.mass();
+            let ar = occt_gprop::brep_gprop::surface_properties_eps(&s, 1e-8, false).unwrap().0.mass();
+            (v, ar)
+        };
+        let (vu, au) = measure(Op::Fuse);
+        let (vi, ai) = measure(Op::Common);
+        let (vd, _ad) = measure(Op::Cut);
+        let (va, aa) = (16.610999810540, 79.331896410944);
+        let (vb, ab) = (13.789847360875, 66.748390284248);
+        assert!(((vu + vi) - (va + vb)).abs() < 1e-8 * (va + vb), "union {vu} + inter {vi} vs fwd {va} + rev {vb}");
+        assert!(((vd + vi) - va).abs() < 1e-8 * va, "diff {vd} + inter {vi} vs fwd {va}");
+        assert!(((au + ai) - (aa + ab)).abs() < 1e-8 * (aa + ab), "area union {au} + inter {ai} vs fwd {aa} + rev {ab}");
+    }
+
+    /// A full turn of the near-orthogonal tumble sweeps a thick hollow body: its boundary is two
+    /// closed parts, the outer one round a void. Each is its own connected shell of one solid
+    /// (they were once put in one shell, which the checker rejects as not connected), and the
+    /// solid is valid as built, not only after a STEP round trip.
+    #[test]
+    fn a_hollow_swept_body_is_one_solid_with_a_connected_shell_per_boundary() {
+        use occt_topo::{Explorer, ShapeEnum};
+        let (l, a) = (1f64.to_radians(), 89f64.to_radians());
+        let u = [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()];
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [2.02, 0.0, 1.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.08 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.01).turn([0.0; 3], u, -1.0);
+        let s = sweep_canal(&tool, &m, -std::f64::consts::PI, std::f64::consts::PI).unwrap();
+        let mut solids = Explorer::find(&s, ShapeEnum::Solid);
+        let solid = solids.current().clone();
+        solids.next();
+        assert!(!solids.more(), "one solid");
+        let mut shells = Vec::new();
+        let mut ex = Explorer::find(&solid, ShapeEnum::Shell);
+        while ex.more() {
+            shells.push(ex.current().clone());
+            ex.next();
+        }
+        assert_eq!(shells.len(), 2, "an outer shell and a void");
+        assert!(occt_check::Analyzer::new(&s, true).and_then(|a| a.is_valid_shape()).unwrap(), "valid as built");
+        // the outer shell alone bounds more than the solid: the second shell is a void
+        let total = occt_gprop::brep_gprop::volume_properties(&s, false, false).unwrap().mass();
+        let outer = occt_brepbuilder::MakeSolid::from_shells(&[occt_topo::Shell::from_shape_unchecked(shells[0].clone())]).unwrap().solid().clone();
+        let vo = occt_gprop::brep_gprop::volume_properties(outer.as_shape(), false, false).unwrap().mass();
+        assert!(total > 0.0 && vo > total + 1.0, "outer {vo} total {total}");
+    }
+
+    /// The convergence study behind the crossed tumbles' accuracy (docs/occt-envelope.md): the
+    /// forward tumble fitted 1, 4 and 16 times tighter, with its volume and area or the refusal.
+    #[test]
+    #[ignore = "study: cargo test --release -- --ignored --nocapture tightening"]
+    fn forward_crossed_tumble_tightening() {
+        #[allow(clippy::approx_constant)]
+        let h = 0.7071;
+        let (l, a) = (45f64.to_radians(), 20f64.to_radians());
+        let (q, u) = ([0.0, h * l.cos(), h * l.sin()], [a.cos(), a.sin() * l.cos(), a.sin() * l.sin()]);
+        let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.22 };
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.7).turn(q, u, -1.0);
+        for k in [1.0, 4.0, 16.0] {
+            assemble::FIT_SCALE.with(|c| c.set(k));
+            let t0 = std::time::Instant::now();
+            match sweep_canal_report(&tool, &m, -100f64.to_radians(), 100f64.to_radians()) {
+                Ok((s, rep)) => {
+                    let g = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0;
+                    let ar = occt_gprop::brep_gprop::surface_properties_eps(&s, 1e-9, false).unwrap().0.mass();
+                    eprintln!("×{k}: volume {:.12} area {ar:.12} surface {:.1e} curve {:.1e} ({:.1} s)", g.mass(), rep.max_surface_error, rep.max_curve_error, t0.elapsed().as_secs_f64());
+                }
+                Err(e) => eprintln!("×{k}: refused ({e}) ({:.1} s)", t0.elapsed().as_secs_f64()),
+            }
+        }
+        assemble::FIT_SCALE.with(|c| c.set(1.0));
+    }
+
     /// The tumbling torus at tube ×1.105 (r = 0.5525, not a bench number) was refused: a
     /// crossing's degenerate end, continued by interpolating five nodes over the short range
     /// where they are accurate, was uncertain to 2.9e-8. Fitted by least squares to the denser
@@ -440,6 +829,93 @@ mod tests {
         let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
         let ev = 28.466758493911;
         assert!((v - ev).abs() < 1e-9 * ev, "volume {v} vs {ev} ({rep:?})");
+    }
+
+    /// Past ×1.1075 the tumbling torus refused: ×1.1095 … ×1.13 at a degenerate end whose nodes
+    /// spanned a factor of only 4.4 in distance (the crossing's run starts at a seam; nodes now
+    /// walk on across it into the glued patch), ×1.14 and ×1.15 at a sheet point the sampled
+    /// canal membership test put 7e-10 outside (now a certified walk). Each tube lies on the
+    /// fine scan over ×1.08 … ×1.15 in steps of 0.0025 (docs/occt-envelope.md).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow unoptimised: cargo test --release")]
+    fn tubes_to_one_fifteen_build_on_the_scan() {
+        let m = CompoundMotion::new().turn([2.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.25).turn([0.0, 0.5, 0.5], [1.0, 0.0, 0.0], -1.0);
+        let a = 75f64.to_radians();
+        for (k, ev) in [(1.11, 28.623014696914), (1.13, 29.251967225006), (1.15, 29.887228219041)] {
+            let tool = canal::CanalTool { spine: canal::CircleSpine { centre: [3.0, 0.0, 2.0], axis: [0.0, 0.0, 1.0], radius: 1.0 }, r: 0.5 * k };
+            let (s, rep) = sweep_canal_report(&tool, &m, -a, a).unwrap_or_else(|e| panic!("tube ×{k}: {e}"));
+            let v = occt_gprop::brep_gprop::volume_properties_eps(&s, 1e-9, false, false).unwrap().0.mass();
+            assert!((v - ev).abs() < 1e-9 * ev, "tube ×{k}: volume {v} vs {ev} ({rep:?})");
+        }
+    }
+
+    /// The swept area of the rectangle x ∈ [x0, x1], y ∈ [y0, y1] (0 ∈ [y0, y1], x0 > 0) turned
+    /// by θ ∈ (0, π) about the origin. A circle of radius r meets it in one arc, or past x1 and
+    /// short of the nearer far corner (radius R_s, |y| = y_s) in two, round the far corners, a gap
+    /// 2·acos(x1/r) apart (less than θ here). The turn spreads them by θ into one arc, so the
+    /// area is A + θ(R² − x0²)/2 plus the gaps, ∫ 2r·acos(x1/r) dr from x1 to R_s, which is
+    /// R_s² atan(y_s/x1) − x1·y_s.
+    fn turned_rectangle_area(x0: f64, x1: f64, y0: f64, y1: f64, th: f64) -> f64 {
+        let big = x1 * x1 + y0.abs().max(y1.abs()).powi(2);
+        let ys = y0.abs().min(y1.abs());
+        let gap = (x1 * x1 + ys * ys) * (ys / x1).atan() - x1 * ys;
+        (x1 - x0) * (y1 - y0) + 0.5 * th * (big - x0 * x0) + gap
+    }
+
+    /// A box centred on the x axis turned about z (a1's Thrivima repro): its far corners
+    /// (22, ±2) run on one circle, their paths overlapping along a stretch, which the trimming
+    /// refused ("two candidate curves run over each other in part"). Under a steady turn the
+    /// paths and envelopes are now circles by angle (exact arcs), and the overlap is cut at the
+    /// curves' ends with the repeated stretch dropped. Coaxial turns simplify to the same turn.
+    #[test]
+    fn a_centred_box_turned_about_an_axis_outside_it() {
+        let tool = occt_prim::api::MakeBox::from_corners(&occt_gp::Pnt::new(18.0, -2.0, -5.0), &occt_gp::Pnt::new(22.0, 2.0, 10.0))
+            .solid()
+            .unwrap()
+            .as_shape()
+            .clone();
+        let z = [0.0, 0.0, 1.0];
+        let deg = PI / 180.0;
+        let expect = 15.0 * (16.0 + 41.0 * PI + 488.0 * (2.0f64 / 22.0).atan() - 44.0);
+        assert!((15.0 * turned_rectangle_area(18.0, 22.0, -2.0, 2.0, 0.5 * PI) - expect).abs() < 1e-9 * expect);
+        for m in [
+            CompoundMotion::new().turn([0.0; 3], z, 90.0 * deg),
+            CompoundMotion::new().turn([0.0; 3], z, 120.0 * deg).turn([0.0; 3], z, -30.0 * deg),
+        ] {
+            let s = sweep_solid(&tool, &m, 0.0, 1.0).unwrap();
+            let v = volume_properties(&s, false, false).unwrap().mass();
+            assert!((v - expect).abs() < 1e-9 * expect, "{v} vs {expect} ({:?})", m.steps);
+        }
+        // off the axis of symmetry: the corners' paths are distinct circles
+        let tool = occt_prim::api::MakeBox::from_corners(&occt_gp::Pnt::new(18.0, -1.0, -5.0), &occt_gp::Pnt::new(22.0, 3.0, 10.0))
+            .solid()
+            .unwrap()
+            .as_shape()
+            .clone();
+        let s = sweep_solid(&tool, &CompoundMotion::new().turn([0.0; 3], z, 90.0 * deg), 0.0, 1.0).unwrap();
+        let v = volume_properties(&s, false, false).unwrap().mass();
+        let e = 15.0 * turned_rectangle_area(18.0, 22.0, -1.0, 3.0, 0.5 * PI);
+        assert!((v - e).abs() < 1e-9 * e, "{v} vs {e}");
+    }
+
+    /// The same overlap through the general planar route (coaxial turns kept as two steps, so the
+    /// corners' paths are curves in t): each path is cut where the other's ends lie on it.
+    #[test]
+    fn corner_paths_overlapping_along_a_stretch_under_unsimplified_turns() {
+        let z = [0.0, 0.0, 1.0];
+        let deg = PI / 180.0;
+        for (y0, k) in [(-2.0, 1.0), (-2.0, 0.5), (-1.5, 1.0)] {
+            let th = 90.0 * deg * k;
+            let m = planar::Motion2 {
+                motion: CompoundMotion::new().turn([0.0; 3], z, th + 0.5).turn([0.0; 3], z, -0.5),
+                frame: z_frame(),
+            };
+            let profile = [[18.0, y0], [22.0, y0], [22.0, y0 + 4.0], [18.0, y0 + 4.0]];
+            let b = planar::swept_region(&m, &profile, 0.0, 1.0, None).unwrap();
+            let a: f64 = b.loops.iter().map(|l| b.loop_area(l)).sum();
+            let e = turned_rectangle_area(18.0, 22.0, y0, y0 + 4.0, th);
+            assert!((a - e).abs() < 1e-9 * e, "y0 {y0} θ {th}: {a} vs {e}");
+        }
     }
 
     #[test]

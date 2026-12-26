@@ -190,6 +190,35 @@ impl ALine {
             }
         }
 
+        // Lazily computed average 3D speed (chord length / parameter span) of this ALine.
+        // Used to bound the 3D distance of OCCT's parameter-only `PCONFUSION` vertex merge:
+        // on a regular stretch `|p1 - p2| < PCONFUSION` implies `d3 ~ PCONFUSION * avg_speed`,
+        // whereas near an IntAna_Curve turning point (`|dP/dp| -> inf`) two distinct boundary
+        // crossings millimetres/microns apart in 3D can still lie within `PCONFUSION` in parameter.
+        let mut avg_speed_cache: Option<f64> = None;
+        let mut max_merge_dist = |a: &Point, b: &Point, curv: &AnaCurve| -> f64 {
+            let base = a.tolerance() + b.tolerance() + tol;
+            let span = param_max_on_line - param_min_on_line;
+            if !span.is_finite() || span <= 1e-12 {
+                return f64::INFINITY;
+            }
+            let avg_speed = *avg_speed_cache.get_or_insert_with(|| {
+                const N: usize = 64;
+                let mut len = 0.0;
+                let mut prev: Option<Pnt> = None;
+                for k in 0..N {
+                    let t = param_min_on_line + span * (k as f64) / ((N - 1) as f64);
+                    if let Ok(p) = curv.value(t) {
+                        if let Some(q) = prev {
+                            len += q.distance(&p);
+                        }
+                        prev = Some(p);
+                    }
+                }
+                len / span
+            });
+            base.max(2.0 * PCONFUSION * avg_speed)
+        };
         nbvtx = self.nb_vertex();
         if nbvtx <= 0 {
             return Ok(());
@@ -395,7 +424,9 @@ impl ALine {
                 let (head, tail) = self.svtx.split_at_mut(iu);
                 let vtxm1 = &mut head[iu - 1];
                 let vtx = &mut tail[0];
-                if (vtx.parameter_on_line() - vtxm1.parameter_on_line()).abs() < PCONFUSION {
+                if (vtx.parameter_on_line() - vtxm1.parameter_on_line()).abs() < PCONFUSION
+                    && vtx.value().distance(vtxm1.value()) <= max_merge_dist(vtx, vtxm1, &self.curv)
+                {
                     if vtx.is_on_dom_s1() && !vtxm1.is_on_dom_s1() {
                         vtxm1.set_arc_from(true, vtx)?;
                     } else if vtxm1.is_on_dom_s1() && !vtx.is_on_dom_s1() {

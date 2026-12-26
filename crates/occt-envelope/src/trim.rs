@@ -14,7 +14,7 @@
 //! of the patch's trimmed faces. The side of the normal the solid lies on is recorded, so each
 //! face is oriented outward.
 
-use crate::motion::{norm, sub};
+use crate::motion::{norm, sub, V3};
 use crate::patch::{normal, Side};
 use crate::ssi::Traced;
 use std::f64::consts::PI;
@@ -194,6 +194,18 @@ impl<'a> Ctx<'a> {
         [(p1[0] - p0[0]) / (b - a), (p1[1] - p0[1]) / (b - a)]
     }
 
+    /// The direction of a curve at `s` in its patch's parameters (not normalised): the guide's
+    /// tangent for a crossing (see [`Traced::guide_tangent`]), the difference quotient otherwise.
+    fn dir(&self, lc: LCurve, s: f64) -> P2 {
+        match self.g[lc.g].kind {
+            GKind::Pre { c } => {
+                let t = self.curves[c].guide_tangent(s);
+                [t[2 * lc.side], t[2 * lc.side + 1]]
+            }
+            _ => self.d1(lc, s),
+        }
+    }
+
     pub fn edge_uv(&self, e: &DEdge, w: f64) -> P2 {
         self.uv(LCurve { g: e.g, side: e.side }, e.sa + (e.sb - e.sa) * w)
     }
@@ -282,8 +294,9 @@ pub fn trim_all(ctx: &Ctx) -> Result<Trimmed, String> {
     // where a curve, as one patch sees it, may change from bounding to not: where a crossing or
     // a side's curve crosses or ends on it (not where a splitting line does)
     let mut bnds: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ctx.g.len()];
+    let mut events: Vec<Crossing> = Vec::new();
     for k in 0..shell.patches.len() {
-        cut_patch(ctx, k, &mut cuts, &mut bnds)?;
+        cut_patch(ctx, k, &mut cuts, &mut bnds, &mut events)?;
     }
     // merge the cuts each patch found
     for (gi, cs) in cuts.iter_mut().enumerate() {
@@ -319,15 +332,20 @@ pub fn trim_all(ctx: &Ctx) -> Result<Trimmed, String> {
         }
         *cs = merged;
     }
+    let mut runs: Vec<Run> = Vec::new();
+    for k in 0..shell.patches.len() {
+        runs.extend(classify_runs(ctx, k, &cuts, &bnds)?);
+    }
+    inherit_verdicts(ctx, &bnds, &mut runs)?;
     let mut faces = Vec::new();
     for k in 0..shell.patches.len() {
-        faces.extend(trim_patch(ctx, k, &cuts, &bnds)?);
+        faces.extend(trim_patch(ctx, k, &runs, &events)?);
     }
     Ok(Trimmed { curves: ctx.g.clone(), cuts, faces })
 }
 
 /// The cuts patch `k` makes on the curves it sees.
-fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize, f64)>]) -> Result<(), String> {
+fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize, f64)>], events: &mut Vec<Crossing>) -> Result<(), String> {
     let d = ctx.shell.patches[k].domain();
     let sc = [d[1] - d[0], d[3] - d[2]];
     let norm2 = |p: P2| [(p[0] - d[0]) / sc[0], (p[1] - d[2]) / sc[1]];
@@ -540,6 +558,7 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize,
                 }
                 cuts[la.g].push(wrap(gca, sa));
                 cuts[lb.g].push(wrap(gcb, sb));
+                events.push(Crossing { patch: k, a: (la, wrap(gca, sa)), b: (lb, wrap(gcb, sb)) });
                 let iso = |c: &GCurve| matches!(c.kind, GKind::Iso { .. });
                 if !iso(gcb) {
                     bnds[la.g].push((la.side, wrap(gca, sa)));
@@ -554,23 +573,231 @@ fn cut_patch(ctx: &Ctx, k: usize, cuts: &mut [Vec<f64>], bnds: &mut [Vec<(usize,
 }
 
 /// The trimmed faces of patch `k`, from the merged cuts.
-fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]) -> Result<Vec<DFace>, String> {
+/// Whether the end of one kept piece and the start of another, `gap` apart in the patch's
+/// normalised parameters, are one vertex of a trimmed face. They are when they are the same
+/// cut of the patch's curves (the cuts meet to `VERTEX_GAP`), or when one recorded crossing made
+/// them: next to a cuspidal edge the crossing's two parameter points differ by up to
+/// `EVENT_GAP` (fixed only to about √ε across the edge), and the event, not their nearness,
+/// makes them one; the gap is then only a check that the event is this one. Pieces farther
+/// apart than `VERTEX_GAP` with no event between them are never joined. The vertex's tolerance
+/// covers the gap as measured in space on the fitted surface ([`crate::assemble`]).
+fn one_vertex(gap: f64, shared_event: impl FnOnce() -> bool) -> bool {
+    gap < VERTEX_GAP || (gap < EVENT_GAP && shared_event())
+}
+
+/// Ends of kept pieces nearer than this (normalised parameters) are one cut.
+const VERTEX_GAP: f64 = 1e-7;
+/// The widest gap a recorded crossing may leave between the pieces it ends (normalised
+/// parameters): 2.5 times the 4.3e-7 measured on the reversed tumble, with room to spare.
+const EVENT_GAP: f64 = 1e-5;
+
+/// Two curves crossing on a patch, at these parameters: one vertex of the patch's trimmed faces.
+/// Next to a cuspidal edge the crossing's two parameter points can differ visibly (across the
+/// edge the parameters are fixed only to about √ε while the point in space is fixed to rounding),
+/// so the pieces meeting there are joined by the event, not by their parameters' closeness.
+#[derive(Clone, Copy, Debug)]
+struct Crossing {
+    patch: usize,
+    a: (LCurve, f64),
+    b: (LCurve, f64),
+}
+
+/// A run of a trimming curve as patch `k` sees it: the pieces of curve `lc` from `a` to `b`
+/// between two of its classification boundaries (where another curve crosses or ends on it),
+/// classified once, and the verdict: `(1 | -1, sense)` kept with the solid on the run's left or
+/// right, `(3, sense)` a splitting line through a kept face, `(0, _)` not kept; `None` where no
+/// probe off the run settles it.
+#[derive(Clone, Debug)]
+pub(crate) struct Run {
+    pub patch: usize,
+    pub lc: LCurve,
+    pub a: f64,
+    pub b: f64,
+    pub pieces: Vec<(f64, f64)>,
+    pub verdict: Option<(i32, bool)>,
+}
+
+/// Verdicts carried along a crossing through its regular joins.
+///
+/// The side of a crossing that its sheets keep is constant along the crossing between events: a
+/// third sheet through it, a cuspidal edge (where a crossing ends at a swallowtail's tip) or a
+/// boundary. The membership function is continuous, and away from those events the solid next
+/// to the crossing is the same union of the four wedges the two sheets make all along it. So one
+/// conditioned probe anywhere on such an arc classifies the whole arc, and the arc is built here
+/// from the trace's own events: runs end where another curve crosses or ends on them (the trim's
+/// classification boundaries), and where the crossing leaves a patch across a glue the SSI
+/// recorded which curve it goes on as ([`crate::ssi::Join`]). A run takes the verdict of the run
+/// it joins only through a regular join: exactly one curve goes on there, no other curve crosses
+/// either run at the node, and both sheets are regular there and cross transversally. Verdicts
+/// never pass through a swallowtail's tip (a crossing's degenerate end has no join). Runs joined
+/// that are both classified by probes must agree, or the sweep is refused.
+fn inherit_verdicts(ctx: &Ctx, bnds: &[Vec<(usize, f64)>], runs: &mut [Run]) -> Result<(), String> {
+    use crate::motion::{cross, dot, scale};
+    let dbg = std::env::var("ENVELOPE_DEBUG").is_ok();
+    // the global curve of each traced one
+    let mut gof = vec![usize::MAX; ctx.curves.len()];
+    for (gi, c) in ctx.g.iter().enumerate() {
+        if let GKind::Pre { c } = c.kind {
+            gof[c] = gi;
+        }
+    }
+    // the runs that reach an end of their (open) crossing: (traced curve, end, side) -> run
+    let mut at_end: std::collections::HashMap<(usize, usize, usize), usize> = std::collections::HashMap::new();
+    for (ri, r) in runs.iter().enumerate() {
+        let GKind::Pre { c } = ctx.g[r.lc.g].kind else { continue };
+        let gc = &ctx.g[r.lc.g];
+        if gc.closed {
+            continue;
+        }
+        let tolc = 1e-8 * gc.len.max(1.0);
+        if r.a.min(r.b) <= tolc {
+            at_end.insert((c, 0, r.lc.side), ri);
+        }
+        if r.a.max(r.b) >= gc.len - tolc {
+            at_end.insert((c, 1, r.lc.side), ri);
+        }
+    }
+    // the node of a run at a curve's end, as its patch sees it, in space: the curve's unit
+    // tangent (its own direction), its left in the sheet's tangent plane, and the patch's normal
+    let frame = |lc: LCurve, end: usize| -> Option<(V3, V3, V3)> {
+        let gc = &ctx.g[lc.g];
+        let s = if end == 0 { 0.0 } else { gc.len };
+        let k = ctx.patch_of(lc);
+        let p = &*ctx.shell.patches[k];
+        let d = p.domain();
+        let sc = [d[1] - d[0], d[3] - d[2]];
+        let uv = ctx.uv(lc, s);
+        let t = ctx.dir(lc, s);
+        let tn = [t[0] / sc[0], t[1] / sc[1]];
+        let l = [-tn[1] * sc[0], tn[0] * sc[1]];
+        let (pu, pv) = crate::patch::derivs(p, uv[0], uv[1]);
+        let n = cross(pu, pv);
+        if norm(n) <= 1e-9 * norm(pu) * norm(pv) {
+            return None;
+        }
+        let tt = [pu[0] * t[0] + pv[0] * t[1], pu[1] * t[0] + pv[1] * t[1], pu[2] * t[0] + pv[2] * t[1]];
+        let ll = [pu[0] * l[0] + pv[0] * l[1], pu[1] * l[0] + pv[1] * l[1], pu[2] * l[0] + pv[2] * l[1]];
+        let tu = scale(tt, 1.0 / norm(tt));
+        let lp = sub(ll, scale(tu, dot(ll, tu)));
+        Some((tu, lp, n))
+    };
+    // a crossing recorded on the run at the curve's end: the node is an event
+    let crossed = |lc: LCurve, end: usize| {
+        let gc = &ctx.g[lc.g];
+        let tolc = 1e-8 * gc.len.max(1.0);
+        let s = if end == 0 { 0.0 } else { gc.len };
+        bnds[lc.g].iter().any(|&(side, y)| side == lc.side && (y - s).abs() <= tolc)
+    };
+    // edges: (run, run, dir factor, sense flipped)
+    let mut edges: Vec<(usize, usize, i32, bool)> = Vec::new();
+    for (c, tc) in ctx.curves.iter().enumerate() {
+        for end in 0..2 {
+            let js: Vec<_> = tc.joins.iter().filter(|j| j.end == end).collect();
+            let [j] = js[..] else { continue };
+            if j.curve < c {
+                continue; // once per join
+            }
+            // both sheets regular at the node and crossing there
+            let node = |cc: usize, e: usize| -> Option<(V3, V3)> {
+                let t = &ctx.curves[cc];
+                let q = if e == 0 { t.q[0] } else { *t.q.last().unwrap() };
+                let nrm = |k: usize, uv: [f64; 2]| -> Option<V3> {
+                    let p = &*ctx.shell.patches[k];
+                    let (pu, pv) = crate::patch::derivs(p, uv[0], uv[1]);
+                    let n = cross(pu, pv);
+                    let l = norm(n);
+                    (l > 1e-9 * norm(pu) * norm(pv)).then(|| scale(n, 1.0 / l))
+                };
+                Some((nrm(t.pa, [q[0], q[1]])?, nrm(t.pb, [q[2], q[3]])?))
+            };
+            let regular = [(c, end), (j.curve, j.other_end)]
+                .iter()
+                .all(|&(cc, e)| node(cc, e).is_some_and(|(na, nb)| norm(cross(na, nb)) > 1e-9));
+            if !regular {
+                if dbg {
+                    eprintln!("join of curve {c} end {end} and curve {} end {}: not regular", j.curve, j.other_end);
+                }
+                continue;
+            }
+            for side in 0..2 {
+                let lc = LCurve { g: gof[c], side };
+                let lc2 = LCurve { g: gof[j.curve], side: side ^ usize::from(j.swap) };
+                let (Some(&r1), Some(&r2)) = (at_end.get(&(c, end, side)), at_end.get(&(j.curve, j.other_end, lc2.side))) else {
+                    continue;
+                };
+                if crossed(lc, end) || crossed(lc2, j.other_end) {
+                    if dbg {
+                        eprintln!("join of curve {c} end {end} side {side}: another curve crosses at the node");
+                    }
+                    continue;
+                }
+                let (Some((t1, l1, n1)), Some((t2, l2, n2))) = (frame(lc, end), frame(lc2, j.other_end)) else { continue };
+                // one smooth curve through the node: the two curves' own directions agree when
+                // one ends there and the other starts, and are opposite when both end or start
+                let sense = if end == j.other_end { -1.0 } else { 1.0 };
+                let (along, lefts, normals) = (sense * dot(t1, t2), dot(l1, l2) / (norm(l1) * norm(l2)), dot(n1, n2) / (norm(n1) * norm(n2)));
+                if along < 0.9 || lefts.abs() < 1e-6 || normals.abs() < 1e-6 {
+                    if dbg {
+                        eprintln!("join of curve {c} end {end} side {side}: frames do not match (tangents {along:.3}, lefts {lefts:.3}, normals {normals:.3})");
+                    }
+                    continue;
+                }
+                edges.push((r1, r2, if lefts > 0.0 { 1 } else { -1 }, normals < 0.0));
+            }
+        }
+    }
+    let map = |v: (i32, bool), dir: i32, flip: bool| if v.0 == 1 || v.0 == -1 { (v.0 * dir, v.1 ^ flip) } else { v };
+    let same = |a: (i32, bool), b: (i32, bool)| a.0 == b.0 && (a.0 == 0 || a.1 == b.1);
+    loop {
+        let mut changed = false;
+        for &(r1, r2, dir, flip) in &edges {
+            match (runs[r1].verdict, runs[r2].verdict) {
+                (Some(a), Some(b)) => {
+                    if !same(map(a, dir, flip), b) {
+                        return Err(format!(
+                            "a crossing classifies differently on either side of a regular join (patch {} {a:?}, patch {} {b:?})",
+                            runs[r1].patch, runs[r2].patch
+                        ));
+                    }
+                }
+                (Some(a), None) => {
+                    runs[r2].verdict = Some(map(a, dir, flip));
+                    changed = true;
+                }
+                (None, Some(b)) => {
+                    runs[r1].verdict = Some(map(b, dir, flip));
+                    changed = true;
+                }
+                (None, None) => {}
+            }
+            if dbg && changed {
+                eprintln!("run on patch {} and run on patch {} joined: {:?} / {:?}", runs[r1].patch, runs[r2].patch, runs[r1].verdict, runs[r2].verdict);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if dbg {
+        for r in runs.iter().filter(|r| r.verdict.is_none()) {
+            eprintln!("undecided run on patch {}: {:?} side {} {}..{}", r.patch, ctx.g[r.lc.g].kind, r.lc.side, r.a, r.b);
+        }
+    }
+    Ok(())
+}
+
+/// Classifies every run of the curves on patch `k` by probes off it (see `trim_patch`).
+fn classify_runs(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]) -> Result<Vec<Run>, String> {
     let d = ctx.shell.patches[k].domain();
     let sc = [d[1] - d[0], d[3] - d[2]];
     let norm2 = |p: P2| [(p[0] - d[0]) / sc[0], (p[1] - d[2]) / sc[1]];
     let lcs = ctx.local(k);
+    let mut out: Vec<Run> = Vec::new();
     // classify the pieces: the step off the piece (in the parameter plane) must stay clear of
     // other curves, and the step along the normal must stay well short of the crossing's other
     // sheet, which is only the in-plane step times the sine of their angle away (measured at
     // each sample, see below)
     let eps = 1e-10 * ctx.shell.size;
-    struct Sub {
-        lc: LCurve,
-        sa: f64,
-        sb: f64,
-        sense: bool,
-    }
-    let mut kept_subs: Vec<Sub> = Vec::new();
     for lc in &lcs {
         let c = &ctx.g[lc.g];
         let ks = &cuts[lc.g];
@@ -629,6 +856,11 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
             };
             let delta = (1e-5f64).min(1e-3 * len).max(1e-9);
             let mut verdicts = Vec::new();
+            // every sample's verdict at every step, for the finest step that settles the
+            // whole piece alike (below)
+            // (each verdict asked for once: a sample's verdict at each step is kept)
+            let mut by_step: Vec<[Option<Option<(i32, bool)>>; 4]> = Vec::new();
+            let mut samples: Vec<Box<dyn Fn(f64) -> Option<(i32, bool)> + '_>> = Vec::new();
             for &f in &[0.5, 0.25, 0.75] {
                 let s = a + (b - a) * f;
                 let p = ctx.uv(*lc, s);
@@ -649,7 +881,7 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                     }
                     _ => None,
                 };
-                let verdict = |delta: f64| {
+                let verdict = move |delta: f64| {
                     let left = [p[0] + delta * nl[0] * sc[0], p[1] + delta * nl[1] * sc[1]];
                     let right = [p[0] - delta * nl[0] * sc[0], p[1] - delta * nl[1] * sc[1]];
                     // a crossing's point off the patch (the curve running along a side, as from
@@ -658,6 +890,15 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                     let on = |q: P2| q[0] >= d[0] && q[0] <= d[1] && q[1] >= d[2] && q[1] <= d[3];
                     if partner.is_some() && !on(p) {
                         return None;
+                    }
+                    // both probes, and their steps along the normal, outside the workpiece:
+                    // neither side bounds the solid
+                    if let Some(wsd) = &ctx.shell.work_sd {
+                        let pk = &*ctx.shell.patches[k];
+                        let clear = |q: P2| on(q) && wsd(pk.eval(q[0], q[1])) > 2.0 * eps;
+                        if clear(left) && clear(right) {
+                            return Some((0, false));
+                        }
                     }
                     let mut eps = eps;
                     if let Some((pp, puv)) = partner {
@@ -691,10 +932,12 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                 // times the first (still well short of the piece's length, and each checked
                 // against the other sheet), decide, if at least two do and all agree; steps that
                 // disagree leave the sample out
+                let mut cache: [Option<Option<(i32, bool)>>; 4] = [None; 4];
+                let mut at = |mi: usize| *cache[mi].get_or_insert_with(|| verdict([1.0, 4.0, 16.0, 64.0][mi] * delta));
                 let found = {
                     let mut vs = Vec::new();
-                    for m in [1.0, 4.0, 16.0, 64.0] {
-                        if let Some(v) = verdict(m * delta) {
+                    for (mi, m) in [1.0, 4.0, 16.0, 64.0].into_iter().enumerate() {
+                        if let Some(v) = at(mi) {
                             vs.push(v);
                         }
                         // the first two steps decide when both are told apart, as before
@@ -705,13 +948,31 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                     (vs.len() >= 2 && vs.iter().all(|v| *v == vs[0])).then(|| vs[0])
                 };
                 if std::env::var("ENVELOPE_DEBUG").is_ok() && found.is_none() {
-                    eprintln!("  unclassified on patch {k}: {:?} side {} s {s} of {a}..{b}: {:?}", ctx.g[lc.g].kind, lc.side, [1.0, 4.0, 16.0, 64.0].map(|m| verdict(m * delta)));
+                    eprintln!("  unclassified on patch {k}: {:?} side {} s {s} of {a}..{b}: {:?}", ctx.g[lc.g].kind, lc.side, [0, 1, 2, 3].map(&mut at));
                 }
-                let Some(v) = found else { continue };
-                verdicts.push(v);
+                by_step.push(cache);
+                samples.push(Box::new(verdict));
+                if let Some(v) = found {
+                    verdicts.push(v);
+                }
             }
+            // the finest step at which all three samples are told apart and agree settles the
+            // piece: a longer step may reach past a third sheet running close beside the curve
+            // (two near-parallel sheets crossing a workpiece's face a hair apart), where it
+            // disagrees with the finer steps and the samples' own rule leaves them out
+            if by_step.len() == 3 {
+                let mut get = |si: usize, mi: usize| *by_step[si][mi].get_or_insert_with(|| samples[si]([1.0, 4.0, 16.0, 64.0][mi] * delta));
+                if let Some(v) = (0..4).find_map(|m| {
+                    let v = get(0, m)?;
+                    (1..3).all(|si| get(si, m) == Some(v)).then_some(v)
+                }) {
+                    verdicts = vec![v];
+                }
+            }
+            let pieces: Vec<(f64, f64)> = pieces.iter().map(|&i| bounds[i]).collect();
             if verdicts.is_empty() {
-                return Err(format!("a piece of a trimming curve on patch {k} cannot be classified anywhere along its length"));
+                out.push(Run { patch: k, lc: *lc, a, b, pieces, verdict: None });
+                continue;
             }
             if verdicts.iter().any(|v| v.0 != verdicts[0].0 || (v.0 != 0 && v.1 != verdicts[0].1)) {
                 if std::env::var("ENVELOPE_DEBUG").is_ok() {
@@ -724,9 +985,34 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
                     "a piece of a trimming curve on patch {k} classifies differently along its length ({verdicts:?})"
                 ));
             }
-            for i in pieces {
-                let (a, b) = bounds[i];
-                match verdicts[0] {
+            out.push(Run { patch: k, lc: *lc, a, b, pieces, verdict: Some(verdicts[0]) });
+        }
+    }
+    Ok(out)
+}
+
+/// The trimmed faces of patch `k` from its runs' verdicts.
+fn trim_patch(ctx: &Ctx, k: usize, runs: &[Run], events: &[Crossing]) -> Result<Vec<DFace>, String> {
+    let d = ctx.shell.patches[k].domain();
+    let sc = [d[1] - d[0], d[3] - d[2]];
+    let norm2 = |p: P2| [(p[0] - d[0]) / sc[0], (p[1] - d[2]) / sc[1]];
+    let lcs = ctx.local(k);
+    struct Sub {
+        lc: LCurve,
+        sa: f64,
+        sb: f64,
+        sense: bool,
+    }
+    let mut kept_subs: Vec<Sub> = Vec::new();
+    for run in runs.iter().filter(|r| r.patch == k) {
+        let lc = &run.lc;
+        let is_iso = matches!(ctx.g[lc.g].kind, GKind::Iso { .. });
+        let Some(verdict) = run.verdict else {
+            return Err(format!("a piece of a trimming curve on patch {k} cannot be classified anywhere along its length"));
+        };
+        {
+            for &(a, b) in &run.pieces {
+                match verdict {
                     (1 | -1, _) if is_iso => {
                         return Err(format!("a splitting line on patch {k} runs along the trimmed boundary"));
                     }
@@ -746,28 +1032,85 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
         }
     }
     // collapsed sides: kept, the way round that joins them, where kept pieces end at one end
-    // and others start at the other
+    // of a stretch of the side and others start at the other (the stretches split where kept
+    // pieces end on the side: a crossing run into a sheet's birth point ends anywhere along it)
+    let close = |a: P2, b: P2| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-7;
     for lc in &lcs {
         if !matches!(ctx.g[lc.g].kind, GKind::Collapsed { .. }) {
             continue;
         }
         let len = ctx.g[lc.g].len;
         let (e0, e1) = (norm2(ctx.uv(*lc, 0.0)), norm2(ctx.uv(*lc, len)));
-        let close = |a: P2, b: P2| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-7;
-        let ends_at = |e: P2| kept_subs.iter().find(|s| close(norm2(ctx.uv(s.lc, s.sb)), e)).map(|s| s.sense);
-        let starts_at = |e: P2| kept_subs.iter().find(|s| close(norm2(ctx.uv(s.lc, s.sa)), e)).map(|s| s.sense);
-        if let (Some(sense), Some(_)) = (ends_at(e0), starts_at(e1)) {
-            kept_subs.push(Sub { lc: *lc, sa: 0.0, sb: len, sense });
-        } else if let (Some(sense), Some(_)) = (ends_at(e1), starts_at(e0)) {
-            kept_subs.push(Sub { lc: *lc, sa: len, sb: 0.0, sense });
+        let side_len = (e1[0] - e0[0]).hypot(e1[1] - e0[1]);
+        if side_len <= 0.0 {
+            continue;
+        }
+        // the parameter along the side of a point on it, if it is
+        let along = |q: P2| {
+            let w = ((q[0] - e0[0]) * (e1[0] - e0[0]) + (q[1] - e0[1]) * (e1[1] - e0[1])) / (side_len * side_len);
+            let foot = [e0[0] + w * (e1[0] - e0[0]), e0[1] + w * (e1[1] - e0[1])];
+            (close(foot, q) && (-1e-9..=1.0 + 1e-9).contains(&w)).then(|| w.clamp(0.0, 1.0) * len)
+        };
+        let mut splits = vec![0.0, len];
+        for sub in &kept_subs {
+            for x in [sub.sa, sub.sb] {
+                if let Some(sp) = along(norm2(ctx.uv(sub.lc, x))) {
+                    splits.push(sp);
+                }
+            }
+        }
+        splits.sort_by(|a, b| a.total_cmp(b));
+        splits.dedup_by(|a, b| (*a - *b).abs() <= 1e-9 * len.max(1e-300));
+        // added stretches join the kept pieces too: repeat until nothing more joins
+        let mut used = vec![false; splits.len() - 1];
+        loop {
+            let mut grew = false;
+            for w in 0..splits.len() - 1 {
+                if used[w] {
+                    continue;
+                }
+                let (sa, sb) = (splits[w], splits[w + 1]);
+                let (pa, pb) = (norm2(ctx.uv(*lc, sa)), norm2(ctx.uv(*lc, sb)));
+                let ends_at = |e: P2| kept_subs.iter().find(|s| close(norm2(ctx.uv(s.lc, s.sb)), e)).map(|s| s.sense);
+                let starts_at = |e: P2| kept_subs.iter().any(|s| close(norm2(ctx.uv(s.lc, s.sa)), e));
+                let add = if let (Some(sense), true) = (ends_at(pa), starts_at(pb)) {
+                    Some(Sub { lc: *lc, sa, sb, sense })
+                } else if let (Some(sense), true) = (ends_at(pb), starts_at(pa)) {
+                    Some(Sub { lc: *lc, sa: sb, sb: sa, sense })
+                } else {
+                    None
+                };
+                if let Some(sub) = add {
+                    kept_subs.push(sub);
+                    used[w] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
         }
     }
     // chain into loops
     let ends: Vec<(P2, P2)> = kept_subs.iter().map(|s| (norm2(ctx.uv(s.lc, s.sa)), norm2(ctx.uv(s.lc, s.sb)))).collect();
-    let tol = 1e-7;
     let dist = |a: P2, b: P2| (a[0] - b[0]).hypot(a[1] - b[1]);
+    // the crossing events on this patch: an end of one sub and the start of another are one
+    // vertex when they are near in the parameters or one crossing made them (next to a cusp)
+    let at = |e: &(LCurve, f64), lc: LCurve, s: f64| {
+        let c = &ctx.g[lc.g];
+        let t = 1e-8 * c.len.max(1.0);
+        let d = (e.1 - s).abs();
+        e.0 == lc && (d <= t || (c.closed && (d - c.len).abs() <= t))
+    };
+    let crossing = |l1: LCurve, s1: f64, l2: LCurve, s2: f64| {
+        events.iter().filter(|x| x.patch == k).any(|x| (at(&x.a, l1, s1) && at(&x.b, l2, s2)) || (at(&x.b, l1, s1) && at(&x.a, l2, s2)))
+    };
+    let meet = |i: usize, j: usize| {
+        let (si, sj) = (&kept_subs[i], &kept_subs[j]);
+        one_vertex(dist(ends[i].1, ends[j].0), || crossing(si.lc, si.sb, sj.lc, sj.sa))
+    };
     let dir_at = |s: &Sub, at_start: bool| -> P2 {
-        let t = ctx.d1(s.lc, if at_start { s.sa } else { s.sb });
+        let t = ctx.dir(s.lc, if at_start { s.sa } else { s.sb });
         let t = [t[0] / sc[0], t[1] / sc[1]];
         if s.sb > s.sa { t } else { [-t[0], -t[1]] }
     };
@@ -782,10 +1125,10 @@ fn trim_patch(ctx: &Ctx, k: usize, cuts: &[Vec<f64>], bnds: &[Vec<(usize, f64)>]
         let mut cur = start;
         loop {
             let e = ends[cur].1;
-            if dist(e, ends[start].0) < tol {
+            if meet(cur, start) {
                 break;
             }
-            let cands: Vec<usize> = (0..kept_subs.len()).filter(|&j| !used[j] && dist(ends[j].0, e) < tol).collect();
+            let cands: Vec<usize> = (0..kept_subs.len()).filter(|&j| !used[j] && meet(cur, j)).collect();
             let next = match cands.len() {
                 0 => {
                     if std::env::var("ENVELOPE_DEBUG").is_ok() {

@@ -1395,7 +1395,7 @@ fn validate_draft_face(face: &Face, spec: &DraftSpec) -> Result<()> {
 
 /// Checks if two faces meet with C1 tangent continuity at the midpoint of `edge`.
 fn faces_tangent_along_edge(f1: &Face, f2: &Face, edge: &Edge) -> bool {
-    let (Some(c3d), _, t0, t1) = bt::curve(edge) else {
+    let Ok((Some(c3d), t0, t1)) = bt::curve_transformed(edge) else {
         return false;
     };
     let Ok(mid) = c3d.value(0.5 * (t0 + t1)) else {

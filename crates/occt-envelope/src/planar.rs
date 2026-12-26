@@ -369,51 +369,6 @@ pub(crate) fn dips_below_zero(g: &dyn Fn(f64) -> f64, t0: f64, t1: f64, n: usize
     false
 }
 
-pub(crate) fn min_over_t(g: &dyn Fn(f64) -> f64, t0: f64, t1: f64, n: usize) -> f64 {
-    let h = (t1 - t0) / n as f64;
-    let vals: Vec<f64> = (0..=n).map(|k| g(if k == n { t1 } else { t0 + h * k as f64 })).collect();
-    let mut best = vals.iter().cloned().fold(f64::INFINITY, f64::min);
-    // local minima, lowest first
-    let mut mins: Vec<(f64, usize)> = (0..=n)
-        .filter(|&k| (k == 0 || vals[k] <= vals[k - 1]) && (k == n || vals[k] <= vals[k + 1]))
-        .map(|k| (vals[k], k))
-        .collect();
-    mins.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let spread = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - best;
-    for &(v, k) in mins.iter().take(12) {
-        if v > best + 0.05 * spread + 1e-300 && v > 0.0 && best < 0.0 {
-            break;
-        }
-        let mut a = if k == 0 { t0 } else { t0 + h * (k - 1) as f64 };
-        let mut b = if k == n { t1 } else { (t0 + h * (k + 1) as f64).min(t1) };
-        let gr = 0.5 * (5f64.sqrt() - 1.0);
-        let mut c = b - gr * (b - a);
-        let mut d = a + gr * (b - a);
-        let mut gc = g(c);
-        let mut gd = g(d);
-        for _ in 0..80 {
-            if gc < gd {
-                b = d;
-                d = c;
-                gd = gc;
-                c = b - gr * (b - a);
-                gc = g(c);
-            } else {
-                a = c;
-                c = d;
-                gc = gd;
-                d = a + gr * (b - a);
-                gd = g(d);
-            }
-            if (b - a).abs() < 1e-15 * (t1 - t0).abs().max(1.0) {
-                break;
-            }
-        }
-        best = best.min(gc).min(gd).min(g(a)).min(g(b));
-    }
-    best
-}
-
 /// The parameters at which `f` changes sign on a sampled grid, refined by bisection.
 fn sign_changes(f: &dyn Fn(f64) -> f64, t0: f64, t1: f64, n: usize) -> Vec<f64> {
     let h = (t1 - t0) / n as f64;
@@ -588,6 +543,45 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
         }
     }
 
+    // a steady turn (one turn about a line square to the plane): every corner's path and every
+    // side's envelope is a circle about the centre, swept at the turn's rate; take them as
+    // circles parametrised by angle, so their edges are exact arcs and curves on one circle (the
+    // corners of a symmetric tool) are recognised as such
+    if let Some((c, w)) = steady_turn(m) {
+        for (pi, pc) in pieces.iter_mut().enumerate() {
+            let p0 = match pc.kind {
+                Kind::Traj { v } => v,
+                Kind::Env { a, b } => {
+                    // the foot of the perpendicular from the centre on the side's line
+                    let e = sub2(b, a);
+                    add2(a, sc2(e, dot2(sub2(c, a), e) / dot2(e, e)))
+                }
+                _ => continue,
+            };
+            let r = len2(sub2(p0, c));
+            if r <= 1e-12 * size {
+                continue;
+            }
+            let a0 = (p0[1] - c[1]).atan2(p0[0] - c[0]);
+            let ang = |t: f64| a0 + w * t;
+            let (s0, s1) = if pc.closed {
+                (ang(pc.s0), ang(pc.s0) + 2.0 * PI)
+            } else if w > 0.0 {
+                (ang(pc.s0), ang(pc.s1))
+            } else {
+                (ang(pc.s1), ang(pc.s0))
+            };
+            for x in &mut cuts[pi] {
+                *x = ang(*x);
+            }
+            *pc = Piece { kind: Kind::Circle { c, r }, s0, s1, closed: pc.closed };
+            let pc = &*pc;
+            for x in &mut cuts[pi] {
+                *x = pc.wrap(*x);
+            }
+        }
+    }
+
     // polylines
     let step = size / 3000.0;
     let polys: Vec<Vec<(f64, P2)>> = pieces
@@ -616,8 +610,13 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
         })
         .collect();
     // a curve that runs over another (corners of a symmetric tool on one path, a side's envelope
-    // on a circle another side's also runs on) is one candidate, not two: keep the first
+    // on a circle another side's also runs on) is one candidate, not two: keep the first. Where
+    // it runs over it along a stretch only, the stretch ends where one of the two ends (both are
+    // analytic: curves that agree along an interval agree as far as both run), so each is cut
+    // where the other's ends lie on it, and the later one's stretches lying on the first are
+    // dropped (`dead_spans`)
     let mut dead = vec![false; pieces.len()];
+    let mut dead_spans: Vec<Vec<(f64, f64)>> = vec![Vec::new(); pieces.len()];
     {
         let mut vgrid: std::collections::HashMap<(i64, i64), Vec<(usize, usize)>> = std::collections::HashMap::new();
         let vc = step * 4.0;
@@ -627,7 +626,7 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
                 vgrid.entry(key(q.1)).or_default().push((pi, j));
             }
         }
-        let on_piece = |pa: usize, q: P2| -> bool {
+        let project = |pa: usize, q: P2| -> Option<f64> {
             let (kx, ky) = key(q);
             let mut best: Option<(f64, f64)> = None;
             for gx in kx - 1..=kx + 1 {
@@ -644,7 +643,7 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
                     }
                 }
             }
-            let Some((_, mut s)) = best else { return false };
+            let (_, mut s) = best?;
             let pc = &pieces[pa];
             for _ in 0..30 {
                 let d = pc.d1(m, s);
@@ -658,8 +657,9 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
                     s = s.clamp(pc.s0, pc.s1);
                 }
             }
-            len2(sub2(pc.pt(m, s), q)) < 1e-9 * size
+            (len2(sub2(pc.pt(m, s), q)) < 1e-9 * size).then_some(s)
         };
+        let on_piece = |pa: usize, q: P2| project(pa, q).is_some();
         for b in 0..pieces.len() {
             if matches!(pieces[b].kind, Kind::Seg { .. }) {
                 continue;
@@ -675,8 +675,56 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
                     // b lies on a: drop b when a covers it
                     dead[b] = true;
                     break;
-                } else if hits > 4 {
-                    return fail("two candidate curves run over each other in part, which the trimming cannot split");
+                } else if hits >= 2 {
+                    // the ends of each that lie on the other cut it there
+                    let ends_of = |pc: &Piece| -> Vec<P2> {
+                        if pc.closed { Vec::new() } else { vec![pc.pt(m, pc.s0), pc.pt(m, pc.s1)] }
+                    };
+                    let inside = |pc: &Piece, s: f64| pc.closed || (s > pc.s0 && s < pc.s1);
+                    for q in ends_of(&pieces[b]) {
+                        if let Some(s) = project(a, q).filter(|&s| inside(&pieces[a], s)) {
+                            cuts[a].push(pieces[a].wrap(s));
+                        }
+                    }
+                    let mut on_b: Vec<f64> = Vec::new();
+                    for q in ends_of(&pieces[a]) {
+                        if let Some(s) = project(b, q).filter(|&s| inside(&pieces[b], s)) {
+                            let s = pieces[b].wrap(s);
+                            cuts[b].push(s);
+                            on_b.push(s);
+                        }
+                    }
+                    // b's stretches between its ends and those cuts, kept off a or dropped on it
+                    let pb = &pieces[b];
+                    on_b.sort_by(|x, y| x.total_cmp(y));
+                    let mut spans: Vec<(f64, f64)> = Vec::new();
+                    if pb.closed {
+                        for k in 0..on_b.len() {
+                            let hi = if k + 1 < on_b.len() { on_b[k + 1] } else { on_b[0] + (pb.s1 - pb.s0) };
+                            spans.push((on_b[k], hi));
+                        }
+                    } else {
+                        let mut prev = pb.s0;
+                        for &x in &on_b {
+                            spans.push((prev, x));
+                            prev = x;
+                        }
+                        spans.push((prev, pb.s1));
+                    }
+                    let mut dropped = 0;
+                    for (lo, hi) in spans {
+                        let probes = [0.25, 0.5, 0.75].map(|f| pb.pt(m, pb.wrap(lo + (hi - lo) * f)));
+                        let on = probes.iter().filter(|&&q| on_piece(a, q)).count();
+                        if on == 3 {
+                            dead_spans[b].push((lo, hi));
+                            dropped += 1;
+                        } else if on != 0 {
+                            return fail("two candidate curves run over each other in part, and the stretch is not bounded by their ends");
+                        }
+                    }
+                    if dropped == 0 && hits > 4 {
+                        return fail("two candidate curves run over each other in part, which the trimming cannot split");
+                    }
                 }
             }
         }
@@ -688,6 +736,14 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
             dead[pi] = true;
         }
     }
+    // a parameter within a stretch dropped as lying on an earlier curve
+    let in_dead = |pi: usize, s: f64| {
+        let pc = &pieces[pi];
+        dead_spans[pi].iter().any(|&(lo, hi)| {
+            let x = if pc.closed { lo + (s - lo).rem_euclid(pc.s1 - pc.s0) } else { s };
+            x > lo && x < hi
+        })
+    };
     // crossings by grid
     let cell = step * 8.0;
     let mut grid: std::collections::HashMap<(i64, i64), Vec<(usize, usize)>> = std::collections::HashMap::new();
@@ -696,6 +752,9 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
             continue;
         }
         for j in 0..pl.len() - 1 {
+            if in_dead(pi, 0.5 * (pl[j].0 + pl[j + 1].0)) {
+                continue;
+            }
             let (a, b) = (pl[j].1, pl[j + 1].1);
             let x0 = (a[0].min(b[0]) / cell).floor() as i64;
             let x1 = (a[0].max(b[0]) / cell).floor() as i64;
@@ -849,7 +908,7 @@ pub fn swept_region(m: &Motion2, tool: &[P2], t0: f64, t1: f64, work: Option<(&R
             bounds.push((prev, pc.s1));
         }
         for (a, b) in bounds {
-            if (b - a).abs() <= 1e-13 * span.abs().max(1.0) {
+            if (b - a).abs() <= 1e-13 * span.abs().max(1.0) || in_dead(pi, 0.5 * (a + b)) {
                 continue;
             }
             let mut verdicts = Vec::new();
@@ -1043,6 +1102,18 @@ impl Boundary {
         }
         a
     }
+}
+
+/// The centre and signed rate of a motion that is one turn about a line square to the frame's
+/// plane (a steady planar motion, as [`CompoundMotion::simplified`] leaves one).
+fn steady_turn(m: &Motion2) -> Option<(P2, f64)> {
+    let [crate::motion::Step::Turn { origin, axis, rate }] = m.motion.steps.as_slice() else { return None };
+    let u = unit(*axis);
+    let c = cross(u, m.frame.normal);
+    if dot(c, c).sqrt() > 1e-14 {
+        return None;
+    }
+    Some((m.frame.to2(*origin), rate * dot(u, m.frame.normal)))
 }
 
 /// 16-point Gauss–Legendre nodes and weights on [−1, 1].

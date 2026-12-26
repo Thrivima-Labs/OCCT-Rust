@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use occt_brepadaptor::BRepAdaptorSurface;
-use occt_gp::{precision, Pnt, Pnt2d};
+use occt_gp::{precision, Pnt, Pnt2d, Trsf};
 use occt_topo::brep::tool as bt;
 use occt_topo::top_abs::Orientation;
 use occt_topo::top_loc::Location;
@@ -154,28 +154,38 @@ pub struct MeshResult {
     /// Keyed by `(face_index, TShape ptr, Location hash)`? Use `Shape::tshape_id()` + orientation-independent lookup.
     pub edge_polys_by_face: Vec<Vec<(Edge, Vec<PolygonOnTriangulation>)>>,
     pub free_edge_polys: Vec<(Edge, Polygon3D)>,
+    /// Every occurrence of a face in the shape (its TShape and the hash of its location): the entry of `faces` that
+    /// holds its triangles, and how those are moved to it where it was not meshed itself.
+    pub occurrences: HashMap<(usize, u64), (usize, Option<Trsf>)>,
 }
 
 impl MeshResult {
+    /// Where the triangles of an occurrence of a face are: the entry of `faces`, and what moves its nodes to this
+    /// occurrence (None where they are its own). The nodes are kept placed as they were made, so that the points two
+    /// faces share along an edge stay equal to the last bit; a node must not be moved by the face's own location again.
+    pub fn occurrence_of(&self, face: &Face) -> Option<(usize, Option<Trsf>)> {
+        let taddr = face.as_shape().tshape_addr();
+        if let Some(found) = self.occurrences.get(&(taddr, face.location().hash_code())) {
+            return Some(*found);
+        }
+        // a face of the shape, but placed as it is nowhere in it
+        let fi = self.faces.iter().position(|(pf, _)| pf.as_shape().tshape_addr() == taddr)?;
+        let rel = face.location().multiplied(&self.faces[fi].0.location().inverted());
+        Some((fi, (!rel.is_identity()).then(|| *rel.transformation())))
+    }
+
     pub fn triangulation_of(&self, face_index: usize) -> Option<&Triangulation> {
         self.faces.get(face_index).and_then(|(_, t)| t.as_ref())
     }
 
-    /// Look up the triangulation for a topological face occurrence, applying its
-    /// `Location` transform if non-identity (matching `BRep_Tool::Triangulation` +
-    /// transforming nodes by the returned location).
+    /// The triangulation of an occurrence of a face, its nodes placed (`BRep_Tool::Triangulation` with the nodes moved
+    /// by the location it returns).
     pub fn triangulation_for_face(&self, face: &Face) -> Option<Triangulation> {
-        let taddr = face.as_shape().tshape_addr();
-        let (_, tri_opt) = self
-            .faces
-            .iter()
-            .find(|(pf, _)| pf.as_shape().tshape_addr() == taddr)?;
-        let mut tri = tri_opt.clone()?;
-        let loc = face.location();
-        if !loc.is_identity() {
-            let trsf = loc.transformation();
+        let (fi, moved) = self.occurrence_of(face)?;
+        let mut tri = self.faces[fi].1.clone()?;
+        if let Some(trsf) = moved {
             for p in &mut tri.nodes {
-                p.transform(trsf);
+                p.transform(&trsf);
             }
         }
         Some(tri)
@@ -452,6 +462,8 @@ pub struct ModelData {
     pub faces: Vec<FaceData>,
     pub edges: Vec<EdgeData>,
     pub free_edge_polys: Vec<(Edge, Polygon3D)>,
+    /// As `MeshResult::occurrences`.
+    pub occurrences: HashMap<(usize, u64), (usize, Option<Trsf>)>,
 }
 
 impl ModelData {
@@ -462,6 +474,7 @@ impl ModelData {
             faces: Vec::new(),
             edges: Vec::new(),
             free_edge_polys: Vec::new(),
+            occurrences: HashMap::new(),
         }
     }
 

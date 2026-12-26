@@ -114,8 +114,7 @@ impl ShapeFixFace {
 
     pub fn init(&mut self, face: &Face) {
         self.status = 0;
-        let (surf, _) = bt::surface(face);
-        self.surf = surf;
+        self.surf = bt::surface_transformed(face).ok().flatten();
         self.fwd = face.as_shape().orientation() != Orientation::Reversed;
         self.face = face.clone();
         self.result = face.as_shape().clone();

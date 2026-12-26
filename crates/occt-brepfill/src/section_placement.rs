@@ -406,7 +406,7 @@ impl GeomFillSectionPlacement {
             let mut found_inter = false;
             let edges = crate::helpers::wire_edges(path.wire())?;
             for (ie, e) in edges.iter().enumerate() {
-                let (co, _lo, ef, el) = tool::curve(e);
+                let (co, ef, el) = tool::curve_transformed(e)?;
                 let Some(c) = co else { continue; };
                 let edge_c = GeomAdaptorCurve::with_bounds(&c, ef, el)?;
                 if let Ok(hi) = HInter::perform(&edge_c, &adplan) {
@@ -767,7 +767,7 @@ impl SectionPlacement {
                 an_edge_explorer.next();
                 continue;
             }
-            let (co, _lo, ff, ll) = tool::curve(&e);
+            let (co, ff, ll) = tool::curve_transformed(&e)?;
             if let Some(c) = co {
                 a_curve = Some(c);
                 f_par = ff;
@@ -789,7 +789,7 @@ impl SectionPlacement {
                 while an_edge_explorer.more() {
                     let e = occt_topo::topods::edge(an_edge_explorer.current())?;
                     if !e.is_null() && !tool::degenerated(&e) {
-                        let (co, _lo, ff, ll) = tool::curve(&e);
+                        let (co, ff, ll) = tool::curve_transformed(&e)?;
                         if let Some(c) = co {
                             let (vf, vl) = top_exp::vertices(&e, false);
                             let vtol = tool::tolerance_vertex(&vf).max(tool::tolerance_vertex(&vl));

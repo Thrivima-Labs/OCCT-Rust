@@ -29,7 +29,7 @@ pub fn compute(
         return;
     }
 
-    let (Some(surf), _) = bt::surface(face) else {
+    let Ok(Some(surf)) = bt::surface_transformed(face) else {
         return;
     };
     let bb = Builder;

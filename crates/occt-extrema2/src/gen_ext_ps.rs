@@ -58,6 +58,17 @@ impl Arr2 {
         self.d.clear();
         self.d.resize(((ur - lr + 1) * self.nc).max(0) as usize, POnSurfParams::default());
     }
+    /// The bounds of `resize`, keeping the entries (and the memory) there are: for an array whose
+    /// every entry is written before it is read.
+    fn reshape(&mut self, lr: i32, ur: i32, lc: i32, uc: i32) {
+        self.lr = lr;
+        self.lc = lc;
+        self.nc = uc - lc + 1;
+        self.d.resize(
+            ((ur - lr + 1) * self.nc).max(0) as usize,
+            POnSurfParams::default(),
+        );
+    }
     #[inline]
     fn at(&self, r: i32, c: i32) -> &POnSurfParams {
         &self.d[((r - self.lr) * self.nc + (c - self.lc)) as usize]
@@ -66,6 +77,23 @@ impl Arr2 {
     fn at_mut(&mut self, r: i32, c: i32) -> &mut POnSurfParams {
         &mut self.d[((r - self.lr) * self.nc + (c - self.lc)) as usize]
     }
+}
+
+/// The arrays a Perform fills from the grid and the query point (OCCT's myPoints with its square
+/// distances, myFacePntParams, myUEdgePntParams and myVEdgePntParams). A query writes every entry
+/// it reads, borders included, so nothing of an earlier query is seen and one set per thread
+/// serves every object: a context keeps a projector per face, and an object keeping these arrays
+/// held 64 bytes in each of four for every grid node, where the node's point alone is 24.
+#[derive(Default)]
+struct MinScratch {
+    points: Arr2,
+    face_params: Arr2,
+    uedge_params: Arr2,
+    vedge_params: Arr2,
+}
+
+thread_local! {
+    static MIN_SCRATCH: std::cell::Cell<MinScratch> = std::cell::Cell::new(MinScratch::default());
 }
 
 /// Extrema_GenExtPS
@@ -83,10 +111,8 @@ pub struct GenExtPS {
     tolv: f64,
     flag: ExtFlag,
     algo: ExtAlgo,
-    points: Arr2,
-    face_params: Arr2,
-    uedge_params: Arr2,
-    vedge_params: Arr2,
+    /// The grid's points, row by row (u index, then v), once Initialize's grid is built.
+    grid_pts: Vec<Pnt>,
     uparams: Option<Vec<f64>>,
     vparams: Option<Vec<f64>>,
     tree: Option<UBTree<BndSphere>>,
@@ -225,7 +251,7 @@ impl GenExtPS {
     }
 
     /// BuildGrid
-    fn build_grid(&mut self, s: &SurfaceAdaptor, point: &Pnt) -> Result<()> {
+    fn build_grid(&mut self, s: &SurfaceAdaptor, point: &Pnt, sc: &mut MinScratch) -> Result<()> {
         if !self.init {
             self.get_grid_points(s)?;
             if self.uparams.is_none() {
@@ -235,47 +261,70 @@ impl GenExtPS {
                 self.vparams = Some(uniform(self.vmin, self.vsup, self.vsample));
             }
             let (nu, nv) = (self.usample, self.vsample);
-            self.points.resize(0, nu + 1, 0, nv + 1);
             let grid = grid_eval::surface_grid(s, self.uparams.as_ref().unwrap(), self.vparams.as_ref().unwrap())?;
             if grid.is_empty() {
+                // as OCCT's arrays are here: the points sized and never filled, the others never sized
+                *sc = MinScratch::default();
+                sc.points.resize(0, nu + 1, 0, nv + 1);
                 return Ok(());
             }
-            let (up, vp) = (self.uparams.as_ref().unwrap(), self.vparams.as_ref().unwrap());
+            self.grid_pts.clear();
+            self.grid_pts.reserve_exact((nu * nv) as usize);
             for nou in 1..=nu {
                 for nov in 1..=nv {
-                    let p1 = grid.value(nou as usize, nov as usize);
-                    let mut a = POnSurfParams::new(up[(nou - 1) as usize], vp[(nov - 1) as usize], p1);
-                    a.element_type = ElementType::Node;
-                    a.index_u = nou;
-                    a.index_v = nov;
-                    *self.points.at_mut(nou, nov) = a;
+                    self.grid_pts.push(grid.value(nou as usize, nov as usize));
                 }
-            }
-            self.face_params.resize(0, nu, 0, nv);
-            self.uedge_params.resize(1, nu - 1, 1, nv);
-            self.vedge_params.resize(1, nu, 1, nv - 1);
-            for nov in 0..=nv + 1 {
-                self.points.at_mut(0, nov).sqr_distance = -1.;
-                self.points.at_mut(nu + 1, nov).sqr_distance = -1.;
-            }
-            for nou in 1..=nu {
-                self.points.at_mut(nou, 0).sqr_distance = -1.;
-                self.points.at_mut(nou, nv + 1).sqr_distance = -1.;
             }
             self.init = true;
         }
         let (nu, nv) = (self.usample, self.vsample);
-        for nou in 1..=nu {
-            for nov in 1..=nv {
-                let a = self.points.at_mut(nou, nov);
-                a.sqr_distance = point.square_distance(&a.value());
+        let MinScratch {
+            points,
+            face_params,
+            uedge_params,
+            vedge_params,
+        } = sc;
+        {
+            // each node as OCCT's grid holds it, with its square distance to this query's point
+            points.reshape(0, nu + 1, 0, nv + 1);
+            let border = POnSurfParams {
+                sqr_distance: -1.,
+                ..POnSurfParams::default()
+            };
+            for nov in 0..=nv + 1 {
+                *points.at_mut(0, nov) = border;
+                *points.at_mut(nu + 1, nov) = border;
+            }
+            let (up, vp) = (
+                self.uparams.as_ref().unwrap(),
+                self.vparams.as_ref().unwrap(),
+            );
+            let mut node = self.grid_pts.iter();
+            for nou in 1..=nu {
+                *points.at_mut(nou, 0) = border;
+                *points.at_mut(nou, nv + 1) = border;
+                for nov in 1..=nv {
+                    let mut a = POnSurfParams::new(
+                        up[(nou - 1) as usize],
+                        vp[(nov - 1) as usize],
+                        *node.next().unwrap(),
+                    );
+                    a.element_type = ElementType::Node;
+                    a.index_u = nou;
+                    a.index_v = nov;
+                    a.sqr_distance = point.square_distance(&a.value());
+                    *points.at_mut(nou, nov) = a;
+                }
             }
         }
         if self.flag == ExtFlag::Min || self.flag == ExtFlag::MinMax {
+            face_params.reshape(0, nu, 0, nv);
+            uedge_params.reshape(1, nu - 1, 1, nv);
+            vedge_params.reshape(1, nu, 1, nv - 1);
             let diff_tol = self.tolu + self.tolv;
-            let pts = &self.points;
-            let uedges = &mut self.uedge_params;
-            let vedges = &mut self.vedge_params;
+            let pts = &*points;
+            let uedges = uedge_params;
+            let vedges = vedge_params;
             let nb_evals = &mut self.nb_evals.0;
             for nou in 1..=nu {
                 for nov in 1..=nv {
@@ -332,7 +381,7 @@ impl GenExtPS {
                     }
                 }
             }
-            let faces = &mut self.face_params;
+            let faces = &mut *face_params;
             for nou in 1..nu {
                 for nov in 1..nv {
                     let ue0 = uedges.at(nou, nov);
@@ -369,13 +418,18 @@ impl GenExtPS {
                     }
                 }
             }
+            // the border as a fresh array holds it: never filled, at an infinite distance
+            let border = POnSurfParams {
+                sqr_distance: f64::MAX,
+                ..POnSurfParams::default()
+            };
             for nov in 0..=nv {
-                self.face_params.at_mut(0, nov).sqr_distance = f64::MAX;
-                self.face_params.at_mut(nu, nov).sqr_distance = f64::MAX;
+                *face_params.at_mut(0, nov) = border;
+                *face_params.at_mut(nu, nov) = border;
             }
             for nou in 1..nu {
-                self.face_params.at_mut(nou, 0).sqr_distance = f64::MAX;
-                self.face_params.at_mut(nou, nv).sqr_distance = f64::MAX;
+                *face_params.at_mut(nou, 0) = border;
+                *face_params.at_mut(nou, nv) = border;
             }
         }
         Ok(())
@@ -530,7 +584,11 @@ impl GenExtPS {
     pub fn perform(&mut self, s: &SurfaceAdaptor, p: &Pnt) -> Result<()> {
         self.done = false;
         let mut f = FuncPSNorm::new(*p, s);
-        let r = self.perform_inner(s, p, &mut f);
+        // taken from the thread and put back, so that a query inside this one (none today)
+        // would only make arrays of its own
+        let mut sc = MIN_SCRATCH.with(std::cell::Cell::take);
+        let r = self.perform_inner(s, p, &mut f, &mut sc);
+        MIN_SCRATCH.with(|c| c.set(sc));
         self.nb_evals.1 += f.nb_d1;
         self.nb_evals.2 += f.nb_d2;
         self.sq_dist = std::mem::take(&mut f.sq_dist);
@@ -538,9 +596,15 @@ impl GenExtPS {
         r
     }
 
-    fn perform_inner(&mut self, s: &SurfaceAdaptor, p: &Pnt, f: &mut FuncPSNorm<'_>) -> Result<()> {
+    fn perform_inner(
+        &mut self,
+        s: &SurfaceAdaptor,
+        p: &Pnt,
+        f: &mut FuncPSNorm<'_>,
+        sc: &mut MinScratch,
+    ) -> Result<()> {
         if self.algo == ExtAlgo::Grad {
-            self.build_grid(s, p)?;
+            self.build_grid(s, p, sc)?;
             let (nu, nv) = (self.usample, self.vsample);
             let mut inf = Vector::new(1, 2);
             let mut sup = Vector::new(1, 2);
@@ -552,7 +616,7 @@ impl GenExtPS {
             if self.flag == ExtFlag::Min || self.flag == ExtFlag::MinMax {
                 for nou in 1..nu {
                     for nov in 1..nv {
-                        let a = self.face_params.at(nou, nov);
+                        let a = sc.face_params.at(nou, nov);
                         let mut is_min = false;
                         let et = a.element_type;
                         if et == ElementType::Face {
@@ -568,19 +632,19 @@ impl GenExtPS {
                             }
                             if !is_min {
                                 if et == ElementType::UIsoEdge || (et == ElementType::Node && (iu == 1 || iu == nu)) {
-                                    let down = self.face_params.at(nou, nov - 1);
+                                    let down = sc.face_params.at(nou, nov - 1);
                                     if down.element_type == et {
                                         is_min = iu == down.index_u && iv == down.index_v;
                                     }
                                 } else if et == ElementType::VIsoEdge || (et == ElementType::Node && (iv == 1 || iv == nv)) {
-                                    let right = self.face_params.at(nou - 1, nov);
+                                    let right = sc.face_params.at(nou - 1, nov);
                                     if right.element_type == et {
                                         is_min = iu == right.index_u && iv == right.index_v;
                                     }
                                 } else if iu == nou && iv == nov {
-                                    let o0 = self.face_params.at(nou, nov - 1);
-                                    let o1 = self.face_params.at(nou - 1, nov - 1);
-                                    let o2 = self.face_params.at(nou - 1, nov);
+                                    let o0 = sc.face_params.at(nou, nov - 1);
+                                    let o1 = sc.face_params.at(nou - 1, nov - 1);
+                                    let o2 = sc.face_params.at(nou - 1, nov);
                                     is_min = o0.element_type == ElementType::Node
                                         && iu == o0.index_u
                                         && iv == o0.index_v
@@ -603,9 +667,9 @@ impl GenExtPS {
             if self.flag == ExtFlag::Max || self.flag == ExtFlag::MinMax {
                 for nou in 1..=nu {
                     for nov in 1..=nv {
-                        let pt = self.points.at(nou, nov);
+                        let pt = sc.points.at(nou, nov);
                         let d = pt.sqr_distance;
-                        let n = |du: i32, dv: i32| self.points.at(nou + du, nov + dv).sqr_distance;
+                        let n = |du: i32, dv: i32| sc.points.at(nou + du, nov + dv).sqr_distance;
                         if n(-1, -1) <= d
                             && n(-1, 0) <= d
                             && n(-1, 1) <= d

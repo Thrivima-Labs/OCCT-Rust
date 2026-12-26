@@ -34,6 +34,8 @@ pub(crate) enum Cand {
     Contact { curve: usize, s0: f64, s1: f64 },
     /// A straight side of the window.
     Line { a: V2, b: V2 },
+    /// A meet curve of the layered sweep (`meet.rs`) over `[s0, s1]` of its parameter.
+    Meet { curve: usize, s0: f64, s1: f64 },
 }
 
 impl Cand {
@@ -51,13 +53,18 @@ impl Cand {
                 s1: s0,
             },
             Cand::Line { a, b } => Cand::Line { a: b, b: a },
+            Cand::Meet { curve, s0, s1 } => Cand::Meet {
+                curve,
+                s0: s1,
+                s1: s0,
+            },
         }
     }
 
     pub fn range(&self) -> (f64, f64) {
         match *self {
             Cand::Edge { t0, t1, .. } => (t0, t1),
-            Cand::Contact { s0, s1, .. } => (s0, s1),
+            Cand::Contact { s0, s1, .. } | Cand::Meet { s0, s1, .. } => (s0, s1),
             Cand::Line { .. } => (0.0, 1.0),
         }
     }
@@ -94,6 +101,8 @@ pub(crate) struct Shadow<'a> {
     pub aliases: Vec<Vec<Cand>>,
     /// For each of `all_arcs`, the arcs of other candidates over the same piece of the shadow.
     pub arc_aliases: Vec<Vec<Arc>>,
+    /// The meet curves of the layered sweep, the curves of its [`Cand::Meet`] candidates.
+    pub meets: Vec<crate::meet::MeetCurve>,
     seeds: Vec<Vec<(V2, V2)>>,
     /// Exact orbit–tool intersection, built on first use.
     exact: std::cell::RefCell<Option<Exact>>,
@@ -113,22 +122,6 @@ struct Exact {
 }
 
 impl<'a> Shadow<'a> {
-    /// The range of coordinate `axis` over the shadow's boundary loops.
-    pub fn extent(&self, axis: usize) -> (f64, f64) {
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        for lp in &self.loops {
-            for a in lp {
-                for k in 0..=64 {
-                    let p = self.eval(a.cand, a.s0 + (a.s1 - a.s0) * k as f64 / 64.0);
-                    lo = lo.min(p[axis]);
-                    hi = hi.max(p[axis]);
-                }
-            }
-        }
-        (lo, hi)
-    }
-
     /// The 2D point of tool edge `edge` at its parameter `t`.
     pub fn eval_edge(&self, edge: usize, t: f64) -> V2 {
         self.fr.project(self.tool.edges[edge].point(t), self.sref).0
@@ -149,6 +142,12 @@ impl<'a> Shadow<'a> {
                 self.fr.project(f.point(uv[0], uv[1]), self.sref).0
             }
             Cand::Line { a, b } => lerp2(*a, *b, s),
+            Cand::Meet { curve, .. } => {
+                let p = self.meets[*curve]
+                    .point(self.tool, &self.fr, self.sref, s)
+                    .1;
+                self.fr.project(p, self.sref).0
+            }
         }
     }
 
@@ -398,7 +397,9 @@ fn sample(sh: &Shadow, c: usize, tol: f64, hmax: f64) -> Vec<(f64, V2)> {
     let n0 = match sh.cands[c] {
         Cand::Line { .. } => 1,
         Cand::Edge { .. } => 64,
-        Cand::Contact { s0, s1, .. } => ((s1 - s0).abs().ceil() as usize).max(8),
+        Cand::Contact { s0, s1, .. } | Cand::Meet { s0, s1, .. } => {
+            ((s1 - s0).abs().ceil() as usize).max(8)
+        }
     };
     let mut pts: Vec<(f64, V2)> = (0..=n0)
         .map(|k| {
@@ -673,7 +674,7 @@ pub(crate) fn angular_frame(tool: &Tool, fr: &Frame) -> Result<f64> {
 /// Build the shadow of `tool` under the motion with orbit frame `fr`, clipped to `window`
 /// (`[q0min, q0max, q1min, q1max]`).
 pub(crate) fn build_shadow<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4]) -> Result<Shadow<'a>> {
-    build(tool, fr, window, false)
+    build(tool, fr, window, false, Vec::new())
 }
 
 /// The full arrangement for the layered sweep: every edge of the tool (smooth ones and seams too,
@@ -684,10 +685,26 @@ pub(crate) fn build_arrangement<'a>(
     fr: Frame,
     window: [f64; 4],
 ) -> Result<Shadow<'a>> {
-    build(tool, fr, window, true)
+    build(tool, fr, window, true, Vec::new())
 }
 
-fn build<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4], full: bool) -> Result<Shadow<'a>> {
+/// [`build_arrangement`] with the layered sweep's meet curves as candidates too.
+pub(crate) fn build_arrangement_meets<'a>(
+    tool: &'a Tool,
+    fr: Frame,
+    window: [f64; 4],
+    meets: Vec<crate::meet::MeetCurve>,
+) -> Result<Shadow<'a>> {
+    build(tool, fr, window, true, meets)
+}
+
+fn build<'a>(
+    tool: &'a Tool,
+    fr: Frame,
+    window: [f64; 4],
+    full: bool,
+    meets: Vec<crate::meet::MeetCurve>,
+) -> Result<Shadow<'a>> {
     let sref = angular_frame(tool, &fr)?;
     let mut sh = Shadow {
         tool,
@@ -703,6 +720,7 @@ fn build<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4], full: bool) -> Result<
         full,
         aliases: Vec::new(),
         arc_aliases: Vec::new(),
+        meets,
         seeds: Vec::new(),
         exact: std::cell::RefCell::new(None),
         orb: std::cell::RefCell::new(None),
@@ -871,7 +889,9 @@ fn build<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4], full: bool) -> Result<
                     s0: w[0],
                     s1: w[1],
                 },
-                Cand::Line { .. } => unreachable!("lines are added later"),
+                Cand::Line { .. } | Cand::Meet { .. } => {
+                    unreachable!("lines and meets are added later")
+                }
             })
             .collect();
         let np = pieces.len();
@@ -948,6 +968,13 @@ fn build<'a>(tool: &'a Tool, fr: Frame, window: [f64; 4], full: bool) -> Result<
         .filter(|(_, k)| **k)
         .map(|(a, _)| a)
         .collect();
+    for (ci, m) in sh.meets.iter().enumerate() {
+        sh.cands.push(Cand::Meet {
+            curve: ci,
+            s0: 0.0,
+            s1: m.span(),
+        });
+    }
     let [x0, x1, y0, y1] = window;
     for (a, b) in [
         ([x0, y0], [x1, y0]),
@@ -1598,6 +1625,9 @@ fn arrange(sh: &mut Shadow) -> Result<()> {
 /// The parameters inside candidate `c` where its shadow comes back onto its own start running
 /// along itself the same way: where the shadow covers itself over again, not where it crosses.
 fn recurrences(sh: &Shadow, c: usize) -> Vec<f64> {
+    if let Cand::Meet { .. } = sh.cands[c] {
+        return Vec::new();
+    }
     let (a, b) = sh.cands[c].range();
     let scale = sh.tool.scale;
     let n = 256;
