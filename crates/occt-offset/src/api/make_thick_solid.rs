@@ -2,8 +2,10 @@
 //!
 //! Licensed under LGPL-2.1-only WITH OCCT-exception-1.0.
 
+use occt_brepbuilder::MakeSolid;
 use occt_gp::precision;
-use occt_topo::{Explorer, Face, Shape, ShapeEnum};
+use occt_sewing::Sewing;
+use occt_topo::{Explorer, Face, Shape, ShapeEnum, Shell};
 
 use crate::enums::{JoinType, OffsetAlgoKind, OffsetMode};
 use crate::make_offset::MakeOffset;
@@ -134,7 +136,55 @@ impl MakeThickSolid {
         if solids.more() {
             return;
         }
-        self.shape = solid;
+        self.shape = fix_hollow_void_orientation(solid);
+        self.done = true;
+    }
+
+    /// Thicken one or more faces (sewing connected faces into a single sheet when multiple faces
+    /// are given) by `thickness` along their outward normals with the given corner `join` type.
+    pub fn make_thick_solid_faces(
+        &mut self,
+        faces: &[Face],
+        thickness: f64,
+        tol: f64,
+        join: JoinType,
+    ) {
+        self.done = false;
+        self.shape = Shape::default();
+        self.last_used_algo = OffsetAlgoKind::Join;
+        if faces.is_empty() || !thickness.is_finite() || thickness.abs() <= precision::confusion() {
+            return;
+        }
+        let sheet = if faces.len() == 1 {
+            faces[0].as_shape().clone()
+        } else {
+            let mut sw = Sewing::new(tol.max(1e-6), true, true, true, false);
+            for f in faces {
+                if sw.add(f.as_shape()).is_err() {
+                    return;
+                }
+            }
+            if sw.perform().is_err() {
+                return;
+            }
+            sw.sewed_shape().clone()
+        };
+        self.offset_shape.initialize(
+            &sheet,
+            thickness,
+            tol.max(precision::confusion()),
+            OffsetMode::Skin,
+            false,
+            false,
+            join,
+            true,
+            false,
+        );
+        self.offset_shape.make_offset_shape();
+        if !self.offset_shape.is_done() {
+            return;
+        }
+        self.shape = self.offset_shape.shape().clone();
         self.done = true;
     }
 
@@ -247,4 +297,54 @@ fn single_closed_solid(s: &Shape) -> Option<Shape> {
         shells.next();
     }
     any.then_some(solid)
+}
+
+/// Ensure a multi-shell hollow solid has its outer shell (largest |volume|) oriented positively
+/// and every internal void shell oriented negatively (pointing inward into the cavity).
+fn fix_hollow_void_orientation(solid: Shape) -> Shape {
+    let mut shells: Vec<(Shell, f64)> = Vec::new();
+    let mut ex = Explorer::find(&solid, ShapeEnum::Shell);
+    while ex.more() {
+        let sh = Shell::from_shape_unchecked(ex.current().clone());
+        ex.next();
+        let vol = MakeSolid::from_shells(std::slice::from_ref(&sh))
+            .ok()
+            .and_then(|ms| occt_gprop::volume_properties(ms.shape(), false, false).ok())
+            .map(|gp| gp.mass())
+            .unwrap_or(0.0);
+        shells.push((sh, vol));
+    }
+    if shells.len() < 2 {
+        return solid;
+    }
+    let Some((outer_idx, _)) = shells
+        .iter()
+        .enumerate()
+        .max_by(|(_, (_, va)), (_, (_, vb))| va.abs().total_cmp(&vb.abs()))
+    else {
+        return solid;
+    };
+    let mut needs_fix = false;
+    let mut fixed_shells = Vec::with_capacity(shells.len());
+    for (i, (sh, vol)) in shells.into_iter().enumerate() {
+        if i == outer_idx {
+            if vol < 0.0 {
+                needs_fix = true;
+                fixed_shells.push(sh.reversed());
+            } else {
+                fixed_shells.push(sh);
+            }
+        } else if vol > 0.0 {
+            needs_fix = true;
+            fixed_shells.push(sh.reversed());
+        } else {
+            fixed_shells.push(sh);
+        }
+    }
+    if !needs_fix {
+        return solid;
+    }
+    MakeSolid::from_shells(&fixed_shells)
+        .map(|ms| ms.shape().clone())
+        .unwrap_or(solid)
 }
