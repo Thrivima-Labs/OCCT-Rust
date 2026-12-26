@@ -12,6 +12,7 @@ pub mod make_wire;
 pub mod precision;
 pub mod tools;
 pub mod transform;
+pub(crate) mod validate;
 
 pub use error::{Error, Result};
 pub use make_edge::{EdgeError, MakeEdge, MakeVertex};

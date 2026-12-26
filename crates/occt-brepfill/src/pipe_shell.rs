@@ -121,6 +121,75 @@ fn is_same_oriented(the_face: &Shape, the_shell: &Shape) -> bool {
     true
 }
 
+/// Reject a constant-binormal helical sweep whose consecutive turns collide (`2π·|rise| < axial profile extent`
+/// when total sweep angle exceeds one full turn).
+fn check_helical_turn_collision(spine: &Wire, sections: &[Section]) -> Result<()> {
+    use occt_geom::geom2d::{Curve2d, GeomCurve2d};
+    use occt_geom::{GeomCurve, Surface};
+    use occt_gp::Vec3;
+    use std::f64::consts::TAU;
+
+    // Inspect spine for a single helical edge on a cylindrical surface with a linear 2D pcurve.
+    let mut eex = Explorer::find(spine.as_shape(), ShapeEnum::Edge);
+    let mut edges = Vec::new();
+    while eex.more() {
+        edges.push(Edge::from_shape_unchecked(eex.current().clone()));
+        eex.next();
+    }
+    if edges.len() != 1 || sections.is_empty() {
+        return Ok(());
+    }
+    let edge = &edges[0];
+    let Some((Some(pc), Some(surf), loc, fpar, lpar)) = tool::curve_on_surface_index(edge, 1) else {
+        return Ok(());
+    };
+    let Surface::Cylinder(cyl) = &*surf else {
+        return Ok(());
+    };
+    let Curve2d::Line(_) = &*pc else {
+        return Ok(());
+    };
+    let (Ok(uv0), Ok(uv1)) = (pc.value(fpar), pc.value(lpar)) else {
+        return Ok(());
+    };
+    let d_phi = (uv1.x() - uv0.x()).abs();
+    let d_z = (uv1.y() - uv0.y()).abs();
+    if d_phi <= TAU + 1e-7 {
+        return Ok(());
+    }
+    let pitch = TAU * (d_z / d_phi);
+    let axis_dir = cyl.axis().direction().transformed(loc.transformation());
+    let axis_vec = Vec3::from_dir(&axis_dir);
+
+    // Measure the untransformed world-space section's axial extent along the cylinder axis.
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    let mut pex = Explorer::find(sections[0].original_shape(), ShapeEnum::Edge);
+    while pex.more() {
+        let pe = Edge::from_shape_unchecked(pex.current().clone());
+        pex.next();
+        if tool::degenerated(&pe) {
+            continue;
+        }
+        if let Ok((Some(c), pf, pl)) = tool::curve_transformed(&pe) {
+            for k in 0..=32 {
+                let t = pf + (pl - pf) * (k as f64 / 32.0);
+                if let Ok(p) = c.value(t) {
+                    let z = p.x() * axis_vec.x() + p.y() * axis_vec.y() + p.z() * axis_vec.z();
+                    z_min = z_min.min(z);
+                    z_max = z_max.max(z);
+                }
+            }
+        }
+    }
+    if z_min < z_max && (z_max - z_min) > pitch + 1e-6 {
+        return Err(Error::Failure(
+            "BRepFill_PipeShell: helical sweep turns collide",
+        ));
+    }
+    Ok(())
+}
+
 /// `BuildBoundaries` in `BRepFill_PipeShell.cxx`.
 fn build_boundaries(
     v_edges: &ShapeGrid,
@@ -289,6 +358,24 @@ impl PipeShell {
             &self.my_spine,
             &LocationLawKind::ConstantBiNormal(*binormal),
         )?);
+        self.my_section = None;
+        Ok(())
+    }
+
+    /// Use an exact continuous rotation-minimizing (Bishop) frame along the spine, with optional
+    /// uniform twist `twist` (radians) evenly in arc length from start to end.
+    pub fn set_rotation_minimizing_twist(&mut self, twist: f64) -> Result<()> {
+        self.my_trihedron = TrihedronKind::CorrectedFrenet;
+        self.my_location = Some(LocationLaw::edge_3d_law(
+            &self.my_spine,
+            &LocationLawKind::RmfTwist(twist),
+        )?);
+        if twist.abs() > std::f64::consts::PI {
+            let needed = ((twist.abs() / std::f64::consts::PI).ceil() as i32 * 2).min(4096);
+            if needed > self.my_max_segments {
+                self.my_max_segments = needed;
+            }
+        }
         self.my_section = None;
         Ok(())
     }
@@ -709,6 +796,9 @@ impl PipeShell {
             let sh = Builder.make_shell();
             self.my_shape = sh.into_shape();
             return Ok(false);
+        }
+        if self.my_trihedron == TrihedronKind::ConstantNormal {
+            check_helical_turn_collision(&self.my_spine, &self.my_seq)?;
         }
 
         let (first_s, last_s) = self.my_section.as_ref().unwrap().law(1)?.get_domain();

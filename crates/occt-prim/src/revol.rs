@@ -425,10 +425,16 @@ impl SweepKind for Rotation {
         set_the_pcurve(&ne, &nf, o, pc)
     }
 
-    /// DirectSolid: the shell is forward when the turn goes along the face's normal at its middle
-    /// (`((P - O) ^ D) . (dS/du ^ dS/dv) > 0`), sampled again off the middle when that is on the axis.
+    /// DirectSolid: the shell is forward when the turn goes along the face's normal at a point
+    /// strictly on the profile's side of the axis (`((P - O) ^ D) . (dS/du ^ dS/dv) > 0`).
+    ///
+    /// Using the midpoint of UV bounds alone can fail when a rational/Bezier/B-spline meridian has
+    /// control poles on the opposite side of the axis (so its UV box spans both sides of the axis
+    /// even though the curve stays on one side). In that case we pick a sample point on the face's
+    /// boundary farthest from the axis so `(P - O) ^ D` has the true profile side's sign.
     fn direct_solid(&self, _c: &SweepCore, gen_s: &Shape, _d: &NumShape) -> Result<Orientation> {
-        let surf = BRepAdaptorSurface::new(&as_face(gen_s), true)?;
+        let face = as_face(gen_s);
+        let surf = BRepAdaptorSurface::new(&face, true)?;
         let tol2 = CONFUSION * CONFUSION;
         let loc = *self.axis.location();
         let dir = Vec3::from_dir(self.axis.direction());
@@ -437,7 +443,37 @@ impl SweepKind for Rotation {
         let tx = 0.5;
         let r = surf.d1(tx * (u1 + u2), tx * (v1 + v2))?;
         let (mut du, mut dv) = (r.d1u, r.d1v);
-        let mut v = Vec3::from_points(&loc, &r.p).crossed(&dir);
+        let mut p_eval = r.p;
+        if surf.get_type() == SurfaceType::Plane {
+            // For a planar face, (du x dv) is constant across the whole plane; evaluate (P - O) x D
+            // at the boundary point farthest from the axis so it never lands on the wrong side.
+            let mut best_sq = 0.0_f64;
+            let mut best_p = p_eval;
+            let mut ex = Explorer::find(gen_s, ShapeEnum::Edge);
+            while ex.more() {
+                let e = as_edge(ex.current());
+                ex.next();
+                if tool::degenerated(&e) {
+                    continue;
+                }
+                if let Ok((Some(c), f, l)) = tool::curve_transformed(&e) {
+                    for k in 0..=8 {
+                        let t = f + (l - f) * (k as f64 / 8.0);
+                        if let Ok(q) = c.d0(t) {
+                            let sq = Vec3::from_points(&loc, &q).crossed(&dir).square_magnitude();
+                            if sq > best_sq {
+                                best_sq = sq;
+                                best_p = q;
+                            }
+                        }
+                    }
+                }
+            }
+            if best_sq > tol2 {
+                p_eval = best_p;
+            }
+        }
+        let mut v = Vec3::from_points(&loc, &p_eval).crossed(&dir);
         if v.square_magnitude() < tol2 {
             let tx = 0.43213918;
             let r = surf.d1(u1 * (1. - tx) + u2 * tx, v1 * (1. - tx) + v2 * tx)?;
@@ -667,9 +703,50 @@ fn is_intersect(c: &GeomAdaptorCurve, axe: &Ax1) -> Result<bool> {
     Ok(false)
 }
 
-/// BRepPrimAPI_MakeRevol::CheckValidity: no edge crosses the axis (edges lying on it are allowed).
+/// Golden-section minimization of signed radial coordinate `rho(t)` on `[a, b]`.
+fn min_rho_on_interval(
+    hc: &GeomAdaptorCurve,
+    origin: &occt_gp::Pnt,
+    radial: &Vec3,
+    mut a: f64,
+    mut b: f64,
+) -> Result<f64> {
+    const INV_PHI: f64 = 0.618_033_988_749_894_9;
+    let rho = |t: f64| -> Result<f64> {
+        let p = hc.d0(t)?;
+        Ok(Vec3::from_points(origin, &p).dot(radial))
+    };
+    let mut c = b - INV_PHI * (b - a);
+    let mut d = a + INV_PHI * (b - a);
+    let mut fc = rho(c)?;
+    let mut fd = rho(d)?;
+    for _ in 0..40 {
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - INV_PHI * (b - a);
+            fc = rho(c)?;
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + INV_PHI * (b - a);
+            fd = rho(d)?;
+        }
+    }
+    Ok(fc.min(fd))
+}
+
+/// BRepPrimAPI_MakeRevol::CheckValidity: no edge crosses the axis (edges lying on or touching it tangentially
+/// from one side are allowed).
 fn check_validity(s: &Shape, a: &Ax1) -> Result<bool> {
     let axis_lin = Lin::new(*a);
+    let origin = *a.location();
+    let axis_dir = Vec3::from_dir(a.direction());
+
+    // Gather all non-degenerated edge curves first.
+    let mut curves: Vec<(GeomAdaptorCurve, f64, f64)> = Vec::new();
     let mut ex = Explorer::find(s, ShapeEnum::Edge);
     while ex.more() {
         let e = as_edge(ex.current());
@@ -682,7 +759,73 @@ fn check_validity(s: &Shape, a: &Ax1) -> Result<bool> {
         let cc = Curve::Trimmed(TrimmedCurve::new(cu, first, last, true, true)?).transformed(l.transformation())?;
         let cc: HCurve = Arc::new(cc);
         let hc = GeomAdaptorCurve::with_bounds(&cc, first, last)?;
-        // The coincidence of the axis and the curve, as GeomAdaptor_SurfaceOfRevolution tests it.
+        curves.push((hc, first, last));
+    }
+
+    // Check if the profile lies in a single meridian plane containing the axis.
+    let mut max_perp = 0.0_f64;
+    let mut best_perp = Vec3::default();
+    for (hc, first, last) in &curves {
+        for k in 0..=8 {
+            let t = first + (last - first) * (k as f64 / 8.0);
+            let p = hc.d0(t)?;
+            let v = Vec3::from_points(&origin, &p);
+            let v_perp = v.subtracted(&axis_dir.multiplied(v.dot(&axis_dir)));
+            let m = v_perp.magnitude();
+            if m > max_perp {
+                max_perp = m;
+                best_perp = v_perp;
+            }
+        }
+    }
+
+    if max_perp > CONFUSION {
+        let radial = best_perp.multiplied(1.0 / max_perp);
+        let normal = axis_dir.crossed(&radial);
+        let plane_tol = 1e-5 * max_perp.max(1.0);
+        let mut coplanar = true;
+        'plane_check: for (hc, first, last) in &curves {
+            for k in 0..=16 {
+                let t = first + (last - first) * (k as f64 / 16.0);
+                let p = hc.d0(t)?;
+                if Vec3::from_points(&origin, &p).dot(&normal).abs() > plane_tol {
+                    coplanar = false;
+                    break 'plane_check;
+                }
+            }
+        }
+        if coplanar {
+            // Every edge of a coplanar profile must stay on one side of the axis (`rho >= -CONFUSION`).
+            // Touching `rho == 0` tangentially without crossing is valid; dipping strictly to `rho < -CONFUSION`
+            // is invalid even if the edge endpoints lie on the axis.
+            const N: usize = 64;
+            for (hc, first, last) in &curves {
+                let mut rhos = [0.0_f64; N + 1];
+                for (k, slot) in rhos.iter_mut().enumerate() {
+                    let t = first + (last - first) * (k as f64 / N as f64);
+                    let p = hc.d0(t)?;
+                    let r = Vec3::from_points(&origin, &p).dot(&radial);
+                    if r < -CONFUSION {
+                        return Ok(false);
+                    }
+                    *slot = r;
+                }
+                for k in 1..N {
+                    if rhos[k] <= rhos[k - 1] && rhos[k] <= rhos[k + 1] && rhos[k] < 0.25 * max_perp {
+                        let ta = first + (last - first) * ((k - 1) as f64 / N as f64);
+                        let tb = first + (last - first) * ((k + 1) as f64 / N as f64);
+                        if min_rho_on_interval(hc, &origin, &radial, ta, tb)? < -CONFUSION {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            return Ok(true);
+        }
+    }
+
+    // General non-coplanar 3D shape: fall back to OCCT's ExtCC axis intersection test.
+    for (hc, first, last) in &curves {
         let mut ratio = 1;
         loop {
             let pp = hc.d0(first + (last - first) / ratio as f64)?;
@@ -692,8 +835,7 @@ fn check_validity(s: &Shape, a: &Ax1) -> Result<bool> {
                 break;
             }
         }
-        // An edge on the axis is allowed (the sweep treats it specially).
-        if ratio < 100 && is_intersect(&hc, a)? {
+        if ratio < 100 && is_intersect(hc, a)? {
             return Ok(false);
         }
     }

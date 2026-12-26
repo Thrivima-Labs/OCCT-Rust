@@ -377,6 +377,22 @@ impl MakeFace {
         Ok(())
     }
 
+    /// Build a validated planar face from an outer closed wire and zero or more inner (hole) wires.
+    ///
+    /// Rejects self-intersecting or overlapping wires, crossing wires, and inner wires lying outside
+    /// the outer wire. Splits edges at isolated tangential wire-to-wire contact points so adjacent
+    /// loops share a topological vertex.
+    pub fn planar_profile(s: &HSurface, outer: &Wire, holes: &[Wire]) -> Result<Face> {
+        let mut mf = Self::surface_wire(s, outer, true)?;
+        crate::validate::validate_first_planar_wire(&mf.face, outer)?;
+        for hw in holes {
+            if !crate::validate::validate_and_insert_planar_wire(&mut mf.face, hw)? {
+                mf.add(hw)?;
+            }
+        }
+        Ok(mf.face_result()?.clone())
+    }
+
     /// CheckInside: the wires reversed when the infinite point is IN (BRepTopAdaptor_FClass2d with tolerance 0).
     fn check_inside(&mut self) -> Result<()> {
         let fc = FClass2d::new(&self.face, 0.)?;

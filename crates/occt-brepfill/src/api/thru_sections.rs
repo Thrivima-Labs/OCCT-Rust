@@ -170,6 +170,9 @@ fn make_solid_from_shell(
 pub struct ThruSections {
     my_wires: Vec<Wire>,
     my_input_wires: Vec<Wire>,
+    my_section_loops: Vec<Vec<Wire>>,
+    my_first_wire: Wire,
+    my_last_wire: Wire,
     my_is_solid: bool,
     my_is_ruled: bool,
     my_w_check: bool,
@@ -199,6 +202,9 @@ impl ThruSections {
         Self {
             my_wires: Vec::new(),
             my_input_wires: Vec::new(),
+            my_section_loops: Vec::new(),
+            my_first_wire: Wire::default(),
+            my_last_wire: Wire::default(),
             my_is_solid: is_solid,
             my_is_ruled: ruled,
             my_w_check: true,
@@ -241,6 +247,16 @@ impl ThruSections {
     pub fn add_wire(&mut self, wire: &Wire) {
         self.my_wires.push(wire.clone());
         self.my_input_wires.push(wire.clone());
+    }
+
+    /// Add a section defined by multiple closed loops (one outer loop and one or more hole loops,
+    /// in any order). All sections added this way must have the same number of loops.
+    pub fn add_section_wires(&mut self, wires: &[Wire]) {
+        if wires.len() == 1 && self.my_section_loops.is_empty() {
+            self.add_wire(&wires[0]);
+        } else {
+            self.my_section_loops.push(wires.to_vec());
+        }
     }
 
     pub fn add_vertex(&mut self, a_vertex: &Vertex) -> Result<()> {
@@ -356,6 +372,12 @@ impl ThruSections {
         self.my_vertex_index.clear();
         self.my_first = Shape::default();
         self.my_last = Shape::default();
+        self.my_first_wire = Wire::default();
+        self.my_last_wire = Wire::default();
+
+        if !self.my_section_loops.is_empty() {
+            return self.build_multi_loop();
+        }
 
         // Finite-range + endpoints check
         for sec in &self.my_wires {
@@ -966,6 +988,8 @@ impl ThruSections {
             }
         } else {
             self.my_shape = shell.into_shape();
+            self.my_first_wire = new_w1;
+            self.my_last_wire = new_w2;
         }
         self.my_done = true;
 
@@ -1113,6 +1137,316 @@ impl ThruSections {
         } else {
             Ok(None)
         }
+    }
+
+    /// Build a lofted solid (or open shells) through sections that contain outer + hole loops.
+    fn build_multi_loop(&mut self) -> Result<()> {
+        let n_secs = self.my_section_loops.len();
+        if n_secs < 2 {
+            self.my_status = ThruSectionErrorStatus::NotDone;
+            return Ok(());
+        }
+        let n_loops = self.my_section_loops[0].len();
+        if n_loops < 2 || self.my_section_loops.iter().any(|s| s.len() != n_loops) {
+            self.my_status = ThruSectionErrorStatus::ProfilesInconsistent;
+            return Ok(());
+        }
+
+        // Helper: sample wire points in traversal order and compute 3D centroid + projected 2D signed area on a plane.
+        let wire_stats = |w: &Wire, pl: &occt_geom::Plane| -> Result<(f64, Pnt)> {
+            let ax = pl.position();
+            let o = ax.location();
+            let xd = ax.x_direction();
+            let yd = ax.y_direction();
+            let mut pts2: Vec<[f64; 2]> = Vec::new();
+            let mut cx = 0.0;
+            let mut cy = 0.0;
+            let mut cz = 0.0;
+            let mut exp = WireExplorer::new(w)?;
+            while exp.more() {
+                let e = exp.current();
+                if !tool::degenerated(e) {
+                    if let Ok((Some(c), f, l)) = tool::curve_transformed(e) {
+                        let rev = e.as_shape().orientation() == Orientation::Reversed;
+                        let ns = 16usize;
+                        for k in 0..ns {
+                            let s = k as f64 / ns as f64;
+                            let t = if rev { l + (f - l) * s } else { f + (l - f) * s };
+                            if let Ok(p) = occt_geom::GeomCurve::d0(c.as_ref(), t) {
+                                cx += p.x();
+                                cy += p.y();
+                                cz += p.z();
+                                let dx = p.x() - o.x();
+                                let dy = p.y() - o.y();
+                                let dz = p.z() - o.z();
+                                pts2.push([
+                                    dx * xd.x() + dy * xd.y() + dz * xd.z(),
+                                    dx * yd.x() + dy * yd.y() + dz * yd.z(),
+                                ]);
+                            }
+                        }
+                    }
+                }
+                let _ = exp.next();
+            }
+            if pts2.is_empty() {
+                return Ok((0.0, Pnt::new(0.0, 0.0, 0.0)));
+            }
+            let inv = 1.0 / pts2.len() as f64;
+            let mut area2 = 0.0;
+            for i in 0..pts2.len() {
+                let a = pts2[i];
+                let b = pts2[(i + 1) % pts2.len()];
+                area2 += a[0] * b[1] - a[1] * b[0];
+            }
+            Ok((0.5 * area2, Pnt::new(cx * inv, cy * inv, cz * inv)))
+        };
+
+        // Classify outer vs hole loops in every section.
+        let mut outer_wires: Vec<Wire> = Vec::with_capacity(n_secs);
+        let mut section_holes: Vec<Vec<(Wire, Pnt)>> = Vec::with_capacity(n_secs);
+        let mut ref_normal: Option<occt_gp::Vec3> = None;
+        for sec in &self.my_section_loops {
+            let pl = find_plane(sec[0].as_shape(), self.my_pres3d)?
+                .ok_or(Error::Failure("ThruSections: non-planar multi-loop section"))?;
+            if ref_normal.is_none() {
+                ref_normal = Some(occt_gp::Vec3::from_dir(pl.position().direction()));
+            }
+            let mut stats: Vec<(usize, f64, Pnt)> = Vec::with_capacity(sec.len());
+            for (idx, w) in sec.iter().enumerate() {
+                let (a, c) = wire_stats(w, &pl)?;
+                stats.push((idx, a, c));
+            }
+            let outer_idx = stats
+                .iter()
+                .max_by(|x, y| x.1.abs().total_cmp(&y.1.abs()))
+                .map(|x| x.0)
+                .unwrap_or(0);
+            outer_wires.push(sec[outer_idx].clone());
+            let mut holes = Vec::with_capacity(sec.len() - 1);
+            for (idx, _, c) in stats {
+                if idx != outer_idx {
+                    holes.push((sec[idx].clone(), c));
+                }
+            }
+            section_holes.push(holes);
+        }
+
+        // Pair holes across consecutive sections by projected distance perpendicular to the loft axis.
+        let n_holes = n_loops - 1;
+        let axis_n = ref_normal.unwrap_or_else(|| occt_gp::Vec3::new(0.0, 0.0, 1.0));
+        let proj_sq_dist = |a: &Pnt, b: &Pnt| -> f64 {
+            let d = occt_gp::Vec3::from_points(a, b);
+            let axial = axis_n.multiplied(d.dot(&axis_n));
+            d.subtracted(&axial).square_magnitude()
+        };
+
+        let mut hole_chains: Vec<Vec<Wire>> = (0..n_holes)
+            .map(|h| {
+                let mut v = Vec::with_capacity(n_secs);
+                v.push(section_holes[0][h].0.clone());
+                v
+            })
+            .collect();
+        let mut prev_centers: Vec<Pnt> = section_holes[0].iter().map(|(_, c)| *c).collect();
+
+        for sec_holes in &section_holes[1..] {
+            // Find minimum-cost matching between prev_centers and sec_holes.
+            let mut used = vec![false; n_holes];
+            let mut best_perm = vec![0usize; n_holes];
+            if n_holes <= 6 {
+                fn search(
+                    idx: usize,
+                    cost: f64,
+                    cur: &mut Vec<usize>,
+                    used: &mut [bool],
+                    best_cost: &mut f64,
+                    best: &mut Vec<usize>,
+                    dists: &[Vec<f64>],
+                ) {
+                    if cost >= *best_cost {
+                        return;
+                    }
+                    if idx == dists.len() {
+                        *best_cost = cost;
+                        *best = cur.clone();
+                        return;
+                    }
+                    for j in 0..dists.len() {
+                        if !used[j] {
+                            used[j] = true;
+                            cur.push(j);
+                            search(idx + 1, cost + dists[idx][j], cur, used, best_cost, best, dists);
+                            cur.pop();
+                            used[j] = false;
+                        }
+                    }
+                }
+                let dists: Vec<Vec<f64>> = (0..n_holes)
+                    .map(|i| {
+                        (0..n_holes)
+                            .map(|j| proj_sq_dist(&prev_centers[i], &sec_holes[j].1))
+                            .collect()
+                    })
+                    .collect();
+                let mut best_cost = f64::INFINITY;
+                let mut cur = Vec::with_capacity(n_holes);
+                search(0, 0.0, &mut cur, &mut used, &mut best_cost, &mut best_perm, &dists);
+            } else {
+                for i in 0..n_holes {
+                    let mut best_j = 0;
+                    let mut best_d = f64::INFINITY;
+                    for j in 0..n_holes {
+                        if !used[j] {
+                            let d = proj_sq_dist(&prev_centers[i], &sec_holes[j].1);
+                            if d < best_d {
+                                best_d = d;
+                                best_j = j;
+                            }
+                        }
+                    }
+                    used[best_j] = true;
+                    best_perm[i] = best_j;
+                }
+            }
+            for i in 0..n_holes {
+                let j = best_perm[i];
+                hole_chains[i].push(sec_holes[j].0.clone());
+                prev_centers[i] = sec_holes[j].1;
+            }
+        }
+
+        // Helper to loft one chain of wires into an open shell + exact boundary wires.
+        let loft_open = |wires: &[Wire]| -> Result<(Shell, Wire, Wire)> {
+            let mut ts = ThruSections::new(false, self.my_is_ruled, self.my_pres3d);
+            ts.my_w_check = self.my_w_check;
+            ts.my_param_type = self.my_param_type;
+            ts.my_deg_max = self.my_deg_max;
+            ts.my_continuity = self.my_continuity;
+            ts.my_use_smoothing = self.my_use_smoothing;
+            for w in wires {
+                ts.add_wire(w);
+            }
+            ts.build()?;
+            if !ts.is_done() {
+                return Err(Error::Failure("ThruSections: multi-loop shell loft failed"));
+            }
+            let sh = topods::shell(ts.shape())?;
+            Ok((sh, ts.my_first_wire, ts.my_last_wire))
+        };
+
+        let (shell_out, w_out_1, w_out_2) = loft_open(&outer_wires)?;
+        let mut hole_lofts: Vec<(Shell, Wire, Wire)> = Vec::with_capacity(n_holes);
+        for chain in &hole_chains {
+            hole_lofts.push(loft_open(chain)?);
+        }
+
+        let bb = Builder;
+        if !self.my_is_solid {
+            let comp = bb.make_compound();
+            bb.add(comp.as_shape(), shell_out.as_shape())?;
+            for (sh, _, _) in hole_lofts {
+                bb.add(comp.as_shape(), sh.as_shape())?;
+            }
+            self.my_shape = comp.into_shape();
+            self.my_done = true;
+            return Ok(());
+        }
+
+        // Build holed planar cap face from outer wire + hole boundary wires.
+        let make_holed_cap = |w_out: &Wire, w_holes: &[&Wire]| -> Result<Face> {
+            let pl = find_plane(w_out.as_shape(), self.my_pres3d)?
+                .ok_or(Error::Failure("ThruSections: non-planar cap section"))?;
+            let h_pl: HSurface = Arc::new(Surface::Plane(pl.clone()));
+            let mut mf = MakeFace::surface_wire(&h_pl, w_out, true)
+                .map_err(|_| Error::Failure("ThruSections: MakeFace cap outer failed"))?;
+            let f_outer = mf
+                .face_result()
+                .map_err(|_| Error::Failure("ThruSections: MakeFace cap outer not done"))?;
+            let outer_wire_on_face = {
+                let it = TIterator::of(f_outer.as_shape());
+                Wire::from_shape_unchecked(it.value().clone())
+            };
+            let (outer_area, _) = wire_stats(&outer_wire_on_face, &pl)?;
+            for wh in w_holes {
+                let (h_area, _) = wire_stats(wh, &pl)?;
+                let mut hw = (*wh).clone();
+                if outer_area * h_area > 0.0 {
+                    hw = Wire::from_shape_unchecked(hw.as_shape().reversed());
+                }
+                mf.add(&hw)
+                    .map_err(|_| Error::Failure("ThruSections: MakeFace cap hole failed"))?;
+            }
+            let f = mf
+                .face_result()
+                .map_err(|_| Error::Failure("ThruSections: MakeFace cap not done"))?
+                .clone();
+            Ok(f)
+        };
+
+        let w_holes_1: Vec<&Wire> = hole_lofts.iter().map(|(_, w1, _)| w1).collect();
+        let w_holes_2: Vec<&Wire> = hole_lofts.iter().map(|(_, _, w2)| w2).collect();
+        let mut face1 = make_holed_cap(&w_out_1, &w_holes_1)?;
+        let mut face2 = make_holed_cap(&w_out_2, &w_holes_2)?;
+        if !is_same_oriented(&face1, &shell_out) {
+            face1 = face1.reversed();
+        }
+        if !is_same_oriented(&face2, &shell_out) {
+            face2 = face2.reversed();
+        }
+
+        // Assemble outer shell + consistently oriented hole shells + cap faces into one closed shell.
+        let full_shell = bb.make_shell();
+        let mut fex = Explorer::new(shell_out.as_shape(), ShapeEnum::Face, ShapeEnum::Shape);
+        while fex.more() {
+            bb.add(full_shell.as_shape(), fex.current())?;
+            fex.next();
+        }
+        for (mut sh, w1, _) in hole_lofts {
+            // Check orientation of this hole shell relative to face1 along its boundary wire w1.
+            let mut needs_flip = false;
+            let mut ef_map = IndexedDataMapOfShapeListOfShape::new();
+            top_exp::map_shapes_and_ancestors(sh.as_shape(), ShapeEnum::Edge, ShapeEnum::Face, &mut ef_map);
+            let mut f1_edges = Explorer::new(face1.as_shape(), ShapeEnum::Edge, ShapeEnum::Shape);
+            while f1_edges.more() {
+                let fe = f1_edges.current();
+                let idx = ef_map.find_index(fe);
+                if idx != 0 {
+                    let adj_faces = ef_map.find_from_index(idx);
+                    if let Some(af) = adj_faces.first() {
+                        let mut aex = Explorer::new(af, ShapeEnum::Edge, ShapeEnum::Shape);
+                        while aex.more() {
+                            if aex.current().is_same(fe) {
+                                needs_flip = aex.current().orientation() == fe.orientation();
+                                break;
+                            }
+                            aex.next();
+                        }
+                    }
+                    break;
+                }
+                f1_edges.next();
+            }
+            let _ = w1;
+            if needs_flip {
+                sh = Shell::from_shape_unchecked(sh.as_shape().reversed());
+            }
+            let mut hex = Explorer::new(sh.as_shape(), ShapeEnum::Face, ShapeEnum::Shape);
+            while hex.more() {
+                bb.add(full_shell.as_shape(), hex.current())?;
+                hex.next();
+            }
+        }
+        bb.add(full_shell.as_shape(), face1.as_shape())?;
+        bb.add(full_shell.as_shape(), face2.as_shape())?;
+        full_shell.as_shape().set_closed(true);
+
+        let solid = orient_closed_solid_shell(full_shell.as_shape())?;
+        self.my_shape = solid;
+        self.my_first = face1.into_shape();
+        self.my_last = face2.into_shape();
+        self.my_done = true;
+        Ok(())
     }
 
     /// Silence unused import lint if `BRepAdaptorSurface`/`CurveType` aren't needed later.
