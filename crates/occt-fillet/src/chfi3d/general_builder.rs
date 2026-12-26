@@ -3055,14 +3055,14 @@ fn concave_planar_end_clip(
         if op0.distance(end_pnt) > 1e-4 && op1.distance(end_pnt) > 1e-4 {
             continue;
         }
-        // Identify the shared face and the two distinct wall normals `(n_self, n_other)`.
-        let walls = if f1_fp.matches(of1) && !f2_fp.matches(of2) {
+        // Identify the shared face (same-side outward normal!) and the two distinct wall normals `(n_self, n_other)`.
+        let walls = if f1_fp.matches(of1) && n1.dot(on1) > 1.0 - 1e-4 && !f2_fp.matches(of2) {
             Some((*n2, *on2))
-        } else if f1_fp.matches(of2) && !f2_fp.matches(of1) {
+        } else if f1_fp.matches(of2) && n1.dot(on2) > 1.0 - 1e-4 && !f2_fp.matches(of1) {
             Some((*n2, *on1))
-        } else if f2_fp.matches(of1) && !f1_fp.matches(of2) {
+        } else if f2_fp.matches(of1) && n2.dot(on1) > 1.0 - 1e-4 && !f1_fp.matches(of2) {
             Some((*n1, *on2))
-        } else if f2_fp.matches(of2) && !f1_fp.matches(of1) {
+        } else if f2_fp.matches(of2) && n2.dot(on2) > 1.0 - 1e-4 && !f1_fp.matches(of1) {
             Some((*n1, *on1))
         } else {
             None
@@ -3139,6 +3139,35 @@ fn concave_planar_end_clip(
                         }
                     } else if trim.is_none_or(|(bs, _)| sr > bs) {
                         trim = Some((sr, n_end));
+                    }
+                } else if denom < -0.05 && !another_selected_at_end {
+                    // Blind planar wall angling back away from the edge (e.g., an obtuse corner
+                    // chamfer at a pocket floor): extend the concave Fuse tool past `end_pnt`
+                    // into the solid behind the wall so BOP Fuse fills cleanly up to the wall
+                    // (and past a narrow chamfer up to the adjacent end wall).
+                    let s1 = -d1 * w1.dot(&n_end) / denom;
+                    let s2 = -d2 * w2.dot(&n_end) / denom;
+                    let s_max = s1.max(s2);
+                    if s_max > 1e-4 {
+                        let emb = (d1.min(d2) * 0.2).clamp(0.02, 0.3);
+                        let probes = [
+                            *end_pnt,
+                            end_pnt.translated(&w1.scaled(d1)),
+                            end_pnt.translated(&w2.scaled(d2)),
+                        ];
+                        let mut cand = s_max + emb;
+                        for _ in 0..8 {
+                            if probes
+                                .iter()
+                                .all(|q| classify_pnt(clf, &q.translated(&dir_out.scaled(cand))) == State::In)
+                            {
+                                if cand > blind_ext_best {
+                                    blind_ext_best = cand;
+                                }
+                                break;
+                            }
+                            cand = 0.5 * (cand + s_max);
+                        }
                     }
                 }
             } else if !another_selected_at_end {

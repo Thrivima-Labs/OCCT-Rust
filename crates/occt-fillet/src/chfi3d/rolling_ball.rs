@@ -80,6 +80,26 @@ pub(crate) struct CrossSection {
     radius: f64,
 }
 
+/// Canonicalize a left-handed `Surface::Plane` (`!pl.position().direct()`) into the equivalent
+/// right-handed `Plane` with `Z' = -Z`, `X' = X`, `Y' = Y`. The `(u, v)` parameterization
+/// `P(u, v) = O + u*X + v*Y` and geometric normal `dS/du × dS/dv` are bit-for-bit identical,
+/// so all pcurves and face orientations remain unchanged while `pl.axis().direction()` matches
+/// `dS/du × dS/dv`.
+fn canonical_right_handed_surface(s_arc: Arc<Surface>) -> Arc<Surface> {
+    if let Surface::Plane(pl) = s_arc.as_ref() {
+        if !pl.position().direct() {
+            if let Ok(ax3) = Ax3::new(
+                *pl.location(),
+                pl.axis().direction().reversed(),
+                *pl.position().x_direction(),
+            ) {
+                return Arc::new(Surface::Plane(Plane::new(ax3)));
+            }
+        }
+    }
+    s_arc
+}
+
 /// Compute signed volume of a closed shape.
 fn shape_volume(s: &Shape) -> f64 {
     brep_gprop::volume_properties(s, false, false)
@@ -3837,6 +3857,7 @@ pub(crate) fn apply_var_rad_planar_direct(
         let (Some(s_arc), _) = brep_tool::surface(old_f) else {
             return Err(Error::Construction("missing surface on planar face"));
         };
+        let s_arc = canonical_right_handed_surface(s_arc);
         let old_ori = old_f.as_shape().orientation();
         let nf = bb.make_face(Some(s_arc.clone()), TOL);
 
@@ -4960,6 +4981,7 @@ fn apply_closed_extruded_wall_on_surface_direct(
         let (Some(s_arc), _) = brep_tool::surface(old_f) else {
             return Err(Error::Construction("missing surface on side face"));
         };
+        let s_arc = canonical_right_handed_surface(s_arc);
         let old_ori = old_f.as_shape().orientation();
         let nf = bb.make_face(Some(s_arc.clone()), TOL);
 
@@ -5851,6 +5873,7 @@ pub(crate) fn apply_concave_crease_into_rounds_direct(
         let (Some(s_arc), _) = brep_tool::surface(old_f) else {
             return Err(Error::Construction("missing surface on face"));
         };
+        let s_arc = canonical_right_handed_surface(s_arc);
         let old_ori = old_f.as_shape().orientation();
         let nf = bb.make_face(Some(s_arc.clone()), TOL);
 
@@ -6830,6 +6853,7 @@ pub(crate) fn apply_var_rad_plane_cyl_open_direct(
         let (Some(s_arc), _) = brep_tool::surface(old_f) else {
             return Err(Error::Construction("missing surface on face"));
         };
+        let s_arc = canonical_right_handed_surface(s_arc);
         let old_ori = old_f.as_shape().orientation();
         let nf = bb.make_face(Some(s_arc.clone()), TOL);
 
@@ -7616,6 +7640,7 @@ fn apply_open_single_seg_sections_direct(
         let (Some(s_arc), _) = brep_tool::surface(old_f) else {
             return Err(Error::Construction("missing surface on face"));
         };
+        let s_arc = canonical_right_handed_surface(s_arc);
         let old_ori = old_f.as_shape().orientation();
         let nf = bb.make_face(Some(s_arc.clone()), TOL);
 
@@ -8099,6 +8124,7 @@ fn apply_closed_sections_direct(
         let (Some(s_arc), _) = brep_tool::surface(old_f) else {
             return Err(Error::Construction("missing surface on rolling-ball face"));
         };
+        let s_arc = canonical_right_handed_surface(s_arc);
         let old_ori = old_f.as_shape().orientation();
         let nf = bb.make_face(Some(s_arc.clone()), TOL);
 
@@ -8902,6 +8928,7 @@ fn apply_open_planar_wall_chain_direct(
         let (Some(s_arc), _) = brep_tool::surface(old_f) else {
             return Err(Error::Construction("missing surface on face"));
         };
+        let s_arc = canonical_right_handed_surface(s_arc);
         let old_ori = old_f.as_shape().orientation();
         let nf = bb.make_face(Some(s_arc.clone()), TOL);
 
@@ -9168,6 +9195,7 @@ fn apply_open_planar_wall_chain_direct(
             return Err(Error::Construction("cap wedge loop did not close"));
         }
 
+        let s_cap = canonical_right_handed_surface(s_cap);
         let nf = bb.make_face(Some(s_cap.clone()), TOL);
         attach_accurate_pcurve_on_face(&bb, e_arc, &nf, s_cap.as_ref(), None)?;
         attach_accurate_pcurve_on_face(&bb, e1_stub, &nf, s_cap.as_ref(), None)?;
