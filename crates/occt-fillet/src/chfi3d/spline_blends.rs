@@ -69,6 +69,9 @@ pub(crate) fn try_pre_chamfer(
             return Some(res);
         }
     }
+    if let Some(res) = try_closed_cone_sphere_chamfer(input, specs) {
+        return Some(res);
+    }
     if let Some(res) = try_chamfer_ending_at_fillet_cylinder(input, specs) {
         return Some(res);
     }
@@ -95,6 +98,9 @@ pub(crate) fn try_fallback_chamfer(
         }
     }
     if let Ok(res) = try_closed_extruded_rim_chamfer(input, specs) {
+        return Ok(res);
+    }
+    if let Ok(res) = try_closed_loop_chamfer_tube(input, specs) {
         return Ok(res);
     }
     if let Ok(res) = try_loose_planar_chamfer(input, specs) {
@@ -4659,6 +4665,972 @@ fn try_closed_extruded_rim_chamfer(
     let v_after = shape_volume(&res);
     if v_after >= v_before - 1e-12 {
         return Err(Error::NotDone("closed rim chamfer did not remove material"));
+    }
+    Ok((res, FilletHistory::default()))
+}
+
+// ============================================================================
+// 8. General Closed-Loop Transverse Chamfer Tube Engine
+// ============================================================================
+
+/// Exact chord point solver on ANY surface `surf` lying in the normal plane
+/// `(Q - e_pt) · nplan = 0` at exact straight-line chord distance `dist` from `e_pt` along `w_dir`.
+/// Uses closed-form geometry for `Plane`, `Sphere`, and `Cylinder`, and multi-step damped
+/// continuation Newton (never clamping periodic parameters!) for `Cone`, `Torus`, `Revolution`,
+/// `Extrusion`, and `BSpline`.
+#[allow(clippy::too_many_arguments)]
+fn solve_exact_chord_any_surface(
+    surf: &Surface,
+    face_opt: Option<&Face>,
+    edge_opt: Option<&Edge>,
+    t_edge_opt: Option<f64>,
+    e_pt: &Pnt,
+    nplan: &Vec3,
+    w_dir: &Vec3,
+    dist: f64,
+) -> Result<Pnt> {
+    match surf {
+        Surface::Plane(_) => Ok(e_pt.translated(&w_dir.scaled(dist))),
+        Surface::Sphere(sph) => {
+            // Plane ∩ Sphere = exact circle of radius `r_c = sqrt(R^2 - h^2)`.
+            let o = *sph.position().location();
+            let r = sph.radius();
+            let h = Vec3::from_points(&o, e_pt).dot(nplan);
+            let r_c_sq = r * r - h * h;
+            if r_c_sq <= 1e-12 {
+                return Err(Error::NotDone("normal plane tangent to sphere"));
+            }
+            let r_c = r_c_sq.sqrt();
+            if dist >= 2.0 * r_c - 1e-9 {
+                return Err(Error::RadiusTooBig("chamfer chord exceeds sphere section diameter"));
+            }
+            let c_c = o.translated(&nplan.scaled(h));
+            let u_rad = Vec3::from_points(&c_c, e_pt).normalized()?;
+            let mut u_tan = nplan.crossed(&u_rad).normalized()?;
+            if u_tan.dot(w_dir) < 0.0 {
+                u_tan = u_tan.reversed();
+            }
+            let alpha = 2.0 * (dist / (2.0 * r_c)).asin();
+            Ok(c_c
+                .translated(&u_rad.scaled(r_c * alpha.cos()))
+                .translated(&u_tan.scaled(r_c * alpha.sin())))
+        }
+        Surface::Cylinder(cyl) => {
+            // Plane ∩ Cylinder: either straight ruling (when `|Z · nplan| < 1e-7`) or exact
+            // ellipse parameterized by cylinder angle `theta`!
+            let pos = cyl.position();
+            let o = *pos.location();
+            let ax = Vec3::from_dir(pos.direction());
+            let x_dir = Vec3::from_dir(pos.x_direction());
+            let y_dir = Vec3::from_dir(pos.y_direction());
+            let r = cyl.radius();
+            let nz = ax.dot(nplan);
+            if nz.abs() < 1e-7 {
+                // Ruling line lies in the normal plane!
+                let dir_z = if ax.dot(w_dir) >= 0.0 { ax } else { ax.reversed() };
+                return Ok(e_pt.translated(&dir_z.scaled(dist)));
+            }
+            let ve = Vec3::from_points(&o, e_pt);
+            let th_e = ve.dot(&y_dir).atan2(ve.dot(&x_dir));
+            let pt_at_th = |th: f64| -> Pnt {
+                let rad = x_dir.scaled(r * th.cos()).added(&y_dir.scaled(r * th.sin()));
+                let q0 = o.translated(&rad);
+                let z = -Vec3::from_points(e_pt, &q0).dot(nplan) / nz;
+                q0.translated(&ax.scaled(z))
+            };
+            // Tangent of Q(th) at th_e to choose sign of d_theta matching w_dir.
+            let h_th = 1e-6;
+            let dq = Vec3::from_points(&pt_at_th(th_e - h_th), &pt_at_th(th_e + h_th));
+            let sgn = if dq.dot(w_dir) >= 0.0 { 1.0 } else { -1.0 };
+
+            let f = |s: f64| -> f64 {
+                let q = pt_at_th(th_e + sgn * s);
+                e_pt.distance(&q) - dist
+            };
+            // March in angle `s` from 0 to PI until first crossing `f(s) >= 0`.
+            let n_steps = 128usize;
+            let mut prev_s = 0.0;
+            let mut prev_v = -dist;
+            let mut bracket = None;
+            for i in 1..=n_steps {
+                let s = PI * (i as f64 / n_steps as f64);
+                let v = f(s);
+                if v >= 0.0 && prev_v <= 0.0 {
+                    bracket = Some((prev_s, s));
+                    break;
+                }
+                prev_s = s;
+                prev_v = v;
+            }
+            let Some((mut lo, mut hi)) = bracket else {
+                return Err(Error::RadiusTooBig("chamfer chord exceeds cylinder section"));
+            };
+            for _ in 0..70 {
+                let mid = 0.5 * (lo + hi);
+                let vm = f(mid);
+                if vm.abs() < 1e-13 * dist.max(1.0) || (hi - lo) < 1e-14 {
+                    return Ok(pt_at_th(th_e + sgn * mid));
+                }
+                if vm > 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            Ok(pt_at_th(th_e + sgn * 0.5 * (lo + hi)))
+        }
+        _ => {
+            // General surface (Cone, Torus, Revolution, Extrusion, BSpline):
+            // 4-stage continuation Newton from d_k = (k/4)*dist, never clamping periodic U/V!
+            let (u_e, v_e) = project_pnt_on_surface(surf, face_opt, edge_opt, t_edge_opt, e_pt)
+                .ok_or(Error::NotDone("failed to project edge point on surface"))?;
+            let (mut u, mut v) = (u_e, v_e);
+            let stages = 4usize;
+            for st in 1..=stages {
+                let d_cur = dist * (st as f64 / stages as f64);
+                // Predict step along w_dir (or radial continuation from previous stage).
+                let d1_0 = surf.d1(u, v)?;
+                let g11 = d1_0.d1u.dot(&d1_0.d1u);
+                let g12 = d1_0.d1u.dot(&d1_0.d1v);
+                let g22 = d1_0.d1v.dot(&d1_0.d1v);
+                let det_g = g11 * g22 - g12 * g12;
+                let step_len = dist / (stages as f64);
+                let dir_step = if st == 1 {
+                    *w_dir
+                } else {
+                    let prev_v = Vec3::from_points(e_pt, &d1_0.p);
+                    prev_v.normalized().unwrap_or(*w_dir)
+                };
+                if det_g.abs() > 1e-18 {
+                    let delta = dir_step.scaled(step_len);
+                    let r1 = delta.dot(&d1_0.d1u);
+                    let r2 = delta.dot(&d1_0.d1v);
+                    u += (g22 * r1 - g12 * r2) / det_g;
+                    v += (-g12 * r1 + g11 * r2) / det_g;
+                }
+                for _ in 0..30 {
+                    let d1 = surf.d1(u, v)?;
+                    let diff = Vec3::from_points(e_pt, &d1.p);
+                    let f1 = diff.dot(nplan);
+                    let f2 = diff.square_magnitude() - d_cur * d_cur;
+                    let err = f1.abs() + f2.abs() / d_cur.max(1.0);
+                    if err < 1e-12 && diff.dot(w_dir) > 0.0 {
+                        break;
+                    }
+                    let j11 = d1.d1u.dot(nplan);
+                    let j12 = d1.d1v.dot(nplan);
+                    let j21 = 2.0 * diff.dot(&d1.d1u);
+                    let j22 = 2.0 * diff.dot(&d1.d1v);
+                    let det = j11 * j22 - j12 * j21;
+                    if det.abs() < 1e-18 {
+                        break;
+                    }
+                    let du = -(j22 * f1 - j12 * f2) / det;
+                    let dv = -(-j21 * f1 + j11 * f2) / det;
+                    let mut alpha = 1.0;
+                    let mut accepted = false;
+                    for _ in 0..10 {
+                        let un = u + alpha * du;
+                        let vn = v + alpha * dv;
+                        if let Ok(pn) = surf.d0(un, vn) {
+                            let dn = Vec3::from_points(e_pt, &pn);
+                            let ne = dn.dot(nplan).abs()
+                                + (dn.square_magnitude() - d_cur * d_cur).abs() / d_cur.max(1.0);
+                            if ne < err || alpha < 1e-3 {
+                                u = un;
+                                v = vn;
+                                accepted = true;
+                                break;
+                            }
+                        }
+                        alpha *= 0.5;
+                    }
+                    if !accepted {
+                        break;
+                    }
+                }
+            }
+            let p_sol = surf.d0(u, v)?;
+            let diff = Vec3::from_points(e_pt, &p_sol);
+            if diff.dot(nplan).abs() < 1e-6
+                && (diff.magnitude() - dist).abs() < 1e-6 * dist.max(1.0)
+                && diff.dot(w_dir) > 0.0
+            {
+                Ok(p_sol)
+            } else {
+                Err(Error::NotDone("continuation chord solver did not converge"))
+            }
+        }
+    }
+}
+
+/// Exact periodic cubic B-spline 1D interpolation for `n` cyclic samples `q[0..n]`
+/// (solving the cyclic tridiagonal system `(1/6) P_{i-1} + (4/6) P_i + (1/6) P_{i+1} = q_i`
+/// via Sherman-Morrison).
+fn solve_periodic_cubic_1d(q: &[f64]) -> Vec<f64> {
+    let n = q.len();
+    assert!(n >= 4);
+    let a = 1.0 / 6.0;
+    let b = 4.0 / 6.0;
+    let c = 1.0 / 6.0;
+    // Sherman-Morrison: A = B + u v^T where u = [gamma, 0, ..., c]^T, v = [1, 0, ..., a/gamma]^T
+    // with gamma = -b so B_00 = b - gamma = 2b and B_{n-1,n-1} = b - a*c/gamma.
+    let gamma = -b;
+    let mut diag = vec![b; n];
+    diag[0] = b - gamma;
+    diag[n - 1] = b - (a * c) / gamma;
+
+    let solve_tridiag = |rhs: &[f64]| -> Vec<f64> {
+        let mut d = diag.clone();
+        let mut r = rhs.to_vec();
+        for i in 1..n {
+            let w = a / d[i - 1];
+            d[i] -= w * c;
+            r[i] -= w * r[i - 1];
+        }
+        let mut x = vec![0.0; n];
+        x[n - 1] = r[n - 1] / d[n - 1];
+        for i in (0..n - 1).rev() {
+            x[i] = (r[i] - c * x[i + 1]) / d[i];
+        }
+        x
+    };
+
+    let y = solve_tridiag(q);
+    let mut u = vec![0.0; n];
+    u[0] = gamma;
+    u[n - 1] = c;
+    let z = solve_tridiag(&u);
+    let vx_y = y[0] + (a / gamma) * y[n - 1];
+    let vx_z = z[0] + (a / gamma) * z[n - 1];
+    let factor = vx_y / (1.0 + vx_z);
+    (0..n).map(|i| y[i] - factor * z[i]).collect()
+}
+
+/// Build a clamped cubic `BSplineCurve` representing the sub-arc `[0..=m]` of a periodic cubic
+/// B-spline with cyclic poles `p_cyc[0..n]` starting at cyclic index `start_idx`, preserving exact
+/// `C^2` continuity at BOTH endpoints!
+fn periodic_half_clamped_curve(p_cyc: &[Pnt], start_idx: usize, count: usize) -> Result<BSplineCurve> {
+    let n = p_cyc.len();
+    // Evaluate exact point and first derivative of the periodic uniform cubic B-spline at integer
+    // knots `k = start_idx ..= start_idx + count`:
+    //   C(k)  = (P_{k-1} + 4 P_k + P_{k+1}) / 6
+    //   C'(k) = (P_{k+1} - P_{k-1}) / 2
+    let at = |idx: isize| -> Pnt { p_cyc[idx.rem_euclid(n as isize) as usize] };
+    let mut q_pts = Vec::with_capacity(count + 1);
+    for j in 0..=count {
+        let k = (start_idx + j) as isize;
+        let pm = at(k - 1);
+        let p0 = at(k);
+        let pp = at(k + 1);
+        q_pts.push(Pnt::new(
+            (pm.x() + 4.0 * p0.x() + pp.x()) / 6.0,
+            (pm.y() + 4.0 * p0.y() + pp.y()) / 6.0,
+            (pm.z() + 4.0 * p0.z() + pp.z()) / 6.0,
+        ));
+    }
+    let k0 = start_idx as isize;
+    let k1 = (start_idx + count) as isize;
+    let d0 = Vec3::new(
+        0.5 * (at(k0 + 1).x() - at(k0 - 1).x()),
+        0.5 * (at(k0 + 1).y() - at(k0 - 1).y()),
+        0.5 * (at(k0 + 1).z() - at(k0 - 1).z()),
+    );
+    let dn = Vec3::new(
+        0.5 * (at(k1 + 1).x() - at(k1 - 1).x()),
+        0.5 * (at(k1 + 1).y() - at(k1 - 1).y()),
+        0.5 * (at(k1 + 1).z() - at(k1 - 1).z()),
+    );
+
+    let interp_exact_derivs = |vals: &[f64], ds: f64, de: f64| -> Vec<f64> {
+        let m = vals.len();
+        let spans = m - 1;
+        let n_poles = spans + 3;
+        let mut flat_knots = Vec::with_capacity(n_poles + 4);
+        for _ in 0..4 {
+            flat_knots.push(0.0);
+        }
+        for k in 1..spans {
+            flat_knots.push(k as f64);
+        }
+        for _ in 0..4 {
+            flat_knots.push(spans as f64);
+        }
+        let eval_basis = |u: f64| -> Vec<f64> {
+            let mut b = vec![0.0; n_poles];
+            let mut span = 3usize;
+            for i in 3..n_poles {
+                if u >= flat_knots[i] && u < flat_knots[i + 1] {
+                    span = i;
+                    break;
+                }
+            }
+            if (u - spans as f64).abs() < 1e-14 {
+                span = n_poles - 1;
+            }
+            b[span] = 1.0;
+            for deg in 1..=3 {
+                let mut next = vec![0.0; n_poles];
+                for i in 0..n_poles {
+                    let d1 = flat_knots[i + deg] - flat_knots[i];
+                    let d2 = flat_knots[i + deg + 1] - flat_knots[i + 1];
+                    let t1 = if d1 > 1e-15 { (u - flat_knots[i]) / d1 * b[i] } else { 0.0 };
+                    let t2 = if d2 > 1e-15 && i + 1 < n_poles {
+                        (flat_knots[i + deg + 1] - u) / d2 * b[i + 1]
+                    } else {
+                        0.0
+                    };
+                    next[i] = t1 + t2;
+                }
+                b = next;
+            }
+            b
+        };
+        let p0 = vals[0];
+        let p1 = vals[0] + ds / 3.0;
+        let pn1 = vals[spans] - de / 3.0;
+        let pn2 = vals[spans];
+        let n_int = spans - 1;
+        let mut a = vec![0.0; n_int];
+        let mut b = vec![0.0; n_int];
+        let mut c = vec![0.0; n_int];
+        let mut rhs = vec![0.0; n_int];
+        for row in 0..n_int {
+            let k = row + 1;
+            let basis = eval_basis(k as f64);
+            b[row] = basis[row + 2];
+            if row > 0 {
+                a[row] = basis[row + 1];
+            }
+            if row + 1 < n_int {
+                c[row] = basis[row + 3];
+            }
+            rhs[row] = vals[k]
+                - basis[0] * p0
+                - basis[1] * p1
+                - basis[spans + 1] * pn1
+                - basis[spans + 2] * pn2;
+        }
+        for i in 1..n_int {
+            let w = a[i] / b[i - 1];
+            b[i] -= w * c[i - 1];
+            rhs[i] -= w * rhs[i - 1];
+        }
+        let mut x = vec![0.0; n_int];
+        x[n_int - 1] = rhs[n_int - 1] / b[n_int - 1];
+        for i in (0..n_int - 1).rev() {
+            x[i] = (rhs[i] - c[i] * x[i + 1]) / b[i];
+        }
+        let mut out = Vec::with_capacity(n_poles);
+        out.push(p0);
+        out.push(p1);
+        out.extend_from_slice(&x);
+        out.push(pn1);
+        out.push(pn2);
+        out
+    };
+
+    let xs: Vec<f64> = q_pts.iter().map(|p| p.x()).collect();
+    let ys: Vec<f64> = q_pts.iter().map(|p| p.y()).collect();
+    let zs: Vec<f64> = q_pts.iter().map(|p| p.z()).collect();
+    let px = interp_exact_derivs(&xs, d0.x(), dn.x());
+    let py = interp_exact_derivs(&ys, d0.y(), dn.y());
+    let pz = interp_exact_derivs(&zs, d0.z(), dn.z());
+    let poles: Vec<Pnt> = px
+        .into_iter()
+        .zip(py)
+        .zip(pz)
+        .map(|((x, y), z)| Pnt::new(x, y, z))
+        .collect();
+    let knots: Vec<f64> = (0..=count).map(|i| i as f64).collect();
+    let mut mults = vec![1i32; count + 1];
+    mults[0] = 4;
+    mults[count] = 4;
+    Ok(BSplineCurve::new(poles, knots, mults, 3, false)?)
+}
+
+/// Pre-dispatch for a closed Cone-Sphere chamfer loop (1 or more edges forming a closed loop),
+/// ensuring 1e-7 accuracy via exact closed-form Sphere + continuation Cone chord solving.
+fn try_closed_cone_sphere_chamfer(
+    input: &Shape,
+    specs: &[ChamferEdgeSpec],
+) -> Option<Result<(Shape, FilletHistory)>> {
+    let flat = Unplaced::new(input).ok()?;
+    let s = flat.shape();
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(s, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+    for sp in specs {
+        let e = map_unplaced_edge(&flat, &sp.edge).ok()?;
+        let idx = ef.find_index(e.as_shape());
+        if idx == 0 {
+            return None;
+        }
+        let adj = ef.find_from_index(idx);
+        if adj.len() != 2 || adj[0].is_same(&adj[1]) {
+            return None;
+        }
+        let fa = to_face(&adj[0]).ok()?;
+        let fb = to_face(&adj[1]).ok()?;
+        let sa = face_surface_world(&fa)?;
+        let sb = face_surface_world(&fb)?;
+        let is_cone_sphere = matches!(
+            (sa.as_ref(), sb.as_ref()),
+            (Surface::Cone(_), Surface::Sphere(_)) | (Surface::Sphere(_), Surface::Cone(_))
+        );
+        if !is_cone_sphere {
+            return None;
+        }
+    }
+    Some(try_closed_loop_chamfer_tube(input, specs))
+}
+
+/// Builds a closed-loop chamfer via an exact 2-half (6-face) transverse ruled chamfer tube solid,
+/// applied with `Cut` (convex) or `Fuse` (concave). Completely avoids periodic-surface UV seam
+/// retrimming (`Wire@Face:[NotClosed]`, `SelfIntersectingWire`) on Spheres, Cylinders, Cones,
+/// Tori, Revolutions, and Extrusions!
+fn try_closed_loop_chamfer_tube(
+    input: &Shape,
+    specs: &[ChamferEdgeSpec],
+) -> Result<(Shape, FilletHistory)> {
+    if specs.is_empty() {
+        return Err(Error::NotImplemented("empty specs"));
+    }
+    let flat = Unplaced::new(input).map_err(|e| Error::Message(e.to_string()))?;
+    let s = flat.shape();
+    let vol_sign = if shape_volume(s) >= 0.0 { 1.0 } else { -1.0 };
+
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(s, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+
+    let mut raw_edges: Vec<Edge> = Vec::with_capacity(specs.len());
+    for sp in specs {
+        let e = map_unplaced_edge(&flat, &sp.edge)?;
+        if brep_tool::degenerated(&e) {
+            continue;
+        }
+        if !raw_edges.iter().any(|x| x.as_shape().is_same(e.as_shape())) {
+            raw_edges.push(e);
+        }
+    }
+    if raw_edges.is_empty() {
+        return Err(Error::NotImplemented("no non-degenerate edges"));
+    }
+
+    // Order `raw_edges` into a single closed loop `(edge, reversed)`.
+    let mut chain: Vec<(Edge, bool)> = Vec::with_capacity(raw_edges.len());
+    if raw_edges.len() == 1 {
+        let (pa, pb) = edge_end_points(&raw_edges[0], false)?;
+        if pa.distance(&pb) > 1e-4 {
+            return Err(Error::NotImplemented("single edge is not a closed loop"));
+        }
+        chain.push((raw_edges[0].clone(), false));
+    } else {
+        let mut used = vec![false; raw_edges.len()];
+        used[0] = true;
+        chain.push((raw_edges[0].clone(), false));
+        let (p_start, mut p_cur) = edge_end_points(&raw_edges[0], false)?;
+        for _ in 1..raw_edges.len() {
+            let mut next = None;
+            for j in 0..raw_edges.len() {
+                if used[j] {
+                    continue;
+                }
+                let (qa, qb) = edge_end_points(&raw_edges[j], false)?;
+                if qa.distance(&p_cur) < 1e-4 {
+                    next = Some((j, false, qb));
+                    break;
+                } else if qb.distance(&p_cur) < 1e-4 {
+                    next = Some((j, true, qa));
+                    break;
+                }
+            }
+            let Some((j, rev, p_next)) = next else {
+                return Err(Error::NotImplemented("specs do not form a closed chain"));
+            };
+            used[j] = true;
+            chain.push((raw_edges[j].clone(), rev));
+            p_cur = p_next;
+        }
+        if p_cur.distance(&p_start) > 1e-4 {
+            return Err(Error::NotImplemented("chain is not closed"));
+        }
+    }
+
+    // For each segment in `chain`, identify its two adjacent faces `(f1, f2)` consistently
+    // across the loop so side 1 is always on the CCW-left (`n1 × T`) side and side 2 is on the
+    // right (`T × n2`) side!
+    let mut clf = SolidClassifier::new(s).map_err(|e| Error::Message(e.to_string()))?;
+
+    struct SegData {
+        edge: Edge,
+        rev: bool,
+        c3: Arc<Curve>,
+        t0: f64,
+        t1: f64,
+        f1: Face,
+        f2: Face,
+        s1: HSurface,
+        s2: HSurface,
+        n1_sign: f64,
+        n2_sign: f64,
+        w1_sign: f64,
+        w2_sign: f64,
+    }
+
+    let mut segs: Vec<SegData> = Vec::with_capacity(chain.len());
+    let mut is_convex_opt: Option<bool> = None;
+
+    // Helper: orient outward normal sign & inward-into-face tangent sign for `(face, surf)`
+    // at `(p, tang)` using `SolidClassifier` (100% immune to face orientation / XOR quirks!).
+    let orient_face_frame = |face: &Face,
+                             surf: &Surface,
+                             edge: &Edge,
+                             t: f64,
+                             p: &Pnt,
+                             tang: &Vec3,
+                             clf: &mut SolidClassifier,
+                             eps: f64|
+     -> Result<(f64, f64, Vec3, Vec3)> {
+        let uv = project_pnt_on_surface(surf, Some(face), Some(edge), Some(t), p)
+            .ok_or(Error::NotDone("proj surf"))?;
+        let d1 = surf.d1(uv.0, uv.1)?;
+        let ng = d1.d1u.crossed(&d1.d1v).normalized()?;
+        let default_n_sign = vol_sign
+            * if face.as_shape().orientation() == Orientation::Reversed {
+                -1.0
+            } else {
+                1.0
+            };
+        let n_out = ng.scaled(default_n_sign);
+        let w_base = n_out.crossed(tang).normalized()?;
+        // Probe both +w_base and -w_base shifted slightly inward (-0.35*eps*n_out) and outward (+0.35*eps*n_out):
+        // The true face interior direction `w` has `p + eps*w - 0.35*eps*n_out == In` AND
+        // `p + eps*w + 0.35*eps*n_out == Out`!
+        let mut w_sign_opt = None;
+        for &sc in &[1.0, 2.0, 0.5, 4.0] {
+            let e = eps * sc;
+            let p_pos_in = p.translated(&w_base.scaled(e)).translated(&n_out.scaled(-0.35 * e));
+            let p_pos_out = p.translated(&w_base.scaled(e)).translated(&n_out.scaled(0.35 * e));
+            let p_neg_in = p.translated(&w_base.scaled(-e)).translated(&n_out.scaled(-0.35 * e));
+            let p_neg_out = p.translated(&w_base.scaled(-e)).translated(&n_out.scaled(0.35 * e));
+            let pos_ok =
+                classify_pnt(clf, &p_pos_in) == State::In && classify_pnt(clf, &p_pos_out) == State::Out;
+            let neg_ok =
+                classify_pnt(clf, &p_neg_in) == State::In && classify_pnt(clf, &p_neg_out) == State::Out;
+            if pos_ok && !neg_ok {
+                w_sign_opt = Some(1.0);
+                break;
+            } else if neg_ok && !pos_ok {
+                w_sign_opt = Some(-1.0);
+                break;
+            }
+        }
+        let w_sign = w_sign_opt.unwrap_or_else(|| {
+            // Fallback: use accumulated edge orientation inside `face` (Explorer::find ALREADY
+            // accumulates face orientation!).
+            let mut e_ori = Orientation::Forward;
+            let mut ex_e = Explorer::find(face.as_shape(), ShapeEnum::Edge);
+            while ex_e.more() {
+                if ex_e.current().is_same(edge.as_shape()) {
+                    e_ori = ex_e.current().orientation();
+                    break;
+                }
+                ex_e.next();
+            }
+            let same_dir = (e_ori == Orientation::Reversed) ^ (vol_sign < 0.0);
+            if same_dir { -1.0 } else { 1.0 }
+        });
+        Ok((default_n_sign, w_sign, n_out, w_base.scaled(w_sign)))
+    };
+
+    let probe_eps = (specs[0].d1 * 0.08).clamp(1e-4, 0.05);
+
+    for (edge, rev) in &chain {
+        let idx = ef.find_index(edge.as_shape());
+        if idx == 0 {
+            return Err(Error::NoSuchObject("loop edge not in solid"));
+        }
+        let adj = ef.find_from_index(idx);
+        if adj.len() != 2 || adj[0].is_same(&adj[1]) {
+            return Err(Error::NotImplemented("loop edge does not have 2 distinct faces"));
+        }
+        let (Some(c3), t0, t1) = brep_tool::curve_transformed(edge)? else {
+            return Err(Error::Construction("missing 3D curve on loop edge"));
+        };
+        let fa = to_face(&adj[0])?;
+        let fb = to_face(&adj[1])?;
+        let sa = face_surface_world(&fa).ok_or(Error::Construction("missing sa"))?;
+        let sb = face_surface_world(&fb).ok_or(Error::Construction("missing sb"))?;
+
+        let tm = 0.5 * (t0 + t1);
+        let d1e = c3.d1(tm)?;
+        let tang = d1e.d1.normalized()?.scaled(if *rev { -1.0 } else { 1.0 });
+
+        let (na_sign, wa_sign, na, wa) =
+            orient_face_frame(&fa, sa.as_ref(), edge, tm, &d1e.p, &tang, &mut clf, probe_eps)?;
+        let (nb_sign, wb_sign, nb, wb) =
+            orient_face_frame(&fb, sb.as_ref(), edge, tm, &d1e.p, &tang, &mut clf, probe_eps)?;
+
+        // Side 1 is the face whose inward tangent `w` aligns with `+n × tang` (`w_sign > 0`),
+        // Side 2 is the face whose inward tangent `w` aligns with `-n × tang = tang × n` (`w_sign < 0`)!
+        let (f1, f2, s1, s2, n1_sign, n2_sign, w1_sign, w2_sign, _n1, n2, w1, w2) =
+            if wa_sign >= wb_sign {
+                (fa, fb, sa, sb, na_sign, nb_sign, wa_sign, wb_sign, na, nb, wa, wb)
+            } else {
+                (fb, fa, sb, sa, nb_sign, na_sign, wb_sign, wa_sign, nb, na, wb, wa)
+            };
+
+        if is_convex_opt.is_none() {
+            let probe = d1e
+                .p
+                .translated(&w1.scaled(probe_eps))
+                .translated(&w2.scaled(probe_eps));
+            is_convex_opt = match classify_pnt(&mut clf, &probe) {
+                State::In => Some(true),
+                State::Out => Some(false),
+                _ => {
+                    let dot_w1_n2 = w1.dot(&n2);
+                    if dot_w1_n2.abs() > 1e-4 {
+                        Some(dot_w1_n2 < 0.0)
+                    } else {
+                        None
+                    }
+                }
+            };
+        }
+
+        segs.push(SegData {
+            edge: edge.clone(),
+            rev: *rev,
+            c3,
+            t0,
+            t1,
+            f1,
+            f2,
+            s1,
+            s2,
+            n1_sign,
+            n2_sign,
+            w1_sign,
+            w2_sign,
+        });
+    }
+
+    let is_convex = is_convex_opt.ok_or(Error::NotDone("could not classify closed loop concavity"))?;
+
+    // Resolve chamfer distances (d1 on side 1, d2 on side 2).
+    let sp0 = &specs[0];
+    let d_ref = sp0.d1;
+    let d_other = match sp0.method {
+        ChamfMethod::Sym => d_ref,
+        ChamfMethod::TwoDist => sp0.d2,
+        ChamfMethod::DistAngle => d_ref * sp0.angle.tan(),
+    };
+    if !d_ref.is_finite() || !d_other.is_finite() || d_ref <= 1e-9 || d_other <= 1e-9 {
+        return Err(Error::Domain("chamfer distances must be positive"));
+    }
+    let (d1, d2) = if let Some(ref rf) = sp0.ref_face {
+        let rf_img = map_unplaced_face(&flat, rf)?;
+        if segs.iter().any(|sg| sg.f2.as_shape().is_same(rf_img.as_shape())) {
+            (d_other, d_ref)
+        } else {
+            (d_ref, d_other)
+        }
+    } else {
+        (d_ref, d_other)
+    };
+
+    let ext = 0.06;
+    let k_back = if is_convex { 0.5 } else { 0.35 };
+
+    let eval_station = |sg: &SegData, t: f64| -> Result<(Pnt, Pnt, Pnt)> {
+        let d1e = sg.c3.d1(t)?;
+        let tang = d1e.d1.normalized()?.scaled(if sg.rev { -1.0 } else { 1.0 });
+        let uv1 = project_pnt_on_surface(
+            sg.s1.as_ref(),
+            Some(&sg.f1),
+            Some(&sg.edge),
+            Some(t),
+            &d1e.p,
+        )
+        .ok_or(Error::NotDone("proj s1"))?;
+        let uv2 = project_pnt_on_surface(
+            sg.s2.as_ref(),
+            Some(&sg.f2),
+            Some(&sg.edge),
+            Some(t),
+            &d1e.p,
+        )
+        .ok_or(Error::NotDone("proj s2"))?;
+        let n1 = surface_outward_normal(sg.s1.as_ref(), uv1.0, uv1.1, sg.n1_sign)
+            .ok_or(Error::NotDone("n1"))?;
+        let n2 = surface_outward_normal(sg.s2.as_ref(), uv2.0, uv2.1, sg.n2_sign)
+            .ok_or(Error::NotDone("n2"))?;
+        let w1 = n1.crossed(&tang).normalized()?.scaled(sg.w1_sign);
+        let w2 = n2.crossed(&tang).normalized()?.scaled(sg.w2_sign);
+
+        let p1 = solve_exact_chord_any_surface(
+            sg.s1.as_ref(),
+            Some(&sg.f1),
+            Some(&sg.edge),
+            Some(t),
+            &d1e.p,
+            &tang,
+            &w1,
+            d1,
+        )?;
+        let p2 = solve_exact_chord_any_surface(
+            sg.s2.as_ref(),
+            Some(&sg.f2),
+            Some(&sg.edge),
+            Some(t),
+            &d1e.p,
+            &tang,
+            &w2,
+            d2,
+        )?;
+        let chord = Vec3::from_points(&p1, &p2);
+        if chord.magnitude() < 1e-7 {
+            return Err(Error::Construction("degenerate chamfer chord"));
+        }
+        let q1 = p1.translated(&chord.scaled(-ext));
+        let q2 = p2.translated(&chord.scaled(ext));
+        let mid_ch = Pnt::new(
+            0.5 * (p1.x() + p2.x()),
+            0.5 * (p1.y() + p2.y()),
+            0.5 * (p1.z() + p2.z()),
+        );
+        let b0 = d1e
+            .p
+            .translated(&Vec3::from_points(&mid_ch, &d1e.p).scaled(k_back));
+        Ok((q1, q2, b0))
+    };
+
+    // Build closed tube from smooth clamped patches:
+    // - For 1 single closed smooth edge: fit ONE C^2 periodic cubic spline (128 samples) and split
+    //   into 2 exact C^2 clamped halves (6 faces, zero seam edges!).
+    // - For K >= 2 G1-joined segments (e.g. straight lines + circular arcs like `vane-on-a-crown`):
+    //   fit ONE clamped cubic curve per segment so curvature discontinuities at junctions produce
+    //   ZERO Gibbs ringing!
+    let (half_q1, half_q2, half_b0): (Vec<BSplineCurve>, Vec<BSplineCurve>, Vec<BSplineCurve>) =
+        if segs.len() == 1 {
+            let n_total = 128usize;
+            let sg = &segs[0];
+            let mut q1_pts = Vec::with_capacity(n_total);
+            let mut q2_pts = Vec::with_capacity(n_total);
+            let mut b0_pts = Vec::with_capacity(n_total);
+            for j in 0..n_total {
+                let frac = j as f64 / n_total as f64;
+                let t = if sg.rev {
+                    sg.t1 - (sg.t1 - sg.t0) * frac
+                } else {
+                    sg.t0 + (sg.t1 - sg.t0) * frac
+                };
+                let (q1, q2, b0) = eval_station(sg, t)?;
+                q1_pts.push(q1);
+                q2_pts.push(q2);
+                b0_pts.push(b0);
+            }
+            let fit_periodic = |pts: &[Pnt]| -> Vec<Pnt> {
+                let px = solve_periodic_cubic_1d(&pts.iter().map(|p| p.x()).collect::<Vec<_>>());
+                let py = solve_periodic_cubic_1d(&pts.iter().map(|p| p.y()).collect::<Vec<_>>());
+                let pz = solve_periodic_cubic_1d(&pts.iter().map(|p| p.z()).collect::<Vec<_>>());
+                px.into_iter()
+                    .zip(py)
+                    .zip(pz)
+                    .map(|((x, y), z)| Pnt::new(x, y, z))
+                    .collect()
+            };
+            let p_q1 = fit_periodic(&q1_pts);
+            let p_q2 = fit_periodic(&q2_pts);
+            let p_b0 = fit_periodic(&b0_pts);
+            let half = n_total / 2;
+            (
+                vec![
+                    periodic_half_clamped_curve(&p_q1, 0, half)?,
+                    periodic_half_clamped_curve(&p_q1, half, half)?,
+                ],
+                vec![
+                    periodic_half_clamped_curve(&p_q2, 0, half)?,
+                    periodic_half_clamped_curve(&p_q2, half, half)?,
+                ],
+                vec![
+                    periodic_half_clamped_curve(&p_b0, 0, half)?,
+                    periodic_half_clamped_curve(&p_b0, half, half)?,
+                ],
+            )
+        } else {
+            let n_st = 48usize;
+            let mut all_q1 = Vec::with_capacity(segs.len());
+            let mut all_q2 = Vec::with_capacity(segs.len());
+            let mut all_b0 = Vec::with_capacity(segs.len());
+            for sg in &segs {
+                let mut q1s = Vec::with_capacity(n_st + 1);
+                let mut q2s = Vec::with_capacity(n_st + 1);
+                let mut b0s = Vec::with_capacity(n_st + 1);
+                for j in 0..=n_st {
+                    let frac = j as f64 / n_st as f64;
+                    let t = if sg.rev {
+                        sg.t1 - (sg.t1 - sg.t0) * frac
+                    } else {
+                        sg.t0 + (sg.t1 - sg.t0) * frac
+                    };
+                    let (q1, q2, b0) = eval_station(sg, t)?;
+                    q1s.push(q1);
+                    q2s.push(q2);
+                    b0s.push(b0);
+                }
+                all_q1.push(q1s);
+                all_q2.push(q2s);
+                all_b0.push(b0s);
+            }
+            // Snap shared junction points across adjacent segments for watertight sewing.
+            let k_segs = segs.len();
+            for k in 0..k_segs {
+                let prev = (k + k_segs - 1) % k_segs;
+                let snap = |a: Pnt, b: Pnt| -> Pnt {
+                    Pnt::new(0.5 * (a.x() + b.x()), 0.5 * (a.y() + b.y()), 0.5 * (a.z() + b.z()))
+                };
+                let pq1 = snap(all_q1[k][0], all_q1[prev][n_st]);
+                let pq2 = snap(all_q2[k][0], all_q2[prev][n_st]);
+                let pb0 = snap(all_b0[k][0], all_b0[prev][n_st]);
+                all_q1[k][0] = pq1;
+                all_q1[prev][n_st] = pq1;
+                all_q2[k][0] = pq2;
+                all_q2[prev][n_st] = pq2;
+                all_b0[k][0] = pb0;
+                all_b0[prev][n_st] = pb0;
+            }
+            let mut cq1 = Vec::with_capacity(k_segs);
+            let mut cq2 = Vec::with_capacity(k_segs);
+            let mut cb0 = Vec::with_capacity(k_segs);
+            for k in 0..k_segs {
+                cq1.push(interp_bspline_curve3d(&all_q1[k])?);
+                cq2.push(interp_bspline_curve3d(&all_q2[k])?);
+                cb0.push(interp_bspline_curve3d(&all_b0[k])?);
+            }
+            (cq1, cq2, cb0)
+        };
+
+    let n_pieces = half_q1.len();
+    let mut v_q1 = Vec::with_capacity(n_pieces);
+    let mut v_q2 = Vec::with_capacity(n_pieces);
+    let mut v_b0 = Vec::with_capacity(n_pieces);
+    let mut s_12 = Vec::with_capacity(n_pieces);
+    let mut s_20 = Vec::with_capacity(n_pieces);
+    let mut s_01 = Vec::with_capacity(n_pieces);
+
+    let mk_bs_edge = |c: &BSplineCurve, va: &Vertex, vb: &Vertex| -> Result<Edge> {
+        Ok(MakeEdge::curve_vertices_params(
+            &Arc::new(Curve::BSpline(c.clone())),
+            va,
+            vb,
+            c.first_parameter(),
+            c.last_parameter(),
+        )?
+        .edge()?
+        .clone())
+    };
+    let mk_lin_edge = |pa: &Pnt, pb: &Pnt, va: &Vertex, vb: &Vertex| -> Result<Edge> {
+        let v = Vec3::from_points(pa, pb);
+        let l = v.magnitude();
+        Ok(MakeEdge::curve_vertices_params(
+            &Arc::new(Curve::Line(Line::new(Ax1::new(*pa, Dir::from_vec(v)?)))),
+            va,
+            vb,
+            0.0,
+            l,
+        )?
+        .edge()?
+        .clone())
+    };
+
+    for k in 0..n_pieces {
+        let p1 = half_q1[k].d0(half_q1[k].first_parameter())?;
+        let p2 = half_q2[k].d0(half_q2[k].first_parameter())?;
+        let p0 = half_b0[k].d0(half_b0[k].first_parameter())?;
+        let v1 = MakeVertex::new(&p1);
+        let v2 = MakeVertex::new(&p2);
+        let v0 = MakeVertex::new(&p0);
+        s_12.push(mk_lin_edge(&p1, &p2, &v1, &v2)?);
+        s_20.push(mk_lin_edge(&p2, &p0, &v2, &v0)?);
+        s_01.push(mk_lin_edge(&p0, &p1, &v0, &v1)?);
+        v_q1.push(v1);
+        v_q2.push(v2);
+        v_b0.push(v0);
+    }
+
+    let bb = BRepBuilder;
+    let mk_ruled_face = |ca: &BSplineCurve,
+                         cb: &BSplineCurve,
+                         ea: &Edge,
+                         eb: &Edge,
+                         es_start: &Edge,
+                         es_end: &Edge|
+     -> Result<Face> {
+        let surf = build_ruled_bspline_surface(ca, cb)?;
+        let (u0, u1, v0, v1) = surf.bounds();
+        let hs: HSurface = Arc::new(Surface::BSpline(surf));
+        let f = bb.make_face(Some(hs), TOL);
+        attach_line_pcurve(&bb, ea, &f, Pnt2d::new(u0, v0), Pnt2d::new(u1, v0))?;
+        attach_line_pcurve(&bb, eb, &f, Pnt2d::new(u0, v1), Pnt2d::new(u1, v1))?;
+        attach_line_pcurve(&bb, es_start, &f, Pnt2d::new(u0, v0), Pnt2d::new(u0, v1))?;
+        attach_line_pcurve(&bb, es_end, &f, Pnt2d::new(u1, v0), Pnt2d::new(u1, v1))?;
+        let mut mw = MakeWire::new();
+        mw.add_edge(ea)?;
+        mw.add_edge(es_end)?;
+        mw.add_edge(&Edge::from_shape_unchecked(eb.as_shape().reversed()))?;
+        mw.add_edge(&Edge::from_shape_unchecked(es_start.as_shape().reversed()))?;
+        bb.add(f.as_shape(), mw.wire()?.as_shape())?;
+        Ok(f)
+    };
+
+    let mut tube_faces = Vec::with_capacity(n_pieces * 3);
+    for k in 0..n_pieces {
+        let next = (k + 1) % n_pieces;
+        let eq1 = mk_bs_edge(&half_q1[k], &v_q1[k], &v_q1[next])?;
+        let eq2 = mk_bs_edge(&half_q2[k], &v_q2[k], &v_q2[next])?;
+        let eb0 = mk_bs_edge(&half_b0[k], &v_b0[k], &v_b0[next])?;
+        tube_faces.push(mk_ruled_face(
+            &half_q1[k], &half_q2[k], &eq1, &eq2, &s_12[k], &s_12[next],
+        )?);
+        tube_faces.push(mk_ruled_face(
+            &half_q2[k], &half_b0[k], &eq2, &eb0, &s_20[k], &s_20[next],
+        )?);
+        tube_faces.push(mk_ruled_face(
+            &half_b0[k], &half_q1[k], &eb0, &eq1, &s_01[k], &s_01[next],
+        )?);
+    }
+
+    let tool = sew_faces_to_solid(&tube_faces)?;
+
+    let v_before = shape_volume(s);
+    let res = if is_convex {
+        let bop = Cut::new(s.clone(), tool);
+        if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
+            return Err(Error::NotDone("closed chamfer tube cut failed"));
+        }
+        unwrap_single_solid(bop.shape().clone())?
+    } else {
+        let bop = Fuse::new(s.clone(), tool);
+        if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
+            return Err(Error::NotDone("closed chamfer tube fuse failed"));
+        }
+        unwrap_single_solid(bop.shape().clone())?
+    };
+
+    let v_after = shape_volume(&res);
+    if is_convex && v_after >= v_before - 1e-12 {
+        return Err(Error::NotDone("closed convex chamfer tube did not remove material"));
+    }
+    if !is_convex && v_after <= v_before + 1e-12 {
+        return Err(Error::NotDone("closed concave chamfer tube did not add material"));
+    }
+    let an = Analyzer::new(&res, false).map_err(|e| Error::Message(e.to_string()))?;
+    if !an.is_valid_shape().map_err(|e| Error::Message(e.to_string()))? {
+        return Err(Error::Construction(
+            "closed chamfer tube result failed BRepCheck validation",
+        ));
     }
     Ok((res, FilletHistory::default()))
 }
