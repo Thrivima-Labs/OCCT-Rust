@@ -579,10 +579,41 @@ impl BeanFaceIntersector {
     }
 
     fn compute_around_exact_intersection(&mut self, ctx: &mut Context) -> Result<()> {
-        let bac = self.my_curve.as_ref().unwrap().clone();
+        let mut bac = self.my_curve.as_ref().unwrap().clone();
         let bas = self.my_surface.as_ref().unwrap().clone();
+        let ca_check = CurveAdaptor::BRep(Box::new(bac.clone()));
+        let mut sa = bas.to_surface();
+        if let Ok(pm) = ca_check.value(0.5 * (self.my_first_parameter + self.my_last_parameter)) {
+            if pm.x().is_finite()
+                && pm.y().is_finite()
+                && pm.z().is_finite()
+                && pm.x().abs().max(pm.y().abs()).max(pm.z().abs()) > 1.0e3
+            {
+                if let Some(gs) = bas.geom_surface() {
+                    let mut tr_to = occt_gp::Trsf::new();
+                    tr_to.set_translation(&occt_gp::Vec3::new(-pm.x(), -pm.y(), -pm.z()));
+                    let mut ts = *bas.trsf();
+                    ts.pre_multiply(&tr_to);
+                    if let Ok(shifted_s) = gs.transformed(&ts) {
+                        if let Ok(gas) = occt_geom::GeomAdaptorSurface::with_bounds(
+                            &std::sync::Arc::new(shifted_s),
+                            bas.first_u_parameter(),
+                            bas.last_u_parameter(),
+                            bas.first_v_parameter(),
+                            bas.last_v_parameter(),
+                            0.0,
+                            0.0,
+                        ) {
+                            let mut tc = *bac.trsf();
+                            tc.pre_multiply(&tr_to);
+                            bac.set_trsf(&tc);
+                            sa = SurfaceAdaptor::Geom(gas);
+                        }
+                    }
+                }
+            }
+        }
         let ca = CurveAdaptor::BRep(Box::new(bac));
-        let sa = bas.to_surface();
         let adc = AdCurve::new(ca.clone())?;
 
         let exact = HInter::perform(&adc, &sa)?;
