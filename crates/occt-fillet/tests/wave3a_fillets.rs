@@ -344,3 +344,97 @@ fn diag_dies_out_both_and_sloped_conic() {
     eprintln!("sloped_rim 4-conic (Bezier, 1 seed) result: done={} err={:?}", mk2.is_done(), mk2.last_error());
 }
 
+#[test]
+fn turned_wall_curved_rim_riding() {
+    use occt_bop::{Cut, Fuse};
+    use occt_prim::api::{MakeBox, MakeOneAxis};
+
+    let drum = MakeOneAxis::cylinder_axes(
+        Ax2::new(
+            Pnt::new(0.0, 0.0, 0.0),
+            Dir::new(0.0, 0.0, 1.0).unwrap(),
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+        8.0,
+        9.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let bar = MakeOneAxis::cylinder_axes(
+        Ax2::new(
+            Pnt::new(-12.0, 0.0, 3.25),
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+            Dir::new(0.0, 1.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+        2.5,
+        24.0,
+    )
+    .solid()
+    .unwrap()
+    .into_shape();
+    let plate = MakeBox::from_corners(&Pnt::new(-12.0, -12.0, -4.0), &Pnt::new(12.0, 12.0, 0.0))
+        .solid()
+        .unwrap()
+        .into_shape();
+
+    // Concave hole rim in turned wall
+    let hole_base =
+        Cut::new(Fuse::new(plate, drum.clone()).shape().clone(), bar.clone()).shape().clone();
+    let pick_hole = Pnt::new(0.0, 8.0, 0.0);
+    let v_p = MakeVertex::new(&pick_hole).into_shape();
+    let e_hole = all_edges(&hole_base)
+        .into_iter()
+        .min_by(|a, b| {
+            let da = DistShapeShape::new(a.as_shape(), &v_p, ExtFlag::Min, ExtAlgo::Grad, 1)
+                .ok()
+                .and_then(|d| d.value().ok())
+                .unwrap_or(1e9);
+            let db = DistShapeShape::new(b.as_shape(), &v_p, ExtFlag::Min, ExtAlgo::Grad, 1)
+                .ok()
+                .and_then(|d| d.value().ok())
+                .unwrap_or(1e9);
+            da.total_cmp(&db)
+        })
+        .unwrap();
+    let mut mk_h = MakeFillet::new(hole_base);
+    mk_h.add_radius(1.5, &e_hole);
+    mk_h.build();
+    assert!(mk_h.is_done(), "turned-wall HOLE failed: {:?}", mk_h.last_error());
+    assert!(
+        occt_gprop::brep_gprop::volume_properties(mk_h.shape().unwrap(), true, false)
+            .unwrap()
+            .mass()
+            > 3825.0
+    );
+
+    // Convex rod root in turned wall
+    let rod_base = Fuse::new(drum, bar).shape().clone();
+    let e_rod = all_edges(&rod_base)
+        .into_iter()
+        .min_by(|a, b| {
+            let da = DistShapeShape::new(a.as_shape(), &v_p, ExtFlag::Min, ExtAlgo::Grad, 1)
+                .ok()
+                .and_then(|d| d.value().ok())
+                .unwrap_or(1e9);
+            let db = DistShapeShape::new(b.as_shape(), &v_p, ExtFlag::Min, ExtAlgo::Grad, 1)
+                .ok()
+                .and_then(|d| d.value().ok())
+                .unwrap_or(1e9);
+            da.total_cmp(&db)
+        })
+        .unwrap();
+    let mut mk_r = MakeFillet::new(rod_base);
+    mk_r.add_radius(1.5, &e_rod);
+    mk_r.build();
+    assert!(mk_r.is_done(), "turned-wall ROD failed: {:?}", mk_r.last_error());
+    assert!(
+        occt_gprop::brep_gprop::volume_properties(mk_r.shape().unwrap(), true, false)
+            .unwrap()
+            .mass()
+            < 1950.0
+    );
+}
+

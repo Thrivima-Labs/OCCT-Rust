@@ -31,7 +31,10 @@ use occt_brepbuilder2::modifier::Unplaced;
 use occt_check::Analyzer;
 use occt_classify::brep_class3d::SolidClassifier;
 use occt_geom::geom2d::{BezierCurve2d, Circle2d, Curve2d, Line2d};
-use occt_geom::{BezierCurve, Circle, Curve, CurveType, GeomSurface, Line, Plane, Surface, SurfaceType};
+use occt_geom::{
+    BezierCurve, Circle, Curve, CurveType, GeomCurve, GeomSurface, Line, Plane, Surface,
+    SurfaceType,
+};
 use occt_gp::{
     elslib, precision, Ax1, Ax2, Ax2d, Ax3, Circ, Dir, Dir2d, Lin, Lin2d, Pln, Pnt, Pnt2d, Vec3,
 };
@@ -54,10 +57,12 @@ use crate::chfi3d::rolling_ball::{
     apply_closed_chamfer_direct, apply_closed_rolling_ball_direct,
     apply_concave_crease_into_rounds_direct, apply_open_chamfer_direct,
     apply_open_rolling_ball_direct, apply_var_rad_planar_direct, apply_var_rad_plane_cyl_direct,
-    apply_var_rad_plane_cyl_open_direct, build_chamfer_tool, build_rolling_ball_tool,
-    build_rolling_ball_tool_to_end_planes, build_smooth_var_rad_planar_tool,
-    build_var_rad_planar_tool, project_pnt_on_surface, sample_var_rad_plane_cyl_sections,
-    skin_sections_to_tool_solid, BlendSection, ConcaveEndPlane, RollingBallSegment,
+    apply_var_rad_plane_cyl_open_direct, build_axisym_hybrid_rim_riding_tool, build_chamfer_tool,
+    build_curved_rim_riding_tool, build_rolling_ball_tool, build_rolling_ball_tool_to_end_planes,
+    build_smooth_var_rad_planar_tool, build_var_rad_planar_tool, project_pnt_on_surface,
+    sample_var_rad_plane_cyl_sections, skin_sections_to_tool_solid,
+    solve_plane_curve_ball_station, BlendSection, ConcaveEndPlane, RimRideStation,
+    RollingBallSegment,
 };
 use crate::chfi3d::polyhedron_fillet::merge_coplanar_planar_faces_by;
 use crate::chfi3d::solid_builder::{
@@ -1062,6 +1067,1111 @@ fn detect_axisym_sharp_rim(
         }
     }
     best.map(|w| w.min(d_s))
+}
+
+/// Extract all dipped sharp-rim sub-curves on wall face `wall_face` where a sharp rim edge
+/// (such as a hole mouth or protruding rod root) dips strictly into the fillet setback band
+/// `0 < height(q) < d_s` without touching any forbidden endpoint `forbid_end_pts`.
+///
+/// Each returned arc is sampled densely (`n_samples` points) from entry (`height == d_s`) to
+/// exit (`height == d_s`) with exact `(point, unit_tangent)`.
+#[allow(clippy::too_many_arguments)]
+fn extract_dipped_sharp_rim_arcs<FN, FW, FH>(
+    current_solid: &Shape,
+    current_vol: f64,
+    ef_map: &IndexedDataMapOfShape<Vec<Shape>>,
+    wall_face: &Face,
+    skip_edges: &[Edge],
+    forbid_end_pts: &[Pnt],
+    wall_normal_at: FN,
+    wall_up_at: FW,
+    height_at: FH,
+    d_s: f64,
+    is_convex: bool,
+    n_samples: usize,
+) -> Vec<Vec<(Pnt, Vec3)>>
+where
+    FN: Fn(&Pnt) -> Option<Vec3>,
+    FW: Fn(&Pnt) -> Option<Vec3>,
+    FH: Fn(&Pnt) -> f64,
+{
+    struct CandEdge {
+        curve: Arc<Curve>,
+        t0: f64,
+        t1: f64,
+        p0: Pnt,
+        p1: Pnt,
+        is_closed: bool,
+    }
+
+    let mut cands: Vec<CandEdge> = Vec::new();
+    let mut seen_e = IndexedMapOfShape::new();
+    let mut ex_e = occt_topo::Explorer::find(wall_face.as_shape(), ShapeEnum::Edge);
+    while ex_e.more() {
+        let e_sh = ex_e.current().clone();
+        ex_e.next();
+        if seen_e.find_index(&e_sh) != 0 {
+            continue;
+        }
+        seen_e.add(&e_sh);
+        let Ok(e) = to_edge(&e_sh) else { continue };
+        if brep_tool::degenerated(&e) {
+            continue;
+        }
+        if skip_edges.iter().any(|se| se.as_shape().is_same(e.as_shape())) {
+            continue;
+        }
+        let Ok((Some(c_w), t0, t1)) = brep_tool::curve_transformed(&e) else {
+            continue;
+        };
+        let (Ok(p0), Ok(p1)) = (c_w.d0(t0), c_w.d0(t1)) else {
+            continue;
+        };
+        if forbid_end_pts
+            .iter()
+            .any(|fp| p0.distance(fp) < 1e-3 || p1.distance(fp) < 1e-3)
+        {
+            continue;
+        }
+        // Check if any point on this edge dips into `0 < h < d_s - 1e-4`.
+        let n_chk = 48usize;
+        let mut h_min = f64::INFINITY;
+        let mut q_min = p0;
+        let mut has_any_below_zero = false;
+        for i in 0..=n_chk {
+            let t = t0 + (t1 - t0) * (i as f64 / n_chk as f64);
+            let Ok(q) = c_w.d0(t) else { continue };
+            let h = height_at(&q);
+            if h < 1e-4 {
+                has_any_below_zero = true;
+            }
+            if h < h_min {
+                h_min = h;
+                q_min = q;
+            }
+        }
+        if has_any_below_zero || h_min >= d_s - 1e-4 {
+            continue;
+        }
+        // Verify sharp rim concavity sign against neighbor face across `e`.
+        let eidx = ef_map.find_index(e.as_shape());
+        if eidx == 0 {
+            continue;
+        }
+        let mut valid_rim = false;
+        if let (Some(n_s), Some(w_s)) = (wall_normal_at(&q_min), wall_up_at(&q_min)) {
+            for adj_f in ef_map.find_from_index(eidx) {
+                if adj_f.is_same(wall_face.as_shape()) {
+                    continue;
+                }
+                let Some(n_nbr) =
+                    face_outward_normal_at_pnt(current_solid, current_vol, adj_f, &q_min)
+                else {
+                    continue;
+                };
+                if n_s.dot(&n_nbr).abs() >= 1.0 - 1e-3 {
+                    continue;
+                }
+                let d_w = n_nbr.dot(&w_s);
+                if (!is_convex && d_w > 1e-4) || (is_convex && d_w < -1e-4) {
+                    valid_rim = true;
+                    break;
+                }
+            }
+        }
+        if valid_rim {
+            let is_closed = p0.distance(&p1) < 1e-4;
+            cands.push(CandEdge { curve: c_w, t0, t1, p0, p1, is_closed });
+        }
+    }
+
+    if cands.is_empty() {
+        return Vec::new();
+    }
+
+    // Group connected candidate edges into ordered chains `(curve, t0, t1, reversed)`.
+    let mut used = vec![false; cands.len()];
+    let mut chains: Vec<(Vec<(Arc<Curve>, f64, f64, bool)>, bool)> = Vec::new();
+    for i in 0..cands.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        if cands[i].is_closed {
+            chains.push((vec![(cands[i].curve.clone(), cands[i].t0, cands[i].t1, false)], true));
+            continue;
+        }
+        let mut segs = vec![(cands[i].curve.clone(), cands[i].t0, cands[i].t1, false)];
+        let mut head = cands[i].p0;
+        let mut tail = cands[i].p1;
+        // Extend forward
+        loop {
+            let mut found = None;
+            for j in 0..cands.len() {
+                if used[j] || cands[j].is_closed {
+                    continue;
+                }
+                if tail.distance(&cands[j].p0) < 1e-3 {
+                    found = Some((j, false, cands[j].p1));
+                    break;
+                } else if tail.distance(&cands[j].p1) < 1e-3 {
+                    found = Some((j, true, cands[j].p0));
+                    break;
+                }
+            }
+            if let Some((j, rev, new_tail)) = found {
+                used[j] = true;
+                segs.push((cands[j].curve.clone(), cands[j].t0, cands[j].t1, rev));
+                tail = new_tail;
+            } else {
+                break;
+            }
+        }
+        // Extend backward
+        loop {
+            let mut found = None;
+            for j in 0..cands.len() {
+                if used[j] || cands[j].is_closed {
+                    continue;
+                }
+                if head.distance(&cands[j].p1) < 1e-3 {
+                    found = Some((j, false, cands[j].p0));
+                    break;
+                } else if head.distance(&cands[j].p0) < 1e-3 {
+                    found = Some((j, true, cands[j].p1));
+                    break;
+                }
+            }
+            if let Some((j, rev, new_head)) = found {
+                used[j] = true;
+                segs.insert(0, (cands[j].curve.clone(), cands[j].t0, cands[j].t1, rev));
+                head = new_head;
+            } else {
+                break;
+            }
+        }
+        let closed = head.distance(&tail) < 1e-3;
+        chains.push((segs, closed));
+    }
+
+    let mut out_arcs: Vec<Vec<(Pnt, Vec3)>> = Vec::new();
+    for (segs, is_closed) in chains {
+        let m = segs.len();
+        let eval_u = |u_raw: f64| -> Option<(Pnt, Vec3)> {
+            let m_f = m as f64;
+            let u = if is_closed {
+                u_raw.rem_euclid(m_f)
+            } else {
+                u_raw.clamp(0.0, m_f)
+            };
+            let idx = (u.floor() as usize).min(m - 1);
+            let frac = (u - idx as f64).clamp(0.0, 1.0);
+            let (ref c, t0, t1, rev) = segs[idx];
+            let t = if rev {
+                t1 + (t0 - t1) * frac
+            } else {
+                t0 + (t1 - t0) * frac
+            };
+            let d1 = c.d1(t).ok()?;
+            let mut tan = d1.d1.normalized().ok()?;
+            if rev {
+                tan = tan.reversed();
+            }
+            Some((d1.p, tan))
+        };
+
+        let n_scan = 128 * m;
+        // For closed loops, start scan at global height maximum so dipped arcs never wrap!
+        let mut u_base = 0.0;
+        if is_closed {
+            let mut best_h = f64::NEG_INFINITY;
+            for k in 0..n_scan {
+                let u = (m as f64) * (k as f64 / n_scan as f64);
+                if let Some((q, _)) = eval_u(u) {
+                    let h = height_at(&q);
+                    if h > best_h {
+                        best_h = h;
+                        u_base = u;
+                    }
+                }
+            }
+            if best_h <= d_s {
+                // Entire closed rim lies below d_s — skip (not a partial dip).
+                continue;
+            }
+        }
+
+        let eval_shifted = |s: f64| -> Option<(Pnt, Vec3)> { eval_u(u_base + s) };
+        let mut hs = Vec::with_capacity(n_scan + 1);
+        for k in 0..=n_scan {
+            let s = (m as f64) * (k as f64 / n_scan as f64);
+            let h = eval_shifted(s).map(|(q, _)| height_at(&q)).unwrap_or(d_s + 1.0);
+            hs.push((s, h));
+        }
+
+        let refine_crossing = |mut a: f64, mut b: f64| -> f64 {
+            let fa = eval_shifted(a).map(|(q, _)| height_at(&q) - d_s).unwrap_or(0.0);
+            for _ in 0..55 {
+                let mid = 0.5 * (a + b);
+                let fm = eval_shifted(mid).map(|(q, _)| height_at(&q) - d_s).unwrap_or(0.0);
+                if fm.abs() < 1e-14 || (b - a).abs() < 1e-14 {
+                    return mid;
+                }
+                if fa * fm <= 0.0 {
+                    b = mid;
+                } else {
+                    a = mid;
+                }
+            }
+            0.5 * (a + b)
+        };
+
+        let mut k = 0usize;
+        while k < n_scan {
+            if hs[k].1 >= d_s && hs[k + 1].1 < d_s {
+                let s_enter = refine_crossing(hs[k].0, hs[k + 1].0);
+                let mut k_end = k + 1;
+                while k_end < n_scan && hs[k_end].1 < d_s {
+                    k_end += 1;
+                }
+                if k_end <= n_scan && hs[k_end].1 >= d_s {
+                    let s_exit = refine_crossing(hs[k_end - 1].0, hs[k_end].0);
+                    if s_exit > s_enter + 1e-5 {
+                        // Resample uniformly by 3D arc length so multi-edge arcs (e.g., split
+                        // at a cylinder seam) are symmetric and evenly spaced.
+                        let n_dense = (n_samples * 8).max(256);
+                        let mut dense_s = Vec::with_capacity(n_dense + 1);
+                        let mut dense_l = Vec::with_capacity(n_dense + 1);
+                        let mut dense_ok = true;
+                        let mut prev_q = Pnt::new(0.0, 0.0, 0.0);
+                        let mut acc_l = 0.0;
+                        for j in 0..=n_dense {
+                            let s = s_enter + (s_exit - s_enter) * (j as f64 / n_dense as f64);
+                            if let Some((q, _)) = eval_shifted(s) {
+                                if j > 0 {
+                                    acc_l += prev_q.distance(&q);
+                                }
+                                prev_q = q;
+                                dense_s.push(s);
+                                dense_l.push(acc_l);
+                            } else {
+                                dense_ok = false;
+                                break;
+                            }
+                        }
+                        if dense_ok && acc_l > 1e-6 {
+                            let mut pts = Vec::with_capacity(n_samples + 1);
+                            let mut ok = true;
+                            let mut cur = 0usize;
+                            for j in 0..=n_samples {
+                                let target_l = acc_l * (j as f64 / n_samples as f64);
+                                while cur + 1 < n_dense && dense_l[cur + 1] < target_l {
+                                    cur += 1;
+                                }
+                                let seg_l = (dense_l[cur + 1] - dense_l[cur]).max(1e-15);
+                                let f = ((target_l - dense_l[cur]) / seg_l).clamp(0.0, 1.0);
+                                let s = if j == 0 {
+                                    s_enter
+                                } else if j == n_samples {
+                                    s_exit
+                                } else {
+                                    dense_s[cur] + (dense_s[cur + 1] - dense_s[cur]) * f
+                                };
+                                if let Some(qt) = eval_shifted(s) {
+                                    pts.push(qt);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok && pts.len() >= 5 {
+                                out_arcs.push(pts);
+                            }
+                        }
+                    }
+                }
+                k = k_end;
+            } else {
+                k += 1;
+            }
+        }
+    }
+    out_arcs
+}
+
+/// Try to build a 3D curved sharp rim-riding (`SurfRst`) tool solid for a straight `PlanarPlanar`
+/// constant-radius fillet when one planar face (`F_short`) has a hole mouth or protruding rod root
+/// dipping into the fillet setback band (e.g., `fillets/rides-a-hole-rim`, `fillets/rides-a-rod-root`).
+#[allow(clippy::too_many_arguments)]
+fn try_build_planar_curved_rim_riding_tool(
+    current_solid: &Shape,
+    current_vol: f64,
+    clf: &mut SolidClassifier,
+    p0: &Pnt,
+    p1: &Pnt,
+    u_e: &Dir,
+    len: f64,
+    n1: &Vec3,
+    n2: &Vec3,
+    w1: &Vec3,
+    w2: &Vec3,
+    d1: f64,
+    d2: f64,
+    r: f64,
+    f1_fp: &FaceFingerprint,
+    f2_fp: &FaceFingerprint,
+    is_convex: bool,
+) -> Result<Option<(Shape, Vec<Shape>, bool)>> {
+    let ue_v = Vec3::from_dir(u_e);
+    let mut ef_map: IndexedDataMapOfShape<Vec<Shape>> = IndexedDataMapOfShape::new();
+    top_exp::map_shapes_and_ancestors(current_solid, ShapeEnum::Edge, ShapeEnum::Face, &mut ef_map);
+
+    let find_face_and_spine = |fp: &FaceFingerprint| -> Option<(Face, Edge)> {
+        let mut ex_f = occt_topo::Explorer::find(current_solid, ShapeEnum::Face);
+        while ex_f.more() {
+            if let Ok(f) = to_face(ex_f.current()) {
+                if FaceFingerprint::from_face(&f).matches(fp) {
+                    let mut ex_e = occt_topo::Explorer::find(f.as_shape(), ShapeEnum::Edge);
+                    while ex_e.more() {
+                        if let Ok(e) = to_edge(ex_e.current()) {
+                            let (va, vb) = top_exp::vertices(&e, false);
+                            let pa = brep_tool::pnt(&va);
+                            let pb = brep_tool::pnt(&vb);
+                            if (pa.distance(p0) < 1e-3 && pb.distance(p1) < 1e-3)
+                                || (pa.distance(p1) < 1e-3 && pb.distance(p0) < 1e-3)
+                            {
+                                return Some((f, e));
+                            }
+                        }
+                        ex_e.next();
+                    }
+                }
+            }
+            ex_f.next();
+        }
+        None
+    };
+
+    // Check which side (1 or 2) has dipped curved sharp rim arc(s).
+    let mut found_side: Option<(usize, Vec<Vec<(Pnt, Vec3)>>)> = None;
+    for (side, fp, n_s, w_s, d_s) in [
+        (1usize, f1_fp, *n1, *w1, d1),
+        (2usize, f2_fp, *n2, *w2, d2),
+    ] {
+        let Some((wall_f, spine_e)) = find_face_and_spine(fp) else { continue };
+        let arcs = extract_dipped_sharp_rim_arcs(
+            current_solid,
+            current_vol,
+            &ef_map,
+            &wall_f,
+            &[spine_e],
+            &[*p0, *p1],
+            |_| Some(n_s),
+            |_| Some(w_s),
+            |q| Vec3::from_points(p0, q).dot(&w_s),
+            d_s,
+            is_convex,
+            64,
+        );
+        if !arcs.is_empty() {
+            found_side = Some((side, arcs));
+            break;
+        }
+    }
+
+    let Some((short_side, raw_arcs)) = found_side else {
+        return Ok(None);
+    };
+    let (n_k, n_s, w_k, w_s, d_k, d_s) = if short_side == 1 {
+        (*n2, *n1, *w2, *w1, d2, d1)
+    } else {
+        (*n1, *n2, *w1, *w2, d1, d2)
+    };
+    let c_sign = if is_convex { -1.0 } else { 1.0 };
+    let s_in = if is_convex { 1.0 } else { -1.0 };
+
+    // Orient and sort dipped arcs along `s in [0, len]`.
+    let mut arcs: Vec<(f64, f64, Vec<(Pnt, Vec3)>)> = Vec::new();
+    for mut pts in raw_arcs {
+        let s0 = Vec3::from_points(p0, &pts[0].0).dot(&ue_v);
+        let s1 = Vec3::from_points(p0, &pts.last().unwrap().0).dot(&ue_v);
+        if s0 > s1 {
+            pts.reverse();
+            for (_, t) in &mut pts {
+                *t = t.reversed();
+            }
+        }
+        let sa = Vec3::from_points(p0, &pts[0].0).dot(&ue_v);
+        let sb = Vec3::from_points(p0, &pts.last().unwrap().0).dot(&ue_v);
+        if sa > 1e-3 && sb < len - 1e-3 && sb > sa + 1e-4 {
+            arcs.push((sa, sb, pts));
+        }
+    }
+    if arcs.is_empty() {
+        return Ok(None);
+    }
+    arcs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if arcs.windows(2).any(|w| w[0].1 >= w[1].0 - 1e-4) {
+        return Ok(None);
+    }
+
+    // Choose safe backing embed/outward margin `m`.
+    let want = if is_convex { State::Out } else { State::In };
+    let mut m = (r * 0.15).clamp(0.05, 0.25);
+    for _ in 0..8 {
+        let mut ok = true;
+        for frac in [0.1, 0.5, 0.9] {
+            let e_pt = p0.translated(&ue_v.scaled(frac * len));
+            let b_k = e_pt.translated(&w_k.scaled(d_k)).translated(&n_k.scaled(s_in * m));
+            let b_e = e_pt
+                .translated(&n_k.scaled(s_in * m))
+                .translated(&n_s.scaled(s_in * m));
+            if classify_pnt(clf, &b_k) != want || classify_pnt(clf, &b_e) != want {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            break;
+        }
+        m *= 0.5;
+        if m < 5e-3 {
+            break;
+        }
+    }
+
+    // End extensions (convex extends past open end walls for clean BOP Cut).
+    let b_in = n1.added(n2).normalized()?.reversed();
+    let (ext0, ext1) = if is_convex {
+        (
+            safe_convex_end_extension(clf, p0, &ue_v.reversed(), &b_in, d_k.max(d_s), len),
+            safe_convex_end_extension(clf, p1, &ue_v, &b_in, d_k.max(d_s), len),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+
+    let make_plain_station = |s: f64| -> RimRideStation {
+        let e_pt = p0.translated(&ue_v.scaled(s));
+        let p_keep = e_pt.translated(&w_k.scaled(d_k));
+        let q_short = e_pt.translated(&w_s.scaled(d_s));
+        let center = p_keep.translated(&n_k.scaled(c_sign * r));
+        let b_keep = p_keep.translated(&n_k.scaled(s_in * m));
+        let b_e = e_pt
+            .translated(&n_k.scaled(s_in * m))
+            .translated(&n_s.scaled(s_in * m));
+        RimRideStation { p_keep, q_short, center, b_keep, b_e, radius: r }
+    };
+
+    let mut pieces: Vec<Vec<RimRideStation>> = Vec::new();
+    let mut cur_s = -ext0;
+    for (sa, sb, pts) in &arcs {
+        // Plain piece from `cur_s` to `sa`
+        let n_pl = 6usize;
+        let plain: Vec<RimRideStation> = (0..=n_pl)
+            .map(|i| make_plain_station(cur_s + (sa - cur_s) * (i as f64 / n_pl as f64)))
+            .collect();
+        pieces.push(plain);
+
+        // Rim-riding piece along `pts`
+        let mut ride = Vec::with_capacity(pts.len());
+        for (idx, &(q, t_hat)) in pts.iter().enumerate() {
+            if idx == 0 {
+                ride.push(make_plain_station(*sa));
+                continue;
+            }
+            if idx + 1 == pts.len() {
+                ride.push(make_plain_station(*sb));
+                continue;
+            }
+            let Some((center, p_keep)) =
+                solve_plane_curve_ball_station(p0, &n_k, &n_s, c_sign, r, &q, &t_hat)
+            else {
+                return Ok(None);
+            };
+            let s_mid = 0.5
+                * (Vec3::from_points(p0, &p_keep).dot(&ue_v)
+                    + Vec3::from_points(p0, &q).dot(&ue_v));
+            let e_mid = p0.translated(&ue_v.scaled(s_mid));
+            let b_keep = p_keep.translated(&n_k.scaled(s_in * m));
+            let b_e = e_mid
+                .translated(&n_k.scaled(s_in * m))
+                .translated(&n_s.scaled(s_in * m));
+            ride.push(RimRideStation { p_keep, q_short: q, center, b_keep, b_e, radius: r });
+        }
+        pieces.push(ride);
+        cur_s = *sb;
+    }
+    // Trailing plain piece from `cur_s` to `len + ext1`
+    let end_s = len + ext1;
+    let n_pl = 6usize;
+    let tail: Vec<RimRideStation> = (0..=n_pl)
+        .map(|i| make_plain_station(cur_s + (end_s - cur_s) * (i as f64 / n_pl as f64)))
+        .collect();
+    pieces.push(tail);
+
+    let (tool, bfs) = build_curved_rim_riding_tool(&pieces, false)?;
+    Ok(Some((tool, bfs, is_convex)))
+}
+
+/// Try to build a closed 3D curved sharp rim-riding (`SurfRst`) tool solid for a full circular
+/// `Plane`–`Cylinder` edge when the cylindrical wall has hole mouth(s) or protruding rod root(s)
+/// dipping into the fillet setback band (e.g., `fillet-rides-a-hole-rim-in-a-turned-wall`,
+/// `fillet-rides-a-rod-root-in-a-turned-wall`).
+#[allow(clippy::too_many_arguments)]
+fn try_build_axisym_curved_rim_riding_tool(
+    current_solid: &Shape,
+    current_vol: f64,
+    clf: &mut SolidClassifier,
+    center: &Pnt,
+    z_dir: &Dir,
+    x_dir: &Dir,
+    y_dir: &Dir,
+    radius: f64,
+    n1_rz: (f64, f64),
+    n2_rz: (f64, f64),
+    w1: (f64, f64),
+    w2: (f64, f64),
+    d1: f64,
+    d2: f64,
+    r: f64,
+    f2_fp: &FaceFingerprint,
+    is_convex: bool,
+) -> Result<Option<(Shape, Vec<Shape>, bool)>> {
+    // Only handle vertical cylinder wall meeting horizontal plane floor (`n1` = Plane, `n2` = Cylinder).
+    if n1_rz.0.abs() > 1e-3 || n2_rz.1.abs() > 1e-3 {
+        return Ok(None);
+    }
+    let x_v = Vec3::from_dir(x_dir);
+    let y_v = Vec3::from_dir(y_dir);
+    let z_v = Vec3::from_dir(z_dir);
+    let n_k = z_v.scaled(n1_rz.1.signum());
+    let w_s = z_v.scaled(w2.1.signum());
+    let n_r_sign = n2_rz.0.signum();
+    let w_k_r = w1.0.signum();
+    let c_sign = if is_convex { -1.0 } else { 1.0 };
+    let s_in = if is_convex { 1.0 } else { -1.0 };
+
+    let mut ef_map: IndexedDataMapOfShape<Vec<Shape>> = IndexedDataMapOfShape::new();
+    top_exp::map_shapes_and_ancestors(current_solid, ShapeEnum::Edge, ShapeEnum::Face, &mut ef_map);
+
+    let r_hat_of = |q: &Pnt| -> Option<Vec3> {
+        let v = Vec3::from_points(center, q);
+        let rad = v.subtracted(&z_v.scaled(v.dot(&z_v)));
+        rad.normalized().ok()
+    };
+    let phi_of = |q: &Pnt| -> f64 {
+        let v = Vec3::from_points(center, q);
+        v.dot(&y_v).atan2(v.dot(&x_v)).rem_euclid(2.0 * PI)
+    };
+
+    // Collect dipped sharp rim arcs across all cylinder faces matching `f2_fp`.
+    let mut raw_arcs: Vec<Vec<(Pnt, Vec3)>> = Vec::new();
+    let mut ex_f = occt_topo::Explorer::find(current_solid, ShapeEnum::Face);
+    while ex_f.more() {
+        if let Ok(f) = to_face(ex_f.current()) {
+            if FaceFingerprint::from_face(&f).matches(f2_fp) {
+                // Collect circular spine edges on `z = 0` to skip.
+                let mut skip = Vec::new();
+                let mut ex_e = occt_topo::Explorer::find(f.as_shape(), ShapeEnum::Edge);
+                while ex_e.more() {
+                    if let Ok(e) = to_edge(ex_e.current()) {
+                        if let Ok((Some(c), a, b)) = brep_tool::curve_transformed(&e) {
+                            if let Ok(pm) = c.d0(0.5 * (a + b)) {
+                                if Vec3::from_points(center, &pm).dot(&z_v).abs() < 1e-3 {
+                                    skip.push(e);
+                                }
+                            }
+                        }
+                    }
+                    ex_e.next();
+                }
+                let arcs = extract_dipped_sharp_rim_arcs(
+                    current_solid,
+                    current_vol,
+                    &ef_map,
+                    &f,
+                    &skip,
+                    &[],
+                    |q| r_hat_of(q).map(|rh| rh.scaled(n_r_sign)),
+                    |_| Some(w_s),
+                    |q| Vec3::from_points(center, q).dot(&w_s),
+                    d2,
+                    is_convex,
+                    48,
+                );
+                raw_arcs.extend(arcs);
+            }
+        }
+        ex_f.next();
+    }
+    if raw_arcs.is_empty() {
+        return Ok(None);
+    }
+
+    // Orient each arc along increasing `phi` (mod 2π) and sort by entry angle `phi_enter`.
+    let mut arcs: Vec<(f64, f64, Vec<(Pnt, Vec3)>)> = Vec::new();
+    for mut pts in raw_arcs {
+        let p_a = phi_of(&pts[0].0);
+        let p_m = phi_of(&pts[pts.len() / 2].0);
+        let mut d_am = p_m - p_a;
+        while d_am > PI { d_am -= 2.0 * PI; }
+        while d_am < -PI { d_am += 2.0 * PI; }
+        if d_am < 0.0 {
+            pts.reverse();
+            for (_, t) in &mut pts {
+                *t = t.reversed();
+            }
+        }
+        let phi_a = phi_of(&pts[0].0);
+        let mut phi_b = phi_of(&pts.last().unwrap().0);
+        while phi_b <= phi_a {
+            phi_b += 2.0 * PI;
+        }
+        if phi_b - phi_a > 1e-3 && phi_b - phi_a < 1.9 * PI {
+            arcs.push((phi_a, phi_b, pts));
+        }
+    }
+    if arcs.is_empty() {
+        return Ok(None);
+    }
+    arcs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Check gaps between consecutive dipped arcs (including wrap-around).
+    let n_arcs = arcs.len();
+    for i in 0..n_arcs {
+        let end_i = arcs[i].1;
+        let mut start_next = arcs[(i + 1) % n_arcs].0;
+        if i + 1 == n_arcs {
+            start_next += 2.0 * PI;
+        }
+        if start_next <= end_i + 1e-3 {
+            return Ok(None);
+        }
+    }
+
+    // Choose safe margin `m`.
+    let want = if is_convex { State::Out } else { State::In };
+    let mut m = (r * 0.15).clamp(0.05, 0.25);
+    let mid_gap_phi = {
+        let end_0 = arcs[0].1;
+        let mut start_1 = arcs[1 % n_arcs].0;
+        if n_arcs == 1 {
+            start_1 += 2.0 * PI;
+        }
+        0.5 * (end_0 + start_1)
+    };
+    let rh_chk = x_v.scaled(mid_gap_phi.cos()).added(&y_v.scaled(mid_gap_phi.sin()));
+    let n_w_chk = rh_chk.scaled(n_r_sign);
+    let e_chk = center.translated(&rh_chk.scaled(radius));
+    for _ in 0..8 {
+        let b_k = e_chk
+            .translated(&rh_chk.scaled(w_k_r * d1))
+            .translated(&n_k.scaled(s_in * m));
+        let b_e = e_chk
+            .translated(&n_k.scaled(s_in * m))
+            .translated(&n_w_chk.scaled(s_in * m));
+        if classify_pnt(clf, &b_k) == want && classify_pnt(clf, &b_e) == want {
+            break;
+        }
+        m *= 0.5;
+        if m < 5e-3 {
+            break;
+        }
+    }
+
+    let make_plain_station = |phi: f64| -> RimRideStation {
+        let rh = x_v.scaled(phi.cos()).added(&y_v.scaled(phi.sin()));
+        let n_w = rh.scaled(n_r_sign);
+        let e_pt = center.translated(&rh.scaled(radius));
+        let p_keep = e_pt.translated(&rh.scaled(w_k_r * d1));
+        let q_short = e_pt.translated(&w_s.scaled(d2));
+        let c_ball = p_keep.translated(&n_k.scaled(c_sign * r));
+        let b_keep = p_keep.translated(&n_k.scaled(s_in * m));
+        let b_e = e_pt
+            .translated(&n_k.scaled(s_in * m))
+            .translated(&n_w.scaled(s_in * m));
+        RimRideStation { p_keep, q_short, center: c_ball, b_keep, b_e, radius: r }
+    };
+
+    let mut rides: Vec<Vec<RimRideStation>> = Vec::with_capacity(n_arcs);
+    let mut plain_spans: Vec<(f64, f64)> = Vec::with_capacity(n_arcs);
+    for i in 0..n_arcs {
+        let (phi_a, phi_b, ref pts) = arcs[i];
+        // Rim-riding piece
+        let mut ride = Vec::with_capacity(pts.len());
+        for (idx, &(q, t_hat)) in pts.iter().enumerate() {
+            if idx == 0 {
+                ride.push(make_plain_station(phi_a));
+                continue;
+            }
+            if idx + 1 == pts.len() {
+                ride.push(make_plain_station(phi_b));
+                continue;
+            }
+            let Some(rh) = r_hat_of(&q) else { return Ok(None) };
+            let n_w = rh.scaled(n_r_sign);
+            let Some((c_ball, p_keep)) =
+                solve_plane_curve_ball_station(center, &n_k, &n_w, c_sign, r, &q, &t_hat)
+            else {
+                return Ok(None);
+            };
+            let phi_m = phi_of(&q);
+            let rh_m = x_v.scaled(phi_m.cos()).added(&y_v.scaled(phi_m.sin()));
+            let e_m = center.translated(&rh_m.scaled(radius));
+            let b_keep = p_keep.translated(&n_k.scaled(s_in * m));
+            let b_e = e_m
+                .translated(&n_k.scaled(s_in * m))
+                .translated(&rh_m.scaled(n_r_sign * s_in * m));
+            ride.push(RimRideStation { p_keep, q_short: q, center: c_ball, b_keep, b_e, radius: r });
+        }
+        rides.push(ride);
+
+        // Plain analytic toroidal span from `phi_b` to `start_next`, normalized to `[0, 2*PI)`.
+        let mut start_next = arcs[(i + 1) % n_arcs].0;
+        if i + 1 == n_arcs {
+            start_next += 2.0 * PI;
+        }
+        let span = start_next - phi_b;
+        let phi0 = phi_b.rem_euclid(2.0 * PI);
+        let phi1 = phi0 + span;
+        plain_spans.push((phi0, phi1));
+    }
+
+    let r_keep = radius + w_k_r * d1;
+    let r_be = radius + n_r_sign * s_in * m;
+    if r_keep <= 1e-4 || r_be <= 1e-4 {
+        return Ok(None);
+    }
+    let n_k_z = n1_rz.1.signum();
+    let w_s_z = w2.1.signum();
+    let z_qs = w_s_z * d2;
+    let z_m = n_k_z * s_in * m;
+    let z_c = c_sign * n_k_z * r;
+    let v_pk = (-c_sign * n_k_z).atan2(0.0);
+    let v_qs_cand = v_pk + std::f64::consts::FRAC_PI_2;
+    let v_qs = if (v_qs_cand.cos() - (-w_k_r)).abs() < 0.5 {
+        v_qs_cand
+    } else {
+        v_pk - std::f64::consts::FRAC_PI_2
+    };
+
+    let (tool, bfs) = build_axisym_hybrid_rim_riding_tool(
+        &rides,
+        &plain_spans,
+        center,
+        z_dir,
+        x_dir,
+        y_dir,
+        radius,
+        r_keep,
+        r_be,
+        z_qs,
+        z_m,
+        z_c,
+        r,
+        v_pk,
+        v_qs,
+    )?;
+    Ok(Some((tool, bfs, is_convex)))
+}
+
+/// Try to build a 3D curved sharp rim-riding (`SurfRst`) tool solid for an open `RollingBall`
+/// edge where a planar floor `F_keep` meets a vertical extruded curved wall `F_short` that has
+/// a hole mouth or protruding rod root dipping into the fillet setback band
+/// (e.g., `fillet-rides-a-hole-rim-in-a-bowed-wall`, `fillet-rides-a-rod-root-in-a-bowed-wall`).
+fn try_build_bowed_curved_rim_riding_tool(
+    current_solid: &Shape,
+    current_vol: f64,
+    clf: Option<&mut SolidClassifier>,
+    seg: &RollingBallSegment,
+    is_convex: bool,
+    r: f64,
+) -> Result<Option<(Shape, Vec<Shape>)>> {
+    let (Some(s1_arc), _) = brep_tool::surface(&seg.f1) else { return Ok(None) };
+    let (Some(s2_arc), _) = brep_tool::surface(&seg.f2) else { return Ok(None) };
+    let (_f_keep, s_keep, keep_out, f_wall, s_wall, wall_out) = match (s1_arc.as_ref(), s2_arc.as_ref()) {
+        (Surface::Plane(_), Surface::Plane(_)) => return Ok(None),
+        (Surface::Plane(_), _) => (&seg.f1, &s1_arc, seg.s1_out, &seg.f2, &s2_arc, seg.s2_out),
+        (_, Surface::Plane(_)) => (&seg.f2, &s2_arc, seg.s2_out, &seg.f1, &s1_arc, seg.s1_out),
+        _ => return Ok(None),
+    };
+    let Surface::Plane(pln) = s_keep.as_ref() else { return Ok(None) };
+    let handed = if pln.position().direct() { 1.0 } else { -1.0 };
+    let n_k = Vec3::from_dir(pln.position().direction()).scaled(handed * keep_out);
+    let p_ref = *pln.location();
+
+    let (Some(c_spine), _, u0, u1) = brep_tool::curve(&seg.edge) else {
+        return Ok(None);
+    };
+    let (t_start, t_end) = if seg.reversed { (u1, u0) } else { (u0, u1) };
+    let (Ok(p_s0), Ok(p_s1)) = (c_spine.d0(t_start), c_spine.d0(t_end)) else {
+        return Ok(None);
+    };
+
+    // Verify wall is vertical (outward wall normal everywhere perpendicular to `n_k`).
+    let wall_normal_at = |q: &Pnt| -> Option<Vec3> {
+        let (u, v) = project_pnt_on_surface(s_wall.as_ref(), Some(f_wall), None, None, q)?;
+        let d1 = s_wall.d1(u, v).ok()?;
+        let n = d1.d1u.crossed(&d1.d1v).normalized().ok()?.scaled(wall_out);
+        Some(n)
+    };
+    let Some(n_w_mid) = wall_normal_at(&c_spine.d0(0.5 * (t_start + t_end))?) else {
+        return Ok(None);
+    };
+    if n_w_mid.dot(&n_k).abs() > 1e-3 {
+        return Ok(None);
+    }
+
+    let c_sign = if is_convex { -1.0 } else { 1.0 };
+    let s_in = if is_convex { 1.0 } else { -1.0 };
+    // `w_s` points UP the wall away from the floor plane `F_keep`.
+    let w_s = n_k.scaled(c_sign);
+
+    let mut ef_map: IndexedDataMapOfShape<Vec<Shape>> = IndexedDataMapOfShape::new();
+    top_exp::map_shapes_and_ancestors(current_solid, ShapeEnum::Edge, ShapeEnum::Face, &mut ef_map);
+
+    let raw_arcs = extract_dipped_sharp_rim_arcs(
+        current_solid,
+        current_vol,
+        &ef_map,
+        f_wall,
+        &[seg.edge.clone()],
+        &[p_s0, p_s1],
+        wall_normal_at,
+        |_| Some(w_s),
+        |q| Vec3::from_points(&p_ref, q).dot(&w_s),
+        r,
+        is_convex,
+        64,
+    );
+    if raw_arcs.is_empty() {
+        return Ok(None);
+    }
+    let Some(clf) = clf else {
+        // Probe-only mode: indicate that a curved sharp rim was detected!
+        return Ok(Some((Shape::default(), Vec::new())));
+    };
+
+    // Helper: project a 3D point onto the spine curve `c_spine` in `[0, 1]` fraction along `t_start -> t_end`.
+    let project_spine_frac = |q: &Pnt| -> f64 {
+        let q_proj = q.translated(&n_k.scaled(-Vec3::from_points(&p_ref, q).dot(&n_k)));
+        let n_s = 128usize;
+        let mut best_f = 0.0;
+        let mut best_d2 = f64::INFINITY;
+        for i in 0..=n_s {
+            let f = i as f64 / n_s as f64;
+            let t = t_start + (t_end - t_start) * f;
+            if let Ok(p) = c_spine.d0(t) {
+                let d2 = p.square_distance(&q_proj);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_f = f;
+                }
+            }
+        }
+        // 1D Newton refinement
+        let mut f = best_f;
+        for _ in 0..15 {
+            let t = t_start + (t_end - t_start) * f;
+            let Ok(d1) = c_spine.d1(t) else { break };
+            let dp = d1.d1.scaled(t_end - t_start);
+            let denom = dp.square_magnitude();
+            if denom < 1e-18 {
+                break;
+            }
+            let df = Vec3::from_points(&d1.p, &q_proj).dot(&dp) / denom;
+            f = (f + df).clamp(0.0, 1.0);
+            if df.abs() < 1e-13 {
+                break;
+            }
+        }
+        f
+    };
+
+    let mut arcs: Vec<(f64, f64, Vec<(Pnt, Vec3)>)> = Vec::new();
+    for mut pts in raw_arcs {
+        let fa = project_spine_frac(&pts[0].0);
+        let fb = project_spine_frac(&pts.last().unwrap().0);
+        if fa > fb {
+            pts.reverse();
+            for (_, t) in &mut pts {
+                *t = t.reversed();
+            }
+        }
+        let sa = project_spine_frac(&pts[0].0);
+        let sb = project_spine_frac(&pts.last().unwrap().0);
+        if sa > 1e-3 && sb < 1.0 - 1e-3 && sb > sa + 1e-4 {
+            arcs.push((sa, sb, pts));
+        }
+    }
+    if arcs.is_empty() {
+        return Ok(None);
+    }
+    arcs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Choose safe margin `m`.
+    let want = if is_convex { State::Out } else { State::In };
+    let mut m = (r * 0.15).clamp(0.05, 0.25);
+    for _ in 0..8 {
+        let mut ok = true;
+        for frac in [0.05, 0.95] {
+            let t = t_start + (t_end - t_start) * frac;
+            let Ok(e_pt) = c_spine.d0(t) else { continue };
+            let Some(n_w) = wall_normal_at(&e_pt) else { continue };
+            let p_k = e_pt.translated(&n_w.scaled(c_sign * r));
+            let b_k = p_k.translated(&n_k.scaled(s_in * m));
+            let b_e = e_pt
+                .translated(&n_k.scaled(s_in * m))
+                .translated(&n_w.scaled(s_in * m));
+            if classify_pnt(clf, &b_k) != want || classify_pnt(clf, &b_e) != want {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            break;
+        }
+        m *= 0.5;
+        if m < 5e-3 {
+            break;
+        }
+    }
+
+    // Compute end extensions along the tangent at `t_start` and `t_end` (both convex Cut and
+    // concave blind-wall Fuse extend slightly into open air / solid tub end walls!).
+    let mut compute_end_ext = |at_start: bool| -> f64 {
+        let t_a = if at_start { t_start } else { t_end };
+        let Ok(d1) = c_spine.d1(t_a) else { return 0.0 };
+        let Ok(mut tan_out) = d1.d1.normalized() else { return 0.0 };
+        if (at_start && t_end > t_start) || (!at_start && t_end < t_start) {
+            tan_out = tan_out.reversed();
+        }
+        let Some(n_w) = wall_normal_at(&d1.p) else { return 0.0 };
+        let mut ext = (r * 0.5).clamp(0.1, 0.8);
+        for _ in 0..8 {
+            let e_ext = d1.p.translated(&tan_out.scaled(ext));
+            let p_k = e_ext.translated(&n_w.scaled(c_sign * r));
+            let q_s = e_ext.translated(&w_s.scaled(r));
+            let c_p = e_ext.translated(&n_w.scaled(c_sign * 0.3 * r)).translated(&w_s.scaled(0.3 * r));
+            let ok = [e_ext, p_k, q_s, c_p]
+                .iter()
+                .all(|pt| classify_pnt(clf, pt) == want);
+            if ok {
+                return ext;
+            }
+            ext *= 0.5;
+            if ext < 0.02 {
+                break;
+            }
+        }
+        0.0
+    };
+    let ext0 = compute_end_ext(true);
+    let ext1 = compute_end_ext(false);
+
+    let make_plain_at = |e_pt: Pnt, n_w: Vec3| -> RimRideStation {
+        let p_keep = e_pt.translated(&n_w.scaled(c_sign * r));
+        let q_short = e_pt.translated(&w_s.scaled(r));
+        let center = p_keep.translated(&n_k.scaled(c_sign * r));
+        let b_keep = p_keep.translated(&n_k.scaled(s_in * m));
+        let b_e = e_pt
+            .translated(&n_k.scaled(s_in * m))
+            .translated(&n_w.scaled(s_in * m));
+        RimRideStation { p_keep, q_short, center, b_keep, b_e, radius: r }
+    };
+
+    let make_plain_frac = |frac: f64| -> Result<RimRideStation> {
+        let t = t_start + (t_end - t_start) * frac;
+        let e_pt = c_spine.d0(t)?;
+        let n_w = wall_normal_at(&e_pt)
+            .ok_or(Error::Construction("failed to evaluate bowed wall normal"))?;
+        Ok(make_plain_at(e_pt, n_w))
+    };
+
+    let mut pieces: Vec<Vec<RimRideStation>> = Vec::new();
+    // Optional start extension piece
+    if ext0 > 1e-3 {
+        let d1 = c_spine.d1(t_start)?;
+        let mut tan_out = d1.d1.normalized()?;
+        if t_end > t_start {
+            tan_out = tan_out.reversed();
+        }
+        let n_w0 = wall_normal_at(&d1.p)
+            .ok_or(Error::Construction("failed to evaluate bowed wall normal at start"))?;
+        let n_ext = 5usize;
+        let ext_piece: Vec<RimRideStation> = (0..=n_ext)
+            .map(|i| {
+                let d = ext0 * (1.0 - i as f64 / n_ext as f64);
+                make_plain_at(d1.p.translated(&tan_out.scaled(d)), n_w0)
+            })
+            .collect();
+        pieces.push(ext_piece);
+    }
+
+    let mut cur_f = 0.0;
+    for (fa, fb, pts) in &arcs {
+        let n_pl = 16usize;
+        let mut plain = Vec::with_capacity(n_pl + 1);
+        for i in 0..=n_pl {
+            plain.push(make_plain_frac(cur_f + (fa - cur_f) * (i as f64 / n_pl as f64))?);
+        }
+        pieces.push(plain);
+
+        let mut ride = Vec::with_capacity(pts.len());
+        for (idx, &(q, t_hat)) in pts.iter().enumerate() {
+            if idx == 0 {
+                ride.push(make_plain_frac(*fa)?);
+                continue;
+            }
+            if idx + 1 == pts.len() {
+                ride.push(make_plain_frac(*fb)?);
+                continue;
+            }
+            let Some(n_w) = wall_normal_at(&q) else { return Ok(None) };
+            let Some((c_ball, p_keep)) =
+                solve_plane_curve_ball_station(&p_ref, &n_k, &n_w, c_sign, r, &q, &t_hat)
+            else {
+                return Ok(None);
+            };
+            let e_proj = q.translated(&n_k.scaled(-Vec3::from_points(&p_ref, &q).dot(&n_k)));
+            let b_keep = p_keep.translated(&n_k.scaled(s_in * m));
+            let b_e = e_proj
+                .translated(&n_k.scaled(s_in * m))
+                .translated(&n_w.scaled(s_in * m));
+            ride.push(RimRideStation { p_keep, q_short: q, center: c_ball, b_keep, b_e, radius: r });
+        }
+        pieces.push(ride);
+        cur_f = *fb;
+    }
+
+    let n_pl = 16usize;
+    let mut tail = Vec::with_capacity(n_pl + 1);
+    for i in 0..=n_pl {
+        tail.push(make_plain_frac(cur_f + (1.0 - cur_f) * (i as f64 / n_pl as f64))?);
+    }
+    pieces.push(tail);
+
+    if ext1 > 1e-3 {
+        let d1 = c_spine.d1(t_end)?;
+        let mut tan_out = d1.d1.normalized()?;
+        if t_end < t_start {
+            tan_out = tan_out.reversed();
+        }
+        let n_w1 = wall_normal_at(&d1.p)
+            .ok_or(Error::Construction("failed to evaluate bowed wall normal at end"))?;
+        let n_ext = 5usize;
+        let ext_piece: Vec<RimRideStation> = (0..=n_ext)
+            .map(|i| {
+                let d = ext1 * (i as f64 / n_ext as f64);
+                make_plain_at(d1.p.translated(&tan_out.scaled(d)), n_w1)
+            })
+            .collect();
+        pieces.push(ext_piece);
+    }
+
+    let (tool, bfs) = build_curved_rim_riding_tool(&pieces, false)?;
+    Ok(Some((tool, bfs)))
 }
 
 /// Returns `(face, blend_edge)` where `blend_edge` is the arc/chamfer edge whose swept/revolved
@@ -3910,6 +5020,32 @@ fn build_step_tool(
                 }
             }
 
+            if is_fillet && section_net.is_none() && rim_ride.is_none() {
+                if let OpParams::Fillet { r1: r_fil, variable: false, .. } = &spec.op {
+                    if let Some(res) = try_build_planar_curved_rim_riding_tool(
+                        current_solid,
+                        current_vol,
+                        clf,
+                        p0,
+                        p1,
+                        u_e,
+                        *len,
+                        n1,
+                        n2,
+                        &w1,
+                        &w2,
+                        d1,
+                        d2,
+                        *r_fil,
+                        f1_fp,
+                        f2_fp,
+                        *is_convex,
+                    )? {
+                        return Ok(res);
+                    }
+                }
+            }
+
             if !t1_ok || !t2_ok {
                 return Err(Error::RadiusTooBig(
                     "fillet/chamfer setback exceeds adjacent face extent",
@@ -4824,6 +5960,44 @@ fn build_step_tool(
                     "fillet/chamfer radius crosses axis of revolution",
                 ));
             }
+            if is_fillet
+                && section_net.is_none()
+                && rim_ride.is_none()
+                && *is_full
+                && ((*f1_type == SurfaceType::Plane && *f2_type == SurfaceType::Cylinder)
+                    || (*f1_type == SurfaceType::Cylinder && *f2_type == SurfaceType::Plane))
+            {
+                if let OpParams::Fillet { r1: r_fil, variable: false, .. } = &spec.op {
+                    let (pn_rz, cn_rz, pw, cw, pd, cd, c_fp) =
+                        if *f1_type == SurfaceType::Plane {
+                            (*n1_rz, *n2_rz, w1, w2, d1, d2, f2_fp)
+                        } else {
+                            (*n2_rz, *n1_rz, w2, w1, d2, d1, f1_fp)
+                        };
+                    if let Some(res) = try_build_axisym_curved_rim_riding_tool(
+                        current_solid,
+                        current_vol,
+                        clf,
+                        center,
+                        z_dir,
+                        x_dir,
+                        y_dir,
+                        *radius,
+                        pn_rz,
+                        cn_rz,
+                        pw,
+                        cw,
+                        pd,
+                        cd,
+                        *r_fil,
+                        c_fp,
+                        *is_convex,
+                    )? {
+                        return Ok(res);
+                    }
+                }
+            }
+
             if !t1_ok || !t2_ok {
                 return Err(Error::RadiusTooBig(
                     "axisymmetric fillet/chamfer exceeds adjacent face extent",
@@ -7973,7 +9147,23 @@ fn run_general_ops(
                     spec_indices,
                     reversed_flags,
                 )?;
-                let direct_res = if *is_fillet {
+                let skip_direct_for_rim = *is_fillet
+                    && (r1 - r2).abs() < 1e-12
+                    && segments.len() == 1
+                    && try_build_bowed_curved_rim_riding_tool(
+                        &current,
+                        vol_before,
+                        None,
+                        &segments[0],
+                        *is_convex,
+                        *r1,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let direct_res = if skip_direct_for_rim {
+                    Ok(None)
+                } else if *is_fillet {
                     apply_open_rolling_ball_direct(&current, &segments, *is_convex, *r1, *r2)
                 } else {
                     let (d_f1, d_f2) =
@@ -8199,6 +9389,21 @@ fn run_general_ops(
                         resolve_rolling_ball_chamfer_dists(&prepared, spec_indices, &segments, *r1, *r2);
                     build_chamfer_tool(&mut clf, &segments, false, true, d_f1, d_f2)?
                 } else {
+                    let bowed_rim = if !*is_closed && (r1 - r2).abs() < 1e-12 && segments.len() == 1 {
+                        try_build_bowed_curved_rim_riding_tool(
+                            &current,
+                            vol_before,
+                            Some(&mut clf),
+                            &segments[0],
+                            *is_convex,
+                            *r1,
+                        )?
+                    } else {
+                        None
+                    };
+                    if let Some((t, bfs)) = bowed_rim {
+                        (t, bfs)
+                    } else {
                     let ends = if !*is_closed && !*is_convex {
                         let last = segments.len() - 1;
                         [
@@ -8231,6 +9436,7 @@ fn run_general_ops(
                         (t, bfs)
                     } else {
                         build_rolling_ball_tool(&mut clf, &segments, *is_closed, *is_convex, *r1, *r2)?
+                    }
                     }
                 };
                 let mut blends = Vec::new();
@@ -8426,6 +9632,14 @@ fn run_general_ops(
                 for i in 1..=a.extent() {
                     if let Some(res) = a.result_at(i) {
                         let stype = a.find_key(i).shape_type();
+                        let top_bad: Vec<_> = res
+                            .status()
+                            .iter()
+                            .filter(|s| **s != occt_check::Status::NoError)
+                            .collect();
+                        if !top_bad.is_empty() {
+                            parts.push(format!("{:?}:{:?}", stype, top_bad));
+                        }
                         for (ctx, sts) in res.base().contexts() {
                             let bad: Vec<_> = sts
                                 .iter()
@@ -8447,10 +9661,40 @@ fn run_general_ops(
             }
             ok
         }
-        Err(occt_check::Error::NotImplemented(_)) => Analyzer::new(&current, false)
-            .ok()
-            .and_then(|a| a.is_valid(&current).ok())
-            .unwrap_or(false),
+        Err(occt_check::Error::NotImplemented(_)) => match Analyzer::new(&current, false) {
+            Ok(a) => {
+                let ok = a.is_valid(&current).unwrap_or(false);
+                if !ok {
+                    let mut parts = Vec::new();
+                    for i in 1..=a.extent() {
+                        if let Some(res) = a.result_at(i) {
+                            let stype = a.find_key(i).shape_type();
+                            for (ctx, sts) in res.base().contexts() {
+                                let bad: Vec<_> = sts
+                                    .iter()
+                                    .filter(|s| **s != occt_check::Status::NoError)
+                                    .collect();
+                                if !bad.is_empty() {
+                                    parts.push(format!("{:?}@{:?}:{:?}", stype, ctx.shape_type(), bad));
+                                    if parts.len() >= 8 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if parts.len() >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                    check_diag = parts.join(", ");
+                }
+                ok
+            }
+            Err(e) => {
+                check_diag = format!("err2: {e}");
+                false
+            }
+        },
         Err(e) => {
             check_diag = format!("err: {e}");
             false

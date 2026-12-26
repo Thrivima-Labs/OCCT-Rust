@@ -3478,6 +3478,16 @@ fn try_build_concave_plane_cyl_fillet(
         return Ok(None);
     }
 
+    // If the cylinder wall `cf` has inner hole wire(s) (e.g., horizontal bore through boss),
+    // fall back to `general_builder` so it preserves the bore and handles rim-riding!
+    {
+        let mut wmap = IndexedMapOfShape::new();
+        top_exp::map_shapes(cf.as_shape(), ShapeEnum::Wire, &mut wmap);
+        if wmap.extent() > 1 {
+            return Ok(None);
+        }
+    }
+
     // Build exact concave quarter-torus face by direct face replacement:
     //  - box planar face `pf`: outer wire kept verbatim, inner hole expanded to radius `r_cyl + r`
     //  - cylinder wall `cf`: top circle kept verbatim, bottom circle shifted up to `z = r`
