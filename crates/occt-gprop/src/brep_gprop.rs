@@ -528,17 +528,31 @@ fn full_props(
     };
     let face_eps = eps / (2.0 * cancel);
     let floor = face_eps * unsigned / faces.len().max(1) as f64;
+    let mut total_dim = 0.0;
+    let mut total_first = XYZ::new(0., 0., 0.);
+    let mut total_inertia = occt_gp::Mat::new(0., 0., 0., 0., 0., 0., 0., 0., 0.);
     for (f, mut budget) in faces.iter().zip(budgets) {
         budget.floor = floor;
         face.load_face(f)?;
-        let (fp, err) = if f.nb_children() == 0 {
+        let fp = if f.nb_children() == 0 {
             crate::vinert_full::face_props(kind, &mut face, None, loc, face_eps, l, &budget)?
         } else {
             dom.init_face(f);
             crate::vinert_full::face_props(kind, &mut face, Some(&mut dom), loc, face_eps, l, &budget)?
         };
-        error += err;
-        props.add(&fp, 1.0)?;
+        total_dim += fp.dim;
+        total_first += fp.first;
+        total_inertia = total_inertia.added(&fp.inertia);
+        error += fp.error;
+    }
+    if !faces.is_empty() {
+        let g = if total_dim.abs() > f64::MIN_POSITIVE {
+            Pnt(total_first.multiplied(1. / total_dim))
+        } else {
+            Pnt::new(0., 0., 0.)
+        };
+        let body = GProps::from_parts(g, loc, total_dim, total_inertia);
+        props.add(&body, 1.0)?;
     }
     let vol = props.mass();
     if vol.abs() > epsilon(1.) {

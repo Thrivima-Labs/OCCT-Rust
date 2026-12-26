@@ -44,7 +44,6 @@ use occt_math::vector::Vector;
 
 use crate::domain::Domain;
 use crate::face::{GFace, IsoType};
-use crate::gprops::GProps;
 use crate::{Error, Result};
 
 /// Mass, three first moments, six second moments, and the unsigned mass: the scale the errors
@@ -382,9 +381,17 @@ pub(crate) fn face_estimate(
 const SEED: usize = 4;
 const SEED_INNER: usize = 2;
 
-/// The mass properties of the face `surf` (bounded by `dom`, or natural) by `kind`, about `p0`
-/// (the centre relative to it, as `GProps` keeps it), and the largest absolute error of the mass.
-/// `l` is the body's length scale.
+/// Raw additive face moments about the common reference point `p0`, summed across all faces
+/// before dividing by total mass so cancelling partial sums never lose first-moment vectors.
+pub(crate) struct RawFaceProps {
+    pub dim: f64,
+    pub first: XYZ,
+    pub inertia: Mat,
+    pub error: f64,
+}
+
+/// The mass properties of the face `surf` (bounded by `dom`, or natural) by `kind`, about `p0`,
+/// and the largest absolute error of the mass. `l` is the body's length scale.
 ///
 /// The integrals are split only where the integrand is not smooth: the knots of continuity C2 or
 /// less of the surface and of the boundary's pcurves, and where the boundary crosses such a V
@@ -399,7 +406,7 @@ pub(crate) fn face_props(
     tol: f64,
     l: f64,
     budget: &Budget,
-) -> Result<(GProps, f64)> {
+) -> Result<RawFaceProps> {
     const MAX_ITER: usize = 1000;
     // The face's share of the body's error, split over its outer pieces, and the part of it the
     // inner integrals may spend: an inner error e at every node costs at most e · ∫|dv/dt| dt.
@@ -524,16 +531,16 @@ pub(crate) fn face_props(
     };
     let dim = value[0] * c_mass;
     let first = XYZ::new(value[1], value[2], value[3]).multiplied(c_first);
-    let g = if dim.abs() > f64::MIN_POSITIVE {
-        Pnt(first.multiplied(1. / dim))
-    } else {
-        Pnt::new(0., 0., 0.)
-    };
     let i = |k: usize| value[k] * c_second;
     let inertia = Mat::from_cols(
         XYZ::new(i(4), i(7), i(8)),
         XYZ::new(i(7), i(5), i(9)),
         XYZ::new(i(8), i(9), i(6)),
     );
-    Ok((GProps::from_parts(g, p0, dim, inertia), error[0] * c_mass))
+    Ok(RawFaceProps {
+        dim,
+        first,
+        inertia,
+        error: error[0] * c_mass,
+    })
 }
