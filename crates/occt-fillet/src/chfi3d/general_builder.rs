@@ -8979,6 +8979,9 @@ fn tangent_chain_end_clips(
 /// `(spec_idx, sewn_blend_face)`.
 #[allow(clippy::too_many_arguments)]
 fn build_tangent_chain_tool(
+    current_solid: &Shape,
+    current_vol: f64,
+    prepared: &[PreparedSpec],
     clf: &mut SolidClassifier,
     n_p: Vec3,
     wall_dot_plane: f64,
@@ -9180,6 +9183,135 @@ fn build_tangent_chain_tool(
     }
     let segs: &[TangentChainSeg] = eased_segs.as_deref().unwrap_or(segs);
 
+    // Detect uniform opposite-convexity roll over the planar face onto an earlier round along
+    // a closed constant-radius tangent chain (e.g., eaves/rim loops rolling onto each other).
+    // Stored as intrinsic 2D offsets `(t_keep_rel, t_prev_rel, c_ball_rel, n_prev_rel)` in the
+    // canonical `(h_w, n_p)` cross-section frame, where `h_w = normalize(n_w - (n_w·n_p)*n_p)`.
+    struct ChainRollProfile {
+        t_keep_rel: (f64, f64),
+        t_prev_rel: (f64, f64),
+        c_ball_rel: (f64, f64),
+        n_prev_rel: (f64, f64),
+        r_prev: f64,
+    }
+    let mut chain_roll: Option<ChainRollProfile> = None;
+    if is_fillet
+        && is_closed
+        && !has_tight_eased
+        && segs
+            .iter()
+            .all(|s| (s.r_start - d_plane).abs() < 1e-7 && (s.r_end - d_plane).abs() < 1e-7)
+    {
+        let mut ef_cyl: IndexedDataMapOfShape<Vec<Shape>> = IndexedDataMapOfShape::new();
+        top_exp::map_shapes_and_ancestors(
+            current_solid,
+            ShapeEnum::Edge,
+            ShapeEnum::Face,
+            &mut ef_cyl,
+        );
+        let mut all_lines_match = true;
+        let mut saw_line = false;
+        let mut first_prof: Option<ChainRollProfile> = None;
+        for seg in segs {
+            let TangentChainSegKind::Line { p0, u_e, len, n_w, .. } = seg.kind else {
+                continue;
+            };
+            saw_line = true;
+            let PreparedGeom::PlanarPlanar { n1, n2, f1_fp, f2_fp, .. } =
+                &prepared[seg.spec_idx].geom
+            else {
+                all_lines_match = false;
+                break;
+            };
+            let plane_fp = if n1.dot(&n_p) > n2.dot(&n_p) { f1_fp } else { f2_fp };
+            let ndot = n_p.dot(&n_w).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
+            let (w_p, w_w) = if is_convex {
+                (
+                    n_w.reversed().added(&n_p.scaled(ndot)).normalized()?,
+                    n_p.reversed().added(&n_w.scaled(ndot)).normalized()?,
+                )
+            } else {
+                (
+                    n_w.subtracted(&n_p.scaled(ndot)).normalized()?,
+                    n_p.subtracted(&n_w.scaled(ndot)).normalized()?,
+                )
+            };
+            let hit = detect_planar_earlier_cyl_round(
+                current_solid,
+                current_vol,
+                clf,
+                &ef_cyl,
+                &p0,
+                &u_e,
+                len,
+                plane_fp,
+                1,
+                &n_p,
+                &w_p,
+                &n_w,
+                &w_w,
+                t_plane,
+                d_plane,
+                is_convex,
+            );
+            let Some(EarlierCylOnShortFace::OppositeConvexityRoll {
+                t_keep_p0,
+                t_cyl_p0,
+                c_ball_p0,
+                n_cyl_out,
+                r_prev,
+                ..
+            }) = hit
+            else {
+                all_lines_match = false;
+                break;
+            };
+            let h_w = n_w.subtracted(&n_p.scaled(n_w.dot(&n_p))).normalized()?;
+            let to_rel = |q: &Pnt| -> (f64, f64) {
+                let v = Vec3::from_points(&p0, q);
+                (v.dot(&h_w), v.dot(&n_p))
+            };
+            let prof = ChainRollProfile {
+                t_keep_rel: to_rel(&t_keep_p0),
+                t_prev_rel: to_rel(&t_cyl_p0),
+                c_ball_rel: to_rel(&c_ball_p0),
+                n_prev_rel: (n_cyl_out.dot(&h_w), n_cyl_out.dot(&n_p)),
+                r_prev,
+            };
+            if let Some(ref fp0) = first_prof {
+                let d_ok = (fp0.t_keep_rel.0 - prof.t_keep_rel.0).abs() < 1e-3
+                    && (fp0.t_keep_rel.1 - prof.t_keep_rel.1).abs() < 1e-3
+                    && (fp0.t_prev_rel.0 - prof.t_prev_rel.0).abs() < 1e-3
+                    && (fp0.t_prev_rel.1 - prof.t_prev_rel.1).abs() < 1e-3
+                    && (fp0.r_prev - prof.r_prev).abs() < 1e-3;
+                if !d_ok {
+                    all_lines_match = false;
+                    break;
+                }
+            } else {
+                first_prof = Some(prof);
+            }
+        }
+        if saw_line && all_lines_match {
+            if let Some(prof) = first_prof {
+                // Verify no Arc segment crosses its own corner axis under the rolled profile.
+                let arcs_ok = segs.iter().all(|seg| {
+                    if let TangentChainSegKind::Arc { radius, n2_rz, .. } = seg.kind {
+                        let n_r_sign = if n2_rz.0 >= 0.0 { 1.0 } else { -1.0 };
+                        let r_prev_pt = radius + n_r_sign * prof.t_prev_rel.0;
+                        let r_keep_pt = radius + n_r_sign * prof.t_keep_rel.0;
+                        r_prev_pt > 1e-4 && r_keep_pt > 1e-4
+                    } else {
+                        true
+                    }
+                });
+                if arcs_ok {
+                    chain_roll = Some(prof);
+                }
+            }
+        }
+    }
+
     let min_seg_r = segs
         .iter()
         .map(|s| s.r_start.min(s.r_end))
@@ -9187,6 +9319,9 @@ fn build_tangent_chain_tool(
     let mut margin = ((if is_fillet { min_seg_r / tan_h } else { t_plane.min(t_wall) }) * 0.25)
         .clamp(1e-2, 0.5)
         * sin_h;
+    if let Some(ref cr) = chain_roll {
+        margin = margin.min((cr.r_prev.min(d_plane) * 0.25).clamp(1e-2, 0.35) * sin_h);
+    }
     let mut min_arc_r_ref = f64::INFINITY;
 
     let mut has_zero_axis_chamfer = false;
@@ -9195,7 +9330,11 @@ fn build_tangent_chain_tool(
             let n_r_sign = if n2_rz.0 >= 0.0 { 1.0 } else { -1.0 };
             let wp_r = if is_convex { -n_r_sign } else { n_r_sign };
             let seg_t_plane = if is_fillet { seg.r_start / tan_h } else { t_plane };
-            let r_tp = radius + wp_r * seg_t_plane;
+            let r_tp = if let Some(ref cr) = chain_roll {
+                radius + n_r_sign * cr.t_prev_rel.0
+            } else {
+                radius + wp_r * seg_t_plane
+            };
             // Allow exact `r_tp == 0` for fillets (sphere patch) AND chamfers (cone to apex)!
             let zero_axis_ok = r_tp.abs() <= 1e-4;
             if r_tp <= 1e-4 && !zero_axis_ok {
@@ -9250,6 +9389,31 @@ fn build_tangent_chain_tool(
                         )
                     }
                 };
+                if let Some(ref cr) = chain_roll {
+                    let h_w = nw.subtracted(&n_p.scaled(nw.dot(&n_p))).normalized()?;
+                    let b_out = n_p.added(&nw).normalized()?;
+                    let t_keep = anc
+                        .translated(&h_w.scaled(cr.t_keep_rel.0))
+                        .translated(&n_p.scaled(cr.t_keep_rel.1));
+                    let t_prev = anc
+                        .translated(&h_w.scaled(cr.t_prev_rel.0))
+                        .translated(&n_p.scaled(cr.t_prev_rel.1));
+                    let b_k = t_keep.translated(&nw.scaled(-d));
+                    let b_e = anc.translated(&b_out.scaled(-d / sin_h));
+                    let mid_ep = Pnt::new(
+                        0.5 * (b_e.x() + t_prev.x()),
+                        0.5 * (b_e.y() + t_prev.y()),
+                        0.5 * (b_e.z() + t_prev.z()),
+                    );
+                    if classify_pnt(clf, &b_k) != State::In
+                        || classify_pnt(clf, &b_e) != State::In
+                        || classify_pnt(clf, &mid_ep) != State::In
+                    {
+                        all_in = false;
+                        break;
+                    }
+                    continue;
+                }
                 let seg_r_mid = 0.5 * (seg.r_start + seg.r_end);
                 let seg_tp = if is_fillet { seg_r_mid / tan_h } else { t_plane };
                 let seg_tw = if is_fillet { seg_r_mid / tan_h } else { t_wall };
@@ -9632,18 +9796,40 @@ fn build_tangent_chain_tool(
                 let n1_uv = (0.0, n_p.dot(&y_v));
                 let n2_uv = (n_w.dot(&x_v), n_w.dot(&y_v));
 
-                let (face, blend_edge) = build_profile_face(
-                    &pos,
-                    (0.0, 0.0),
-                    n1_uv,
-                    n2_uv,
-                    is_convex,
-                    is_fillet,
-                    seg_d_plane,
-                    seg_d_wall,
-                    margin,
-                    chord_ext,
-                )?;
+                let (face, blend_edge) = if let Some(ref cr) = chain_roll {
+                    let y_p = n_p.dot(&y_v);
+                    let b_raw = (n1_uv.0 + n2_uv.0, n1_uv.1 + n2_uv.1);
+                    let bl = b_raw.0.hypot(b_raw.1).max(1e-12);
+                    let b_out_uv = (b_raw.0 / bl, b_raw.1 / bl);
+                    let to_uv = |rel: (f64, f64)| (rel.0, rel.1 * y_p);
+                    build_roll_onto_cyl_profile_face(
+                        &pos,
+                        (0.0, 0.0),
+                        n2_uv,
+                        b_out_uv,
+                        sin_h,
+                        is_convex,
+                        seg_d_plane,
+                        to_uv(cr.t_keep_rel),
+                        to_uv(cr.t_prev_rel),
+                        to_uv(cr.c_ball_rel),
+                        to_uv(cr.n_prev_rel),
+                        margin,
+                    )?
+                } else {
+                    build_profile_face(
+                        &pos,
+                        (0.0, 0.0),
+                        n1_uv,
+                        n2_uv,
+                        is_convex,
+                        is_fillet,
+                        seg_d_plane,
+                        seg_d_wall,
+                        margin,
+                        chord_ext,
+                    )?
+                };
 
                 let sweep_vec = ue_v.scaled(*len + ext0 + ext1);
                 let mut prism = MakePrism::new(face.as_shape(), &sweep_vec, true, true)
@@ -9738,18 +9924,41 @@ fn build_tangent_chain_tool(
 
                 let seg_d_plane = if is_fillet { seg.r_start } else { d_plane };
                 let seg_d_wall = if is_fillet { seg.r_start } else { d_wall };
-                let (face, blend_edge) = build_profile_face(
-                    &pos,
-                    (*radius, 0.0),
-                    n1_uv,
-                    n2_uv,
-                    is_convex,
-                    is_fillet,
-                    seg_d_plane,
-                    seg_d_wall,
-                    margin,
-                    chord_ext,
-                )?;
+                let (face, blend_edge) = if let Some(ref cr) = chain_roll {
+                    let y_p = *n_p_sign * y_sign;
+                    let b_raw = (n1_uv.0 + n2_uv.0, n1_uv.1 + n2_uv.1);
+                    let bl = b_raw.0.hypot(b_raw.1).max(1e-12);
+                    let b_out_uv = (b_raw.0 / bl, b_raw.1 / bl);
+                    let to_uv = |rel: (f64, f64)| (*radius + n_r_sign * rel.0, rel.1 * y_p);
+                    let to_dir = |rel: (f64, f64)| (n_r_sign * rel.0, rel.1 * y_p);
+                    build_roll_onto_cyl_profile_face(
+                        &pos,
+                        (*radius, 0.0),
+                        n2_uv,
+                        b_out_uv,
+                        sin_h,
+                        is_convex,
+                        seg_d_plane,
+                        to_uv(cr.t_keep_rel),
+                        to_uv(cr.t_prev_rel),
+                        to_uv(cr.c_ball_rel),
+                        to_dir(cr.n_prev_rel),
+                        margin,
+                    )?
+                } else {
+                    build_profile_face(
+                        &pos,
+                        (*radius, 0.0),
+                        n1_uv,
+                        n2_uv,
+                        is_convex,
+                        is_fillet,
+                        seg_d_plane,
+                        seg_d_wall,
+                        margin,
+                        chord_ext,
+                    )?
+                };
 
                 let ax1 = Ax1::new(*center, *z_dir);
                 let revol = MakeRevol::new(face.as_shape(), &ax1, ang1 - ang0, true)
@@ -10669,6 +10878,9 @@ fn run_general_ops(
                     [None, None]
                 };
                 let (t, mut blends) = build_tangent_chain_tool(
+                    &current,
+                    vol_before,
+                    &prepared,
                     &mut clf,
                     *n_p,
                     *wall_dot_plane,
