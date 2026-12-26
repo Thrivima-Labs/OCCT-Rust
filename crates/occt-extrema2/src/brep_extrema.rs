@@ -1251,6 +1251,7 @@ pub struct DistShapeShape {
     bf1: Vec<BndBox>,
     bf2: Vec<BndBox>,
     nb_threads: usize,
+    solid_tol: f64,
 }
 
 impl Default for DistShapeShape {
@@ -1281,6 +1282,7 @@ impl Default for DistShapeShape {
             bf1: vec![],
             bf2: vec![],
             nb_threads: 1,
+            solid_tol: 0.001,
         }
     }
 }
@@ -1346,6 +1348,27 @@ impl DistShapeShape {
         d.load_s2(s2);
         d.perform()?;
         Ok(d)
+    }
+    /// Distance between two shapes using a custom tolerance for the solid-containment check
+    /// (defaults to OCCT's `0.001` in [`Self::new`]; pass `precision::confusion()` for exact
+    /// solid-to-solid distance when gaps may be smaller than `1e-3`).
+    pub fn with_solid_tolerance(
+        s1: &Shape,
+        s2: &Shape,
+        solid_tol: f64,
+        flag: ExtFlag,
+        algo: ExtAlgo,
+        nb_threads: usize,
+    ) -> Result<Self> {
+        let mut d = DistShapeShape { flag, algo, nb_threads, solid_tol, ..Default::default() };
+        d.load_s1(s1);
+        d.load_s2(s2);
+        d.perform()?;
+        Ok(d)
+    }
+    /// Set the tolerance used by the solid-containment check (`SolidTreatment`).
+    pub fn set_solid_tolerance(&mut self, tol: f64) {
+        self.solid_tol = tol;
     }
     /// The thread pool size OCCT's task split assumes (OSD_ThreadPool::DefaultPool()->NbThreads()).
     pub fn set_nb_threads(&mut self, n: usize) {
@@ -1532,7 +1555,7 @@ impl DistShapeShape {
         for i in 1..=map_size {
             arrays[(i - 1) / task].push(Vertex::from_shape_unchecked(vmap.find_key(i).clone()));
         }
-        const TOLERANCE: f64 = 0.001;
+        let tolerance = self.solid_tol;
         for arr in &arrays {
             // Each task builds its classifier, then checks IsDone before each vertex: a task run after the
             // inner point was found stops at once.
@@ -1542,7 +1565,7 @@ impl DistShapeShape {
                     break;
                 }
                 let p = bt::pnt(v);
-                classifier.perform(&p, TOLERANCE).map_err(cls)?;
+                classifier.perform(&p, tolerance).map_err(cls)?;
                 if classifier.state() == State::In {
                     self.inner_sol = true;
                     self.dist_ref = 0.;
