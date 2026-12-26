@@ -61,7 +61,11 @@ pub(crate) fn try_pre_chamfer(
     input: &Shape,
     specs: &[ChamferEdgeSpec],
 ) -> Option<Result<(Shape, FilletHistory)>> {
-    if specs.is_empty() || specs.iter().any(|s| s.law.is_some()) {
+    if specs.is_empty()
+        || specs
+            .iter()
+            .any(|s| s.law.is_some() || matches!(s.method, ChamfMethod::DistAngle))
+    {
         return None;
     }
     if specs.len() == 1 {
@@ -97,8 +101,10 @@ pub(crate) fn try_fallback_chamfer(
             return Ok(res);
         }
     }
-    if let Ok(res) = try_closed_extruded_rim_chamfer(input, specs) {
-        return Ok(res);
+    match try_closed_extruded_rim_chamfer(input, specs) {
+        Ok(res) => return Ok(res),
+        Err(Error::RadiusTooBig(msg)) => return Err(Error::RadiusTooBig(msg)),
+        Err(_) => {}
     }
     if let Ok(res) = try_closed_loop_chamfer_tube(input, specs) {
         return Ok(res);
