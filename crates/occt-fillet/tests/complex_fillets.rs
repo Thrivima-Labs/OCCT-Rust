@@ -1898,7 +1898,8 @@ fn half_cylinder_every_edge_and_l_prism_convex_edges() {
         );
     }
 
-    // 2. fillet/l-prism-convex-edges (L-prism H=5, 17 convex edges r=1, 1 concave edge sharp, exact horn torus!)
+    // 2. fillet/l-prism-convex-edges (L-prism H=5, 17 convex edges r=1, 1 concave edge sharp,
+    //    mitered cylinders along bisector ellipse — brep-conformance 3.1.1 corner_other=miter!)
     {
         let pts = [(0.0, 0.0), (9.0, 0.0), (9.0, 3.0), (3.0, 3.0), (3.0, 7.0), (0.0, 7.0)];
         let prism = extrude_xy_polygon(&pts, 5.0);
@@ -1923,15 +1924,21 @@ fn half_cylinder_every_edge_and_l_prism_convex_edges() {
         assert_valid("l_prism_convex_edges", res);
         let (vp, _) = brep_gprop::volume_properties_gk(res, 1e-8, false, true, false, false, false).unwrap();
         let (sp, _) = brep_gprop::surface_properties_eps(res, 1e-8, false).unwrap();
+        // Exact mitered volume/area = horn-torus minus swing (2*k*(5/3 - pi/2)*r^3) / plus swing_area:
+        let k = 1.0 - PI / 4.0;
+        let exp_vol = 177.42388661871328 - 2.0 * k * (5.0 / 3.0 - PI / 2.0);
+        let exp_area = 198.60735976900786 + 2.0 * ((2.0 - PI / 2.0) * (PI / 2.0 - 1.0) - k);
         assert!(
-            (vp.mass() - 177.42388661871328).abs() / 177.42388661871328 < 1e-7,
-            "l_prism vol: got {}, exp 177.42388661871328",
-            vp.mass()
+            (vp.mass() - exp_vol).abs() / exp_vol < 1e-7,
+            "l_prism vol: got {}, exp {}",
+            vp.mass(),
+            exp_vol
         );
         assert!(
-            (sp.mass() - 198.60735976900786).abs() / 198.60735976900786 < 1e-7,
-            "l_prism area: got {}, exp 198.60735976900786",
-            sp.mass()
+            (sp.mass() - exp_area).abs() / exp_area < 1e-7,
+            "l_prism area: got {}, exp {}",
+            sp.mass(),
+            exp_area
         );
     }
 }
