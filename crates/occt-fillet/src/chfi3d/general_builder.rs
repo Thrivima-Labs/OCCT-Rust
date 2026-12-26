@@ -3953,16 +3953,97 @@ fn convex_blind_end_clip(
     f1_fp: &FaceFingerprint,
     f2_fp: &FaceFingerprint,
 ) -> Option<ConcaveEndClip> {
-    // Do not clip if another selected edge meets at this vertex.
+    // Check if other selected edges meet at this vertex.
+    // - If a SINGLE other convex `PlanarPlanar` edge shares ONE coplanar same-side face and its
+    //   other wall forms a re-entrant (concave) corner (`dir_out · n_other_wall < -0.05`, e.g., a
+    //   sharp pocket rim corner), extend and miter cleanly on the bisector plane!
+    // - Otherwise do not clip at multi-edge vertices.
+    let mut meeting_others: Vec<usize> = Vec::new();
     for (j, other) in all_prepared.iter().enumerate() {
         if j == self_idx {
             continue;
         }
         if let PreparedGeom::PlanarPlanar { p0: op0, p1: op1, .. } = &other.geom {
             if op0.distance(end_pnt) < 1e-4 || op1.distance(end_pnt) < 1e-4 {
-                return None;
+                meeting_others.push(j);
             }
         }
+    }
+    if !meeting_others.is_empty() {
+        if meeting_others.len() == 1 {
+            let other = &all_prepared[meeting_others[0]];
+            if let PreparedGeom::PlanarPlanar {
+                n1: on1,
+                n2: on2,
+                f1_fp: of1,
+                f2_fp: of2,
+                is_convex: true,
+                ..
+            } = &other.geom
+            {
+                // Find the shared same-side planar face and the two wall normals `(n_self_wall, n_other_wall)`.
+                let pair_info = if f1_fp.matches(of1) && n1.dot(on1) > 1.0 - 1e-4 {
+                    Some((d1, *n2, *on2, true))
+                } else if f1_fp.matches(of2) && n1.dot(on2) > 1.0 - 1e-4 {
+                    Some((d1, *n2, *on1, false))
+                } else if f2_fp.matches(of1) && n2.dot(on1) > 1.0 - 1e-4 {
+                    Some((d2, *n1, *on2, true))
+                } else if f2_fp.matches(of2) && n2.dot(on2) > 1.0 - 1e-4 {
+                    Some((d2, *n1, *on1, false))
+                } else {
+                    None
+                };
+                if let Some((d_self_shared, n_s, n_o, other_shared_is_f1)) = pair_info {
+                    if dir_out.dot(&n_o) < -0.05 && n_s.dot(&n_o).abs() < 1.0 - 1e-4 {
+                        // Compute the other edge's setback into the shared face.
+                        let o_ndot = on1.dot(on2).clamp(-1.0 + 1e-6, 1.0 - 1e-6);
+                        let o_theta = PI - o_ndot.acos();
+                        let d_other_shared = match &other.op {
+                            OpParams::Fillet { r1: or1, variable: false, .. } => {
+                                Some(*or1 / (0.5 * o_theta).tan())
+                            }
+                            OpParams::Chamfer {
+                                method,
+                                d1: cd1,
+                                d2: cd2,
+                                angle,
+                                ref_face_fp,
+                                ..
+                            } => resolve_chamfer_dists(
+                                *method,
+                                *cd1,
+                                *cd2,
+                                *angle,
+                                ref_face_fp.as_ref(),
+                                of1,
+                                of2,
+                                o_theta,
+                            )
+                            .ok()
+                            .map(|(da, db)| if other_shared_is_f1 { da } else { db }),
+                            _ => None,
+                        };
+                        if let Some(d_o) = d_other_shared {
+                            if d_self_shared > 1e-6 && d_o > 1e-6 {
+                                if let Ok(n_clip) = n_s
+                                    .scaled(1.0 / d_self_shared)
+                                    .subtracted(&n_o.scaled(1.0 / d_o))
+                                    .normalized()
+                                {
+                                    if dir_out.dot(&n_clip) > 0.05 {
+                                        return Some(ConcaveEndClip::Plane {
+                                            pt: *end_pnt,
+                                            n_out: n_clip,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return None;
     }
 
     let vol_sign = if current_vol >= 0.0 { 1.0 } else { -1.0 };
@@ -4543,7 +4624,7 @@ impl CylinderEndClip {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn concave_cylinder_end_clip(
+fn cylinder_end_clip(
     current_solid: &Shape,
     current_vol: f64,
     end_pnt: &Pnt,
@@ -4555,6 +4636,7 @@ fn concave_cylinder_end_clip(
     d2: f64,
     f1_fp: &FaceFingerprint,
     f2_fp: &FaceFingerprint,
+    is_convex: bool,
 ) -> Option<CylinderEndClip> {
     let vol_sign = if current_vol >= 0.0 { 1.0 } else { -1.0 };
     let mut ex_f = occt_topo::Explorer::find(current_solid, ShapeEnum::Face);
@@ -4591,10 +4673,13 @@ fn concave_cylinder_end_clip(
         let Surface::Cylinder(cyl) = hs_w.as_ref() else { continue };
         let pos = cyl.position();
         // The surface's own normal points away from the axis on a right-handed frame.
+        // - For concave rounds (`!is_convex`): clip against hollow cylinders (air inside, solid outside).
+        // - For convex rounds (`is_convex`): clip against convex cylinders (solid inside, air outside),
+        //   e.g. an earlier convex fillet ending at a re-entrant pocket corner.
         let handed = if pos.direct() { 1.0 } else { -1.0 };
         let s_ori = if f_sh.orientation() == Orientation::Reversed { -1.0 } else { 1.0 };
-        if handed * s_ori * vol_sign > 0.0 {
-            // The part lies inside the cylinder: a boss's wall, not a notch's.
+        let solid_inside_cyl = handed * s_ori * vol_sign > 0.0;
+        if solid_inside_cyl != is_convex {
             continue;
         }
         let a = Vec3::from_dir(pos.direction());
@@ -4881,14 +4966,16 @@ fn build_step_tool(
             };
 
             let ue_v = Vec3::from_dir(u_e);
-            let concave_round = !*is_convex
-                && matches!(&spec.op, OpParams::Fillet { variable: false, .. });
+            let const_op = matches!(
+                &spec.op,
+                OpParams::Fillet { variable: false, .. } | OpParams::Chamfer { section: None, .. }
+            );
             let cyl_clip = |end: &Pnt| {
-                concave_round
+                const_op
                     .then(|| {
-                        concave_cylinder_end_clip(
+                        cylinder_end_clip(
                             current_solid, current_vol, end, n1, n2, &w1, &w2, d1, d2, f1_fp,
-                            f2_fp,
+                            f2_fp, *is_convex,
                         )
                     })
                     .flatten()
@@ -5116,6 +5203,8 @@ fn build_step_tool(
                 );
                 let e0 = if c0.is_some() {
                     req_ext_for(&c0, &ue_v.reversed())
+                } else if cyl0.is_some() {
+                    0.0
                 } else {
                     safe_convex_end_extension(clf, p0, &ue_v.reversed(), &b_in, setback, *len).max(
                         oblique_convex_end_extension(
@@ -5135,6 +5224,8 @@ fn build_step_tool(
                 };
                 let e1 = if c1.is_some() {
                     req_ext_for(&c1, &ue_v)
+                } else if cyl1.is_some() {
+                    0.0
                 } else {
                     safe_convex_end_extension(clf, p1, &ue_v, &b_in, setback, *len).max(
                         oblique_convex_end_extension(
