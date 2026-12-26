@@ -52,13 +52,12 @@ use occt_topo::{
 use crate::chfi3d::corner_network;
 use crate::chfi3d::rolling_ball::{
     apply_closed_chamfer_direct, apply_closed_rolling_ball_direct,
-    apply_concave_crease_into_rounds_direct, apply_open_rolling_ball_direct,
-    apply_var_rad_planar_direct, apply_var_rad_plane_cyl_direct,
-    apply_var_rad_plane_cyl_open_direct, build_rolling_ball_tool,
+    apply_concave_crease_into_rounds_direct, apply_open_chamfer_direct,
+    apply_open_rolling_ball_direct, apply_var_rad_planar_direct, apply_var_rad_plane_cyl_direct,
+    apply_var_rad_plane_cyl_open_direct, build_chamfer_tool, build_rolling_ball_tool,
     build_rolling_ball_tool_to_end_planes, build_smooth_var_rad_planar_tool,
-    build_var_rad_planar_tool, project_pnt_on_surface,
-    sample_var_rad_plane_cyl_sections, skin_sections_to_tool_solid, BlendSection,
-    ConcaveEndPlane, RollingBallSegment,
+    build_var_rad_planar_tool, project_pnt_on_surface, sample_var_rad_plane_cyl_sections,
+    skin_sections_to_tool_solid, BlendSection, ConcaveEndPlane, RollingBallSegment,
 };
 use crate::chfi3d::polyhedron_fillet::merge_coplanar_planar_faces_by;
 use crate::chfi3d::solid_builder::{
@@ -1641,6 +1640,95 @@ fn has_matching_circle_edge(solid: &Shape, center: &Pnt, z_dir: &Dir, radius: f6
 
 /// Compute required convex end extension past oblique planar end faces meeting `end_pnt`
 /// (e.g., an already-chamfered 45° adjacent edge in `chamfer/cube-all-edges-mitered`).
+/// Intersect a ray `q + s * dir_out` with a surface `surf` starting from `(u0, v0, s0)` via
+/// 3×3 Newton iterations (`S(u, v) - (q + s * dir_out) = 0`). Returns `(u, v, s)` on convergence.
+fn ray_intersect_surface(
+    surf: &Surface,
+    q: &Pnt,
+    dir_out: &Vec3,
+    u0: f64,
+    v0: f64,
+    s0: f64,
+) -> Option<(f64, f64, f64)> {
+    let (su0, su1, sv0, sv1) = surf.bounds();
+    let (u_lo, u_hi) = if surf.is_u_periodic() || su0 < -1e6 || su1 > 1e6 {
+        (-1e6, 1e6)
+    } else {
+        let pad = if matches!(surf, Surface::BSpline(_) | Surface::Bezier(_)) {
+            0.5 * (su1 - su0)
+        } else {
+            0.0
+        };
+        (su0 - pad, su1 + pad)
+    };
+    let (v_lo, v_hi) = if surf.is_v_periodic() || sv0 < -1e6 || sv1 > 1e6 {
+        (-1e6, 1e6)
+    } else {
+        let pad = if matches!(surf, Surface::BSpline(_) | Surface::Bezier(_)) {
+            0.5 * (sv1 - sv0)
+        } else {
+            0.0
+        };
+        (sv0 - pad, sv1 + pad)
+    };
+
+    let mut u = u0.clamp(u_lo, u_hi);
+    let mut v = v0.clamp(v_lo, v_hi);
+    let mut s = s0;
+    let c2 = dir_out.reversed();
+    for _ in 0..20 {
+        let d1 = surf.d1(u, v).ok()?;
+        let ray_p = q.translated(&dir_out.scaled(s));
+        let f = Vec3::from_points(&ray_p, &d1.p); // S(u, v) - (q + s * dir_out)
+        if f.magnitude() < 1e-10 {
+            return Some((u, v, s));
+        }
+        let c0 = d1.d1u;
+        let c1 = d1.d1v;
+        let c1xc2 = c1.crossed(&c2);
+        let det = c0.dot(&c1xc2);
+        if det.abs() < 1e-18 {
+            return None;
+        }
+        let b = f.reversed();
+        let du = b.dot(&c1xc2) / det;
+        let dv = c0.dot(&b.crossed(&c2)) / det;
+        let ds = c0.dot(&c1.crossed(&b)) / det;
+        if !du.is_finite() || !dv.is_finite() || !ds.is_finite() {
+            return None;
+        }
+        let f_norm = f.magnitude();
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        for _ in 0..8 {
+            let un = (u + alpha * du).clamp(u_lo, u_hi);
+            let vn = (v + alpha * dv).clamp(v_lo, v_hi);
+            let sn = s + alpha * ds;
+            if let Ok(pn) = surf.d0(un, vn) {
+                let rn = q.translated(&dir_out.scaled(sn));
+                if Vec3::from_points(&rn, &pn).magnitude() < f_norm || alpha < 1e-2 {
+                    u = un;
+                    v = vn;
+                    s = sn;
+                    accepted = true;
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    let pn = surf.d0(u, v).ok()?;
+    let rn = q.translated(&dir_out.scaled(s));
+    if Vec3::from_points(&rn, &pn).magnitude() < 1e-6 {
+        Some((u, v, s))
+    } else {
+        None
+    }
+}
+
 fn oblique_convex_end_extension(
     current_solid: &Shape,
     current_vol: f64,
@@ -1687,12 +1775,12 @@ fn oblique_convex_end_extension(
             } else {
                 continue;
             };
+            let s_ori = if f_sh.orientation() == Orientation::Reversed {
+                -1.0
+            } else {
+                1.0
+            };
             if let Surface::Plane(pl) = hs_w.as_ref() {
-                let s_ori = if f_sh.orientation() == Orientation::Reversed {
-                    -1.0
-                } else {
-                    1.0
-                };
                 // A left-handed plane (a mirrored face's) faces against its axis.
                 let handed = if pl.position().direct() { 1.0 } else { -1.0 };
                 let n_end = Vec3::from_dir(pl.position().direction())
@@ -1704,6 +1792,42 @@ fn oblique_convex_end_extension(
                     let sr = s1.max(s2);
                     if sr > s_req {
                         s_req = sr;
+                    }
+                }
+            } else if let Some((u0, v0)) =
+                project_pnt_on_surface(hs_w.as_ref(), Some(&face), None, None, end_pnt)
+            {
+                if let Ok(d1s) = hs_w.d1(u0, v0) {
+                    if let Ok(ng) = d1s.d1u.crossed(&d1s.d1v).normalized() {
+                        let n_end = ng.scaled(s_ori * vol_sign);
+                        let denom = dir_out.dot(&n_end);
+                        if denom > 0.05 {
+                            let s1 = -d1 * w1.dot(&n_end) / denom;
+                            let s2 = -d2 * w2.dot(&n_end) / denom;
+                            let s12 = -(d1 * w1.dot(&n_end) + d2 * w2.dot(&n_end)) / denom;
+                            let mut sr = s1.max(s2).max(s12);
+                            let probes = [
+                                end_pnt.translated(&w1.scaled(d1)),
+                                end_pnt.translated(&w2.scaled(d2)),
+                                end_pnt.translated(&w1.scaled(0.5 * d1)),
+                                end_pnt.translated(&w2.scaled(0.5 * d2)),
+                                end_pnt.translated(&w1.scaled(0.5 * d1).added(&w2.scaled(0.5 * d2))),
+                                end_pnt.translated(&w1.scaled(d1).added(&w2.scaled(d2))),
+                            ];
+                            for q in &probes {
+                                let s_init = -Vec3::from_points(end_pnt, q).dot(&n_end) / denom;
+                                if let Some((_, _, s_hit)) =
+                                    ray_intersect_surface(hs_w.as_ref(), q, dir_out, u0, v0, s_init)
+                                {
+                                    if s_hit > sr {
+                                        sr = s_hit;
+                                    }
+                                }
+                            }
+                            if sr > s_req {
+                                s_req = sr;
+                            }
+                        }
                     }
                 }
             }
@@ -2259,21 +2383,208 @@ fn safe_concave_embed(
     d.max(1e-3)
 }
 
-/// Compute an optional outward-pointing clip plane `(clip_pt, n_out)` for one endpoint of a
-/// constant-radius concave `PlanarPlanar` edge, keeping `{ x : n_out · (x - clip_pt) <= 0 }`:
-///
-/// 1. **Mitered convex boss corner**: if another selected concave `PlanarPlanar` edge in
-///    `all_prepared` meets `end_pnt` with the same radius, shares one face (`f1_fp` or `f2_fp`),
-///    and its other wall's outward normal satisfies `dir_out · n_other > 0.05`, returns the exact
-///    wall-wall bisector miter plane `(end_pnt, normalize(n_other - n_self))`.
-/// 2. **Oblique outward-splayed end face**: otherwise, if a planar face `f_end` on `current_solid`
-///    touches `end_pnt` with `dir_out · n_end > 0.05` and requires positive setback extension
-///    (`max(-d1 * w1·n_end, -d2 * w2·n_end) / (dir_out·n_end) > 1e-4`), returns `(end_pnt, n_end)`.
-/// 3. **End face leaning back over the blend**: otherwise, if such a face needs no extension (the
-///    blend meets its plane before the end vertex), returns `(end_pnt, n_end)` so that the blend is
-///    bounded by that plane, as OCCT's PerformIntersectionAtEnd bounds it by the face.
+/// How one endpoint of a `PlanarPlanar` (or `PlanarCylinderLine`) tool is extended/clipped by an
+/// adjacent end face on the solid:
+/// - `Plane`: clip to half-space `n_out · (x - pt) <= 0`
+/// - `Curved`: remove the `+dir_out` side of curved surface `surf`
+/// - `BlindExtend`: extend into a blind floor/wall without clipping (for concave Fuse tools)
+enum ConcaveEndClip {
+    Plane {
+        pt: Pnt,
+        n_out: Vec3,
+    },
+    Curved {
+        surf: Arc<Surface>,
+        dir_out: Vec3,
+        s_max: f64,
+        s_min: f64,
+        uv_box: (f64, f64, f64, f64),
+    },
+    BlindExtend {
+        ext: f64,
+    },
+}
+
+/// Detect a curved or oblique **blind floor/wall face** (`dir_out · n_end < -0.05`) at one end of
+/// a CONVEX straight edge (`PlanarPlanar`), so the convex Cut tool can extend past the sloped/curved
+/// floor and be clipped flush to `S_end` (cutting 100% of the boss/step right down to `S_end` with
+/// zero gouge into the floor and zero uncut sliver).
 #[allow(clippy::too_many_arguments)]
-fn concave_planar_end_clip_plane(
+fn convex_blind_end_clip(
+    current_solid: &Shape,
+    current_vol: f64,
+    all_prepared: &[PreparedSpec],
+    self_idx: usize,
+    end_pnt: &Pnt,
+    dir_out: &Vec3,
+    n1: &Vec3,
+    n2: &Vec3,
+    w1: &Vec3,
+    w2: &Vec3,
+    d1: f64,
+    d2: f64,
+    f1_fp: &FaceFingerprint,
+    f2_fp: &FaceFingerprint,
+) -> Option<ConcaveEndClip> {
+    // Do not clip if another selected edge meets at this vertex.
+    for (j, other) in all_prepared.iter().enumerate() {
+        if j == self_idx {
+            continue;
+        }
+        if let PreparedGeom::PlanarPlanar { p0: op0, p1: op1, .. } = &other.geom {
+            if op0.distance(end_pnt) < 1e-4 || op1.distance(end_pnt) < 1e-4 {
+                return None;
+            }
+        }
+    }
+
+    let vol_sign = if current_vol >= 0.0 { 1.0 } else { -1.0 };
+    let mut best_plane: Option<(f64, Vec3)> = None;
+    let mut best_curved: Option<(f64, ConcaveEndClip)> = None;
+    let mut ex_f = occt_topo::Explorer::find(current_solid, ShapeEnum::Face);
+    while ex_f.more() {
+        let f_sh = ex_f.current().clone();
+        ex_f.next();
+        let Ok(face) = to_face(&f_sh) else { continue };
+        let fp = FaceFingerprint::from_face(&face);
+        if fp.matches(f1_fp) || fp.matches(f2_fp) {
+            continue;
+        }
+        let mut touches = false;
+        let mut ex_v = occt_topo::Explorer::find(&f_sh, ShapeEnum::Vertex);
+        while ex_v.more() {
+            if let Ok(v) = occt_topo::topods::vertex(ex_v.current()) {
+                if brep_tool::pnt(&v).distance(end_pnt) < 1e-4 {
+                    touches = true;
+                    break;
+                }
+            }
+            ex_v.next();
+        }
+        if !touches {
+            continue;
+        }
+        let (Some(hs), loc) = brep_tool::surface(&face) else { continue };
+        let hs_w = if loc.is_identity() {
+            hs
+        } else if let Ok(s) = hs.transformed(loc.transformation()) {
+            Arc::new(s)
+        } else {
+            continue;
+        };
+        let s_ori = if f_sh.orientation() == Orientation::Reversed { -1.0 } else { 1.0 };
+        if let Surface::Plane(pl) = hs_w.as_ref() {
+            let handed = if pl.position().direct() { 1.0 } else { -1.0 };
+            let n_end = Vec3::from_dir(pl.position().direction()).scaled(handed * s_ori * vol_sign);
+            let denom = dir_out.dot(&n_end);
+            // Blind floor/wall facing BACK along the edge, and tilted (not perpendicular).
+            if denom < -0.05 && denom > -1.0 + 1e-4 {
+                let n_clip = n_end.reversed(); // dir_out · n_clip > 0.05
+                let d_clip = -denom;
+                let s1 = -d1 * w1.dot(&n_clip) / d_clip;
+                let s2 = -d2 * w2.dot(&n_clip) / d_clip;
+                let sr = s1.max(s2);
+                if best_plane.is_none_or(|(bs, _)| sr > bs) {
+                    best_plane = Some((sr, n_clip));
+                }
+            }
+        } else if let Some((u0, v0)) =
+            project_pnt_on_surface(hs_w.as_ref(), Some(&face), None, None, end_pnt)
+        {
+            if let Ok(d1s) = hs_w.d1(u0, v0) {
+                if let Ok(ng) = d1s.d1u.crossed(&d1s.d1v).normalized() {
+                    let n_end = ng.scaled(s_ori * vol_sign);
+                    let denom = dir_out.dot(&n_end);
+                    if denom < -0.05 {
+                        let m = (d1.min(d2) * 0.4).clamp(0.05, 0.75);
+                        let b_out = n1.added(n2).normalized().unwrap_or(*n1);
+                        let probes = [
+                            *end_pnt,
+                            end_pnt.translated(&w1.scaled(d1)),
+                            end_pnt.translated(&w2.scaled(d2)),
+                            end_pnt.translated(&w1.scaled(d1).added(&w2.scaled(d2))),
+                            end_pnt.translated(&w1.scaled(d1).added(&n1.scaled(m))),
+                            end_pnt.translated(&w2.scaled(d2).added(&n2.scaled(m))),
+                            end_pnt.translated(&b_out.scaled(m * 1.5)),
+                            end_pnt.translated(&w1.scaled(0.5 * d1).added(&w2.scaled(0.5 * d2))),
+                        ];
+                        let mut s_max = 0.0_f64;
+                        let mut s_min = 0.0_f64;
+                        let mut u_min = u0;
+                        let mut u_max = u0;
+                        let mut v_min = v0;
+                        let mut v_max = v0;
+                        let mut hits = 0usize;
+                        for q in &probes {
+                            let s_init = -Vec3::from_points(end_pnt, q).dot(&n_end) / denom;
+                            if let Some((uh, vh, sh)) =
+                                ray_intersect_surface(hs_w.as_ref(), q, dir_out, u0, v0, s_init)
+                            {
+                                s_max = s_max.max(sh);
+                                s_min = s_min.min(sh);
+                                u_min = u_min.min(uh);
+                                u_max = u_max.max(uh);
+                                v_min = v_min.min(vh);
+                                v_max = v_max.max(vh);
+                                hits += 1;
+                            }
+                        }
+                        if hits >= 4 {
+                            let (su0, su1, sv0, sv1) = hs_w.bounds();
+                            let du = (u_max - u_min).max(1e-3);
+                            let dv = (v_max - v_min).max(1e-3);
+                            let (mut ul, mut uh) = (u_min - du * 0.5, u_max + du * 0.5);
+                            let (mut vl, mut vh) = (v_min - dv * 0.5, v_max + dv * 0.5);
+                            if !hs_w.is_u_periodic() && su0 > -1e6 && su1 < 1e6 {
+                                ul = ul.max(su0);
+                                uh = uh.min(su1);
+                            }
+                            if !hs_w.is_v_periodic() && sv0 > -1e6 && sv1 < 1e6 {
+                                vl = vl.max(sv0);
+                                vh = vh.min(sv1);
+                            }
+                            if uh > ul + 1e-6 && vh > vl + 1e-6 {
+                                if best_curved.as_ref().is_none_or(|(bs, _)| s_max > *bs) {
+                                    best_curved = Some((
+                                        s_max,
+                                        ConcaveEndClip::Curved {
+                                            surf: hs_w,
+                                            dir_out: *dir_out,
+                                            s_max,
+                                            s_min,
+                                            uv_box: (ul, uh, vl, vh),
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, c)) = best_curved {
+        return Some(c);
+    }
+    best_plane.map(|(_, n_clip)| ConcaveEndClip::Plane {
+        pt: *end_pnt,
+        n_out: n_clip,
+    })
+}
+
+/// Compute an optional outward-pointing clip for one endpoint of a concave `PlanarPlanar` edge
+/// (constant-radius fillet OR chamfer), keeping the solid side of the end face:
+///
+/// 1. **Mitered convex boss corner** (fillet only, when `r_self.is_some()`): if another selected
+///    concave `PlanarPlanar` edge in `all_prepared` meets `end_pnt` with the same radius, shares
+///    one face (`f1_fp` or `f2_fp`), and its other wall's outward normal satisfies
+///    `dir_out · n_other > 0.05`, returns the exact wall-wall bisector miter plane.
+/// 2. **Oblique outward-splayed or leaning-back planar end face**: returns `ConcaveEndClip::Plane`.
+/// 3. **Curved end face** (e.g. `BSpline`, `Bezier`, `Cylinder`, `Cone`, `Sphere`, etc.) facing
+///    outward along `dir_out` (`dir_out · n_end > 0.05`): returns `ConcaveEndClip::Curved` so the
+///    tool is extended past the curved face and trimmed cleanly by its exact surface.
+#[allow(clippy::too_many_arguments)]
+fn concave_planar_end_clip(
     current_solid: &Shape,
     current_vol: f64,
     clf: &mut SolidClassifier,
@@ -2287,15 +2598,24 @@ fn concave_planar_end_clip_plane(
     w2: &Vec3,
     d1: f64,
     d2: f64,
-    r_self: f64,
+    r_self: Option<f64>,
     f1_fp: &FaceFingerprint,
     f2_fp: &FaceFingerprint,
-) -> Option<(Pnt, Vec3)> {
+) -> Option<ConcaveEndClip> {
     // 1. Check for a mating selected concave PlanarPlanar edge around a convex boss corner.
+    let mut another_selected_at_end = false;
     for (j, other) in all_prepared.iter().enumerate() {
         if j == self_idx {
             continue;
         }
+        if let PreparedGeom::PlanarPlanar { p0: op0, p1: op1, .. } = &other.geom {
+            if op0.distance(end_pnt) < 1e-4 || op1.distance(end_pnt) < 1e-4 {
+                another_selected_at_end = true;
+            }
+        }
+        let Some(r_s) = r_self else {
+            continue;
+        };
         let (
             OpParams::Fillet { r1: r_other, variable: false, .. },
             PreparedGeom::PlanarPlanar {
@@ -2312,7 +2632,7 @@ fn concave_planar_end_clip_plane(
         else {
             continue;
         };
-        if (r_other - r_self).abs() > 1e-6 {
+        if (r_other - r_s).abs() > 1e-6 {
             continue;
         }
         if op0.distance(end_pnt) > 1e-4 && op1.distance(end_pnt) > 1e-4 {
@@ -2334,17 +2654,22 @@ fn concave_planar_end_clip_plane(
             if dir_out.dot(&n_other) > 0.05 && n_self.dot(&n_other) < 1.0 - 1e-5 {
                 if let Ok(n_bis) = n_other.subtracted(&n_self).normalized() {
                     if dir_out.dot(&n_bis) > 0.05 {
-                        return Some((*end_pnt, n_bis));
+                        return Some(ConcaveEndClip::Plane {
+                            pt: *end_pnt,
+                            n_out: n_bis,
+                        });
                     }
                 }
             }
         }
     }
 
-    // 2. Check for an oblique outward-splayed planar end face on `current_solid`.
+    // 2. Check for an oblique outward-splayed or leaning-back planar or curved end face.
     let vol_sign = if current_vol >= 0.0 { 1.0 } else { -1.0 };
     let mut best: Option<(f64, Vec3)> = None;
     let mut trim: Option<(f64, Vec3)> = None;
+    let mut curved_best: Option<(f64, ConcaveEndClip)> = None;
+    let mut blind_ext_best: f64 = 0.0;
     let mut ex_f = occt_topo::Explorer::find(current_solid, ShapeEnum::Face);
     while ex_f.more() {
         let f_sh = ex_f.current().clone();
@@ -2376,12 +2701,12 @@ fn concave_planar_end_clip_plane(
             } else {
                 continue;
             };
+            let s_ori = if f_sh.orientation() == Orientation::Reversed {
+                -1.0
+            } else {
+                1.0
+            };
             if let Surface::Plane(pl) = hs_w.as_ref() {
-                let s_ori = if f_sh.orientation() == Orientation::Reversed {
-                    -1.0
-                } else {
-                    1.0
-                };
                 // A left-handed plane (a mirrored face's) faces against its axis.
                 let handed = if pl.position().direct() { 1.0 } else { -1.0 };
                 let n_end = Vec3::from_dir(pl.position().direction())
@@ -2399,20 +2724,161 @@ fn concave_planar_end_clip_plane(
                         trim = Some((sr, n_end));
                     }
                 }
+            } else if !another_selected_at_end {
+                if let Some((u0, v0)) =
+                    project_pnt_on_surface(hs_w.as_ref(), Some(&face), None, None, end_pnt)
+                {
+                    if let Ok(d1s) = hs_w.d1(u0, v0) {
+                        if let Ok(ng) = d1s.d1u.crossed(&d1s.d1v).normalized() {
+                            let n_end = ng.scaled(s_ori * vol_sign);
+                            let denom = dir_out.dot(&n_end);
+                            if denom > 0.05 {
+                                let emb = (d1.min(d2) * 0.35).clamp(0.05, 0.75);
+                                let probes = [
+                                    *end_pnt,
+                                    end_pnt.translated(&w1.scaled(d1)),
+                                    end_pnt.translated(&w2.scaled(d2)),
+                                    end_pnt.translated(&w1.scaled(d1).added(&w2.scaled(d2))),
+                                    end_pnt.translated(&w1.scaled(d1).added(&n1.scaled(-emb))),
+                                    end_pnt.translated(&w2.scaled(d2).added(&n2.scaled(-emb))),
+                                    end_pnt.translated(&n1.scaled(-emb).added(&n2.scaled(-emb))),
+                                    end_pnt.translated(&w1.scaled(0.5 * d1).added(&w2.scaled(0.5 * d2))),
+                                ];
+                                let mut s_max = 0.0_f64;
+                                let mut s_min = 0.0_f64;
+                                let mut u_min = u0;
+                                let mut u_max = u0;
+                                let mut v_min = v0;
+                                let mut v_max = v0;
+                                let mut hits = 0usize;
+                                for q in &probes {
+                                    let s_init = -Vec3::from_points(end_pnt, q).dot(&n_end) / denom;
+                                    if let Some((uh, vh, sh)) = ray_intersect_surface(
+                                        hs_w.as_ref(),
+                                        q,
+                                        dir_out,
+                                        u0,
+                                        v0,
+                                        s_init,
+                                    ) {
+                                        s_max = s_max.max(sh);
+                                        s_min = s_min.min(sh);
+                                        u_min = u_min.min(uh);
+                                        u_max = u_max.max(uh);
+                                        v_min = v_min.min(vh);
+                                        v_max = v_max.max(vh);
+                                        hits += 1;
+                                    }
+                                }
+                                if hits >= 4 {
+                                    let (su0, su1, sv0, sv1) = hs_w.bounds();
+                                    let du = (u_max - u_min).max(1e-3);
+                                    let dv = (v_max - v_min).max(1e-3);
+                                    let pad_u = du * 0.5;
+                                    let pad_v = dv * 0.5;
+                                    let (mut ul, mut uh) = (u_min - pad_u, u_max + pad_u);
+                                    let (mut vl, mut vh) = (v_min - pad_v, v_max + pad_v);
+                                    if !hs_w.is_u_periodic() && su0 > -1e6 && su1 < 1e6 {
+                                        ul = ul.max(su0);
+                                        uh = uh.min(su1);
+                                    }
+                                    if !hs_w.is_v_periodic() && sv0 > -1e6 && sv1 < 1e6 {
+                                        vl = vl.max(sv0);
+                                        vh = vh.min(sv1);
+                                    }
+                                    if uh > ul + 1e-6 && vh > vl + 1e-6 {
+                                        let ok_out = s_max <= 1e-4
+                                            || classify_pnt(
+                                                clf,
+                                                &end_pnt.translated(&dir_out.scaled(s_max + 0.05)),
+                                            ) == State::Out;
+                                        if ok_out
+                                            && curved_best.as_ref().is_none_or(|(bs, _)| s_max > *bs)
+                                        {
+                                            curved_best = Some((
+                                                s_max,
+                                                ConcaveEndClip::Curved {
+                                                    surf: hs_w,
+                                                    dir_out: *dir_out,
+                                                    s_max,
+                                                    s_min,
+                                                    uv_box: (ul, uh, vl, vh),
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                            } else if denom < -0.05 {
+                                // Blind floor/wall face facing BACK along the edge: extend the
+                                // concave Fuse tool into the floor so it embeds cleanly with no gap.
+                                let probes = [
+                                    *end_pnt,
+                                    end_pnt.translated(&w1.scaled(d1)),
+                                    end_pnt.translated(&w2.scaled(d2)),
+                                    end_pnt.translated(&w1.scaled(d1).added(&w2.scaled(d2))),
+                                ];
+                                let mut s_max = 0.0_f64;
+                                for q in &probes {
+                                    let s_init = -Vec3::from_points(end_pnt, q).dot(&n_end) / denom;
+                                    if let Some((_, _, sh)) = ray_intersect_surface(
+                                        hs_w.as_ref(),
+                                        q,
+                                        dir_out,
+                                        u0,
+                                        v0,
+                                        s_init,
+                                    ) {
+                                        s_max = s_max.max(sh);
+                                    }
+                                }
+                                if s_max > 1e-4 {
+                                    let emb = (d1.min(d2) * 0.2).clamp(0.02, 0.3);
+                                    let mut cand = s_max + emb;
+                                    let p_mid = end_pnt
+                                        .translated(&w1.scaled(0.5 * d1))
+                                        .translated(&w2.scaled(0.5 * d2));
+                                    for _ in 0..8 {
+                                        if classify_pnt(clf, &p_mid.translated(&dir_out.scaled(cand)))
+                                            == State::In
+                                        {
+                                            if cand > blind_ext_best {
+                                                blind_ext_best = cand;
+                                            }
+                                            break;
+                                        }
+                                        cand = 0.5 * (cand + s_max);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     if let Some((sr, n_end)) = best {
         let probe = end_pnt.translated(&dir_out.scaled(sr + 0.05));
         if classify_pnt(clf, &probe) == State::Out {
-            return Some((*end_pnt, n_end));
+            return Some(ConcaveEndClip::Plane {
+                pt: *end_pnt,
+                n_out: n_end,
+            });
         }
         return None;
+    }
+    if let Some((_, c)) = curved_best {
+        return Some(c);
+    }
+    if blind_ext_best > 1e-4 {
+        return Some(ConcaveEndClip::BlindExtend { ext: blind_ext_best });
     }
     // 3. An end face leaning back over the blend (OCCT's intersection at end,
     //    ChFi3d_Builder::PerformIntersectionAtEnd): the blend stops where it meets that face's
     //    plane, short of the end vertex, so the face's plane bounds it.
-    trim.map(|(_, n_end)| (*end_pnt, n_end))
+    trim.map(|(_, n_end)| ConcaveEndClip::Plane {
+        pt: *end_pnt,
+        n_out: n_end,
+    })
 }
 
 /// A chain's end point and the direction on out of it, along its spine.
@@ -2615,6 +3081,47 @@ fn clip_tool_by_cylinder(
     let bop = Cut::new(tool, cyl);
     if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
         return Err(Error::NotDone("cylinder clip failed on concave fillet tool"));
+    }
+    let clipped = unwrap_single_solid(bop.shape().clone())?;
+    let mut out_blends = Vec::new();
+    for bf in &blend_faces {
+        let m = bop.modified(bf);
+        if !m.is_empty() {
+            out_blends.extend(m.iter().cloned());
+        } else if !bop.is_deleted(bf) {
+            out_blends.push(bf.clone());
+        }
+    }
+    Ok((clipped, out_blends))
+}
+
+/// Clip a concave tool solid by removing the portion on the `+dir_out` (outside) side of a
+/// curved end surface `surf`.
+#[allow(clippy::too_many_arguments)]
+fn clip_tool_by_curved_end_surface(
+    tool: Shape,
+    blend_faces: Vec<Shape>,
+    surf: &Arc<Surface>,
+    dir_out: &Vec3,
+    s_max: f64,
+    s_min: f64,
+    uv_box: (f64, f64, f64, f64),
+    span: f64,
+) -> Result<(Shape, Vec<Shape>)> {
+    let (ul, uh, vl, vh) = uv_box;
+    let cap_face = occt_brepbuilder::MakeFace::surface_bounds(surf, ul, uh, vl, vh, 1e-6)?
+        .face_result()?
+        .clone();
+    let h = (s_max - s_min).abs() + span.max(10.0) * 2.0;
+    let mut clip_prism = MakePrism::new(cap_face.as_shape(), &dir_out.scaled(h), true, true)
+        .map_err(|e| Error::Message(e.to_string()))?
+        .shape;
+    if shape_volume(&clip_prism) < 0.0 {
+        clip_prism = clip_prism.reversed();
+    }
+    let bop = Cut::new(tool, clip_prism);
+    if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
+        return Err(Error::NotDone("curved end-surface clip failed on concave tool"));
     }
     let clipped = unwrap_single_solid(bop.shape().clone())?;
     let mut out_blends = Vec::new();
@@ -2864,38 +3371,104 @@ fn build_step_tool(
             let b_out = n1.added(n2).normalized()?;
             let b_in = b_out.reversed();
 
+            let req_ext_for = |clip: &Option<ConcaveEndClip>, dir_out: &Vec3| -> f64 {
+                match clip {
+                    None => 0.0,
+                    Some(ConcaveEndClip::Plane { n_out: nc, .. }) => {
+                        let denom = dir_out.dot(nc);
+                        if denom <= 0.05 {
+                            return 0.0;
+                        }
+                        let s1 = -d1 * w1.dot(nc) / denom;
+                        let s2 = -d2 * w2.dot(nc) / denom;
+                        let s12 = -(d1 * w1.dot(nc) + d2 * w2.dot(nc)) / denom;
+                        s1.max(s2).max(s12).max(0.0) + setback.max(1.0) * 0.5
+                    }
+                    Some(ConcaveEndClip::Curved { s_max, .. }) => {
+                        s_max.max(0.0) + setback.max(1.0) * 0.5
+                    }
+                    Some(ConcaveEndClip::BlindExtend { ext }) => *ext,
+                }
+            };
+
             let (ext0, ext1, clip0, clip1) = if *is_convex {
-                let e0 = safe_convex_end_extension(clf, p0, &ue_v.reversed(), &b_in, setback, *len)
-                    .max(oblique_convex_end_extension(
-                        current_solid,
-                        current_vol,
-                        clf,
-                        p0,
-                        &ue_v.reversed(),
-                        &w1,
-                        &w2,
-                        d1,
-                        d2,
-                        f1_fp,
-                        f2_fp,
-                    ));
-                let e1 = safe_convex_end_extension(clf, p1, &ue_v, &b_in, setback, *len)
-                    .max(oblique_convex_end_extension(
-                        current_solid,
-                        current_vol,
-                        clf,
-                        p1,
-                        &ue_v,
-                        &w1,
-                        &w2,
-                        d1,
-                        d2,
-                        f1_fp,
-                        f2_fp,
-                    ));
-                (e0, e1, None, None)
-            } else if let OpParams::Fillet { r1: r_self, variable: false, .. } = &spec.op {
-                let c0 = concave_planar_end_clip_plane(
+                let c0 = convex_blind_end_clip(
+                    current_solid,
+                    current_vol,
+                    all_prepared,
+                    spec_idx,
+                    p0,
+                    &ue_v.reversed(),
+                    n1,
+                    n2,
+                    &w1,
+                    &w2,
+                    d1,
+                    d2,
+                    f1_fp,
+                    f2_fp,
+                );
+                let c1 = convex_blind_end_clip(
+                    current_solid,
+                    current_vol,
+                    all_prepared,
+                    spec_idx,
+                    p1,
+                    &ue_v,
+                    n1,
+                    n2,
+                    &w1,
+                    &w2,
+                    d1,
+                    d2,
+                    f1_fp,
+                    f2_fp,
+                );
+                let e0 = if c0.is_some() {
+                    req_ext_for(&c0, &ue_v.reversed())
+                } else {
+                    safe_convex_end_extension(clf, p0, &ue_v.reversed(), &b_in, setback, *len).max(
+                        oblique_convex_end_extension(
+                            current_solid,
+                            current_vol,
+                            clf,
+                            p0,
+                            &ue_v.reversed(),
+                            &w1,
+                            &w2,
+                            d1,
+                            d2,
+                            f1_fp,
+                            f2_fp,
+                        ),
+                    )
+                };
+                let e1 = if c1.is_some() {
+                    req_ext_for(&c1, &ue_v)
+                } else {
+                    safe_convex_end_extension(clf, p1, &ue_v, &b_in, setback, *len).max(
+                        oblique_convex_end_extension(
+                            current_solid,
+                            current_vol,
+                            clf,
+                            p1,
+                            &ue_v,
+                            &w1,
+                            &w2,
+                            d1,
+                            d2,
+                            f1_fp,
+                            f2_fp,
+                        ),
+                    )
+                };
+                (e0, e1, c0, c1)
+            } else {
+                let r_self_opt = match &spec.op {
+                    OpParams::Fillet { r1: r_self, variable: false, .. } => Some(*r_self),
+                    _ => None,
+                };
+                let c0 = concave_planar_end_clip(
                     current_solid,
                     current_vol,
                     clf,
@@ -2909,11 +3482,11 @@ fn build_step_tool(
                     &w2,
                     d1,
                     d2,
-                    *r_self,
+                    r_self_opt,
                     f1_fp,
                     f2_fp,
                 );
-                let c1 = concave_planar_end_clip_plane(
+                let c1 = concave_planar_end_clip(
                     current_solid,
                     current_vol,
                     clf,
@@ -2927,24 +3500,11 @@ fn build_step_tool(
                     &w2,
                     d1,
                     d2,
-                    *r_self,
+                    r_self_opt,
                     f1_fp,
                     f2_fp,
                 );
-                let req_ext = |clip: &Option<(Pnt, Vec3)>, dir_out: &Vec3| -> f64 {
-                    let Some((_, nc)) = clip else { return 0.0 };
-                    let denom = dir_out.dot(nc);
-                    if denom <= 0.05 {
-                        return 0.0;
-                    }
-                    let s1 = -d1 * w1.dot(nc) / denom;
-                    let s2 = -d2 * w2.dot(nc) / denom;
-                    let s12 = -(d1 * w1.dot(nc) + d2 * w2.dot(nc)) / denom;
-                    s1.max(s2).max(s12).max(0.0) + setback.max(1.0) * 0.5
-                };
-                (req_ext(&c0, &ue_v.reversed()), req_ext(&c1, &ue_v), c0, c1)
-            } else {
-                (0.0, 0.0, None, None)
+                (req_ext_for(&c0, &ue_v.reversed()), req_ext_for(&c1, &ue_v), c0, c1)
             };
 
             let margin = if *is_convex {
@@ -3008,15 +3568,29 @@ fn build_step_tool(
 
             let mut blend_faces: Vec<Shape> = blend_face.into_iter().collect();
             let span = *len + ext0 + ext1 + setback;
-            if let Some((pt, nc)) = clip0 {
-                let (t_cl, bf_cl) = clip_tool_by_halfspace(tool, blend_faces, &pt, &nc, span)?;
-                tool = t_cl;
-                blend_faces = bf_cl;
-            }
-            if let Some((pt, nc)) = clip1 {
-                let (t_cl, bf_cl) = clip_tool_by_halfspace(tool, blend_faces, &pt, &nc, span)?;
-                tool = t_cl;
-                blend_faces = bf_cl;
+            for clip in [clip0, clip1].into_iter().flatten() {
+                match clip {
+                    ConcaveEndClip::Plane { pt, n_out: nc } => {
+                        let (t_cl, bf_cl) = clip_tool_by_halfspace(tool, blend_faces, &pt, &nc, span)?;
+                        tool = t_cl;
+                        blend_faces = bf_cl;
+                    }
+                    ConcaveEndClip::Curved { surf, dir_out, s_max, s_min, uv_box } => {
+                        let (t_cl, bf_cl) = clip_tool_by_curved_end_surface(
+                            tool,
+                            blend_faces,
+                            &surf,
+                            &dir_out,
+                            s_max,
+                            s_min,
+                            uv_box,
+                            span,
+                        )?;
+                        tool = t_cl;
+                        blend_faces = bf_cl;
+                    }
+                    ConcaveEndClip::BlindExtend { .. } => {}
+                }
             }
             for (clip, end) in [(cyl0, p0), (cyl1, p1)] {
                 if let Some(c) = clip {
@@ -4996,9 +5570,9 @@ fn tangent_chain_end_clips(
             continue;
         }
         let d = r1 / tan_h;
-        let Some((pt, nc)) = concave_planar_end_clip_plane(
+        let Some(ConcaveEndClip::Plane { pt, n_out: nc }) = concave_planar_end_clip(
             current, current_vol, clf, prepared, seg.spec_idx, end, &dir_out, n1, n2, &w1, &w2, d,
-            d, *r1, f1_fp, f2_fp,
+            d, Some(*r1), f1_fp, f2_fp,
         ) else {
             continue;
         };
@@ -6039,6 +6613,63 @@ fn match_rolling_ball_segments(
     Ok(segments)
 }
 
+/// Resolve `(d_f1, d_f2)` chamfer distances aligned with `segments[0].f1` / `segments[0].f2`
+/// after `match_rolling_ball_segments` (which may swap `f1 <-> f2` so a common face sits in `f1`).
+fn resolve_rolling_ball_chamfer_dists(
+    prepared: &[PreparedSpec],
+    spec_indices: &[usize],
+    segments: &[RollingBallSegment],
+    r1: f64,
+    r2: f64,
+) -> (f64, f64) {
+    let (mut d_f1, mut d_f2) = (r1, r2);
+    if let Some(sp0) = spec_indices.first().map(|&idx| &prepared[idx]) {
+        if let OpParams::Chamfer {
+            method,
+            d1,
+            d2,
+            angle,
+            ref_face_fp: Some(rf),
+            ..
+        } = &sp0.op
+        {
+            let fp1 = FaceFingerprint::from_face(&segments[0].f1);
+            let fp2 = FaceFingerprint::from_face(&segments[0].f2);
+            let any_f1 = segments
+                .iter()
+                .any(|seg| rf.matches(&FaceFingerprint::from_face(&seg.f1)));
+            let any_f2 = segments
+                .iter()
+                .any(|seg| rf.matches(&FaceFingerprint::from_face(&seg.f2)));
+            let theta = match &sp0.geom {
+                PreparedGeom::RollingBall { n1_mid_out, n2_mid_out, .. } => {
+                    PI - n1_mid_out.dot(n2_mid_out).clamp(-1.0 + 1e-6, 1.0 - 1e-6).acos()
+                }
+                _ => std::f64::consts::FRAC_PI_2,
+            };
+            if let Ok((a, b)) = resolve_chamfer_dists(
+                *method,
+                *d1,
+                *d2,
+                *angle,
+                None,
+                &fp1,
+                &fp2,
+                theta,
+            ) {
+                if any_f2 && !any_f1 {
+                    d_f1 = b;
+                    d_f2 = a;
+                } else {
+                    d_f1 = a;
+                    d_f2 = b;
+                }
+            }
+        }
+    }
+    (d_f1, d_f2)
+}
+
 /// Apply direct face modification tracking (`mod_pairs`) across a non-BOP topological rebuild.
 fn apply_direct_mod_tracks(
     gen_tracks: &mut [(Shape, Vec<Shape>)],
@@ -6424,55 +7055,8 @@ fn run_general_ops(
                 let (next, blends, mod_pairs) = if *is_fillet {
                     apply_closed_rolling_ball_direct(&current, &segments, *is_convex, *r1)?
                 } else {
-                    // match_rolling_ball_segments may swap f1 <-> f2 on segments so the common
-                    // face sits in f1; re-resolve (d1, d2) across ALL segments' (f1, f2) faces
-                    // (since `ref_face` on a multi-face smooth wall like a 4-quarter elliptic
-                    // drum may belong to a different segment than segments[0]).
-                    let (mut d_f1, mut d_f2) = (*r1, *r2);
-                    if let Some(sp0) = spec_indices.first().map(|&idx| &prepared[idx]) {
-                        if let OpParams::Chamfer {
-                            method,
-                            d1,
-                            d2,
-                            angle,
-                            ref_face_fp: Some(rf),
-                            ..
-                        } = &sp0.op
-                        {
-                            let fp1 = FaceFingerprint::from_face(&segments[0].f1);
-                            let fp2 = FaceFingerprint::from_face(&segments[0].f2);
-                            let any_f1 = segments
-                                .iter()
-                                .any(|seg| rf.matches(&FaceFingerprint::from_face(&seg.f1)));
-                            let any_f2 = segments
-                                .iter()
-                                .any(|seg| rf.matches(&FaceFingerprint::from_face(&seg.f2)));
-                            let theta = match &sp0.geom {
-                                PreparedGeom::RollingBall { n1_mid_out, n2_mid_out, .. } => {
-                                    PI - n1_mid_out.dot(n2_mid_out).clamp(-1.0 + 1e-6, 1.0 - 1e-6).acos()
-                                }
-                                _ => std::f64::consts::FRAC_PI_2,
-                            };
-                            if let Ok((a, b)) = resolve_chamfer_dists(
-                                *method,
-                                *d1,
-                                *d2,
-                                *angle,
-                                None,
-                                &fp1,
-                                &fp2,
-                                theta,
-                            ) {
-                                if any_f2 && !any_f1 {
-                                    d_f1 = b;
-                                    d_f2 = a;
-                                } else {
-                                    d_f1 = a;
-                                    d_f2 = b;
-                                }
-                            }
-                        }
-                    }
+                    let (d_f1, d_f2) =
+                        resolve_rolling_ball_chamfer_dists(&prepared, spec_indices, &segments, *r1, *r2);
                     apply_closed_chamfer_direct(&current, &segments, *is_convex, d_f1, d_f2)?
                 };
                 let vol_after = shape_volume(&next);
@@ -6495,7 +7079,7 @@ fn run_general_ops(
             }
         }
 
-        // Fast direct topological B-Rep reconstruction for open rolling-ball fillets
+        // Fast direct topological B-Rep reconstruction for open rolling-ball fillets & chamfers
         // bounded by planar end faces (single-edge Plane-Bezier/BSpline, OR multi-edge G^1-tangent
         // Plane/Cylinder chains sharing a common planar wall F1 such as lug-to-wall fillets!).
         if let ExecutionStep::RollingBallChain {
@@ -6503,7 +7087,7 @@ fn run_general_ops(
             reversed_flags,
             is_closed: false,
             is_convex,
-            is_fillet: true,
+            is_fillet,
             r1,
             r2,
         } = step
@@ -6515,9 +7099,14 @@ fn run_general_ops(
                     spec_indices,
                     reversed_flags,
                 )?;
-                if let Ok(Some((next, blends, mod_pairs))) =
+                let direct_res = if *is_fillet {
                     apply_open_rolling_ball_direct(&current, &segments, *is_convex, *r1, *r2)
-                {
+                } else {
+                    let (d_f1, d_f2) =
+                        resolve_rolling_ball_chamfer_dists(&prepared, spec_indices, &segments, *r1, *r2);
+                    apply_open_chamfer_direct(&current, &segments, *is_convex, d_f1, d_f2)
+                };
+                if let Ok(Some((next, blends, mod_pairs))) = direct_res {
                     let vol_after = shape_volume(&next);
                     let vol_ok = vol_after.is_finite()
                         && vol_after > 1e-9
@@ -6720,49 +7309,50 @@ fn run_general_ops(
                 r1,
                 r2,
             } => {
-                if !*is_fillet {
-                    return Err(Error::NotImplemented(
-                        "open free-form chamfer chain not yet supported",
-                    ));
-                }
                 let segments = match_rolling_ball_segments(
                     &current,
                     &prepared,
                     spec_indices,
                     reversed_flags,
                 )?;
-                let ends = if !*is_closed && !*is_convex {
-                    let last = segments.len() - 1;
-                    [
-                        concave_chain_end_plane(&current, vol_before, &segments[0], true, &prepared, spec_indices),
-                        concave_chain_end_plane(&current, vol_before, &segments[last], false, &prepared, spec_indices),
-                    ]
+                let (t, blend_faces) = if !*is_fillet {
+                    let (d_f1, d_f2) =
+                        resolve_rolling_ball_chamfer_dists(&prepared, spec_indices, &segments, *r1, *r2);
+                    build_chamfer_tool(&mut clf, &segments, *is_closed, *is_convex, d_f1, d_f2)?
                 } else {
-                    [None, None]
-                };
-                let to_planes = if ends.iter().any(Option::is_some) {
-                    build_rolling_ball_tool_to_end_planes(&mut clf, &segments, *r1, *r2, ends).ok()
-                } else {
-                    None
-                };
-                let (t, blend_faces) = if let Some((mut t, mut bfs, extended)) = to_planes {
-                    let span = ends
-                        .iter()
-                        .flatten()
-                        .map(|e| e.pt)
-                        .collect::<Vec<_>>()
-                        .windows(2)
-                        .map(|w| w[0].distance(&w[1]))
-                        .fold(0.0_f64, f64::max)
-                        + 20.0 * r1.max(*r2);
-                    for (k, end) in ends.iter().enumerate() {
-                        if let (true, Some(pl)) = (extended[k], end) {
-                            (t, bfs) = clip_tool_by_halfspace(t, bfs, &pl.pt, &pl.n_out, span)?;
+                    let ends = if !*is_closed && !*is_convex {
+                        let last = segments.len() - 1;
+                        [
+                            concave_chain_end_plane(&current, vol_before, &segments[0], true, &prepared, spec_indices),
+                            concave_chain_end_plane(&current, vol_before, &segments[last], false, &prepared, spec_indices),
+                        ]
+                    } else {
+                        [None, None]
+                    };
+                    let to_planes = if ends.iter().any(Option::is_some) {
+                        build_rolling_ball_tool_to_end_planes(&mut clf, &segments, *r1, *r2, ends).ok()
+                    } else {
+                        None
+                    };
+                    if let Some((mut t, mut bfs, extended)) = to_planes {
+                        let span = ends
+                            .iter()
+                            .flatten()
+                            .map(|e| e.pt)
+                            .collect::<Vec<_>>()
+                            .windows(2)
+                            .map(|w| w[0].distance(&w[1]))
+                            .fold(0.0_f64, f64::max)
+                            + 20.0 * r1.max(*r2);
+                        for (k, end) in ends.iter().enumerate() {
+                            if let (true, Some(pl)) = (extended[k], end) {
+                                (t, bfs) = clip_tool_by_halfspace(t, bfs, &pl.pt, &pl.n_out, span)?;
+                            }
                         }
+                        (t, bfs)
+                    } else {
+                        build_rolling_ball_tool(&mut clf, &segments, *is_closed, *is_convex, *r1, *r2)?
                     }
-                    (t, bfs)
-                } else {
-                    build_rolling_ball_tool(&mut clf, &segments, *is_closed, *is_convex, *r1, *r2)?
                 };
                 let mut blends = Vec::new();
                 for &sp_idx in spec_indices {

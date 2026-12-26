@@ -527,6 +527,10 @@ fn solve_4x4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
 /// - `(P1 + c_sign * r * N1_3d) - (P2 + c_sign * r * N2_3d) = 0`
 ///
 /// where `N1_3d`, `N2_3d` are the true 3D unit outward surface normals (not projected onto `nplan`).
+///
+/// When either surface is a `Sphere` or `Plane`, reduces the 4×4 system to a singularity-free 2×2
+/// system on the other surface alone (eliminating sphere north/south pole singularities and acute
+/// plane-wall divergence).
 #[allow(clippy::too_many_arguments)]
 fn solve_true_rolling_ball_station(
     s1: &Surface,
@@ -541,6 +545,203 @@ fn solve_true_rolling_ball_station(
     bounds: ([f64; 4], [f64; 4]),
 ) -> Option<([f64; 4], Pnt, Pnt, Pnt, Vec3, Vec3)> {
     let (lo, hi) = bounds;
+
+    // Pole-free 2×2 reduced solver when one surface is Sphere or Plane and the other is general.
+    enum ReducedKind {
+        Sphere {
+            center: Pnt,
+            radius: f64,
+            radial_out: f64,
+            r_eff: f64,
+            pos: Ax3,
+        },
+        Plane {
+            origin: Pnt,
+            n_out: Vec3,
+            pos: Ax3,
+        },
+    }
+    let classify_reduced = |s: &Surface, s_out: f64| -> Option<ReducedKind> {
+        match s {
+            Surface::Sphere(sph) => {
+                let d0 = sph.d1(0.0, 0.0).ok()?;
+                let rad = Vec3::from_points(sph.location(), &d0.p).normalized().ok()?;
+                let geo_sign = if d0.d1u.crossed(&d0.d1v).dot(&rad) >= 0.0 { 1.0 } else { -1.0 };
+                let radial_out = geo_sign * s_out;
+                let r_eff = sph.radius() + c_sign * radial_out * r;
+                if r_eff <= 1e-6 {
+                    return None;
+                }
+                Some(ReducedKind::Sphere {
+                    center: *sph.location(),
+                    radius: sph.radius(),
+                    radial_out,
+                    r_eff,
+                    pos: *sph.position(),
+                })
+            }
+            Surface::Plane(pln) => {
+                let handed = if pln.position().direct() { 1.0 } else { -1.0 };
+                let n_out = Vec3::from_dir(pln.position().direction()).scaled(handed * s_out);
+                Some(ReducedKind::Plane {
+                    origin: *pln.location(),
+                    n_out,
+                    pos: *pln.position(),
+                })
+            }
+            _ => None,
+        }
+    };
+
+    let solve_reduced_2x2 = |kind: &ReducedKind,
+                             s_other: &Surface,
+                             other_out: f64,
+                             g_other: [f64; 2],
+                             lo_other: [f64; 2],
+                             hi_other: [f64; 2]|
+     -> Option<([f64; 2], [f64; 2], Pnt, Pnt, Pnt, Vec3, Vec3)> {
+        let eval2 = |uv: [f64; 2]| -> Option<([f64; 2], Pnt, Pnt, Pnt, Vec3, Vec3)> {
+            let d = s_other.d1(uv[0], uv[1]).ok()?;
+            let n_o = d.d1u.crossed(&d.d1v).normalized().ok()?.scaled(other_out);
+            let c = d.p.translated(&n_o.scaled(c_sign * r));
+            let (p_k, n_k, f1) = match kind {
+                ReducedKind::Sphere { center, radius, radial_out, r_eff, .. } => {
+                    let v = Vec3::from_points(center, &c);
+                    let dist = v.magnitude();
+                    if dist < 1e-12 {
+                        return None;
+                    }
+                    let u_dir = v.scaled(1.0 / dist);
+                    let pk = center.translated(&u_dir.scaled(*radius));
+                    let nk = u_dir.scaled(*radial_out);
+                    (pk, nk, dist - *r_eff)
+                }
+                ReducedKind::Plane { origin, n_out, .. } => {
+                    let signed_d = Vec3::from_points(origin, &c).dot(n_out);
+                    let pk = c.translated(&n_out.scaled(-signed_d));
+                    (pk, *n_out, signed_d - c_sign * r)
+                }
+            };
+            let mid = Pnt::new(
+                0.5 * (p_k.x() + d.p.x()),
+                0.5 * (p_k.y() + d.p.y()),
+                0.5 * (p_k.z() + d.p.z()),
+            );
+            let f0 = Vec3::from_points(e_pt, &mid).dot(nplan);
+            Some(([f0, f1], p_k, d.p, c, n_k, n_o))
+        };
+
+        let mut uv = [
+            g_other[0].clamp(lo_other[0], hi_other[0]),
+            g_other[1].clamp(lo_other[1], hi_other[1]),
+        ];
+        let tol2 = 1e-12 * r.max(1.0);
+        let mut cur = eval2(uv)?;
+        let ninf = |f: &[f64; 2]| f[0].abs().max(f[1].abs());
+        for _ in 0..30 {
+            let err = ninf(&cur.0);
+            if err < tol2 {
+                break;
+            }
+            let mut jac = [[0.0; 2]; 2];
+            for col in 0..2 {
+                let h = 1e-7 * (1.0 + uv[col].abs());
+                let mut uvp = uv;
+                let mut uvm = uv;
+                uvp[col] = (uv[col] + h).min(hi_other[col]);
+                uvm[col] = (uv[col] - h).max(lo_other[col]);
+                let dh = uvp[col] - uvm[col];
+                if dh.abs() < 1e-14 {
+                    return None;
+                }
+                let fp = eval2(uvp)?.0;
+                let fm = eval2(uvm)?.0;
+                jac[0][col] = (fp[0] - fm[0]) / dh;
+                jac[1][col] = (fp[1] - fm[1]) / dh;
+            }
+            let det = jac[0][0] * jac[1][1] - jac[0][1] * jac[1][0];
+            if det.abs() < 1e-18 {
+                return None;
+            }
+            let du = -(jac[1][1] * cur.0[0] - jac[0][1] * cur.0[1]) / det;
+            let dv = -(-jac[1][0] * cur.0[0] + jac[0][0] * cur.0[1]) / det;
+            let mut alpha = 1.0;
+            let mut accepted = false;
+            for _ in 0..10 {
+                let uvn = [
+                    (uv[0] + alpha * du).clamp(lo_other[0], hi_other[0]),
+                    (uv[1] + alpha * dv).clamp(lo_other[1], hi_other[1]),
+                ];
+                if let Some(next) = eval2(uvn) {
+                    if ninf(&next.0) < err || alpha < 1e-2 {
+                        uv = uvn;
+                        cur = next;
+                        accepted = true;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
+        }
+        if ninf(&cur.0) < 1e-7 * r.max(1.0) {
+            let cos_n = cur.4.dot(&cur.5).clamp(-1.0, 1.0);
+            if cos_n.abs() > 1.0 - 1e-6 {
+                return None;
+            }
+            let uv_k = match kind {
+                ReducedKind::Sphere { radius, pos, .. } => {
+                    let (u, v) = elslib::sphere_parameters(pos, *radius, &cur.1);
+                    [u, v]
+                }
+                ReducedKind::Plane { pos, .. } => {
+                    let (u, v) = elslib::plane_parameters(pos, &cur.1);
+                    [u, v]
+                }
+            };
+            Some((uv_k, uv, cur.1, cur.2, cur.3, cur.4, cur.5))
+        } else {
+            None
+        }
+    };
+
+    // Prefer reducing Sphere first (eliminates poles), then Plane.
+    if matches!(s1, Surface::Sphere(_)) && !matches!(s2, Surface::Sphere(_)) {
+        if let Some(kind) = classify_reduced(s1, s1_out) {
+            if let Some((uv1, uv2, p1, p2, c, n1, n2)) =
+                solve_reduced_2x2(&kind, s2, s2_out, [guess[2], guess[3]], [lo[2], lo[3]], [hi[2], hi[3]])
+            {
+                return Some(([uv1[0], uv1[1], uv2[0], uv2[1]], p1, p2, c, n1, n2));
+            }
+        }
+    } else if matches!(s2, Surface::Sphere(_)) && !matches!(s1, Surface::Sphere(_)) {
+        if let Some(kind) = classify_reduced(s2, s2_out) {
+            if let Some((uv2, uv1, p2, p1, c, n2, n1)) =
+                solve_reduced_2x2(&kind, s1, s1_out, [guess[0], guess[1]], [lo[0], lo[1]], [hi[0], hi[1]])
+            {
+                return Some(([uv1[0], uv1[1], uv2[0], uv2[1]], p1, p2, c, n1, n2));
+            }
+        }
+    } else if matches!(s1, Surface::Plane(_)) && !matches!(s2, Surface::Plane(_)) {
+        if let Some(kind) = classify_reduced(s1, s1_out) {
+            if let Some((uv1, uv2, p1, p2, c, n1, n2)) =
+                solve_reduced_2x2(&kind, s2, s2_out, [guess[2], guess[3]], [lo[2], lo[3]], [hi[2], hi[3]])
+            {
+                return Some(([uv1[0], uv1[1], uv2[0], uv2[1]], p1, p2, c, n1, n2));
+            }
+        }
+    } else if matches!(s2, Surface::Plane(_)) && !matches!(s1, Surface::Plane(_)) {
+        if let Some(kind) = classify_reduced(s2, s2_out) {
+            if let Some((uv2, uv1, p2, p1, c, n2, n1)) =
+                solve_reduced_2x2(&kind, s1, s1_out, [guess[0], guess[1]], [lo[0], lo[1]], [hi[0], hi[1]])
+            {
+                return Some(([uv1[0], uv1[1], uv2[0], uv2[1]], p1, p2, c, n1, n2));
+            }
+        }
+    }
+
     let eval = |x: [f64; 4]| -> Option<([f64; 4], Pnt, Pnt, Pnt, Pnt, Vec3, Vec3)> {
         let d1 = s1.d1(x[0], x[1]).ok()?;
         let d2 = s2.d1(x[2], x[3]).ok()?;
@@ -817,8 +1018,8 @@ fn sample_rolling_ball_sections_ext(
                 nplan = nplan.reversed();
             }
 
-            // Build local linearized initial guess at `t`.
-            let local_guess = || -> Result<Vector> {
+            // Build local linearized initial guess at `t` with optional step fraction `frac_step`.
+            let local_guess_scaled = |frac_step: f64| -> Result<Vector> {
                 let (u1e, v1e) = project_pnt_on_surface(
                     s1_arc.as_ref(),
                     Some(&seg.f1),
@@ -836,6 +1037,15 @@ fn sample_rolling_ball_sections_ext(
                 )
                 .ok_or(Error::NotDone("failed to project spine point onto face 2"))?;
 
+                if frac_step == 0.0 {
+                    let mut x0 = Vector::new(1, 4);
+                    x0[1] = u1e.clamp(u1_lo, u1_hi);
+                    x0[2] = v1e.clamp(v1_lo, v1_hi);
+                    x0[3] = u2e.clamp(u2_lo, u2_hi);
+                    x0[4] = v2e.clamp(v2_lo, v2_hi);
+                    return Ok(x0);
+                }
+
                 let s1_d1 = s1_arc.d1(u1e, v1e)?;
                 let s2_d1 = s2_arc.d1(u2e, v2e)?;
                 let n1_e = s1_d1.d1u.crossed(&s1_d1.d1v).normalized()?.scaled(seg.s1_out);
@@ -846,7 +1056,7 @@ fn sample_rolling_ball_sections_ext(
                 let ndot = n1p.dot(&n2p).clamp(-1.0 + 1e-6, 1.0 - 1e-6);
                 let theta = PI - ndot.acos();
                 let tan_h = (0.5 * theta).tan().max(1e-3);
-                let dist = r_cur / tan_h;
+                let dist = frac_step * (r_cur / tan_h).min(10.0 * r_cur);
                 let (w1, w2) = if is_convex {
                     (
                         n2p.reversed().added(&n1p.scaled(ndot)).normalized()?,
@@ -867,6 +1077,7 @@ fn sample_rolling_ball_sections_ext(
                 x0[4] = (v2e + dv2).clamp(v2_lo, v2_hi);
                 Ok(x0)
             };
+            let local_guess = || local_guess_scaled(1.0);
 
             // 1. Try exact 3D rolling-ball canal-surface solver first (exact tangency to both S1 & S2).
             let try_3d = |guess: [f64; 4]| {
@@ -884,12 +1095,31 @@ fn sample_rolling_ball_sections_ext(
                 )
             };
             let sol_3d = if let Some(ref prev) = prev_sol {
-                try_3d([prev[1], prev[2], prev[3], prev[4]]).or_else(|| {
-                    let g = local_guess().ok()?;
-                    try_3d([g[1], g[2], g[3], g[4]])
-                })
+                try_3d([prev[1], prev[2], prev[3], prev[4]])
+                    .or_else(|| {
+                        let g = local_guess().ok()?;
+                        try_3d([g[1], g[2], g[3], g[4]])
+                    })
+                    .or_else(|| {
+                        let g = local_guess_scaled(0.25).ok()?;
+                        try_3d([g[1], g[2], g[3], g[4]])
+                    })
+                    .or_else(|| {
+                        let g = local_guess_scaled(0.0).ok()?;
+                        try_3d([g[1], g[2], g[3], g[4]])
+                    })
             } else {
-                local_guess().ok().and_then(|g| try_3d([g[1], g[2], g[3], g[4]]))
+                local_guess()
+                    .ok()
+                    .and_then(|g| try_3d([g[1], g[2], g[3], g[4]]))
+                    .or_else(|| {
+                        let g = local_guess_scaled(0.25).ok()?;
+                        try_3d([g[1], g[2], g[3], g[4]])
+                    })
+                    .or_else(|| {
+                        let g = local_guess_scaled(0.0).ok()?;
+                        try_3d([g[1], g[2], g[3], g[4]])
+                    })
             };
 
             if let Some((x_sol, p1, p2, center, n1_3d, n2_3d)) = sol_3d {
@@ -2985,13 +3215,23 @@ fn retrim_line_edge_on_face(
     }
 
     // 2. Straight line path: preserve the original 3D line parametrization when available.
+    let is_seam = brep_tool::is_closed_on_face(old_edge, &old_f_fwd);
+    let mut seam_v_tol = TOL;
     let (new_e, new_t0, new_t1) = if let Some(ref c3) = c_opt {
         if let Curve::Line(l) = c3.as_ref() {
             let t0 = occt_gp::elclib::line_parameter(l.lin().position(), &p0);
             let t1 = occt_gp::elclib::line_parameter(l.lin().position(), &p1);
-            let on_line = l.d0(t0).is_ok_and(|q| q.distance(&p0) < 1e-7)
-                && l.d0(t1).is_ok_and(|q| q.distance(&p1) < 1e-7);
-            if on_line && t1 > t0 + 1e-8 {
+            let d0 = l.d0(t0).map_or(f64::INFINITY, |q| q.distance(&p0));
+            let d1 = l.d0(t1).map_or(f64::INFINITY, |q| q.distance(&p1));
+            let line_tol = if is_seam { 1e-3 } else { 1e-7 };
+            if d0 < line_tol && d1 < line_tol && t1 > t0 + 1e-8 {
+                if d0 > brep_tool::tolerance_vertex(v0_new) {
+                    let _ = bb.update_vertex(v0_new, &p0, d0 * 1.5);
+                }
+                if d1 > brep_tool::tolerance_vertex(v1_new) {
+                    let _ = bb.update_vertex(v1_new, &p1, d1 * 1.5);
+                }
+                seam_v_tol = seam_v_tol.max(d0 * 1.5).max(d1 * 1.5);
                 let e = MakeEdge::curve_vertices_params(c3, v0_new, v1_new, t0, t1)?
                     .edge()?
                     .clone();
@@ -3021,7 +3261,7 @@ fn retrim_line_edge_on_face(
         (e, 0.0, len)
     };
 
-    if brep_tool::is_closed_on_face(old_edge, &old_f_fwd) {
+    if is_seam {
         // Compute geometric fractions `s0, s1 ∈ [0, 1]` along `old_edge` so this works identically
         // whether `old_edge` is an arc-length `Curve::Line` or a normalized `[0, 1]` degree-1 `BSplineCurve`!
         let (ov_a, ov_b) = top_exp::vertices(old_edge, false);
@@ -3063,7 +3303,29 @@ fn retrim_line_edge_on_face(
             };
         let nc1 = build_shifted_seam(c1_opt, pc1_f, pc1_l)?;
         let nc2 = build_shifted_seam(c2_opt, pc2_f, pc2_l)?;
-        bb.update_edge_pcurves_face(&new_e, nc1, nc2, new_face, TOL)?;
+        // Measure actual max 3D discrepancy between new_e's 3D curve and both seam pcurves.
+        let mut max_err = seam_v_tol;
+        if let (Some(surf), _) = brep_tool::surface(new_face) {
+            if let (Some(c3n), _, cf, cl) = brep_tool::curve(&new_e) {
+                for pc_opt in [&nc1, &nc2] {
+                    if let Some(pc) = pc_opt {
+                        for k in 0..=8 {
+                            let tt = cf + (cl - cf) * (k as f64 / 8.0);
+                            if let (Ok(p3), Ok(uv)) = (c3n.d0(tt), pc.d0(tt)) {
+                                if let Ok(ps) = surf.d0(uv.x(), uv.y()) {
+                                    let d = p3.distance(&ps);
+                                    if d > max_err {
+                                        max_err = d;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let tol_e = TOL.max(max_err * 1.5);
+        bb.update_edge_pcurves_face(&new_e, nc1, nc2, new_face, tol_e)?;
         bb.same_parameter(&new_e, true)?;
         bb.same_range(&new_e, true)?;
     } else if let (Some(surf), _) = brep_tool::surface(new_face) {
@@ -3655,16 +3917,17 @@ fn solve_surface_chord_point(
     // Fast exact path for Plane
     if let Surface::Plane(pl) = surf {
         let p = e_pt.translated(&w_init.scaled(dist));
-        let n = Vec3::from_dir(pl.position().direction());
+        let handed = if pl.position().direct() { 1.0 } else { -1.0 };
+        let n = Vec3::from_dir(pl.position().direction()).scaled(handed);
         return Ok((p, n));
     }
 
-    let (u_lo, u_hi, v_lo, v_hi) = solver_surface_bounds(surf, 0.0);
+    let (u_lo, u_hi, v_lo, v_hi) = solver_surface_bounds(surf, dist * 3.0);
     let (du0, dv0) = surface_tangent_step(surf, u_e, v_e, &w_init.scaled(dist));
     let mut u = (u_e + du0).clamp(u_lo, u_hi);
     let mut v = (v_e + dv0).clamp(v_lo, v_hi);
 
-    for _ in 0..25 {
+    for _ in 0..30 {
         let d1 = surf.d1(u, v)?;
         let diff = Vec3::from_points(e_pt, &d1.p);
         let f1 = diff.dot(nplan);
@@ -3683,8 +3946,27 @@ fn solve_surface_chord_point(
         }
         let du = -(j22 * f1 - j12 * f2) / det;
         let dv = -(-j21 * f1 + j11 * f2) / det;
-        u = (u + du).clamp(u_lo, u_hi);
-        v = (v + dv).clamp(v_lo, v_hi);
+        let err0 = f1.abs() + f2.abs() / dist.max(1.0);
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        for _ in 0..8 {
+            let un = (u + alpha * du).clamp(u_lo, u_hi);
+            let vn = (v + alpha * dv).clamp(v_lo, v_hi);
+            if let Ok(pn) = surf.d0(un, vn) {
+                let dn = Vec3::from_points(e_pt, &pn);
+                let e1 = dn.dot(nplan).abs() + (dn.square_magnitude() - dist * dist).abs() / dist.max(1.0);
+                if e1 < err0 || alpha < 1e-2 {
+                    u = un;
+                    v = vn;
+                    accepted = true;
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
     }
 
     let d1 = surf.d1(u, v)?;
@@ -3697,9 +3979,87 @@ fn solve_surface_chord_point(
     }
 }
 
-/// Sample straight-line ruled chamfer cross-sections along a closed free-form edge chain.
-fn sample_chamfer_sections(
+/// Solve the intersection point `P = S1(u1, v1) = S2(u2, v2)` on the plane `(P - e_ref) · nplan = 0`
+/// via 4×4 Newton iteration, used to continue chamfer sections past the endpoints of an open curved edge.
+#[allow(clippy::too_many_arguments)]
+fn solve_surface_pair_spine_point(
+    s1: &Surface,
+    s2: &Surface,
+    e_ref: &Pnt,
+    nplan: &Vec3,
+    guess: [f64; 4],
+    bounds: ([f64; 4], [f64; 4]),
+) -> Option<([f64; 4], Pnt)> {
+    let (lo, hi) = bounds;
+    let mut x = guess;
+    for i in 0..4 {
+        x[i] = x[i].clamp(lo[i], hi[i]);
+    }
+    let eval = |xv: [f64; 4]| -> Option<([f64; 4], Pnt, Vec3, Vec3, Vec3, Vec3)> {
+        let d1 = s1.d1(xv[0], xv[1]).ok()?;
+        let d2 = s2.d1(xv[2], xv[3]).ok()?;
+        let diff = Vec3::from_points(&d2.p, &d1.p);
+        let mid = Pnt::new(
+            0.5 * (d1.p.x() + d2.p.x()),
+            0.5 * (d1.p.y() + d2.p.y()),
+            0.5 * (d1.p.z() + d2.p.z()),
+        );
+        let f0 = Vec3::from_points(e_ref, &mid).dot(nplan);
+        Some(([f0, diff.x(), diff.y(), diff.z()], mid, d1.d1u, d1.d1v, d2.d1u, d2.d1v))
+    };
+    let norm_inf = |f: &[f64; 4]| f.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let mut cur = eval(x)?;
+    for _ in 0..20 {
+        let err = norm_inf(&cur.0);
+        if err < 1e-11 {
+            return Some((x, cur.1));
+        }
+        let (_, _, d1u, d1v, d2u, d2v) = cur;
+        let jac = [
+            [
+                0.5 * d1u.dot(nplan),
+                0.5 * d1v.dot(nplan),
+                0.5 * d2u.dot(nplan),
+                0.5 * d2v.dot(nplan),
+            ],
+            [d1u.x(), d1v.x(), -d2u.x(), -d2v.x()],
+            [d1u.y(), d1v.y(), -d2u.y(), -d2v.y()],
+            [d1u.z(), d1v.z(), -d2u.z(), -d2v.z()],
+        ];
+        let rhs = [-cur.0[0], -cur.0[1], -cur.0[2], -cur.0[3]];
+        let dx = solve_4x4(jac, rhs)?;
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        for _ in 0..8 {
+            let mut xn = [0.0; 4];
+            for i in 0..4 {
+                xn[i] = (x[i] + alpha * dx[i]).clamp(lo[i], hi[i]);
+            }
+            if let Some(next) = eval(xn) {
+                if norm_inf(&next.0) < err || alpha < 1e-2 {
+                    x = xn;
+                    cur = next;
+                    accepted = true;
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    if norm_inf(&cur.0) < 1e-6 {
+        Some((x, cur.1))
+    } else {
+        None
+    }
+}
+
+/// Sample straight-line ruled chamfer cross-sections along a closed or open free-form edge chain.
+fn sample_chamfer_sections_ext(
     chain: &[RollingBallSegment],
+    is_closed: bool,
     is_convex: bool,
     d1: f64,
     d2: f64,
@@ -3709,32 +4069,128 @@ fn sample_chamfer_sections(
         return Err(Error::Domain("chamfer distances must be positive"));
     }
 
+    let mut seg_arc_tables: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(chain.len());
     let mut seg_lens = Vec::with_capacity(chain.len());
     for seg in chain {
-        let bac = BRepAdaptorCurve::new(&seg.edge)?;
-        let (u0, u1) = (bac.first_parameter(), bac.last_parameter());
+        let (Some(c_arc), _, u0, u1) = brep_tool::curve(&seg.edge) else {
+            return Err(Error::Construction("missing 3D curve on chamfer edge"));
+        };
+        let n_tbl = 128usize;
+        let mut ts = Vec::with_capacity(n_tbl + 1);
+        let mut ss = Vec::with_capacity(n_tbl + 1);
         let mut l = 0.0;
-        let mut prev = bac.d0(u0)?;
-        for i in 1..=32 {
-            let p = bac.d0(u0 + (u1 - u0) * (i as f64 / 32.0))?;
+        let t_start = if seg.reversed { u1 } else { u0 };
+        let t_end = if seg.reversed { u0 } else { u1 };
+        let mut prev = c_arc.d0(t_start)?;
+        ts.push(t_start);
+        ss.push(0.0);
+        for i in 1..=n_tbl {
+            let t = t_start + (t_end - t_start) * (i as f64 / n_tbl as f64);
+            let p = c_arc.d0(t)?;
             l += prev.distance(&p);
+            ts.push(t);
+            ss.push(l);
             prev = p;
         }
+        seg_arc_tables.push((ts, ss));
         seg_lens.push(l.max(1e-6));
     }
+    let param_at_arc_frac = |table: &(Vec<f64>, Vec<f64>), frac: f64| -> f64 {
+        let (ts, ss) = table;
+        let total = *ss.last().unwrap_or(&1.0);
+        let target = frac.clamp(0.0, 1.0) * total;
+        let idx = ss.partition_point(|&s| s < target);
+        if idx == 0 {
+            return ts[0];
+        }
+        if idx >= ss.len() {
+            return *ts.last().unwrap();
+        }
+        let s0 = ss[idx - 1];
+        let s1 = ss[idx];
+        let w = if (s1 - s0).abs() > 1e-15 { (target - s0) / (s1 - s0) } else { 0.0 };
+        ts[idx - 1] + w * (ts[idx] - ts[idx - 1])
+    };
+
     let total_len: f64 = seg_lens.iter().sum();
-    let target_total = 96usize;
+    let target_total = if is_closed { 96usize } else { 48usize };
     let mut seg_counts = Vec::with_capacity(chain.len());
     for &sl in &seg_lens {
-        let n = ((target_total as f64 * (sl / total_len)).round() as usize).max(24);
+        let min_n = if is_closed { 24 } else { 12 };
+        let n = ((target_total as f64 * (sl / total_len)).round() as usize).max(min_n);
         seg_counts.push(n);
     }
-    let sum: usize = seg_counts.iter().sum();
-    if !sum.is_multiple_of(2) {
-        seg_counts[0] += 1;
+    if is_closed {
+        let sum: usize = seg_counts.iter().sum();
+        if !sum.is_multiple_of(2) {
+            seg_counts[0] += 1;
+        }
     }
 
+    let build_section_at = |s1_arc: &Surface,
+                            s2_arc: &Surface,
+                            s1_out: f64,
+                            s2_out: f64,
+                            e_pt: Pnt,
+                            nplan: Vec3,
+                            u1e: f64,
+                            v1e: f64,
+                            u2e: f64,
+                            v2e: f64|
+     -> Result<CrossSection> {
+        let s1_d1 = s1_arc.d1(u1e, v1e)?;
+        let s2_d1 = s2_arc.d1(u2e, v2e)?;
+        let n1_e = s1_d1.d1u.crossed(&s1_d1.d1v).normalized()?.scaled(s1_out);
+        let n2_e = s2_d1.d1u.crossed(&s2_d1.d1v).normalized()?.scaled(s2_out);
+
+        let n1p = n1_e.subtracted(&nplan.scaled(n1_e.dot(&nplan))).normalized()?;
+        let n2p = n2_e.subtracted(&nplan.scaled(n2_e.dot(&nplan))).normalized()?;
+        let ndot = n1p.dot(&n2p).clamp(-1.0 + 1e-6, 1.0 - 1e-6);
+
+        let (w1, w2) = if is_convex {
+            (
+                n2p.reversed().added(&n1p.scaled(ndot)).normalized()?,
+                n1p.reversed().added(&n2p.scaled(ndot)).normalized()?,
+            )
+        } else {
+            (
+                n2p.subtracted(&n1p.scaled(ndot)).normalized()?,
+                n1p.subtracted(&n2p.scaled(ndot)).normalized()?,
+            )
+        };
+
+        let (p1, n1_raw) = solve_surface_chord_point(s1_arc, u1e, v1e, &e_pt, &nplan, &w1, d1)?;
+        let (p2, n2_raw) = solve_surface_chord_point(s2_arc, u2e, v2e, &e_pt, &nplan, &w2, d2)?;
+
+        let n1_3d = n1_raw.scaled(s1_out);
+        let n2_3d = n2_raw.scaled(s2_out);
+        let n1_perp = n1_3d.subtracted(&nplan.scaled(n1_3d.dot(&nplan))).normalized()?;
+        let n2_perp = n2_3d.subtracted(&nplan.scaled(n2_3d.dot(&nplan))).normalized()?;
+
+        let mut line_pts = Vec::with_capacity(k_pts);
+        for j in 0..k_pts {
+            let s = j as f64 / (k_pts - 1) as f64;
+            line_pts.push(Pnt::new(
+                p2.x() + s * (p1.x() - p2.x()),
+                p2.y() + s * (p1.y() - p2.y()),
+                p2.z() + s * (p1.z() - p2.z()),
+            ));
+        }
+        Ok(CrossSection {
+            e_pt,
+            cap_pt: e_pt,
+            nplan,
+            p1,
+            p2,
+            n1_perp,
+            n2_perp,
+            arc_pts: line_pts,
+            radius: 0.5 * (d1 + d2),
+        })
+    };
+
     let mut sections = Vec::new();
+    let n_chain = chain.len();
     for (seg_idx, seg) in chain.iter().enumerate() {
         let (Some(s1_arc), _) = brep_tool::surface(&seg.f1) else {
             return Err(Error::Construction("missing surface on chamfer face 1"));
@@ -3742,18 +4198,15 @@ fn sample_chamfer_sections(
         let (Some(s2_arc), _) = brep_tool::surface(&seg.f2) else {
             return Err(Error::Construction("missing surface on chamfer face 2"));
         };
-        let (Some(c_arc), _, c_u0, c_u1) = brep_tool::curve(&seg.edge) else {
+        let (Some(c_arc), _, _, _) = brep_tool::curve(&seg.edge) else {
             return Err(Error::Construction("missing 3D curve on chamfer edge"));
         };
 
         let n_seg = seg_counts[seg_idx];
-        for i in 0..n_seg {
+        let i_end = if !is_closed && seg_idx == n_chain - 1 { n_seg } else { n_seg - 1 };
+        for i in 0..=i_end {
             let frac_seg = i as f64 / n_seg as f64;
-            let t = if seg.reversed {
-                c_u1 - frac_seg * (c_u1 - c_u0)
-            } else {
-                c_u0 + frac_seg * (c_u1 - c_u0)
-            };
+            let t = param_at_arc_frac(&seg_arc_tables[seg_idx], frac_seg);
             let d1_e = c_arc.d1(t)?;
             let e_pt = d1_e.p;
             let mut nplan = d1_e.d1.normalized()?;
@@ -3778,65 +4231,116 @@ fn sample_chamfer_sections(
             )
             .ok_or(Error::NotDone("failed to project chamfer spine point onto face 2"))?;
 
-            let s1_d1 = s1_arc.d1(u1e, v1e)?;
-            let s2_d1 = s2_arc.d1(u2e, v2e)?;
-            let n1_e = s1_d1.d1u.crossed(&s1_d1.d1v).normalized()?.scaled(seg.s1_out);
-            let n2_e = s2_d1.d1u.crossed(&s2_d1.d1v).normalized()?.scaled(seg.s2_out);
-
-            let n1p = n1_e.subtracted(&nplan.scaled(n1_e.dot(&nplan))).normalized()?;
-            let n2p = n2_e.subtracted(&nplan.scaled(n2_e.dot(&nplan))).normalized()?;
-            let ndot = n1p.dot(&n2p).clamp(-1.0 + 1e-6, 1.0 - 1e-6);
-
-            let (w1, w2) = if is_convex {
-                (
-                    n2p.reversed().added(&n1p.scaled(ndot)).normalized()?,
-                    n1p.reversed().added(&n2p.scaled(ndot)).normalized()?,
-                )
-            } else {
-                (
-                    n2p.subtracted(&n1p.scaled(ndot)).normalized()?,
-                    n1p.subtracted(&n2p.scaled(ndot)).normalized()?,
-                )
-            };
-
-            let (p1, n1_raw) =
-                solve_surface_chord_point(s1_arc.as_ref(), u1e, v1e, &e_pt, &nplan, &w1, d1)?;
-            let (p2, n2_raw) =
-                solve_surface_chord_point(s2_arc.as_ref(), u2e, v2e, &e_pt, &nplan, &w2, d2)?;
-
-            let n1_3d = n1_raw.scaled(seg.s1_out);
-            let n2_3d = n2_raw.scaled(seg.s2_out);
-            let n1_perp = n1_3d
-                .subtracted(&nplan.scaled(n1_3d.dot(&nplan)))
-                .normalized()?;
-            let n2_perp = n2_3d
-                .subtracted(&nplan.scaled(n2_3d.dot(&nplan)))
-                .normalized()?;
-
-            let mut line_pts = Vec::with_capacity(k_pts);
-            for j in 0..k_pts {
-                let s = j as f64 / (k_pts - 1) as f64;
-                line_pts.push(Pnt::new(
-                    p2.x() + s * (p1.x() - p2.x()),
-                    p2.y() + s * (p1.y() - p2.y()),
-                    p2.z() + s * (p1.z() - p2.z()),
-                ));
-            }
-            sections.push(CrossSection {
+            sections.push(build_section_at(
+                s1_arc.as_ref(),
+                s2_arc.as_ref(),
+                seg.s1_out,
+                seg.s2_out,
                 e_pt,
-                cap_pt: e_pt,
                 nplan,
-                p1,
-                p2,
-                n1_perp,
-                n2_perp,
-                arc_pts: line_pts,
-                radius: 0.5 * (d1 + d2),
-            });
+                u1e,
+                v1e,
+                u2e,
+                v2e,
+            )?);
+        }
+    }
+
+    // For open convex chamfers, extend past both endpoints so tilted contact chords clear the end faces.
+    if !is_closed && is_convex && sections.len() >= 2 {
+        let d_max = d1.max(d2);
+        let extend_end = |seg: &RollingBallSegment,
+                          anchor_sec: &CrossSection,
+                          at_start: bool|
+         -> Option<Vec<CrossSection>> {
+            let outward_dir = if at_start { anchor_sec.nplan.reversed() } else { anchor_sec.nplan };
+            let (Some(s1_arc), _) = brep_tool::surface(&seg.f1) else { return None };
+            let (Some(s2_arc), _) = brep_tool::surface(&seg.f2) else { return None };
+            let reach = 4.0 * d_max;
+            let (u1_lo, u1_hi, v1_lo, v1_hi) = solver_surface_bounds(s1_arc.as_ref(), reach);
+            let (u2_lo, u2_hi, v2_lo, v2_hi) = solver_surface_bounds(s2_arc.as_ref(), reach);
+            let bounds_arr = ([u1_lo, v1_lo, u2_lo, v2_lo], [u1_hi, v1_hi, u2_hi, v2_hi]);
+            let (u1_0, v1_0) = project_pnt_on_surface(s1_arc.as_ref(), None, None, None, &anchor_sec.e_pt)?;
+            let (u2_0, v2_0) = project_pnt_on_surface(s2_arc.as_ref(), None, None, None, &anchor_sec.e_pt)?;
+            let mut guess = [u1_0, v1_0, u2_0, v2_0];
+            let step_len = (0.3 * d_max).max(0.05);
+            let target_clear = 0.5 * d_max;
+            let mut extra = Vec::new();
+            for k in 1..=6 {
+                let e_ref = anchor_sec.e_pt.translated(&outward_dir.scaled(step_len * k as f64));
+                let Some((x_sol, e_true)) = solve_surface_pair_spine_point(
+                    s1_arc.as_ref(),
+                    s2_arc.as_ref(),
+                    &e_ref,
+                    &anchor_sec.nplan,
+                    guess,
+                    bounds_arr,
+                ) else {
+                    break;
+                };
+                guess = x_sol;
+                let Ok(sec) = build_section_at(
+                    s1_arc.as_ref(),
+                    s2_arc.as_ref(),
+                    seg.s1_out,
+                    seg.s2_out,
+                    e_true,
+                    anchor_sec.nplan,
+                    x_sol[0],
+                    x_sol[1],
+                    x_sol[2],
+                    x_sol[3],
+                ) else {
+                    break;
+                };
+                let c1 = Vec3::from_points(&anchor_sec.e_pt, &sec.p1).dot(&outward_dir);
+                let c2 = Vec3::from_points(&anchor_sec.e_pt, &sec.p2).dot(&outward_dir);
+                extra.push(sec);
+                if c1 > target_clear && c2 > target_clear {
+                    break;
+                }
+            }
+            Some(extra)
+        };
+        let first_sec = sections[0].clone();
+        let last_sec = sections[sections.len() - 1].clone();
+        if let Some(mut pre) = extend_end(&chain[0], &first_sec, true) {
+            pre.reverse();
+            pre.extend(sections);
+            sections = pre;
+        }
+        if let Some(post) = extend_end(&chain[chain.len() - 1], &last_sec, false) {
+            sections.extend(post);
         }
     }
 
     Ok(sections)
+}
+
+/// Sample straight-line ruled chamfer cross-sections along a closed free-form edge chain.
+fn sample_chamfer_sections(
+    chain: &[RollingBallSegment],
+    is_convex: bool,
+    d1: f64,
+    d2: f64,
+    k_pts: usize,
+) -> Result<Vec<CrossSection>> {
+    sample_chamfer_sections_ext(chain, true, is_convex, d1, d2, k_pts)
+}
+
+/// Build a chamfer tool solid for a closed or open curved spine chain (Plane-BSpline,
+/// BSpline-BSpline, Cylinder-Sphere, Cylinder-Cylinder, etc.).
+pub(crate) fn build_chamfer_tool(
+    clf: &mut SolidClassifier,
+    chain: &[RollingBallSegment],
+    is_closed: bool,
+    is_convex: bool,
+    d1: f64,
+    d2: f64,
+) -> Result<(Shape, Vec<Shape>)> {
+    let k_pts = 4usize;
+    let sections = sample_chamfer_sections_ext(chain, is_closed, is_convex, d1, d2, k_pts)?;
+    skin_sections_to_tool_solid(clf, &sections, is_closed, is_convex)
 }
 
 /// Direct topological B-Rep reconstruction for a closed rolling-ball loop (`Cylinder`–`Cylinder`
@@ -6540,7 +7044,31 @@ pub(crate) fn apply_open_rolling_ball_direct(
     if segments.len() != 1 {
         return Ok(None);
     }
-    let seg = &segments[0];
+    let sections = sample_rolling_ball_sections(segments, false, is_convex, r1, r2, 9)?;
+    apply_open_single_seg_sections_direct(current, &segments[0], &sections)
+}
+
+/// Direct topological B-Rep reconstruction for an open single-edge free-form chamfer
+/// bounded by two planar end faces.
+pub(crate) fn apply_open_chamfer_direct(
+    current: &Shape,
+    segments: &[RollingBallSegment],
+    is_convex: bool,
+    d1: f64,
+    d2: f64,
+) -> Result<Option<(Shape, Vec<Shape>, Vec<(Shape, Shape)>)>> {
+    if segments.len() != 1 {
+        return Ok(None);
+    }
+    let sections = sample_chamfer_sections_ext(segments, false, is_convex, d1, d2, 4)?;
+    apply_open_single_seg_sections_direct(current, &segments[0], &sections)
+}
+
+fn apply_open_single_seg_sections_direct(
+    current: &Shape,
+    seg: &RollingBallSegment,
+    sections: &[CrossSection],
+) -> Result<Option<(Shape, Vec<Shape>, Vec<(Shape, Shape)>)>> {
     let e_cur = &seg.edge;
 
     let all_faces = collect_solid_faces_with_ori(current);
@@ -6658,9 +7186,8 @@ pub(crate) fn apply_open_rolling_ball_direct(
     let o_end = *pln_end.location();
     let n_end = Vec3::from_dir(pln_end.axis().direction());
 
-    // 1. Sample exact extended rolling-ball canal surface.
-    let sections = sample_rolling_ball_sections(segments, false, is_convex, r1, r2, 9)?;
-    let b_ext = build_clamped_blend_surface(&sections)?;
+    // 1. Skin exact extended cross-sections into a clamped B-spline surface.
+    let b_ext = build_clamped_blend_surface(sections)?;
     let (s_lo, s_hi, _, _) = b_ext.bounds();
 
     let solve_plane_crossing = |v: f64, o_pln: Pnt, n_pln: Vec3, prefer_start: bool| -> Option<f64> {
@@ -7103,6 +7630,9 @@ fn apply_closed_sections_direct(
                             }
                         }
                         // 2D Gauss-Newton to refine exact intersection of `c_loop(u)` and `c_seam(t)`.
+                        let t_span = (ts1 - ts0).abs().max(1.0);
+                        let t_lo = ts0.min(ts1) - 2.0 * t_span;
+                        let t_hi = ts0.max(ts1) + 2.0 * t_span;
                         let (mut u, mut t) = (best_u, best_t);
                         for _ in 0..20 {
                             let (Ok(dl), Ok(ds)) = (c_loop.d1(u), c_seam.d1(t)) else {
@@ -7130,7 +7660,7 @@ fn apply_closed_sections_direct(
                             while u >= u1 {
                                 u -= per;
                             }
-                            t = (t + dt).clamp(ts0, ts1);
+                            t = (t + dt).clamp(t_lo, t_hi);
                             if du.hypot(dt) < 1e-12 {
                                 break;
                             }
@@ -7146,7 +7676,7 @@ fn apply_closed_sections_direct(
                                 }
                                 // Only shift if meaningfully off `u0` (avoids unnecessary re-origin).
                                 let dist_u0 = (u_norm - u0).abs().min((u1 - u_norm).abs());
-                                if dist_u0 > 1e-5 {
+                                if dist_u0 > 1e-9 {
                                     u_start_aligned = u_norm;
                                 }
                             }
