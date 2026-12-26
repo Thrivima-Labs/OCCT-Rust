@@ -16,9 +16,10 @@ use occt_brepbuilder::{MakeEdge, MakeFace, MakeSolid, MakeVertex, MakeWire};
 use occt_brepbuilder2::modifier::Unplaced;
 use occt_check::Analyzer;
 use occt_classify::brep_class3d::SolidClassifier;
-use occt_geom::geom2d::GeomCurve2d;
+use occt_geom::geom2d::{BSplineCurve2d, Curve2d, GeomCurve2d};
 use occt_geom::{
-    Circle, Curve, CylindricalSurface, GeomCurve, GeomSurface, HSurface, Line, Plane, Surface,
+    BSplineCurve, BSplineSurface, Circle, Curve, CylindricalSurface, GeomCurve, GeomSurface,
+    HSurface, Line, Plane, Surface,
 };
 use occt_gp::{Ax1, Ax2, Ax3, Dir, Pnt, Pnt2d, Vec3};
 use occt_gprop::brep_gprop;
@@ -35,6 +36,9 @@ use occt_topo::{
     IndexedMapOfShape, Orientation, Shape, ShapeEnum, Vertex, Wire,
 };
 
+use crate::chfi3d::rolling_ball::{
+    attach_accurate_pcurve_on_face, build_exact_arc_triples_surface, project_pnt_on_surface,
+};
 use crate::chfi3d::solid_builder::{
     attach_line_pcurve, build_chamfer, build_fillet, ChamferEdgeSpec, FilletEdgeSpec,
     FilletHistory,
@@ -71,14 +75,11 @@ pub(crate) fn try_fallback_chamfer(
         return Err(Error::NotImplemented("spline chamfer fallback not applicable"));
     }
     if specs.len() == 1 {
-        match try_prismatic_wall_chamfer(input, &specs[0]) {
-            Ok(res) => return Ok(res),
-            Err(e) => {
-                if let Ok(res) = try_loose_planar_chamfer(input, specs) {
-                    return Ok(res);
-                }
-                return Err(e);
-            }
+        if let Ok(res) = try_convexity_flip_chamfer(input, &specs[0]) {
+            return Ok(res);
+        }
+        if let Ok(res) = try_prismatic_wall_chamfer(input, &specs[0]) {
+            return Ok(res);
         }
     }
     if let Ok(res) = try_loose_planar_chamfer(input, specs) {
@@ -96,14 +97,11 @@ pub(crate) fn try_fallback_fillet(
         return Err(Error::NotImplemented("spline fillet fallback not applicable"));
     }
     if specs.len() == 1 {
-        match try_prismatic_wall_fillet(input, &specs[0]) {
-            Ok(res) => return Ok(res),
-            Err(e) => {
-                if let Ok(res) = try_loose_planar_fillet(input, specs) {
-                    return Ok(res);
-                }
-                return Err(e);
-            }
+        if let Ok(res) = try_convexity_flip_fillet(input, &specs[0]) {
+            return Ok(res);
+        }
+        if let Ok(res) = try_prismatic_wall_fillet(input, &specs[0]) {
+            return Ok(res);
         }
     }
     if let Ok(res) = try_loose_planar_fillet(input, specs) {
@@ -2097,4 +2095,1176 @@ fn build_skew_clipped_concave_chamfer(
         ));
     }
     Ok((res, FilletHistory::default()))
+}
+
+// ============================================================================
+// 4. General Convexity-Flipping Edge Fillet & Chamfer
+// ============================================================================
+
+/// Clamped cubic B-spline 1D interpolation on uniform integer knots `0..=m-1`.
+/// Returns `m + 2` poles matching the knot vector `[0, 1, ..., m-1]` with multiplicities
+/// `[4, 1, ..., 1, 4]` and degree 3.
+fn interp_clamped_cubic_1d(q: &[f64]) -> Vec<f64> {
+    let m = q.len();
+    assert!(m >= 2);
+    if m == 2 {
+        return vec![q[0], (2.0 * q[0] + q[1]) / 3.0, (q[0] + 2.0 * q[1]) / 3.0, q[1]];
+    }
+    let n = m - 1;
+    // Natural end derivatives estimated via 3-point quadratic formulas for O(h^3) endpoint accuracy.
+    let d0 = if m >= 3 {
+        -1.5 * q[0] + 2.0 * q[1] - 0.5 * q[2]
+    } else {
+        q[1] - q[0]
+    };
+    let dn = if m >= 3 {
+        0.5 * q[n - 2] - 2.0 * q[n - 1] + 1.5 * q[n]
+    } else {
+        q[n] - q[n - 1]
+    };
+
+    // Standard clamped cubic B-spline interpolation on knots 0..=n:
+    // Poles are P_0 .. P_{n+2}:
+    //   P_0 = q_0
+    //   P_1 = q_0 + d0 / 3
+    //   P_{n+1} = q_n - dn / 3
+    //   P_{n+2} = q_n
+    // Interior equations for P_2 .. P_n (total n-1 unknowns, index k = 1..n-1):
+    //   At u = k: B_{k}(k) = 1/6, B_{k+1}(k) = 4/6, B_{k+2}(k) = 1/6 (except near ends!)
+    // Specifically for knots [0,0,0,0, 1, 2, ..., n-1, n,n,n,n]:
+    //   At u = 1 (if n >= 2): (1/4) P_1 + (7/12) P_2 + (1/6) P_3 = q_1  (for n >= 3)
+    //   Actually, exact de Boor evaluation at u = 1..n-1 handles ALL n >= 2 seamlessly!
+    let n_poles = n + 3;
+    let mut flat_knots = Vec::with_capacity(n_poles + 4);
+    for _ in 0..4 {
+        flat_knots.push(0.0);
+    }
+    for k in 1..n {
+        flat_knots.push(k as f64);
+    }
+    for _ in 0..4 {
+        flat_knots.push(n as f64);
+    }
+
+    let eval_basis = |u: f64| -> Vec<f64> {
+        let mut b = vec![0.0; n_poles];
+        // Find knot span
+        let mut span = 3usize;
+        for i in 3..(n_poles) {
+            if u >= flat_knots[i] && u < flat_knots[i + 1] {
+                span = i;
+                break;
+            }
+        }
+        if (u - n as f64).abs() < 1e-14 {
+            span = n_poles - 1;
+        }
+        b[span] = 1.0;
+        for deg in 1..=3 {
+            let mut next = vec![0.0; n_poles];
+            for i in 0..n_poles {
+                let d1 = flat_knots[i + deg] - flat_knots[i];
+                let d2 = flat_knots[i + deg + 1] - flat_knots[i + 1];
+                let t1 = if d1 > 1e-15 {
+                    (u - flat_knots[i]) / d1 * b[i]
+                } else {
+                    0.0
+                };
+                let t2 = if d2 > 1e-15 && i + 1 < n_poles {
+                    (flat_knots[i + deg + 1] - u) / d2 * b[i + 1]
+                } else {
+                    0.0
+                };
+                next[i] = t1 + t2;
+            }
+            b = next;
+        }
+        b
+    };
+
+    let p0 = q[0];
+    let p1 = q[0] + d0 / 3.0;
+    let pn1 = q[n] - dn / 3.0;
+    let pn2 = q[n];
+
+    let n_int = n - 1; // unknowns: P_2 .. P_n
+    if n_int == 0 {
+        return vec![p0, p1, pn1, pn2];
+    }
+    // Build tridiagonal system for unknowns x[0..n_int] = P_{2..=n}.
+    let mut a = vec![0.0; n_int];
+    let mut b = vec![0.0; n_int];
+    let mut c = vec![0.0; n_int];
+    let mut rhs = vec![0.0; n_int];
+    for row in 0..n_int {
+        let k = row + 1;
+        let basis = eval_basis(k as f64);
+        let r = q[k] - basis[0] * p0 - basis[1] * p1 - basis[n + 1] * pn1 - basis[n + 2] * pn2;
+        b[row] = basis[row + 2];
+        if row > 0 {
+            a[row] = basis[row + 1];
+        }
+        if row + 1 < n_int {
+            c[row] = basis[row + 3];
+        }
+        rhs[row] = r;
+    }
+
+    // Thomas algorithm
+    for i in 1..n_int {
+        let w = a[i] / b[i - 1];
+        b[i] -= w * c[i - 1];
+        rhs[i] -= w * rhs[i - 1];
+    }
+    let mut x = vec![0.0; n_int];
+    x[n_int - 1] = rhs[n_int - 1] / b[n_int - 1];
+    for i in (0..n_int - 1).rev() {
+        x[i] = (rhs[i] - c[i] * x[i + 1]) / b[i];
+    }
+
+    let mut poles = Vec::with_capacity(n_poles);
+    poles.push(p0);
+    poles.push(p1);
+    poles.extend_from_slice(&x);
+    poles.push(pn1);
+    poles.push(pn2);
+    poles
+}
+
+fn interp_bspline_curve3d(pts: &[Pnt]) -> Result<BSplineCurve> {
+    let m = pts.len();
+    let xs: Vec<f64> = pts.iter().map(|p| p.x()).collect();
+    let ys: Vec<f64> = pts.iter().map(|p| p.y()).collect();
+    let zs: Vec<f64> = pts.iter().map(|p| p.z()).collect();
+    let px = interp_clamped_cubic_1d(&xs);
+    let py = interp_clamped_cubic_1d(&ys);
+    let pz = interp_clamped_cubic_1d(&zs);
+    let poles: Vec<Pnt> = px
+        .into_iter()
+        .zip(py)
+        .zip(pz)
+        .map(|((x, y), z)| Pnt::new(x, y, z))
+        .collect();
+    let n_spans = m - 1;
+    let knots: Vec<f64> = (0..=n_spans).map(|i| i as f64).collect();
+    let mut mults = vec![1i32; n_spans + 1];
+    mults[0] = 4;
+    mults[n_spans] = 4;
+    Ok(BSplineCurve::new(poles, knots, mults, 3, false)?)
+}
+
+fn interp_bspline_curve2d(pts: &[Pnt2d]) -> Result<BSplineCurve2d> {
+    let m = pts.len();
+    let xs: Vec<f64> = pts.iter().map(|p| p.x()).collect();
+    let ys: Vec<f64> = pts.iter().map(|p| p.y()).collect();
+    let px = interp_clamped_cubic_1d(&xs);
+    let py = interp_clamped_cubic_1d(&ys);
+    let poles: Vec<Pnt2d> = px
+        .into_iter()
+        .zip(py)
+        .map(|(x, y)| Pnt2d::new(x, y))
+        .collect();
+    let n_spans = m - 1;
+    let knots: Vec<f64> = (0..=n_spans).map(|i| i as f64).collect();
+    let mut mults = vec![1i32; n_spans + 1];
+    mults[0] = 4;
+    mults[n_spans] = 4;
+    Ok(BSplineCurve2d::new(poles, knots, mults, 3, false)?)
+}
+
+fn build_ruled_bspline_surface(c1: &BSplineCurve, c2: &BSplineCurve) -> Result<BSplineSurface> {
+    let n_u = c1.nb_poles();
+    if n_u != c2.nb_poles() {
+        return Err(Error::Construction("mismatched pole counts for ruled surface"));
+    }
+    let mut poles = Vec::with_capacity((n_u * 2) as usize);
+    for i in 1..=n_u {
+        poles.push(c1.pole(i)?);
+        poles.push(c2.pole(i)?);
+    }
+    let u_knots = c1.knots().to_vec();
+    let u_mults = c1.multiplicities().to_vec();
+    let u_deg = c1.degree();
+    Ok(BSplineSurface::new(
+        &poles,
+        2,
+        &u_knots,
+        &[0.0, 1.0],
+        &u_mults,
+        &[2, 2],
+        u_deg,
+        1,
+        false,
+        false,
+    )?)
+}
+
+fn surface_outward_normal(surf: &Surface, u: f64, v: f64, n_sign: f64) -> Option<Vec3> {
+    let d1 = surf.d1(u, v).ok()?;
+    let n = d1.d1u.crossed(&d1.d1v).normalized().ok()?;
+    Some(n.scaled(n_sign))
+}
+
+/// Solve for `(u, v)` on `surf` lying in the normal plane `(S(u,v) - e_pt) · nplan = 0` at exact
+/// chord distance `dist` from `e_pt` in direction `w_dir`.
+#[allow(clippy::too_many_arguments)]
+fn solve_chord_point_on_surface(
+    surf: &Surface,
+    u_e: f64,
+    v_e: f64,
+    e_pt: &Pnt,
+    nplan: &Vec3,
+    w_dir: &Vec3,
+    dist: f64,
+) -> Result<(Pnt, (f64, f64))> {
+    if let Surface::Plane(pl) = surf {
+        let p = e_pt.translated(&w_dir.scaled(dist));
+        let pos = pl.position();
+        let d = Vec3::from_points(pos.location(), &p);
+        let u = d.dot(&Vec3::from_dir(pos.x_direction()));
+        let v = d.dot(&Vec3::from_dir(pos.y_direction()));
+        return Ok((p, (u, v)));
+    }
+    // Tangent-plane initial guess from `d1` at `(u_e, v_e)`.
+    let d1_0 = surf.d1(u_e, v_e)?;
+    let g11 = d1_0.d1u.dot(&d1_0.d1u);
+    let g12 = d1_0.d1u.dot(&d1_0.d1v);
+    let g22 = d1_0.d1v.dot(&d1_0.d1v);
+    let det_g = g11 * g22 - g12 * g12;
+    let delta = w_dir.scaled(dist);
+    let (du0, dv0) = if det_g.abs() > 1e-18 {
+        let r1 = delta.dot(&d1_0.d1u);
+        let r2 = delta.dot(&d1_0.d1v);
+        ((g22 * r1 - g12 * r2) / det_g, (-g12 * r1 + g11 * r2) / det_g)
+    } else {
+        (0.0, 0.0)
+    };
+    let mut u = u_e + du0;
+    let mut v = v_e + dv0;
+
+    for _ in 0..35 {
+        let d1 = surf.d1(u, v)?;
+        let diff = Vec3::from_points(e_pt, &d1.p);
+        let f1 = diff.dot(nplan);
+        let f2 = diff.square_magnitude() - dist * dist;
+        let err = f1.abs() + f2.abs() / dist.max(1.0);
+        if err < 1e-11 && diff.dot(w_dir) > 0.0 {
+            return Ok((d1.p, (u, v)));
+        }
+        let j11 = d1.d1u.dot(nplan);
+        let j12 = d1.d1v.dot(nplan);
+        let j21 = 2.0 * diff.dot(&d1.d1u);
+        let j22 = 2.0 * diff.dot(&d1.d1v);
+        let det = j11 * j22 - j12 * j21;
+        if det.abs() < 1e-18 {
+            break;
+        }
+        let du = -(j22 * f1 - j12 * f2) / det;
+        let dv = -(-j21 * f1 + j11 * f2) / det;
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        for _ in 0..10 {
+            let un = u + alpha * du;
+            let vn = v + alpha * dv;
+            if let Ok(pn) = surf.d0(un, vn) {
+                let dn = Vec3::from_points(e_pt, &pn);
+                let ne = dn.dot(nplan).abs()
+                    + (dn.square_magnitude() - dist * dist).abs() / dist.max(1.0);
+                if ne < err || alpha < 1e-3 {
+                    u = un;
+                    v = vn;
+                    accepted = true;
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    let d1 = surf.d1(u, v)?;
+    let diff = Vec3::from_points(e_pt, &d1.p);
+    if diff.dot(nplan).abs() < 1e-7
+        && (diff.magnitude() - dist).abs() < 1e-7 * dist.max(1.0)
+        && diff.dot(w_dir) > 0.0
+    {
+        Ok((d1.p, (u, v)))
+    } else {
+        Err(Error::NotDone("chord solver on curved surface did not converge"))
+    }
+}
+
+/// Solve rolling-ball station between a Plane `(pl_pt, n1_out)` and a general surface `s2`
+/// (with outward normal sign `n2_sign`), on side `s_side` (`-1.0` = convex, `+1.0` = concave),
+/// at station `(S2(u, v) - e_flush) · t_half = y_target`.
+/// Returns `(center, p1_on_plane, p2_on_s2, (u2, v2))`.
+#[allow(clippy::too_many_arguments)]
+fn solve_rolling_ball_plane_surf(
+    pl_pt: &Pnt,
+    n1_out: &Vec3,
+    s2: &Surface,
+    n2_sign: f64,
+    s_side: f64,
+    r: f64,
+    e_flush: &Pnt,
+    t_half: &Vec3,
+    y_target: f64,
+    seed: (f64, f64),
+) -> Result<(Pnt, Pnt, Pnt, (f64, f64))> {
+    let eval_res = |u: f64, v: f64| -> Option<(f64, f64, Pnt, Pnt)> {
+        let d1 = s2.d1(u, v).ok()?;
+        let n2 = d1.d1u.crossed(&d1.d1v).normalized().ok()?.scaled(n2_sign);
+        let c = d1.p.translated(&n2.scaled(s_side * r));
+        let f1 = Vec3::from_points(pl_pt, &c).dot(n1_out) - s_side * r;
+        let f2 = Vec3::from_points(e_flush, &d1.p).dot(t_half) - y_target;
+        Some((f1, f2, c, d1.p))
+    };
+
+    let (mut u, mut v) = seed;
+    let h = 1e-7;
+    for _ in 0..40 {
+        let Some((f1, f2, c, p2)) = eval_res(u, v) else {
+            return Err(Error::NotDone("rolling-ball eval failed"));
+        };
+        let err = f1.abs() + f2.abs();
+        if err < 1e-12 * r.max(1.0) {
+            let p1 = c.translated(&n1_out.scaled(-s_side * r));
+            return Ok((c, p1, p2, (u, v)));
+        }
+        let (Some((f1up, f2up, _, _)), Some((f1um, f2um, _, _))) =
+            (eval_res(u + h, v), eval_res(u - h, v))
+        else {
+            break;
+        };
+        let (Some((f1vp, f2vp, _, _)), Some((f1vm, f2vm, _, _))) =
+            (eval_res(u, v + h), eval_res(u, v - h))
+        else {
+            break;
+        };
+        let j11 = (f1up - f1um) / (2.0 * h);
+        let j21 = (f2up - f2um) / (2.0 * h);
+        let j12 = (f1vp - f1vm) / (2.0 * h);
+        let j22 = (f2vp - f2vm) / (2.0 * h);
+        let det = j11 * j22 - j12 * j21;
+        if det.abs() < 1e-18 {
+            break;
+        }
+        let du = -(j22 * f1 - j12 * f2) / det;
+        let dv = -(-j21 * f1 + j11 * f2) / det;
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        for _ in 0..10 {
+            let un = u + alpha * du;
+            let vn = v + alpha * dv;
+            if let Some((nf1, nf2, _, _)) = eval_res(un, vn) {
+                if nf1.abs() + nf2.abs() < err || alpha < 1e-3 {
+                    u = un;
+                    v = vn;
+                    accepted = true;
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    let Some((f1, f2, c, p2)) = eval_res(u, v) else {
+        return Err(Error::NotDone("rolling-ball eval failed"));
+    };
+    if f1.abs() + f2.abs() < 1e-8 * r.max(1.0) {
+        let p1 = c.translated(&n1_out.scaled(-s_side * r));
+        Ok((c, p1, p2, (u, v)))
+    } else {
+        Err(Error::NotDone("rolling-ball plane-surf did not converge"))
+    }
+}
+
+/// Rebuild a face replacing `e_orig` with `e_repls` (1 or 2 edges, in order along `e_orig`'s
+/// traversal!), `e_start_orig` with `e_start_new`, and `e_end_orig` with `e_end_new`.
+#[allow(clippy::too_many_arguments)]
+fn rebuild_support_face_for_flip(
+    orig_face: &Face,
+    e_orig: &Edge,
+    e_repls: &[Edge], // oriented from p0 -> p1 (matching `edge`'s natural direction!)
+    e_start_orig: &Edge,
+    e_start_new: &Edge,
+    e_end_orig: &Edge,
+    e_end_new: &Edge,
+) -> Result<Face> {
+    let Some(hs) = face_surface_world(orig_face) else {
+        return Err(Error::Construction("missing support face surface"));
+    };
+    let bb = BRepBuilder;
+    let new_face_fwd = bb.make_face(Some(hs.clone()), TOL);
+
+    let orient_like = |orig: &Edge, repl: &Edge| -> Edge {
+        if orig.as_shape().orientation() == Orientation::Reversed {
+            Edge::from_shape_unchecked(repl.as_shape().reversed())
+        } else {
+            repl.clone()
+        }
+    };
+
+    // Attach accurate pcurves on `new_face_fwd` for all replacement contact edges.
+    for er in e_repls {
+        attach_accurate_pcurve_on_face(&bb, er, &new_face_fwd, hs.as_ref(), None)?;
+    }
+    for (oe, ne) in [(e_start_orig, e_start_new), (e_end_orig, e_end_new)] {
+        let (pc_opt, _, _, _) = brep_tool::curve_on_surface(oe, orig_face);
+        if let Some(pc) = pc_opt {
+            let (t0, t1) = brep_tool::range(ne);
+            bb.update_edge_pcurve_face(ne, Some(pc), &new_face_fwd, TOL)?;
+            bb.range_face(ne, &new_face_fwd, t0, t1)?;
+            bb.same_parameter(ne, true)?;
+            bb.same_range(ne, true)?;
+        } else {
+            attach_accurate_pcurve_on_face(&bb, ne, &new_face_fwd, hs.as_ref(), None)?;
+        }
+    }
+
+    let (p_e0, _) = edge_end_points(e_orig, false)?;
+    let (outer, holes) = split_face_wires(orig_face);
+    for w in std::iter::once(&outer).chain(holes.iter()) {
+        let mut mw = MakeWire::new();
+        let mut wx = WireExplorer::new(w).map_err(|e| Error::Message(e.to_string()))?;
+        while wx.more() {
+            let cur = wx.current().clone();
+            let _ = wx.next();
+            if cur.as_shape().is_same(e_orig.as_shape()) {
+                let (p_cur0, _) = edge_end_points(&cur, true)?;
+                let forward_match = p_cur0.distance(&p_e0) < 1e-4;
+                if forward_match {
+                    for er in e_repls {
+                        mw.add_edge(er).map_err(|e| Error::Message(e.to_string()))?;
+                    }
+                } else {
+                    for er in e_repls.iter().rev() {
+                        let er_rev = Edge::from_shape_unchecked(er.as_shape().reversed());
+                        mw.add_edge(&er_rev)
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                    }
+                }
+            } else if cur.as_shape().is_same(e_start_orig.as_shape()) {
+                let en = orient_like(&cur, e_start_new);
+                mw.add_edge(&en).map_err(|e| Error::Message(e.to_string()))?;
+            } else if cur.as_shape().is_same(e_end_orig.as_shape()) {
+                let en = orient_like(&cur, e_end_new);
+                mw.add_edge(&en).map_err(|e| Error::Message(e.to_string()))?;
+            } else {
+                let (pc_opt, t0, t1, _) = brep_tool::curve_on_surface(&cur, orig_face);
+                if let Some(pc) = pc_opt {
+                    bb.update_edge_pcurve_face(&cur, Some(pc), &new_face_fwd, TOL)?;
+                    bb.range_face(&cur, &new_face_fwd, t0, t1)?;
+                }
+                mw.add_edge(&cur)
+                    .map_err(|e| Error::Message(e.to_string()))?;
+            }
+        }
+        let mut nw = mw.wire().map_err(|e| Error::Message(e.to_string()))?.clone();
+        if w.as_shape().orientation() == Orientation::Reversed {
+            nw = Wire::from_shape_unchecked(nw.as_shape().reversed());
+        }
+        bb.add(new_face_fwd.as_shape(), nw.as_shape())?;
+    }
+
+    let f_out = if orig_face.as_shape().orientation() == Orientation::Reversed {
+        Face::from_shape_unchecked(new_face_fwd.as_shape().reversed())
+    } else {
+        new_face_fwd
+    };
+    Ok(f_out)
+}
+
+#[derive(Clone, Copy)]
+enum FlipOp {
+    Fillet(f64),
+    Chamfer(f64, f64),
+}
+
+fn try_convexity_flip_fillet(
+    input: &Shape,
+    spec: &FilletEdgeSpec,
+) -> Result<(Shape, FilletHistory)> {
+    if !spec.r1.is_finite() || spec.r1 <= 1e-9 {
+        return Err(Error::Domain("fillet radius must be positive"));
+    }
+    let flat = Unplaced::new(input).map_err(|e| Error::Message(e.to_string()))?;
+    let s = flat.shape();
+    let e_mapped = map_unplaced_edge(&flat, &spec.edge)?;
+    let res = build_convexity_flip_blend(s, &e_mapped, FlipOp::Fillet(spec.r1), None)?;
+    Ok((res, FilletHistory::default()))
+}
+
+fn try_convexity_flip_chamfer(
+    input: &Shape,
+    spec: &ChamferEdgeSpec,
+) -> Result<(Shape, FilletHistory)> {
+    let flat = Unplaced::new(input).map_err(|e| Error::Message(e.to_string()))?;
+    let s = flat.shape();
+    let e_mapped = map_unplaced_edge(&flat, &spec.edge)?;
+    let ref_mapped = spec
+        .ref_face
+        .as_ref()
+        .and_then(|rf| map_unplaced_face(&flat, rf).ok());
+    let d1 = spec.d1;
+    let d2 = match spec.method {
+        ChamfMethod::Sym => d1,
+        ChamfMethod::TwoDist => spec.d2,
+        ChamfMethod::DistAngle => d1 * spec.angle.tan(),
+    };
+    if !d1.is_finite() || !d2.is_finite() || d1 <= 1e-9 || d2 <= 1e-9 {
+        return Err(Error::Domain("chamfer distances must be positive"));
+    }
+    let res =
+        build_convexity_flip_blend(s, &e_mapped, FlipOp::Chamfer(d1, d2), ref_mapped.as_ref())?;
+    Ok((res, FilletHistory::default()))
+}
+
+fn build_convexity_flip_blend(
+    solid: &Shape,
+    edge: &Edge,
+    op: FlipOp,
+    ref_face: Option<&Face>,
+) -> Result<Shape> {
+    let Some((p0, p1, u_e, _len)) = straight_edge_geom(edge) else {
+        return Err(Error::NotImplemented("convexity-flip expects straight edge"));
+    };
+    let (Some(c_edge), t_a, t_b) = brep_tool::curve_transformed(edge)? else {
+        return Err(Error::Construction("missing 3D curve on edge"));
+    };
+
+    let mut ef = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(solid, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+    let eidx = ef.find_index(edge.as_shape());
+    if eidx == 0 {
+        return Err(Error::NoSuchObject("edge not in solid"));
+    }
+    let adj = ef.find_from_index(eidx);
+    if adj.len() != 2 || adj[0].is_same(&adj[1]) {
+        return Err(Error::NotImplemented("edge does not have two distinct faces"));
+    }
+    let mut f1 = to_face(&adj[0])?;
+    let mut f2 = to_face(&adj[1])?;
+    let mut s1 = face_surface_world(&f1).ok_or(Error::Construction("missing s1"))?;
+    let mut s2 = face_surface_world(&f2).ok_or(Error::Construction("missing s2"))?;
+
+    // Order so that if one face is planar, it is `f1`.
+    let mut swapped = false;
+    if !matches!(s1.as_ref(), Surface::Plane(_)) && matches!(s2.as_ref(), Surface::Plane(_)) {
+        std::mem::swap(&mut f1, &mut f2);
+        std::mem::swap(&mut s1, &mut s2);
+        swapped = true;
+    }
+
+    let vol_sign = if shape_volume(solid) >= 0.0 { 1.0 } else { -1.0 };
+    let n1_sign = vol_sign
+        * if f1.as_shape().orientation() == Orientation::Reversed {
+            -1.0
+        } else {
+            1.0
+        };
+    let n2_sign = vol_sign
+        * if f2.as_shape().orientation() == Orientation::Reversed {
+            -1.0
+        } else {
+            1.0
+        };
+
+    // Determine edge traversal direction inside f1 (so w1 = n1_out × T_f1 points INTO f1).
+    let mut e_ori_in_f1 = Orientation::Forward;
+    let mut ex_e = Explorer::find(f1.as_shape(), ShapeEnum::Edge);
+    while ex_e.more() {
+        if ex_e.current().is_same(edge.as_shape()) {
+            e_ori_in_f1 = ex_e.current().orientation();
+            break;
+        }
+        ex_e.next();
+    }
+    let f1_rev = f1.as_shape().orientation() == Orientation::Reversed;
+    let t_sign_f1 = vol_sign
+        * if (e_ori_in_f1 == Orientation::Reversed) ^ f1_rev {
+            -1.0
+        } else {
+            1.0
+        };
+
+    // Signed dihedral sine at parameter `t` along `edge`: < 0 convex, > 0 concave.
+    let dihedral_sin = |t: f64| -> Option<(f64, Vec3, Vec3, (f64, f64), (f64, f64))> {
+        let d1e = c_edge.d1(t).ok()?;
+        let t_dir = d1e.d1.normalized().ok()?.scaled(t_sign_f1);
+        let uv1 = project_pnt_on_surface(s1.as_ref(), Some(&f1), Some(edge), Some(t), &d1e.p)?;
+        let uv2 = project_pnt_on_surface(s2.as_ref(), Some(&f2), Some(edge), Some(t), &d1e.p)?;
+        let n1 = surface_outward_normal(s1.as_ref(), uv1.0, uv1.1, n1_sign)?;
+        let n2 = surface_outward_normal(s2.as_ref(), uv2.0, uv2.1, n2_sign)?;
+        let w1 = n1.crossed(&t_dir).normalized().ok()?;
+        Some((w1.dot(&n2), n1, n2, uv1, uv2))
+    };
+
+    // Scan for convexity sign flip along `edge`.
+    let n_scan = 32usize;
+    let mut min_s = f64::INFINITY;
+    let mut max_s = f64::NEG_INFINITY;
+    let mut prev: Option<(f64, f64)> = None;
+    let mut flip_bracket: Option<(f64, f64, f64, f64)> = None;
+    for i in 0..=n_scan {
+        let t = t_a + (t_b - t_a) * (i as f64 / n_scan as f64);
+        let Some((sv, _, _, _, _)) = dihedral_sin(t) else {
+            continue;
+        };
+        min_s = min_s.min(sv);
+        max_s = max_s.max(sv);
+        if let Some((pt, ps)) = prev {
+            if ps * sv < 0.0 && flip_bracket.is_none() {
+                flip_bracket = Some((pt, t, ps, sv));
+            }
+        }
+        prev = Some((t, sv));
+    }
+    if !(min_s < -1e-3 && max_s > 1e-3) {
+        return Err(Error::NotImplemented("edge does not flip convexity"));
+    }
+    let Some((mut lo, mut hi, slo, _)) = flip_bracket else {
+        return Err(Error::NotImplemented("no convexity flip bracket found"));
+    };
+    for _ in 0..70 {
+        let mid = 0.5 * (lo + hi);
+        let (sm, _, _, _, _) =
+            dihedral_sin(mid).ok_or(Error::NotDone("dihedral eval failed during bisection"))?;
+        if sm.abs() < 1e-14 || (hi - lo).abs() < 1e-13 * (t_b - t_a).abs().max(1.0) {
+            lo = mid;
+            hi = mid;
+            break;
+        }
+        if sm * slo > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t_flush = 0.5 * (lo + hi);
+    let p_flush = c_edge.d0(t_flush)?;
+    let s_start_side = if slo < 0.0 { -1.0 } else { 1.0 }; // -1 = convex, +1 = concave
+    let s_end_side = -s_start_side;
+
+    // Locate end cap edges and planar end cap faces at p0 (t_a) and p1 (t_b).
+    let e1_start = find_cap_edge_on_wall(&f1, &p0, &u_e, edge)
+        .ok_or(Error::NotImplemented("missing start cap edge on f1"))?;
+    let e2_start = find_cap_edge_on_wall(&f2, &p0, &u_e, edge)
+        .ok_or(Error::NotImplemented("missing start cap edge on f2"))?;
+    let e1_end = find_cap_edge_on_wall(&f1, &p1, &u_e, edge)
+        .ok_or(Error::NotImplemented("missing end cap edge on f1"))?;
+    let e2_end = find_cap_edge_on_wall(&f2, &p1, &u_e, edge)
+        .ok_or(Error::NotImplemented("missing end cap edge on f2"))?;
+
+    let f_starts = find_planar_cap_faces(solid, &e1_start, &e2_start, &p0, &u_e, vol_sign)
+        .ok_or(Error::NotImplemented("missing planar start cap"))?;
+    let f_ends = find_planar_cap_faces(solid, &e1_end, &e2_end, &p1, &u_e, vol_sign)
+        .ok_or(Error::NotImplemented("missing planar end cap"))?;
+
+    // Resolve chamfer distances if chamfer.
+    let resolved_op = match op {
+        FlipOp::Fillet(r) => FlipOp::Fillet(r),
+        FlipOp::Chamfer(d_ref, d_other) => {
+            if let Some(rf) = ref_face {
+                if rf.as_shape().is_same(f2.as_shape()) {
+                    FlipOp::Chamfer(d_other, d_ref)
+                } else {
+                    FlipOp::Chamfer(d_ref, d_other)
+                }
+            } else if swapped {
+                FlipOp::Chamfer(d_other, d_ref)
+            } else {
+                FlipOp::Chamfer(d_ref, d_other)
+            }
+        }
+    };
+
+    let bb = BRepBuilder;
+
+    match resolved_op {
+        FlipOp::Chamfer(d1, d2) => {
+            let n_st = 64usize;
+            let mut p1s = Vec::with_capacity(n_st + 1);
+            let mut p2s = Vec::with_capacity(n_st + 1);
+            for i in 0..=n_st {
+                let t = t_a + (t_b - t_a) * (i as f64 / n_st as f64);
+                let d1e = c_edge.d1(t)?;
+                let nplan = d1e.d1.normalized()?;
+                let t_f1 = nplan.scaled(t_sign_f1);
+                let (_, n1, n2, uv1, uv2) = dihedral_sin(t)
+                    .ok_or(Error::NotDone("failed surface projection at chamfer station"))?;
+                let w1 = n1.crossed(&t_f1).normalized()?;
+                let w2 = t_f1.crossed(&n2).normalized()?;
+                let (q1, _) =
+                    solve_chord_point_on_surface(s1.as_ref(), uv1.0, uv1.1, &d1e.p, &nplan, &w1, d1)?;
+                let (q2, _) =
+                    solve_chord_point_on_surface(s2.as_ref(), uv2.0, uv2.1, &d1e.p, &nplan, &w2, d2)?;
+                p1s.push(q1);
+                p2s.push(q2);
+            }
+            let c1 = interp_bspline_curve3d(&p1s)?;
+            let c2 = interp_bspline_curve3d(&p2s)?;
+            let surf_ch = build_ruled_bspline_surface(&c1, &c2)?;
+            let (u_ch0, u_ch1, v_ch0, v_ch1) = surf_ch.bounds();
+
+            let v1_s = MakeVertex::new(&p1s[0]);
+            let v1_e = MakeVertex::new(&p1s[n_st]);
+            let v2_s = MakeVertex::new(&p2s[0]);
+            let v2_e = MakeVertex::new(&p2s[n_st]);
+
+            let e_c1 = MakeEdge::curve_vertices_params(
+                &Arc::new(Curve::BSpline(c1)),
+                &v1_s,
+                &v1_e,
+                u_ch0,
+                u_ch1,
+            )?
+            .edge()?
+            .clone();
+            let e_c2 = MakeEdge::curve_vertices_params(
+                &Arc::new(Curve::BSpline(c2)),
+                &v2_s,
+                &v2_e,
+                u_ch0,
+                u_ch1,
+            )?
+            .edge()?
+            .clone();
+            let e_seg_s = MakeEdge::curve_vertices_params(
+                &Arc::new(Curve::Line(Line::new(Ax1::new(
+                    p1s[0],
+                    Dir::from_vec(Vec3::from_points(&p1s[0], &p2s[0]))?,
+                )))),
+                &v1_s,
+                &v2_s,
+                0.0,
+                p1s[0].distance(&p2s[0]),
+            )?
+            .edge()?
+            .clone();
+            let e_seg_e = MakeEdge::curve_vertices_params(
+                &Arc::new(Curve::Line(Line::new(Ax1::new(
+                    p1s[n_st],
+                    Dir::from_vec(Vec3::from_points(&p1s[n_st], &p2s[n_st]))?,
+                )))),
+                &v1_e,
+                &v2_e,
+                0.0,
+                p1s[n_st].distance(&p2s[n_st]),
+            )?
+            .edge()?
+            .clone();
+
+            let ch_hs: HSurface = Arc::new(Surface::BSpline(surf_ch.clone()));
+            let fb_fwd = bb.make_face(Some(ch_hs.clone()), TOL);
+            attach_line_pcurve(&bb, &e_c1, &fb_fwd, Pnt2d::new(u_ch0, v_ch0), Pnt2d::new(u_ch1, v_ch0))?;
+            attach_line_pcurve(&bb, &e_c2, &fb_fwd, Pnt2d::new(u_ch0, v_ch1), Pnt2d::new(u_ch1, v_ch1))?;
+            attach_line_pcurve(&bb, &e_seg_s, &fb_fwd, Pnt2d::new(u_ch0, v_ch0), Pnt2d::new(u_ch0, v_ch1))?;
+            attach_line_pcurve(&bb, &e_seg_e, &fb_fwd, Pnt2d::new(u_ch1, v_ch0), Pnt2d::new(u_ch1, v_ch1))?;
+            let mut mw = MakeWire::new();
+            mw.add_edge(&e_c1)?;
+            mw.add_edge(&e_seg_e)?;
+            mw.add_edge(&Edge::from_shape_unchecked(e_c2.as_shape().reversed()))?;
+            mw.add_edge(&Edge::from_shape_unchecked(e_seg_s.as_shape().reversed()))?;
+            bb.add(fb_fwd.as_shape(), mw.wire()?.as_shape())?;
+
+            // Orient blend face outward: compare geometric normal at u = 0, v = 0.5 with n1 + n2 at t_a.
+            let d1_ch = surf_ch.d1(u_ch0, 0.5)?;
+            let n_ch = d1_ch.d1u.crossed(&d1_ch.d1v).normalized()?;
+            let (_, n1_a, n2_a, _, _) = dihedral_sin(t_a).ok_or(Error::NotDone("n at t_a"))?;
+            let ref_out = n1_a.added(&n2_a);
+            let f_blend = if n_ch.dot(&ref_out) >= 0.0 {
+                fb_fwd
+            } else {
+                Face::from_shape_unchecked(fb_fwd.as_shape().reversed())
+            };
+
+            // Trim end cap edges on f1 and f2.
+            let trim_end = |e_orig: &Edge, wall_f: &Face, p_corner: &Pnt, p_new: &Pnt, v_new: &Vertex| -> Result<Edge> {
+                let u_cut = project_pnt_on_edge_curve(e_orig, p_new)
+                    .ok_or(Error::Construction("failed to project chamfer contact on end edge"))?;
+                let (pa, pb) = edge_end_points(e_orig, false)?;
+                let cut_first = pa.distance(p_corner) <= pb.distance(p_corner);
+                let (en, _) = make_trimmed_cap_edge(e_orig, wall_f, u_cut, cut_first, v_new)?;
+                Ok(en)
+            };
+            let e1_s_new = trim_end(&e1_start, &f1, &p0, &p1s[0], &v1_s)?;
+            let e2_s_new = trim_end(&e2_start, &f2, &p0, &p2s[0], &v2_s)?;
+            let e1_e_new = trim_end(&e1_end, &f1, &p1, &p1s[n_st], &v1_e)?;
+            let e2_e_new = trim_end(&e2_end, &f2, &p1, &p2s[n_st], &v2_e)?;
+
+            let f1_new = rebuild_support_face_for_flip(
+                &f1,
+                edge,
+                &[e_c1],
+                &e1_start,
+                &e1_s_new,
+                &e1_end,
+                &e1_e_new,
+            )?;
+            let f2_new = rebuild_support_face_for_flip(
+                &f2,
+                edge,
+                &[e_c2],
+                &e2_start,
+                &e2_s_new,
+                &e2_end,
+                &e2_e_new,
+            )?;
+            let f_start_new = rebuild_planar_cap_faces(
+                &f_starts, &e1_start, &e1_s_new, &e2_start, &e2_s_new, &e_seg_s, vol_sign,
+            )?;
+            let f_end_new = rebuild_planar_cap_faces(
+                &f_ends, &e1_end, &e1_e_new, &e2_end, &e2_e_new, &e_seg_e, vol_sign,
+            )?;
+
+            let mut all_faces = Vec::new();
+            for f in collect_faces(solid) {
+                if f.as_shape().is_same(f1.as_shape())
+                    || f.as_shape().is_same(f2.as_shape())
+                    || f_starts.iter().any(|x| f.as_shape().is_same(x.as_shape()))
+                    || f_ends.iter().any(|x| f.as_shape().is_same(x.as_shape()))
+                {
+                    continue;
+                }
+                all_faces.push(f);
+            }
+            all_faces.push(f1_new);
+            all_faces.push(f2_new);
+            all_faces.push(f_blend);
+            all_faces.push(f_start_new);
+            all_faces.push(f_end_new);
+            sew_faces_to_solid(&all_faces)
+        }
+        FlipOp::Fillet(r) => {
+            // Require `f1` to be a Plane for the fast exact 2×2 rolling-ball reduction.
+            let Some((pl1_pt, n1_out)) = planar_face_plane(&f1, vol_sign) else {
+                return Err(Error::NotImplemented(
+                    "convexity-flip fillet requires at least one planar face",
+                ));
+            };
+            let v_flush = MakeVertex::new(&p_flush);
+
+            let make_degen = |v: &Vertex| -> Result<Edge> {
+                let e = bb.make_edge(None, TOL);
+                bb.add(e.as_shape(), v.oriented(Orientation::Forward).as_shape())?;
+                bb.add(e.as_shape(), v.oriented(Orientation::Reversed).as_shape())?;
+                bb.degenerated(&e, true)?;
+                bb.range(&e, 0.0, 1.0, false)?;
+                Ok(e)
+            };
+
+            // Build one half from `p_flush` toward `p_end_h` (with end plane normal pointing OUT
+            // of solid at `p_end_h`, i.e., `n_cap_out = t_half`).
+            let build_half = |p_end_h: Pnt, s_side: f64| -> Result<(Face, Edge, Edge, Edge, Pnt, Pnt, Vertex, Vertex)> {
+                let v_half = Vec3::from_points(&p_flush, &p_end_h);
+                let l_half = v_half.magnitude();
+                let t_half = v_half.scaled(1.0 / l_half);
+
+                // Seed at mid-half on s2.
+                let p_mid_h = p_flush.translated(&t_half.scaled(0.5 * l_half));
+                let uv2_mid = project_pnt_on_surface(s2.as_ref(), Some(&f2), None, None, &p_mid_h)
+                    .ok_or(Error::NotDone("failed to project mid-half on s2"))?;
+                // Also nudge slightly into f2 so seed starts away from flush crease.
+                let (_, _, _, _, _) = dihedral_sin(0.5 * (t_a + t_b))
+                    .ok_or(Error::NotDone("dihedral mid"))?;
+                let (_, _, _, uv2_seed_mid) = solve_rolling_ball_plane_surf(
+                    &pl1_pt,
+                    &n1_out,
+                    s2.as_ref(),
+                    n2_sign,
+                    s_side,
+                    r,
+                    &p_flush,
+                    &t_half,
+                    0.5 * l_half,
+                    uv2_mid,
+                )?;
+
+                // Determine how far past `l_half` we must march so BOTH P1 and P2 cross the end plane.
+                let mut y_max = l_half + 0.15 * r.max(1.0);
+                let mut cur_uv = uv2_seed_mid;
+                let mut cur_y = 0.5 * l_half;
+                let step_probe = (l_half * 0.1).min(0.5);
+                while cur_y < l_half + 2.5 * r {
+                    let next_y = cur_y + step_probe;
+                    let Ok((_, q1, q2, nuv)) = solve_rolling_ball_plane_surf(
+                        &pl1_pt,
+                        &n1_out,
+                        s2.as_ref(),
+                        n2_sign,
+                        s_side,
+                        r,
+                        &p_flush,
+                        &t_half,
+                        next_y,
+                        cur_uv,
+                    ) else {
+                        break;
+                    };
+                    cur_y = next_y;
+                    cur_uv = nuv;
+                    let d1_end = Vec3::from_points(&p_end_h, &q1).dot(&t_half);
+                    let d2_end = Vec3::from_points(&p_end_h, &q2).dot(&t_half);
+                    if d1_end > 0.05 && d2_end > 0.05 {
+                        y_max = cur_y;
+                        break;
+                    }
+                }
+
+                // Uniform stations from y = 0 (exact flush pinch) to y = y_max!
+                let n_st = 48usize;
+                let mut triples: Vec<(Pnt, Pnt, Pnt, f64)> = vec![(p_flush, p_flush, p_flush, 1.0); n_st + 1];
+                let mut centers: Vec<Pnt> = vec![p_flush; n_st + 1];
+
+                // March from mid index downward to 1, and upward to n_st.
+                let i_mid = ((0.5 * l_half / y_max) * n_st as f64).round().clamp(1.0, (n_st - 1) as f64) as usize;
+                let make_triple = |c: Pnt, q1: Pnt, q2: Pnt| -> Result<(Pnt, Pnt, Pnt, f64)> {
+                    let d1 = Vec3::from_points(&c, &q1).normalized()?;
+                    let d2 = Vec3::from_points(&c, &q2).normalized()?;
+                    let cos_th = d1.dot(&d2).clamp(-1.0, 1.0);
+                    let half_cos = (0.5 * (1.0 + cos_th)).max(0.0).sqrt();
+                    if half_cos < 1e-4 {
+                        return Err(Error::Construction("degenerate 180-deg rolling-ball arc"));
+                    }
+                    let bis = d1.added(&d2).normalized()?;
+                    let apex = c.translated(&bis.scaled(r / half_cos));
+                    Ok((q1, apex, q2, half_cos))
+                };
+
+                // Solve at i_mid first.
+                let y_im = y_max * (i_mid as f64 / n_st as f64);
+                let (c_im, q1_im, q2_im, uv_im) = solve_rolling_ball_plane_surf(
+                    &pl1_pt,
+                    &n1_out,
+                    s2.as_ref(),
+                    n2_sign,
+                    s_side,
+                    r,
+                    &p_flush,
+                    &t_half,
+                    y_im,
+                    uv2_seed_mid,
+                )?;
+                triples[i_mid] = make_triple(c_im, q1_im, q2_im)?;
+                centers[i_mid] = c_im;
+
+                // March down i_mid-1 ..= 1
+                let mut uv_dn = uv_im;
+                for i in (1..i_mid).rev() {
+                    let yi = y_max * (i as f64 / n_st as f64);
+                    let (ci, q1i, q2i, uvi) = solve_rolling_ball_plane_surf(
+                        &pl1_pt,
+                        &n1_out,
+                        s2.as_ref(),
+                        n2_sign,
+                        s_side,
+                        r,
+                        &p_flush,
+                        &t_half,
+                        yi,
+                        uv_dn,
+                    )?;
+                    uv_dn = uvi;
+                    triples[i] = make_triple(ci, q1i, q2i)?;
+                    centers[i] = ci;
+                }
+                // March up i_mid+1 ..= n_st
+                let mut uv_up = uv_im;
+                for i in (i_mid + 1)..=n_st {
+                    let yi = y_max * (i as f64 / n_st as f64);
+                    let (ci, q1i, q2i, uvi) = solve_rolling_ball_plane_surf(
+                        &pl1_pt,
+                        &n1_out,
+                        s2.as_ref(),
+                        n2_sign,
+                        s_side,
+                        r,
+                        &p_flush,
+                        &t_half,
+                        yi,
+                        uv_up,
+                    )?;
+                    uv_up = uvi;
+                    triples[i] = make_triple(ci, q1i, q2i)?;
+                    centers[i] = ci;
+                }
+
+                let surf = build_exact_arc_triples_surface(&triples)?;
+                let (u_lo, u_hi, _, _) = surf.bounds();
+
+                // Clip `surf(u, w)` against the end plane `(p_end_h, t_half)`:
+                // For each w_j in [0, 1], solve `(surf(u, w_j) - p_end_h) · t_half = 0`.
+                let k_clip = 32usize;
+                let mut uv_clip = Vec::with_capacity(k_clip + 1);
+                let mut pt_clip = Vec::with_capacity(k_clip + 1);
+                for j in 0..=k_clip {
+                    let w = j as f64 / k_clip as f64;
+                    let g = |u: f64| -> Result<f64> {
+                        let p = surf.d0(u, w)?;
+                        Ok(Vec3::from_points(&p_end_h, &p).dot(&t_half))
+                    };
+                    let mut a = u_lo;
+                    let mut b = u_hi;
+                    let ga = g(a)?;
+                    let gb = g(b)?;
+                    if ga * gb > 0.0 {
+                        return Err(Error::NotDone("end plane does not bracket canal arc"));
+                    }
+                    for _ in 0..70 {
+                        let mid = 0.5 * (a + b);
+                        let gm = g(mid)?;
+                        if gm.abs() < 1e-13 || (b - a) < 1e-13 * (u_hi - u_lo) {
+                            a = mid;
+                            b = mid;
+                            break;
+                        }
+                        if gm * ga > 0.0 {
+                            a = mid;
+                        } else {
+                            b = mid;
+                        }
+                    }
+                    let u_sol = 0.5 * (a + b);
+                    uv_clip.push(Pnt2d::new(u_sol, w));
+                    pt_clip.push(surf.d0(u_sol, w)?);
+                }
+
+                let u_end_1 = uv_clip[0].x();
+                let u_end_2 = uv_clip[k_clip].x();
+                let p1_end = pt_clip[0];
+                let p2_end = pt_clip[k_clip];
+                let v1_end = MakeVertex::new(&p1_end);
+                let v2_end = MakeVertex::new(&p2_end);
+
+                let c1_iso = Arc::new(surf.v_iso(0.0)?);
+                let c2_iso = Arc::new(surf.v_iso(1.0)?);
+                let e_c1 = MakeEdge::curve_vertices_params(&c1_iso, &v_flush, &v1_end, u_lo, u_end_1)?
+                    .edge()?
+                    .clone();
+                let e_c2 = MakeEdge::curve_vertices_params(&c2_iso, &v_flush, &v2_end, u_lo, u_end_2)?
+                    .edge()?
+                    .clone();
+
+                let c3_clip = interp_bspline_curve3d(&pt_clip)?;
+                let pc2_clip = interp_bspline_curve2d(&uv_clip)?;
+                let (ct0, ct1) = (c3_clip.first_parameter(), c3_clip.last_parameter());
+                let e_clip = MakeEdge::curve_vertices_params(
+                    &Arc::new(Curve::BSpline(c3_clip)),
+                    &v1_end,
+                    &v2_end,
+                    ct0,
+                    ct1,
+                )?
+                .edge()?
+                .clone();
+                let e_deg = make_degen(&v_flush)?;
+
+                let hs_b: HSurface = Arc::new(Surface::BSpline(surf.clone()));
+                let fb_fwd = bb.make_face(Some(hs_b.clone()), TOL);
+                attach_line_pcurve(&bb, &e_c1, &fb_fwd, Pnt2d::new(u_lo, 0.0), Pnt2d::new(u_end_1, 0.0))?;
+                attach_line_pcurve(&bb, &e_c2, &fb_fwd, Pnt2d::new(u_lo, 1.0), Pnt2d::new(u_end_2, 1.0))?;
+                attach_line_pcurve(&bb, &e_deg, &fb_fwd, Pnt2d::new(u_lo, 0.0), Pnt2d::new(u_lo, 1.0))?;
+                bb.update_edge_pcurve_face(
+                    &e_clip,
+                    Some(Arc::new(Curve2d::BSpline(pc2_clip))),
+                    &fb_fwd,
+                    TOL,
+                )?;
+                bb.range_face(&e_clip, &fb_fwd, ct0, ct1)?;
+                bb.same_parameter(&e_clip, true)?;
+                bb.same_range(&e_clip, true)?;
+
+                let mut mw = MakeWire::new();
+                mw.add_edge(&e_c1)?;
+                mw.add_edge(&e_clip)?;
+                mw.add_edge(&Edge::from_shape_unchecked(e_c2.as_shape().reversed()))?;
+                mw.add_edge(&Edge::from_shape_unchecked(e_deg.as_shape().reversed()))?;
+                bb.add(fb_fwd.as_shape(), mw.wire()?.as_shape())?;
+
+                // Outward normal at mid-station (i_mid, w = 0.5) must agree with `s_side * (C - P_mid)`:
+                // convex (s_side = -1): outward away from C (+(P_mid - C) = s_side*(C - P_mid));
+                // concave (s_side = +1): outward toward C (+(C - P_mid) = s_side*(C - P_mid)).
+                let d1_m = surf.d1(i_mid as f64, 0.5)?;
+                let n_m = d1_m.d1u.crossed(&d1_m.d1v).normalized()?;
+                let want_out = Vec3::from_points(&d1_m.p, &centers[i_mid]).scaled(s_side);
+                let f_blend = if n_m.dot(&want_out) >= 0.0 {
+                    fb_fwd
+                } else {
+                    Face::from_shape_unchecked(fb_fwd.as_shape().reversed())
+                };
+
+                Ok((f_blend, e_c1, e_c2, e_clip, p1_end, p2_end, v1_end, v2_end))
+            };
+
+            let (f_b_start, ec1_s_from_flush, ec2_s_from_flush, e_clip_s, p1_s, p2_s, v1_s, v2_s) =
+                build_half(p0, s_start_side)?;
+            let (f_b_end, ec1_e_from_flush, ec2_e_from_flush, e_clip_e, p1_e, p2_e, v1_e, v2_e) =
+                build_half(p1, s_end_side)?;
+
+            // Orient contact edges along `edge`'s natural direction p0 -> p_flush -> p1.
+            let ec1_s = Edge::from_shape_unchecked(ec1_s_from_flush.as_shape().reversed());
+            let ec2_s = Edge::from_shape_unchecked(ec2_s_from_flush.as_shape().reversed());
+
+            let trim_end = |e_orig: &Edge, wall_f: &Face, p_corner: &Pnt, p_new: &Pnt, v_new: &Vertex| -> Result<Edge> {
+                let u_cut = project_pnt_on_edge_curve(e_orig, p_new)
+                    .ok_or(Error::Construction("failed to project fillet contact on end edge"))?;
+                let (pa, pb) = edge_end_points(e_orig, false)?;
+                let cut_first = pa.distance(p_corner) <= pb.distance(p_corner);
+                let (en, _) = make_trimmed_cap_edge(e_orig, wall_f, u_cut, cut_first, v_new)?;
+                Ok(en)
+            };
+            let e1_s_new = trim_end(&e1_start, &f1, &p0, &p1_s, &v1_s)?;
+            let e2_s_new = trim_end(&e2_start, &f2, &p0, &p2_s, &v2_s)?;
+            let e1_e_new = trim_end(&e1_end, &f1, &p1, &p1_e, &v1_e)?;
+            let e2_e_new = trim_end(&e2_end, &f2, &p1, &p2_e, &v2_e)?;
+
+            let f1_new = rebuild_support_face_for_flip(
+                &f1,
+                edge,
+                &[ec1_s, ec1_e_from_flush],
+                &e1_start,
+                &e1_s_new,
+                &e1_end,
+                &e1_e_new,
+            )?;
+            let f2_new = rebuild_support_face_for_flip(
+                &f2,
+                edge,
+                &[ec2_s, ec2_e_from_flush],
+                &e2_start,
+                &e2_s_new,
+                &e2_end,
+                &e2_e_new,
+            )?;
+            let f_start_new = rebuild_planar_cap_faces(
+                &f_starts, &e1_start, &e1_s_new, &e2_start, &e2_s_new, &e_clip_s, vol_sign,
+            )?;
+            let f_end_new = rebuild_planar_cap_faces(
+                &f_ends, &e1_end, &e1_e_new, &e2_end, &e2_e_new, &e_clip_e, vol_sign,
+            )?;
+
+            let mut all_faces = Vec::new();
+            for f in collect_faces(solid) {
+                if f.as_shape().is_same(f1.as_shape())
+                    || f.as_shape().is_same(f2.as_shape())
+                    || f_starts.iter().any(|x| f.as_shape().is_same(x.as_shape()))
+                    || f_ends.iter().any(|x| f.as_shape().is_same(x.as_shape()))
+                {
+                    continue;
+                }
+                all_faces.push(f);
+            }
+            all_faces.push(f1_new);
+            all_faces.push(f2_new);
+            all_faces.push(f_b_start);
+            all_faces.push(f_b_end);
+            all_faces.push(f_start_new);
+            all_faces.push(f_end_new);
+            sew_faces_to_solid(&all_faces)
+        }
+    }
 }
