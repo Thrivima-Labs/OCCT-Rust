@@ -35,10 +35,12 @@ use occt_classify::brep_class3d::SolidClassifier;
 use occt_geom::{BSplineCurve, Curve, GeomCurve, HCurve, Surface};
 use occt_geomfill::law::{LawFunc, LawLinear};
 use occt_gp::{Ax1, Ax3, Circ, Dir, Pln, Pnt, Trsf, Vec3};
-use occt_offset::{DraftAngle, JoinType, MakeOffset, MakeOffsetShape, MakeThickSolid, OffsetMode};
+use occt_offset::{
+    DraftAngle, JoinType, MakeOffset, MakeOffsetShape, MakeThickSolid, MoveFaces, OffsetMode,
+};
 use occt_prim::api::MakeOneAxis;
 use occt_prim::prism::MakePrism;
-use occt_prim::MakeRevol;
+use occt_prim::{MakeRevol, MakeSlab};
 use occt_topo::brep::tool as bt;
 use occt_topo::{
     top_exp, Builder, Edge, Face, IndexedDataMapOfShapeListOfShape, IndexedMapOfShape, Location,
@@ -2288,8 +2290,12 @@ fn is_supported_feature_kind(kind: &str) -> bool {
         "plane"
             | "sketch"
             | "extrude"
+            | "sheet_metal"
             | "fillet"
             | "chamfer"
+            | "full_round"
+            | "face_fillet"
+            | "height_field_slab"
             | "hole"
             | "boolean"
             | "transform"
@@ -2313,6 +2319,7 @@ fn is_supported_feature_kind(kind: &str) -> bool {
             | "draft"
             | "delete_face"
             | "offset_face"
+            | "move_face"
             | "thicken"
             | "motion_sweep"
             | "ellipsoid"
@@ -2799,7 +2806,11 @@ fn eval_feature(
         "draft" => eval_draft(fid, params, vars, state),
         "delete_face" => eval_delete_face(fid, params, state),
         "offset_face" => eval_offset_face(fid, params, vars, state),
+        "move_face" => eval_move_face(fid, params, vars, state),
         "thicken" => eval_thicken(fid, params, vars, state),
+        "height_field_slab" => eval_height_field_slab(fid, params, vars, state),
+        "full_round" => eval_full_round(fid, params, state),
+        "face_fillet" => eval_face_fillet(fid, params, vars, state),
         "motion_sweep" => eval_motion_sweep(fid, params, vars, state),
         other => FeatureOutcome::Skipped(format!("unsupported feature kind `{other}`")),
     }
@@ -9698,6 +9709,655 @@ fn eval_offset_face(
     }
 
     FeatureOutcome::Ok
+}
+
+fn eval_move_face(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let sign = if param_bool(params, "flip", false) {
+        -1.0
+    } else {
+        1.0
+    };
+    let rotate = param_choice(params, "method", "translate") == "rotate";
+
+    let face_refs = param_refs(params, "faces");
+    if face_refs.is_empty() {
+        return FeatureOutcome::Err("move_face missing `faces`".to_string());
+    }
+    let mut by_body: BTreeMap<String, Vec<Face>> = BTreeMap::new();
+    for r in face_refs {
+        let Some(entry) = state.find_face(r) else {
+            if state.ref_references_skipped(r) {
+                return FeatureOutcome::Skipped(format!(
+                    "move_face `{r}` depends on skipped feature"
+                ));
+            }
+            return FeatureOutcome::Err(format!("face `{r}` no longer exists"));
+        };
+        let list = by_body.entry(entry.body_id.clone()).or_default();
+        if !list
+            .iter()
+            .any(|f| f.as_shape().is_same(entry.face.as_shape()))
+        {
+            list.push(entry.face.clone());
+        }
+    }
+
+    let matrix: [[f64; 4]; 3] = if !rotate {
+        let dist = match param_expr(params, "distance", vars) {
+            Ok(d) => d * sign,
+            Err(e) => return FeatureOutcome::Err(format!("move_face distance: {e}")),
+        };
+        if dist.abs() < 1e-9 {
+            return FeatureOutcome::Ok;
+        }
+        let dir = if let Some(dir_ref) = param_refs(params, "direction").first().copied() {
+            match state.resolve_axis(dir_ref) {
+                Ok((_, d)) => {
+                    if len3(d) < 1e-12 {
+                        return FeatureOutcome::Err("move_face direction is degenerate".to_string());
+                    }
+                    norm3(d)
+                }
+                Err(e) => {
+                    if state.ref_references_skipped(dir_ref) {
+                        return FeatureOutcome::Skipped(format!(
+                            "move_face direction `{dir_ref}` depends on skipped feature"
+                        ));
+                    }
+                    return FeatureOutcome::Err(e);
+                }
+            }
+        } else {
+            // Default direction: outward normal of first picked planar face.
+            let first_face = &by_body.values().next().unwrap()[0];
+            match extract_face_geom(first_face).surf {
+                SurfKind::Plane { normal, .. } => normal,
+                _ => {
+                    return FeatureOutcome::Skipped(
+                        "move_face without direction requires planar faces".to_string(),
+                    );
+                }
+            }
+        };
+        let t = scale3(dir, dist);
+        [
+            [1.0, 0.0, 0.0, t[0]],
+            [0.0, 1.0, 0.0, t[1]],
+            [0.0, 0.0, 1.0, t[2]],
+        ]
+    } else {
+        let Some(axis_ref) = param_refs(params, "axis").first().copied() else {
+            return FeatureOutcome::Err("move_face rotate requires `axis`".to_string());
+        };
+        let (o, raw_d) = match state.resolve_axis(axis_ref) {
+            Ok(a) => a,
+            Err(e) => {
+                if state.ref_references_skipped(axis_ref) {
+                    return FeatureOutcome::Skipped(format!(
+                        "move_face axis `{axis_ref}` depends on skipped feature"
+                    ));
+                }
+                return FeatureOutcome::Err(e);
+            }
+        };
+        if len3(raw_d) < 1e-12 {
+            return FeatureOutcome::Err("move_face rotation axis is degenerate".to_string());
+        }
+        let u = norm3(raw_d);
+        let ang_deg = match param_angle_deg(params, "angle", vars, &state.angle_vars) {
+            Ok(a) => a * sign,
+            Err(e) => return FeatureOutcome::Err(format!("move_face angle: {e}")),
+        };
+        let rad = ang_deg.to_radians();
+        if rad.abs() < 1e-9 {
+            return FeatureOutcome::Ok;
+        }
+        // Rodrigues rotation matrix around axis (o, u) by angle `rad`.
+        let (c, s) = (rad.cos(), rad.sin());
+        let ic = 1.0 - c;
+        let (ux, uy, uz) = (u[0], u[1], u[2]);
+        let r00 = c + ux * ux * ic;
+        let r01 = ux * uy * ic - uz * s;
+        let r02 = ux * uz * ic + uy * s;
+        let r10 = uy * ux * ic + uz * s;
+        let r11 = c + uy * uy * ic;
+        let r12 = uy * uz * ic - ux * s;
+        let r20 = uz * ux * ic - uy * s;
+        let r21 = uz * uy * ic + ux * s;
+        let r22 = c + uz * uz * ic;
+        let tx = o[0] - (r00 * o[0] + r01 * o[1] + r02 * o[2]);
+        let ty = o[1] - (r10 * o[0] + r11 * o[1] + r12 * o[2]);
+        let tz = o[2] - (r20 * o[0] + r21 * o[1] + r22 * o[2]);
+        [
+            [r00, r01, r02, tx],
+            [r10, r11, r12, ty],
+            [r20, r21, r22, tz],
+        ]
+    };
+
+    let apply_pt = |p: [f64; 3]| -> [f64; 3] {
+        [
+            matrix[0][0] * p[0] + matrix[0][1] * p[1] + matrix[0][2] * p[2] + matrix[0][3],
+            matrix[1][0] * p[0] + matrix[1][1] * p[1] + matrix[1][2] * p[2] + matrix[1][3],
+            matrix[2][0] * p[0] + matrix[2][1] * p[1] + matrix[2][2] * p[2] + matrix[2][3],
+        ]
+    };
+    let apply_vec = |v: [f64; 3]| -> [f64; 3] {
+        [
+            matrix[0][0] * v[0] + matrix[0][1] * v[1] + matrix[0][2] * v[2],
+            matrix[1][0] * v[0] + matrix[1][1] * v[1] + matrix[1][2] * v[2],
+            matrix[2][0] * v[0] + matrix[2][1] * v[1] + matrix[2][2] * v[2],
+        ]
+    };
+
+    for (bid, faces) in by_body {
+        let existing = state.bodies[&bid].clone();
+        let mut srcs = state.body_face_sources(&bid, false);
+        for (sname, sg, _) in srcs.clone() {
+            let is_moved = faces
+                .iter()
+                .any(|f| f.as_shape().is_same(sg.face.as_shape()));
+            if !is_moved {
+                continue;
+            }
+            let mut moved = sg.clone();
+            moved.centroid = apply_pt(sg.centroid);
+            moved.surf = match sg.surf {
+                SurfKind::Plane { origin, normal } => SurfKind::Plane {
+                    origin: apply_pt(origin),
+                    normal: norm3(apply_vec(normal)),
+                },
+                SurfKind::Cylinder {
+                    origin,
+                    dir,
+                    radius,
+                } => SurfKind::Cylinder {
+                    origin: apply_pt(origin),
+                    dir: norm3(apply_vec(dir)),
+                    radius,
+                },
+                other => other,
+            };
+            moved.bbox = sg.bbox.map(|b| {
+                let p0 = apply_pt([b[0], b[1], b[2]]);
+                let p1 = apply_pt([b[3], b[4], b[5]]);
+                [
+                    p0[0].min(p1[0]),
+                    p0[1].min(p1[1]),
+                    p0[2].min(p1[2]),
+                    p0[0].max(p1[0]),
+                    p0[1].max(p1[1]),
+                    p0[2].max(p1[2]),
+                ]
+            });
+            srcs.push((sname, moved, false));
+        }
+
+        let mut mf = MoveFaces::new(&existing, &faces, matrix, 1e-6);
+        mf.build();
+        if !mf.is_done() {
+            return FeatureOutcome::Skipped(format!(
+                "MoveFaces declined on body `{bid}`: {}",
+                mf.error_message()
+            ));
+        }
+        let res_shape = ensure_positive_solid(mf.shape().clone());
+        if face_count(&res_shape) == 0 || !shape_is_valid_brep(&res_shape) {
+            return FeatureOutcome::Skipped(format!(
+                "MoveFaces produced invalid shape on body `{bid}`"
+            ));
+        }
+        let res_names = remap_face_names(fid, "move.", &res_shape, &srcs);
+        state.set_body(bid, res_shape, res_names);
+    }
+
+    FeatureOutcome::Ok
+}
+
+fn eval_full_round(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let Some(side_a_ref) = param_refs(params, "side_a").first().copied() else {
+        return FeatureOutcome::Err("full_round missing `side_a`".to_string());
+    };
+    let Some(middle_ref) = param_refs(params, "middle").first().copied() else {
+        return FeatureOutcome::Err("full_round missing `middle`".to_string());
+    };
+    let Some(side_b_ref) = param_refs(params, "side_b").first().copied() else {
+        return FeatureOutcome::Err("full_round missing `side_b`".to_string());
+    };
+
+    let resolve = |r: &str, label: &str| -> Result<(String, Face), FeatureOutcome> {
+        match state.find_face(r) {
+            Some(e) => Ok((e.body_id.clone(), e.face.clone())),
+            None if state.ref_references_skipped(r) => Err(FeatureOutcome::Skipped(format!(
+                "full_round {label} `{r}` depends on skipped feature"
+            ))),
+            None => Err(FeatureOutcome::Err(format!(
+                "{label} face `{r}` no longer exists"
+            ))),
+        }
+    };
+    let (bid_a, fa) = match resolve(side_a_ref, "side_a") {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
+    let (bid_m, fm) = match resolve(middle_ref, "middle") {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
+    let (bid_b, fb) = match resolve(side_b_ref, "side_b") {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
+    if bid_a != bid_m || bid_m != bid_b {
+        return FeatureOutcome::Err(
+            "full_round faces (side_a, middle, side_b) must all belong to the same part"
+                .to_string(),
+        );
+    }
+
+    let existing = state.bodies[&bid_m].clone();
+    let srcs = state.body_face_sources(&bid_m, false);
+    let res = match occt_fillet::full_round(&existing, &fa, &fm, &fb) {
+        Ok(s) => ensure_positive_solid(s),
+        Err(e) => {
+            return FeatureOutcome::Skipped(format!(
+                "full_round declined on body `{bid_m}`: {e}"
+            ));
+        }
+    };
+    if face_count(&res) == 0 || !shape_is_valid_brep(&res) {
+        return FeatureOutcome::Skipped(format!(
+            "full_round produced invalid shape on body `{bid_m}`"
+        ));
+    }
+    let res_names = remap_face_names(fid, "full_round.", &res, &srcs);
+    state.set_body(bid_m, res, res_names);
+    FeatureOutcome::Ok
+}
+
+fn eval_face_fillet(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let Some(face_a_ref) = param_refs(params, "face_a").first().copied() else {
+        return FeatureOutcome::Err("face_fillet missing `face_a`".to_string());
+    };
+    let Some(face_b_ref) = param_refs(params, "face_b").first().copied() else {
+        return FeatureOutcome::Err("face_fillet missing `face_b`".to_string());
+    };
+    let radius = match param_expr(params, "radius", vars) {
+        Ok(r) if r.is_finite() && r > 1e-9 => r,
+        Ok(_) => return FeatureOutcome::Err("face_fillet radius must be greater than 0".to_string()),
+        Err(e) => return FeatureOutcome::Err(format!("face_fillet radius: {e}")),
+    };
+
+    let resolve = |r: &str, label: &str| -> Result<(String, Face), FeatureOutcome> {
+        match state.find_face(r) {
+            Some(e) => Ok((e.body_id.clone(), e.face.clone())),
+            None if state.ref_references_skipped(r) => Err(FeatureOutcome::Skipped(format!(
+                "face_fillet {label} `{r}` depends on skipped feature"
+            ))),
+            None => Err(FeatureOutcome::Err(format!(
+                "{label} `{r}` no longer exists"
+            ))),
+        }
+    };
+    let (bid_a, fa) = match resolve(face_a_ref, "face_a") {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
+    let (bid_b, fb) = match resolve(face_b_ref, "face_b") {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
+    if bid_a != bid_b {
+        return FeatureOutcome::Err(
+            "face_fillet faces (face_a, face_b) must belong to the same part".to_string(),
+        );
+    }
+
+    let existing = state.bodies[&bid_a].clone();
+    let srcs = state.body_face_sources(&bid_a, false);
+    let res = match occt_fillet::fillet_faces(&existing, &fa, &fb, radius) {
+        Ok(s) => ensure_positive_solid(s),
+        Err(e) => {
+            return FeatureOutcome::Skipped(format!(
+                "face_fillet declined on body `{bid_a}`: {e}"
+            ));
+        }
+    };
+    if face_count(&res) == 0 || !shape_is_valid_brep(&res) {
+        return FeatureOutcome::Skipped(format!(
+            "face_fillet produced invalid shape on body `{bid_a}`"
+        ));
+    }
+    let res_names = remap_face_names(fid, "face_fillet.", &res, &srcs);
+    state.set_body(bid_a, res, res_names);
+    FeatureOutcome::Ok
+}
+
+/// Evaluate cubic B-spline basis functions `N_{0..n, 3}(t)` over clamped knot vector `knots`.
+fn eval_cubic_bspline_basis(knots: &[f64], n: usize, t: f64) -> Vec<f64> {
+    let mut b = vec![0.0; n];
+    if t <= knots[3] {
+        b[0] = 1.0;
+        return b;
+    }
+    if t >= knots[n] {
+        b[n - 1] = 1.0;
+        return b;
+    }
+    for i in 0..n {
+        if t >= knots[i] && t < knots[i + 1] {
+            b[i] = 1.0;
+            break;
+        }
+    }
+    for p in 1..=3 {
+        let mut next = vec![0.0; n];
+        for i in 0..n {
+            let d1 = knots[i + p] - knots[i];
+            if d1 > 1e-15 && b[i] != 0.0 {
+                next[i] += ((t - knots[i]) / d1) * b[i];
+            }
+            let d2 = knots[i + p + 1] - knots[i + 1];
+            if d2 > 1e-15 && i + 1 < n && b[i + 1] != 0.0 {
+                next[i] += ((knots[i + p + 1] - t) / d2) * b[i + 1];
+            }
+        }
+        b = next;
+    }
+    b
+}
+
+/// Solve `A x = b` via Gaussian elimination with partial pivoting.
+fn solve_dense_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    for col in 0..n {
+        let mut piv = col;
+        let mut max_v = a[col][col].abs();
+        for r in (col + 1)..n {
+            let v = a[r][col].abs();
+            if v > max_v {
+                max_v = v;
+                piv = r;
+            }
+        }
+        if max_v < 1e-14 {
+            return None;
+        }
+        if piv != col {
+            a.swap(col, piv);
+            b.swap(col, piv);
+        }
+        let diag = a[col][col];
+        for r in (col + 1)..n {
+            let f = a[r][col] / diag;
+            if f == 0.0 {
+                continue;
+            }
+            for c in col..n {
+                a[r][c] -= f * a[col][c];
+            }
+            b[r] -= f * b[col];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        let mut sum = b[i];
+        for j in (i + 1)..n {
+            sum -= a[i][j] * x[j];
+        }
+        x[i] = sum / a[i][i];
+    }
+    Some(x)
+}
+
+/// Clamped uniform cubic knot vector for `n >= 4` control points (or 4 points when `n < 4`).
+fn clamped_cubic_knots_for_samples(n: usize) -> Vec<f64> {
+    let nc = n.max(4);
+    let m = nc - 3;
+    let mut k = Vec::with_capacity(nc + 4);
+    k.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
+    for i in 1..m {
+        k.push(i as f64 / m as f64);
+    }
+    k.extend_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+    k
+}
+
+/// 1D clamped cubic B-spline interpolation of `vals` at uniform parameters `t_i = i / (n - 1)`.
+fn cubic_bspline_interp_1d(vals: &[f64], knots: &[f64]) -> Option<Vec<f64>> {
+    let n = vals.len();
+    match n {
+        2 => {
+            let (z0, z1) = (vals[0], vals[1]);
+            Some(vec![z0, z0 + (z1 - z0) / 3.0, z0 + 2.0 * (z1 - z0) / 3.0, z1])
+        }
+        3 => {
+            let (z0, z1, z2) = (vals[0], vals[1], vals[2]);
+            let q1 = 2.0 * z1 - 0.5 * (z0 + z2);
+            Some(vec![z0, (z0 + 2.0 * q1) / 3.0, (z2 + 2.0 * q1) / 3.0, z2])
+        }
+        _ => {
+            let mat: Vec<Vec<f64>> = (0..n)
+                .map(|i| {
+                    let t = i as f64 / (n - 1) as f64;
+                    eval_cubic_bspline_basis(knots, n, t)
+                })
+                .collect();
+            solve_dense_linear(mat, vals.to_vec())
+        }
+    }
+}
+
+fn eval_height_field_slab(
+    fid: &str,
+    params: &serde_json::Map<String, Value>,
+    vars: &HashMap<String, f64>,
+    state: &mut EvalState,
+) -> FeatureOutcome {
+    let width = match param_expr(params, "width", vars) {
+        Ok(w) if w.is_finite() && w > 1e-6 => w,
+        Ok(_) => return FeatureOutcome::Err("Width must be greater than 0".to_string()),
+        Err(e) => return FeatureOutcome::Err(format!("height_field_slab width: {e}")),
+    };
+    let depth = match param_expr(params, "depth", vars) {
+        Ok(d) if d.is_finite() && d > 1e-6 => d,
+        Ok(_) => return FeatureOutcome::Err("Depth must be greater than 0".to_string()),
+        Err(e) => return FeatureOutcome::Err(format!("height_field_slab depth: {e}")),
+    };
+    let raw = param_text(params, "heights").trim();
+    let parsed: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return FeatureOutcome::Err(format!(
+                "heights must be a JSON 2D array of numbers: {e}"
+            ));
+        }
+    };
+    let Some(rows_arr) = parsed.as_array() else {
+        return FeatureOutcome::Err("heights must be a JSON 2D array".to_string());
+    };
+    let rows = rows_arr.len();
+    if rows < 2 {
+        return FeatureOutcome::Err("heights grid must have at least 2 rows".to_string());
+    }
+    let mut cols: Option<usize> = None;
+    let mut grid: Vec<Vec<f64>> = Vec::with_capacity(rows);
+    for (r, rv) in rows_arr.iter().enumerate() {
+        let Some(row_arr) = rv.as_array() else {
+            return FeatureOutcome::Err(format!("heights row {r} must be a JSON array"));
+        };
+        match cols {
+            None => {
+                if row_arr.len() < 2 {
+                    return FeatureOutcome::Err(
+                        "heights grid must have at least 2 columns".to_string(),
+                    );
+                }
+                cols = Some(row_arr.len());
+            }
+            Some(c) if row_arr.len() != c => {
+                return FeatureOutcome::Err("heights grid must be rectangular".to_string());
+            }
+            _ => {}
+        }
+        let mut row = Vec::with_capacity(row_arr.len());
+        for cell in row_arr {
+            let Some(h) = cell.as_f64() else {
+                return FeatureOutcome::Err("heights entries must be numbers".to_string());
+            };
+            if !h.is_finite() || h <= 1e-6 {
+                return FeatureOutcome::Err(
+                    "heights entries must be finite positive numbers".to_string(),
+                );
+            }
+            row.push(h);
+        }
+        grid.push(row);
+    }
+    let cols = cols.unwrap_or(0);
+
+    let plane_ref = param_refs(params, "plane")
+        .first()
+        .copied()
+        .unwrap_or("plane:top");
+    let fr = match state.resolve_plane_frame(plane_ref) {
+        Ok(f) => f,
+        Err(e) => {
+            if state.ref_references_skipped(plane_ref) {
+                return FeatureOutcome::Skipped(format!(
+                    "height_field_slab plane `{plane_ref}` depends on skipped feature"
+                ));
+            }
+            return FeatureOutcome::Err(e);
+        }
+    };
+
+    let knots_u = clamped_cubic_knots_for_samples(cols);
+    let knots_v = clamped_cubic_knots_for_samples(rows);
+    let nu = knots_u.len() - 4;
+    let nv = knots_v.len() - 4;
+
+    // Interpolate along rows (u / cols), then along cols (v / rows).
+    let ctrl_heights: Vec<Vec<f64>> = (|| -> Option<Vec<Vec<f64>>> {
+        let mut tmp = Vec::with_capacity(rows);
+        for row in &grid {
+            tmp.push(cubic_bspline_interp_1d(row, &knots_u)?);
+        }
+        let mut out = vec![vec![0.0; nv]; nu];
+        for i in 0..nu {
+            let col_vals: Vec<f64> = (0..rows).map(|r| tmp[r][i]).collect();
+            let c = cubic_bspline_interp_1d(&col_vals, &knots_v)?;
+            out[i] = c;
+        }
+        if out.iter().flatten().all(|&h| h.is_finite() && h > 1e-6) {
+            Some(out)
+        } else {
+            None
+        }
+    })()
+    .unwrap_or_else(|| {
+        // Safe bilinear sampling at Greville abscissae if cubic interpolation dips <= 0.
+        let gu: Vec<f64> = (0..nu)
+            .map(|i| (knots_u[i + 1] + knots_u[i + 2] + knots_u[i + 3]) / 3.0)
+            .collect();
+        let gv: Vec<f64> = (0..nv)
+            .map(|j| (knots_v[j + 1] + knots_v[j + 2] + knots_v[j + 3]) / 3.0)
+            .collect();
+        let sample = |u: f64, v: f64| -> f64 {
+            let fx = u * (cols - 1) as f64;
+            let fy = v * (rows - 1) as f64;
+            let c0 = (fx.floor() as usize).min(cols - 2);
+            let r0 = (fy.floor() as usize).min(rows - 2);
+            let tx = (fx - c0 as f64).clamp(0.0, 1.0);
+            let ty = (fy - r0 as f64).clamp(0.0, 1.0);
+            let z00 = grid[r0][c0];
+            let z10 = grid[r0][c0 + 1];
+            let z01 = grid[r0 + 1][c0];
+            let z11 = grid[r0 + 1][c0 + 1];
+            (1.0 - tx) * (1.0 - ty) * z00
+                + tx * (1.0 - ty) * z10
+                + (1.0 - tx) * ty * z01
+                + tx * ty * z11
+        };
+        (0..nu)
+            .map(|i| (0..nv).map(|j| sample(gu[i], gv[j])).collect())
+            .collect()
+    });
+
+    let dir = |v: [f64; 3]| {
+        Dir::new(v[0], v[1], v[2]).map_err(|e| format!("height_field_slab frame: {e:?}"))
+    };
+    let shape = (|| -> Result<Shape, String> {
+        let ax2 = occt_gp::Ax2::new(
+            Pnt::new(fr.origin[0], fr.origin[1], fr.origin[2]),
+            dir(fr.n)?,
+            dir(fr.x)?,
+        )
+        .map_err(|e| format!("height_field_slab frame: {e:?}"))?;
+        MakeSlab::from_axes(ax2, width, depth, knots_u, knots_v, ctrl_heights)
+            .and_then(|m| m.solid())
+            .map(|s| s.into_shape())
+            .map_err(|e| format!("height_field_slab: {e}"))
+    })();
+    let shape = match shape {
+        Ok(s) => ensure_positive_solid(s),
+        Err(e) => return FeatureOutcome::Err(e),
+    };
+
+    // Deterministic semantic face names matching gc-features/src/regen/platform.rs.
+    let faces = shape_faces_ordered(&shape);
+    let mut names = Vec::with_capacity(faces.len());
+    let mut used = HashSet::new();
+    for (i, f) in faces.iter().enumerate() {
+        let fg = extract_face_geom(f);
+        let base = match fg.surf {
+            SurfKind::Plane { normal, .. } => {
+                let nx = dot3(normal, fr.x);
+                let ny = dot3(normal, fr.y);
+                let nz = dot3(normal, fr.n);
+                if nz < -0.9 {
+                    "bottom"
+                } else if nz > 0.9 {
+                    "top"
+                } else if ny < -0.9 {
+                    "front"
+                } else if nx > 0.9 {
+                    "right"
+                } else if ny > 0.9 {
+                    "back"
+                } else if nx < -0.9 {
+                    "left"
+                } else {
+                    "slab"
+                }
+            }
+            _ => "top",
+        };
+        let cand = format!("{fid}.{base}");
+        if used.insert(cand.clone()) {
+            names.push(cand);
+        } else {
+            names.push(format!("{fid}.slab.{i}"));
+        }
+    }
+
+    let op = param_choice(params, "operation", "new");
+    let scope = merge_scope_ids(params, state);
+    apply_body_op(fid, op, shape, names, &scope, state)
 }
 
 fn eval_thicken(

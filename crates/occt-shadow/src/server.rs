@@ -814,6 +814,11 @@ fn handle_worker_export(body: &[u8]) -> (u16, &'static str, Value) {
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("occt_part");
+    let body_id_filter = payload
+        .get("body_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let lin_defl = payload
         .get("linear_deflection")
         .and_then(Value::as_f64)
@@ -856,12 +861,34 @@ fn handle_worker_export(body: &[u8]) -> (u16, &'static str, Value) {
         );
     }
 
-    let body_count = res.bodies.len();
+    let bodies: Vec<_> = if let Some(bid) = body_id_filter {
+        let filtered: Vec<_> = res
+            .bodies
+            .into_iter()
+            .filter(|b| b.id == bid)
+            .collect();
+        if filtered.is_empty() {
+            return (
+                200,
+                "OK",
+                json!({
+                    "eligible": false,
+                    "fallback_reason": format!("body_id `{bid}` not found in studio result"),
+                    "regen_ms": regen_ms,
+                }),
+            );
+        }
+        filtered
+    } else {
+        res.bodies
+    };
+
+    let body_count = bodies.len();
     let shape = if body_count == 1 {
-        res.bodies.into_iter().next().unwrap().shape
+        bodies.into_iter().next().unwrap().shape
     } else {
         let comp = TopoBuilder.make_compound();
-        for b in &res.bodies {
+        for b in &bodies {
             if let Err(e) = TopoBuilder.add(comp.as_shape(), &b.shape) {
                 return (
                     500,

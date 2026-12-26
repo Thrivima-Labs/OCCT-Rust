@@ -371,3 +371,162 @@ fn http_sidecar_health_rebuild_and_metrics() {
     assert!(log_dir.join("shadow.jsonl").exists());
     let _ = std::fs::remove_dir_all(&log_dir);
 }
+
+#[test]
+fn mainstream_features_height_field_slab_full_round_face_fillet_move_face() {
+    use occt_shadow::eval::eval_studio_for_worker;
+
+    // 1. height_field_slab (uniform height 10 over 20x30 -> exact volume 6000)
+    let slab_studio = json!({
+        "type": "part_studio",
+        "variables": {},
+        "features": {
+            "s1": {
+                "id": "s1", "name": "Slab", "order": "A", "kind": "height_field_slab",
+                "params": {
+                    "width": {"t": "expr", "v": "20 mm"},
+                    "depth": {"t": "expr", "v": "30 mm"},
+                    "heights": {"t": "text", "v": "[[10,10,10],[10,10,10],[10,10,10]]"},
+                    "operation": {"t": "choice", "v": "new"}
+                }
+            }
+        }
+    });
+    let res = eval_studio_for_worker(&slab_studio);
+    assert!(res.eligible, "slab ineligible: {:?}", res.fallback_reason);
+    assert_eq!(res.bodies.len(), 1);
+    let m = occt_shadow::metrics::measure_shape(&res.bodies[0].shape, false);
+    assert!(
+        (m.volume.unwrap() - 6000.0).abs() < 1e-2,
+        "expected uniform slab volume 6000, got {:?}",
+        m.volume
+    );
+
+    // 2. Curved bicubic dome slab (3x3 with center peak 18) -> volume > 6000 and valid B-Rep
+    let dome_studio = json!({
+        "type": "part_studio",
+        "variables": {},
+        "features": {
+            "s1": {
+                "id": "s1", "name": "Dome", "order": "A", "kind": "height_field_slab",
+                "params": {
+                    "width": {"t": "expr", "v": "20 mm"},
+                    "depth": {"t": "expr", "v": "30 mm"},
+                    "heights": {"t": "text", "v": "[[10,12,10],[12,18,12],[10,12,10]]"},
+                    "operation": {"t": "choice", "v": "new"}
+                }
+            }
+        }
+    });
+    let res = eval_studio_for_worker(&dome_studio);
+    assert!(res.eligible, "dome ineligible: {:?}", res.fallback_reason);
+    let m = occt_shadow::metrics::measure_shape(&res.bodies[0].shape, false);
+    assert!(
+        m.volume.unwrap() > 6500.0 && m.volume.unwrap() < 9500.0,
+        "unexpected dome volume {:?}",
+        m.volume
+    );
+
+    // Helper 20x10x30 box via sketch + extrude
+    let base_features = || -> serde_json::Map<String, Value> {
+        serde_json::from_value(json!({
+            "sk": {
+                "id": "sk", "name": "Sk", "order": "A", "kind": "sketch",
+                "params": {
+                    "plane": {"t": "refs", "v": ["plane:top"]},
+                    "geometry": {"t": "json", "v": {
+                        "points": [
+                            {"id": "p0", "x": 0.0, "y": 0.0},
+                            {"id": "p1", "x": 20.0, "y": 0.0},
+                            {"id": "p2", "x": 20.0, "y": 10.0},
+                            {"id": "p3", "x": 0.0, "y": 10.0}
+                        ],
+                        "entities": [
+                            {"id": "l1", "type": "line", "p1": "p0", "p2": "p1"},
+                            {"id": "l2", "type": "line", "p1": "p1", "p2": "p2"},
+                            {"id": "l3", "type": "line", "p1": "p2", "p2": "p3"},
+                            {"id": "l4", "type": "line", "p1": "p3", "p2": "p0"}
+                        ],
+                        "constraints": []
+                    }}
+                }
+            },
+            "ex": {
+                "id": "ex", "name": "Box", "order": "B", "kind": "extrude",
+                "params": {
+                    "depth": {"t": "expr", "v": "30 mm"},
+                    "operation": {"t": "choice", "v": "new"},
+                    "profiles": {"t": "refs", "v": ["region:sk:l1+l2+l3+l4"]}
+                }
+            }
+        }))
+        .unwrap()
+    };
+
+    // 3. full_round on top face (ex.end) between front (ex.side.l1) and back (ex.side.l3)
+    // Width across l1..l3 is 10mm -> R=5mm, length=20mm -> removes (10*5 - pi*5^2/2)*20 = 214.602 mm^3
+    let mut feats = base_features();
+    feats.insert(
+        "fr".into(),
+        json!({
+            "id": "fr", "name": "FullRound", "order": "C", "kind": "full_round",
+            "params": {
+                "side_a": {"t": "refs", "v": ["face:ex.side.l1"]},
+                "middle": {"t": "refs", "v": ["face:ex.end"]},
+                "side_b": {"t": "refs", "v": ["face:ex.side.l3"]}
+            }
+        }),
+    );
+    let res = eval_studio_for_worker(&json!({"type": "part_studio", "variables": {}, "features": feats}));
+    assert!(res.eligible, "full_round ineligible: {:?}", res.fallback_reason);
+    let vol = occt_shadow::metrics::measure_shape(&res.bodies[0].shape, false).volume.unwrap();
+    let expected = 6000.0 - (50.0 - std::f64::consts::FRAC_PI_2 * 25.0) * 20.0;
+    assert!(
+        (vol - expected).abs() < 1e-1,
+        "full_round vol={vol} expected={expected}"
+    );
+
+    // 4. face_fillet R=2 between ex.end and ex.side.l1 (length=20)
+    // Removes (4 - pi)*20 = 17.168 mm^3
+    let mut feats = base_features();
+    feats.insert(
+        "ff".into(),
+        json!({
+            "id": "ff", "name": "FaceFillet", "order": "C", "kind": "face_fillet",
+            "params": {
+                "face_a": {"t": "refs", "v": ["face:ex.end"]},
+                "face_b": {"t": "refs", "v": ["face:ex.side.l1"]},
+                "radius": {"t": "expr", "v": "2 mm"}
+            }
+        }),
+    );
+    let res = eval_studio_for_worker(&json!({"type": "part_studio", "variables": {}, "features": feats}));
+    assert!(res.eligible, "face_fillet ineligible: {:?}", res.fallback_reason);
+    let vol = occt_shadow::metrics::measure_shape(&res.bodies[0].shape, false).volume.unwrap();
+    let expected = 6000.0 - (4.0 - std::f64::consts::PI) * 20.0;
+    assert!(
+        (vol - expected).abs() < 1e-1,
+        "face_fillet vol={vol} expected={expected}"
+    );
+
+    // 5. move_face translate top face ex.end by +10 mm -> height 30 -> 40 -> volume 8000
+    let mut feats = base_features();
+    feats.insert(
+        "mf".into(),
+        json!({
+            "id": "mf", "name": "MoveTop", "order": "C", "kind": "move_face",
+            "params": {
+                "method": {"t": "choice", "v": "translate"},
+                "faces": {"t": "refs", "v": ["face:ex.end"]},
+                "distance": {"t": "expr", "v": "10 mm"}
+            }
+        }),
+    );
+    let res = eval_studio_for_worker(&json!({"type": "part_studio", "variables": {}, "features": feats}));
+    assert!(res.eligible, "move_face ineligible: {:?}", res.fallback_reason);
+    let vol = occt_shadow::metrics::measure_shape(&res.bodies[0].shape, false).volume.unwrap();
+    assert!(
+        (vol - 8000.0).abs() < 1e-2,
+        "move_face vol={vol} expected=8000.0"
+    );
+}
