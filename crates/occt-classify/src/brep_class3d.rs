@@ -476,9 +476,132 @@ impl CurvesFaceIntersector {
             .flatten()
             .map_or_else(BndBox::default, |p| p.bounding())
     }
+    pub fn face(&self) -> &Face {
+        &self.face
+    }
     /// ClassifyUVPoint(Puv)
     pub fn classify_uv_point(&mut self, p: &Pnt2d) -> Result<State> {
         self.topol.classify(p, 1e-7)
+    }
+}
+
+/// Port of `IntCurvesFace_ShapeIntersector`: intersects a straight line against every face
+/// of a shape and returns the hits ordered by line parameter `w`.
+pub struct ShapeIntersector {
+    inter: Vec<CurvesFaceIntersector>,
+    hits: Vec<(f64, Pnt, f64, f64, usize)>,
+    done: bool,
+}
+
+impl Default for ShapeIntersector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShapeIntersector {
+    pub fn new() -> Self {
+        Self {
+            inter: Vec::new(),
+            hits: Vec::new(),
+            done: false,
+        }
+    }
+
+    /// `IntCurvesFace_ShapeIntersector::Load(S, Tol)`.
+    pub fn load(&mut self, shape: &Shape, tol: f64) -> Result<()> {
+        self.inter.clear();
+        self.hits.clear();
+        self.done = false;
+        let mut ex = Explorer::find(shape, ShapeEnum::Face);
+        while ex.more() {
+            let f = Face::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            self.inter
+                .push(CurvesFaceIntersector::with_tolerance(&f, tol, true, true)?);
+        }
+        Ok(())
+    }
+
+    fn ray_hits_aabb(line: &Lin, par_min: f64, par_max: f64, bb: [f64; 6], pad: f64) -> bool {
+        let o = line.location();
+        let d = line.direction();
+        let org = [o.x(), o.y(), o.z()];
+        let dir = [d.x(), d.y(), d.z()];
+        let mut tmin = par_min;
+        let mut tmax = par_max;
+        for a in 0..3 {
+            let lo = bb[a] - pad;
+            let hi = bb[a + 3] + pad;
+            if dir[a].abs() < 1e-15 {
+                if org[a] < lo || org[a] > hi {
+                    return false;
+                }
+            } else {
+                let inv = 1.0 / dir[a];
+                let mut t0 = (lo - org[a]) * inv;
+                let mut t1 = (hi - org[a]) * inv;
+                if t0 > t1 {
+                    std::mem::swap(&mut t0, &mut t1);
+                }
+                tmin = tmin.max(t0);
+                tmax = tmax.min(t1);
+                if tmin > tmax {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// `IntCurvesFace_ShapeIntersector::Perform(L, PInf, PSup)`.
+    pub fn perform(&mut self, line: &Lin, par_min: f64, par_max: f64) -> Result<()> {
+        self.hits.clear();
+        self.done = false;
+        for idx in 0..self.inter.len() {
+            let pad = self.inter[idx].tol.max(self.inter[idx].face_tol).max(1e-5) * 2.0;
+            if let Some(bb) = self.inter[idx].face_bbox() {
+                if !Self::ray_hits_aabb(line, par_min, par_max, bb, pad) {
+                    continue;
+                }
+            }
+            self.inter[idx].perform(line, par_min, par_max)?;
+            let n = self.inter[idx].nb_pnt();
+            for i in 1..=n {
+                self.hits.push((
+                    self.inter[idx].w_parameter(i),
+                    self.inter[idx].pnt(i),
+                    self.inter[idx].u_parameter(i),
+                    self.inter[idx].v_parameter(i),
+                    idx,
+                ));
+            }
+        }
+        self.hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.done = true;
+        Ok(())
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+    pub fn nb_pnt(&self) -> usize {
+        self.hits.len()
+    }
+    pub fn w_parameter(&self, i: usize) -> f64 {
+        self.hits[i - 1].0
+    }
+    pub fn pnt(&self, i: usize) -> Pnt {
+        self.hits[i - 1].1
+    }
+    pub fn u_parameter(&self, i: usize) -> f64 {
+        self.hits[i - 1].2
+    }
+    pub fn v_parameter(&self, i: usize) -> f64 {
+        self.hits[i - 1].3
+    }
+    pub fn face(&self, i: usize) -> &Face {
+        self.inter[self.hits[i - 1].4].face()
     }
 }
 

@@ -11,7 +11,7 @@
 //! `occt-geom`, `occt-bop`, `occt-sewing`, and `occt-gprop` to build watertight,
 //! `BRepCheck`-valid solids with accurate history (`Generated`/`Modified`/`IsDeleted`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 use std::sync::Arc;
 
@@ -1424,7 +1424,7 @@ fn build_box_general(
     input: &Shape,
     bx: &BoxGeom,
     is_fillet: bool,
-    selected: &HashMap<(usize, usize, usize), (f64, f64, Edge)>, // key -> (d_a, d_b, orig_edge)
+    selected: &BTreeMap<(usize, usize, usize), (f64, f64, Edge)>, // key -> (d_a, d_b, orig_edge)
 ) -> Result<(Shape, FilletHistory)> {
     // Check if it's a single variable-radius fillet? Handled before calling this.
     // Validate radii/distances against box dimensions (allow exact face-consuming limits for fillets,
@@ -3579,7 +3579,7 @@ fn fillet_edges(input: &Shape, specs: &[FilletEdgeSpec]) -> Result<(Shape, Fille
             return build_box_var_rad_1edge(input, &bx, &specs[0]);
         }
         if specs.iter().all(|s| !s.variable) {
-            let mut selected = HashMap::new();
+            let mut selected = BTreeMap::new();
             for sp in specs {
                 if let Some(key) = match_box_edge(&bx, &sp.edge) {
                     selected.insert(key, (sp.r1, sp.r1, sp.edge.clone()));
@@ -3702,7 +3702,7 @@ fn chamfer_edges(input: &Shape, specs: &[ChamferEdgeSpec]) -> Result<(Shape, Fil
 
     // 1. Axis-aligned box path (for non-face-consuming chamfers).
     if let Some(bx) = detect_axis_aligned_box(input) {
-        let mut selected = HashMap::new();
+        let mut selected = BTreeMap::new();
         for sp in specs {
             if let Some((axis, sa, sb)) = match_box_edge(&bx, &sp.edge) {
                 let (da, db) = resolve_chamf_dists(sp, &bx, axis, sa, sb);

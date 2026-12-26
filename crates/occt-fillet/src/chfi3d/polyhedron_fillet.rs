@@ -15,7 +15,7 @@
 //! - Apex splitting (e.g., rectangular pyramid where inset planes form a ridge)
 //! - Vanishing faces (e.g., tapered block rounded past its top, corner-cut block rounded to/past its cut).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
@@ -493,7 +493,7 @@ fn build_convex_polyhedron_from_planes(
     }
 
     // Build half-edge map `(vi, vj) -> face_idx` and verify closed 2-manifold topology of `K'`.
-    let mut he_to_face: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut he_to_face: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for (fi, kf) in k_faces.iter().enumerate() {
         let m = kf.verts.len();
         for k in 0..m {
@@ -520,7 +520,7 @@ fn build_convex_polyhedron_from_planes(
     let mut hist = FilletHistory::default();
 
     // Register offset vertices `P(v, f) = V_k + r * n_f`.
-    let mut offset_v: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut offset_v: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for (fi, kf) in k_faces.iter().enumerate() {
         for &vi in &kf.verts {
             let p_off = verts_k[vi].translated(&kf.normal.scaled(r));
@@ -530,7 +530,7 @@ fn build_convex_polyhedron_from_planes(
     }
 
     // 1. Planar faces (each surviving face `fi` of `K'` translated outward by `r * n_fi`).
-    let mut surviving_planes: HashSet<usize> = HashSet::new();
+    let mut surviving_planes: BTreeSet<usize> = BTreeSet::new();
     for (fi, kf) in k_faces.iter().enumerate() {
         surviving_planes.insert(kf.plane_idx);
         let m = kf.verts.len();
@@ -557,9 +557,9 @@ fn build_convex_polyhedron_from_planes(
 
     // 2. Cylindrical fillet faces (one per undirected surviving edge `{vi, vj}` of `K'`).
     // Also record great-circle arc edges `(vi, fa, fb) -> Edge` for spherical vertex patches!
-    let mut corner_arcs: HashMap<(usize, usize, usize), Edge> = HashMap::new();
+    let mut corner_arcs: BTreeMap<(usize, usize, usize), Edge> = BTreeMap::new();
     let mut cyl_faces_all: Vec<Face> = Vec::new();
-    let mut processed_edges: HashSet<(usize, usize)> = HashSet::new();
+    let mut processed_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
 
     for (&(vi, vj), &fa) in &he_to_face {
         let key = if vi < vj { (vi, vj) } else { (vj, vi) };
@@ -2214,7 +2214,7 @@ pub(crate) fn merge_coplanar_planar_faces_by(
 
     // Extract outward plane (n_out, d_out, origin) for every planar face.
     let mut plane_info: Vec<Option<(Vec3, f64, Pnt)>> = vec![None; nf_all];
-    let mut edge_to_faces: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut edge_to_faces: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (fi, f) in faces.iter().enumerate() {
         if let (Some(surf), loc) = brep_tool::surface(f) {
             if let Surface::Plane(pln) = surf.as_ref() {
@@ -2296,17 +2296,17 @@ pub(crate) fn merge_coplanar_planar_faces_by(
         return Ok((solid.clone(), Vec::new()));
     }
 
-    let mut replaced: HashSet<usize> = HashSet::new();
+    let mut replaced: BTreeSet<usize> = BTreeSet::new();
     let mut merged_faces: Vec<Face> = Vec::new();
     let mut merges: Vec<(Vec<Face>, Face)> = Vec::new();
     let bb = occt_topo::Builder;
 
     for comp in &components {
-        let comp_set: HashSet<usize> = comp.iter().copied().collect();
+        let comp_set: BTreeSet<usize> = comp.iter().copied().collect();
         let (n_out, _, orig) = plane_info[comp[0]].unwrap();
 
         // Count edge uses inside this coplanar component and collect oriented boundary edges.
-        let mut use_count: HashMap<usize, usize> = HashMap::new();
+        let mut use_count: BTreeMap<usize, usize> = BTreeMap::new();
         let mut all_oriented_edges: Vec<Edge> = Vec::new();
         for &fi in comp {
             let f = &faces[fi];

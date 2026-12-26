@@ -528,3 +528,123 @@ pub fn add_close(s: &Shape, b: &mut BndBox) -> Result<()> {
     }
     Ok(())
 }
+
+fn add_edge_optimal(e: &Edge, tol: f64, b: &mut BndBox) -> Result<()> {
+    let (c_opt, loc, pf, pl) = bt::curve(e);
+    let Some(c) = c_opt else {
+        return add_edge_on_surface(e, tol, b);
+    };
+    let t: Trsf = *loc.transformation();
+    let ga = GeomAdaptorCurve::with_bounds(&c, pf, pl).map_err(geom_err)?;
+    let r = match ga.get_type() {
+        CurveType::Line
+        | CurveType::Circle
+        | CurveType::Ellipse
+        | CurveType::Hyperbola
+        | CurveType::Parabola => {
+            if loc.is_identity() {
+                gc::curve_box_optimal(&ga, pf, pl, tol)?
+            } else {
+                let c_tr = Arc::new(c.transformed(&t).map_err(geom_err)?);
+                let ga_tr = GeomAdaptorCurve::with_bounds(&c_tr, pf, pl).map_err(geom_err)?;
+                gc::curve_box_optimal(&ga_tr, pf, pl, tol)?
+            }
+        }
+        _ => return add_edge(e, tol, b),
+    };
+    b.add(&r);
+    Ok(())
+}
+
+fn add_face_surface_optimal(
+    f: &Face,
+    s: &Arc<Surface>,
+    loc_t: &Trsf,
+    tol: f64,
+    b: &mut BndBox,
+) -> Result<()> {
+    let (umin, umax, vmin, vmax) = uv_bounds(f)?;
+    let r = if loc_t.form() == occt_gp::TrsfForm::Identity {
+        let ga = GeomAdaptorSurface::with_bounds(s, umin, umax, vmin, vmax, 0., 0.)
+            .map_err(geom_err)?;
+        gs::surface_box_optimal(&ga, umin, umax, vmin, vmax, tol)?
+    } else {
+        let s_tr = Arc::new(s.transformed(loc_t).map_err(geom_err)?);
+        let ga_tr = GeomAdaptorSurface::with_bounds(&s_tr, umin, umax, vmin, vmax, 0., 0.)
+            .map_err(geom_err)?;
+        gs::surface_box_optimal(&ga_tr, umin, umax, vmin, vmax, tol)?
+    };
+    b.add(&r);
+    Ok(())
+}
+
+/// `BRepBndLib::AddOptimal(S, B, useTriangulation, useShapeTolerance)`: tight axis-aligned box
+/// using `GeomBndLib` optimal surface and curve bounds.
+pub fn add_optimal(
+    s: &Shape,
+    b: &mut BndBox,
+    _use_triangulation: bool,
+    use_shape_tolerance: bool,
+) -> Result<()> {
+    let mut ex = Explorer::find(s, ShapeEnum::Face);
+    while ex.more() {
+        let f = Face::from_shape_unchecked(ex.current().clone());
+        let (gs_opt, loc) = bt::surface(&f);
+        if let Some(gsurf) = gs_opt {
+            let t = *loc.transformation();
+            let ftol = if use_shape_tolerance {
+                bt::tolerance_face(&f)
+            } else {
+                0.0
+            };
+            if surface_type(&gsurf)? != SurfaceType::Plane {
+                add_face_surface_optimal(&f, &gsurf, &t, ftol, b)?;
+            } else {
+                let mut ex2 = Explorer::find(f.as_shape(), ShapeEnum::Edge);
+                if !ex2.more() {
+                    add_face_surface_optimal(&f, &gsurf, &t, ftol, b)?;
+                } else {
+                    while ex2.more() {
+                        let e = Edge::from_shape_unchecked(ex2.current().clone());
+                        if bt::is_geometric_edge(&e) {
+                            let etol = if use_shape_tolerance {
+                                bt::tolerance_edge(&e)
+                            } else {
+                                0.0
+                            };
+                            add_edge_optimal(&e, etol, b)?;
+                        }
+                        ex2.next();
+                    }
+                    if ftol > 0.0 {
+                        b.enlarge(ftol);
+                    }
+                }
+            }
+        }
+        ex.next();
+    }
+    let mut ex = Explorer::new(s, ShapeEnum::Edge, ShapeEnum::Face);
+    while ex.more() {
+        let e = Edge::from_shape_unchecked(ex.current().clone());
+        if bt::is_geometric_edge(&e) {
+            let etol = if use_shape_tolerance {
+                bt::tolerance_edge(&e)
+            } else {
+                0.0
+            };
+            add_edge_optimal(&e, etol, b)?;
+        }
+        ex.next();
+    }
+    let mut ex = Explorer::new(s, ShapeEnum::Vertex, ShapeEnum::Edge);
+    while ex.more() {
+        let v = Vertex::from_shape_unchecked(ex.current().clone());
+        b.add_pnt(&bt::pnt(&v));
+        if use_shape_tolerance {
+            b.enlarge(bt::tolerance_vertex(&v));
+        }
+        ex.next();
+    }
+    Ok(())
+}

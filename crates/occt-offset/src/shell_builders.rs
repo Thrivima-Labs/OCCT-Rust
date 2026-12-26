@@ -8,7 +8,7 @@
 //! 4. General mixed analytic solids via offset-surface enlargement +
 //!    `occt-bop` general fuse & `BuilderSolid` cell extraction.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 
@@ -315,7 +315,7 @@ fn wrap_shell_as_solid_measured(sewed: &Shape) -> std::result::Result<(Shape, Op
         }
         Ok((solid_tmp.as_shape().clone(), None))
     } else {
-        Ok((sewed.clone(), None))
+        Err(OffsetError::UnknownError)
     }
 }
 
@@ -1237,6 +1237,9 @@ pub(crate) fn offset_prism(
     }
 
     let solids = extrude_loops_to_solids(&outer_loops, &hole_loops, &info.frame, z0, z1, tol)?;
+    if solids.is_empty() {
+        return Err(OffsetError::UnknownError);
+    }
     if solids.len() == 1 {
         Ok(solids.into_iter().next().unwrap())
     } else {
@@ -2538,7 +2541,7 @@ fn faces_ccw_round_vertex(
     start: usize,
     f_list: &[usize],
     face_vids: &[Vec<usize>],
-    edge_to_face: &HashMap<(usize, usize), usize>,
+    edge_to_face: &BTreeMap<(usize, usize), usize>,
 ) -> Option<Vec<usize>> {
     let mut ordered = Vec::with_capacity(f_list.len());
     let mut f = start;
@@ -2737,7 +2740,7 @@ pub(crate) fn offset_convex_polyhedron_arc(
     };
 
     // Build canonical shared vertices V(vi, fi) = uniq_verts[vi] + r * n_fi.
-    let mut vert_map: HashMap<(usize, usize), Vertex> = HashMap::new();
+    let mut vert_map: BTreeMap<(usize, usize), Vertex> = BTreeMap::new();
     for (fi, ids) in face_vids.iter().enumerate() {
         let shift = polys[fi].0.multiplied(r);
         for &vi in ids {
@@ -2748,8 +2751,8 @@ pub(crate) fn offset_convex_polyhedron_arc(
     }
 
     // Build canonical shared straight edges E_line(vi, vj, fi): V(vi, fi) -> V(vj, fi).
-    let mut edge_to_face: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut line_edges: HashMap<(usize, usize, usize), Edge> = HashMap::new();
+    let mut edge_to_face: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut line_edges: BTreeMap<(usize, usize, usize), Edge> = BTreeMap::new();
     for (fi, ids) in face_vids.iter().enumerate() {
         let m = ids.len();
         for i in 0..m {
@@ -2769,7 +2772,7 @@ pub(crate) fn offset_convex_polyhedron_arc(
     }
 
     // Build canonical shared circular arc edges E_arc(vi, fi, fj) for fi < fj: V(vi, fi) -> V(vi, fj).
-    let mut arc_edges: HashMap<(usize, usize, usize), Edge> = HashMap::new();
+    let mut arc_edges: BTreeMap<(usize, usize, usize), Edge> = BTreeMap::new();
     let mut make_arc = |vi: usize, fa: usize, fb: usize| -> std::result::Result<Edge, OffsetError> {
         let (f_lo, f_hi, flip) = if fa < fb {
             (fa, fb, false)

@@ -17,6 +17,7 @@ pub(crate) mod axisym_chamfer;
 pub mod blend_section;
 pub mod builder;
 pub mod ch_builder;
+pub(crate) mod chain;
 pub(crate) mod corner_network;
 pub mod fil_builder;
 pub(crate) mod general_builder;

@@ -417,6 +417,94 @@ impl ThruSections {
             }
         }
 
+        // Reject coplanar or non-monotonic parallel planar sections when building a solid.
+        if self.my_is_solid && n_wires >= 2 {
+            let mut section_planes: Vec<(occt_gp::Pnt, occt_gp::Dir)> = Vec::with_capacity(n_wires);
+            let mut all_planar = true;
+            for w in &self.my_wires {
+                let mut pts: Vec<occt_gp::Pnt> = Vec::new();
+                let mut ex = Explorer::new(w.as_shape(), ShapeEnum::Edge, ShapeEnum::Shape);
+                while ex.more() {
+                    if let Ok(e) = topods::edge(ex.current()) {
+                        if let (Some(c), cloc, t0, t1) = tool::curve(&e) {
+                            let loc = cloc.transformation();
+                            for k in 0..4 {
+                                let t = t0 + (t1 - t0) * (k as f64 / 4.0);
+                                if let Ok(p) = occt_geom::GeomCurve::d0(c.as_ref(), t) {
+                                    pts.push(p.transformed(loc));
+                                }
+                            }
+                        }
+                    }
+                    ex.next();
+                }
+                if pts.len() < 3 {
+                    all_planar = false;
+                    break;
+                }
+                // Mean point + Newell normal of sampled wire points
+                let mut cx = 0.0;
+                let mut cy = 0.0;
+                let mut cz = 0.0;
+                for p in &pts {
+                    cx += p.x();
+                    cy += p.y();
+                    cz += p.z();
+                }
+                let inv = 1.0 / pts.len() as f64;
+                let centroid = occt_gp::Pnt::new(cx * inv, cy * inv, cz * inv);
+                let mut nx = 0.0;
+                let mut ny = 0.0;
+                let mut nz = 0.0;
+                for i in 0..pts.len() {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % pts.len()];
+                    nx += (a.y() - b.y()) * (a.z() + b.z());
+                    ny += (a.z() - b.z()) * (a.x() + b.x());
+                    nz += (a.x() - b.x()) * (a.y() + b.y());
+                }
+                let Ok(ndir) = occt_gp::Dir::new(nx, ny, nz) else {
+                    all_planar = false;
+                    break;
+                };
+                let nvec = occt_gp::Vec3::from_dir(&ndir);
+                let flat = pts.iter().all(|p| {
+                    occt_gp::Vec3::from_points(&centroid, p).dot(&nvec).abs() <= self.my_pres3d.max(1e-6)
+                });
+                if !flat {
+                    all_planar = false;
+                    break;
+                }
+                section_planes.push((centroid, ndir));
+            }
+            if all_planar && section_planes.len() == n_wires {
+                let ref_dir = section_planes[0].1;
+                let parallel = section_planes[1..]
+                    .iter()
+                    .all(|(_, d)| ref_dir.is_parallel(d, 1e-6));
+                if parallel {
+                    let ref_v = occt_gp::Vec3::from_dir(&ref_dir);
+                    let ref_p = section_planes[0].0;
+                    let hs: Vec<f64> = section_planes
+                        .iter()
+                        .map(|(p, _)| occt_gp::Vec3::from_points(&ref_p, p).dot(&ref_v))
+                        .collect();
+                    let d0 = hs[1] - hs[0];
+                    if d0.abs() <= self.my_pres3d.max(1e-7) {
+                        self.my_status = ThruSectionErrorStatus::ProfilesInconsistent;
+                        return Ok(());
+                    }
+                    let sign = d0.signum();
+                    for w in hs.windows(2) {
+                        if (w[1] - w[0]) * sign <= self.my_pres3d.max(1e-7) {
+                            self.my_status = ThruSectionErrorStatus::ProfilesInconsistent;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
         self.my_nb_edges_in_section = 0;
         self.my_d_egen1 = false;
         self.my_d_egen2 = false;

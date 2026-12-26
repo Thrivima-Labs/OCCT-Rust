@@ -271,10 +271,13 @@ impl ChFi3dChBuilder {
             return Err(Error::NotDone("no active contours with distance set"));
         }
 
+        let expanded =
+            crate::chfi3d::chain::expand_chamfer_chains(&self.base.my_shape, &active_specs);
+
         let built = if self.mitre {
-            crate::chfi3d::mitre_chamfer::build_mitred_chamfer(&self.base.my_shape, &active_specs)
+            crate::chfi3d::mitre_chamfer::build_mitred_chamfer(&self.base.my_shape, &expanded)
         } else {
-            build_chamfer(&self.base.my_shape, &active_specs)
+            build_chamfer(&self.base.my_shape, &expanded)
         };
         match built {
             Ok((shape, hist)) => {
