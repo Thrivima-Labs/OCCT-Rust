@@ -275,6 +275,52 @@ impl Path {
         Some(s)
     }
 
+    /// Walk from `near` to arc length `a` using adaptive substeps when a single `walk` step
+    /// overshoots a tightly curved path (e.g. an ellipse of radius `R - r` much smaller than `r`).
+    fn walk_to_arc(&self, near: &Station, a: f64) -> Option<Station> {
+        let mut cur = *near;
+        let mut step = (a - cur.a) * 0.5;
+        let min_step = 1e-7 * (a - cur.a).abs().max(1e-6);
+        for _ in 0..128 {
+            let rem = a - cur.a;
+            if rem.abs() <= 1e-13 * (1.0 + a.abs() + self.r) {
+                cur.a = a;
+                return Some(cur);
+            }
+            if step.abs() > rem.abs() {
+                step = rem;
+            }
+            if let Some(next) = self.walk(&cur, step) {
+                // If we passed `a` or are right at it, polish from `cur` directly.
+                if (next.a - a) * rem >= 0.0 || (next.a - a).abs() <= 1e-13 * (1.0 + a.abs() + self.r) {
+                    let mut w = a - cur.a;
+                    let mut s = self.walk(&cur, w)?;
+                    for _ in 0..8 {
+                        let e = s.a - a;
+                        if e.abs() <= 1e-13 * (1.0 + a.abs() + self.r) {
+                            break;
+                        }
+                        w -= e * dot(s.t, cur.t);
+                        s = self.walk(&cur, w)?;
+                    }
+                    s.a = a;
+                    return Some(s);
+                }
+                cur = next;
+                step = (step * 1.5).clamp(-self.pace, self.pace);
+                if (a - cur.a) * step < 0.0 {
+                    step = -step;
+                }
+            } else {
+                step *= 0.5;
+                if step.abs() < min_step {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
     /// The ball at arc length `a`.
     pub(super) fn at(&self, a: f64) -> Result<Station> {
         let lost = || Error::NotDone("a corner's round could not be followed along its faces");
@@ -298,14 +344,19 @@ impl Path {
         }) {
             return Ok(*s);
         }
-        let mut s = self.walk(near, w).ok_or_else(lost)?;
+        let Some(mut s) = self.walk(near, w) else {
+            return self.walk_to_arc(near, a).ok_or_else(lost);
+        };
         for _ in 0..8 {
             let e = s.a - a;
             if e.abs() <= 1e-13 * (1.0 + a.abs() + self.r) {
                 break;
             }
             w -= e * dot(s.t, near.t);
-            s = self.walk(near, w).ok_or_else(lost)?;
+            s = match self.walk(near, w) {
+                Some(next) => next,
+                None => return self.walk_to_arc(near, a).ok_or_else(lost),
+            };
         }
         s.a = a;
         Ok(s)
@@ -415,9 +466,6 @@ impl Path {
         fades: [bool; 2],
     ) -> Result<Path> {
         let lost = || Error::NotDone("a corner's round could not be started on its edge");
-        let um = 0.5 * (u0 + u1);
-        let d = curve.d1(um)?;
-        let (e, te) = (from_pnt(&d.p), unit(from_vec(&d.d1)).ok_or_else(lost)?);
         let mut len = 0.0;
         let mut prev = curve.d0(u0)?;
         for k in 1..=32 {
@@ -435,35 +483,51 @@ impl Path {
             at_vertex: [0.0; 2],
         };
         // Grow the ball into the corner of the two faces if it does not find its place at once.
-        let mut start = None;
-        for steps in [1usize, 4, 16] {
-            let mut g: Option<[f64; 4]> = None;
-            for k in 1..=steps {
-                path.r = r * k as f64 / steps as f64;
-                g = path
-                    .first_guess(e, te, g)
-                    .and_then(|g| path.station(g, e, te, 0.0))
-                    .map(|s| s.x);
-                if g.is_none() {
+        // On a strongly curved crease (e.g. an ellipse between two rounds where `r` is close to
+        // the earlier rounds' radius), the normal plane at the edge midpoint may miss the smaller
+        // offset curve entirely; try points closer to the ends in that case.
+        let mut seed: Option<(f64, Station)> = None;
+        for frac in [0.5, 0.15, 0.85, 0.02, 0.98, 0.3, 0.7] {
+            let u_try = u0 + (u1 - u0) * frac;
+            let Ok(d) = curve.d1(u_try) else { continue };
+            let Some(te) = unit(from_vec(&d.d1)) else { continue };
+            let e = from_pnt(&d.p);
+            path.dir = 1.0;
+            let mut start = None;
+            for steps in [1usize, 4, 16] {
+                let mut g: Option<[f64; 4]> = None;
+                for k in 1..=steps {
+                    path.r = r * k as f64 / steps as f64;
+                    g = path
+                        .first_guess(e, te, g)
+                        .and_then(|g| path.station(g, e, te, 0.0))
+                        .map(|s| s.x);
+                    if g.is_none() {
+                        break;
+                    }
+                }
+                if g.is_some() {
+                    start = g;
                     break;
                 }
             }
-            if g.is_some() {
-                start = g;
+            path.r = r;
+            let Some(mut first) = start.and_then(|g| path.station(g, e, te, 0.0)) else {
+                continue;
+            };
+            if dot(first.t, te) < 0.0 {
+                path.dir = -1.0;
+                let Some(f2) = path.station(first.x, e, te, 0.0) else {
+                    continue;
+                };
+                first = f2;
+            }
+            if dot(first.t, te) >= 0.2 {
+                seed = Some((u_try, first));
                 break;
             }
         }
-        path.r = r;
-        let first = start
-            .and_then(|g| path.station(g, e, te, 0.0))
-            .ok_or_else(lost)?;
-        if dot(first.t, te) < 0.0 {
-            path.dir = -1.0;
-        }
-        let first = path.station(first.x, e, te, 0.0).ok_or_else(lost)?;
-        if dot(first.t, te) < 0.2 {
-            return Err(lost());
-        }
+        let (um, first) = seed.ok_or_else(lost)?;
         // March to both ends, following the foot of the ball's plane on the edge.
         // Where the path is at an angle to the edge the ball comes to its end only some way further
         // on, however short the edge.
@@ -549,8 +613,16 @@ impl Path {
                 if e.abs() < 1e-12 * (1.0 + norm(v)) {
                     break;
                 }
-                let da = e / slope;
-                let next = path.at(a + da)?;
+                let mut da = (e / slope).clamp(-0.5 * pace, 0.5 * pace);
+                let mut next_opt = None;
+                for _ in 0..8 {
+                    if let Ok(cand) = path.at(a + da) {
+                        next_opt = Some(cand);
+                        break;
+                    }
+                    da *= 0.5;
+                }
+                let next = next_opt.ok_or_else(lost)?;
                 slope = ((e - dot(sub(v, next.c), next.t)) / da).clamp(0.5 * slope, 4.0 * slope);
                 a += da;
                 s = next;

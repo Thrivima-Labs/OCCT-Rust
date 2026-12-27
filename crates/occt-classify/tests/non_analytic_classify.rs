@@ -90,7 +90,7 @@ fn make_bezier_dome_surface(bump_z: f64) -> HSurface {
 #[test]
 fn bezier_face_intersector_hits_and_transitions() {
     let surf = make_bezier_dome_surface(0.8);
-    let face = make_rect_face(surf, 0.0, 1.0, 0.0, 1.0);
+    let face = make_rect_face(surf.clone(), 0.0, 1.0, 0.0, 1.0);
 
     let mut inter = CurvesFaceIntersector::new(&face, true).unwrap();
     assert!(!inter.bounding().is_void(), "polyhedron bounding box must be populated");
@@ -412,4 +412,72 @@ fn bspline_surface_multi_hit_and_grazing() {
     assert!(inter.w_parameter(1) < inter.w_parameter(2));
     // Opposite transitions entering and leaving the hump
     assert_ne!(inter.transition(1), inter.transition(2));
+}
+
+#[test]
+fn multi_turn_helical_bspline_ray_no_aliasing() {
+    // Regression test: a C2 simple-knot cubic B-spline wrapping 20 helical turns along V
+    // previously aliased in SurfacePolyhedron::build (Cont::C2 returned 1 span -> 16 samples
+    // across 20 turns, missing ray hits on threaded rods).
+    use occt_geom::BSplineSurface;
+    let n_turns = 20usize;
+    let pts_per_turn = 8usize;
+    let n_spans = n_turns * pts_per_turn;
+    let nv = n_spans + 3; // clamped cubic B-spline with simple interior knots
+    let nu = 2usize;
+    let r = 5.0_f64;
+    let pitch = 1.5_f64;
+    let width = 0.25_f64;
+    let mut v_knots = Vec::with_capacity(n_spans + 1);
+    let mut v_mults = Vec::with_capacity(n_spans + 1);
+    for k in 0..=n_spans {
+        v_knots.push(k as f64 / n_spans as f64);
+        v_mults.push(if k == 0 || k == n_spans { 4 } else { 1 });
+    }
+    let u_knots = vec![0.0, 1.0];
+    let u_mults = vec![2, 2];
+    let mut poles = Vec::with_capacity(nu * nv);
+    for iu in 0..nu {
+        let z_off = if iu == 0 { -0.5 * width } else { 0.5 * width };
+        for iv in 0..nv {
+            let frac = iv as f64 / (nv - 1) as f64;
+            let ang = frac * (n_turns as f64) * std::f64::consts::TAU;
+            let z = frac * (n_turns as f64) * pitch + z_off;
+            poles.push(Pnt::new(r * ang.cos(), r * ang.sin(), z));
+        }
+    }
+    let bsp = BSplineSurface::new(
+        &poles,
+        nv,
+        &u_knots,
+        &v_knots,
+        &u_mults,
+        &v_mults,
+        1,
+        3,
+        false,
+        false,
+    )
+    .unwrap();
+    let surf: HSurface = Arc::new(Surface::BSpline(bsp));
+    let face = make_rect_face(surf.clone(), 0.0, 1.0, 0.0, 1.0);
+
+    let mut inter = CurvesFaceIntersector::new(&face, true).unwrap();
+    // Radial ray at z = 15.0 (turn 10, angle 0 -> x = +r, y = 0) must hit the helical ribbon.
+    let ray = Lin::from_pnt_dir(Pnt::new(0.0, 0.0, 15.0), Dir::DX);
+    inter.perform(&ray, 0.0, 20.0).unwrap();
+    assert!(inter.is_done());
+    assert!(
+        inter.nb_pnt() >= 1,
+        "expected radial ray to hit 20-turn helical B-spline at z=15.0, got 0 hits"
+    );
+    let w = inter.w_parameter(1);
+    let p_hit = Pnt::new(w, 0.0, 15.0);
+    let (u_hit, v_hit) = (inter.u_parameter(1), inter.v_parameter(1));
+    let p_surf = occt_geom::GeomSurface::d0(surf.as_ref(), u_hit, v_hit).unwrap();
+    assert!(
+        p_surf.distance(&p_hit) < 1e-6 && w > 4.0 && w <= r + 1e-6,
+        "expected accurate helical hit on surface, got w={w}, dist={:e}",
+        p_surf.distance(&p_hit)
+    );
 }

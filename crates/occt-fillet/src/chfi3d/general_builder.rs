@@ -10589,6 +10589,7 @@ fn try_apply_crease_terminal_sphere_fillets(
             Vec3,
             Vec3,
             f64,
+            Option<f64>,
             bool,
         )> = None;
 
@@ -10687,9 +10688,15 @@ fn try_apply_crease_terminal_sphere_fillets(
                     continue;
                 }
                 let r_min_prev = cyl_info.iter().map(|c| c.2).fold(f64::INFINITY, f64::min);
+                let r_max_prev = cyl_info.iter().map(|c| c.2).fold(0.0_f64, f64::max);
                 if rr < r_min_prev * (1.0 - 1e-3) {
                     continue;
                 }
+                let ease_to_r = if rr > r_min_prev + 1e-4 && (r_max_prev - r_min_prev).abs() < 1e-3 {
+                    Some(r_min_prev)
+                } else {
+                    None
+                };
 
                 // Locate the common planar cap face touching `p_cap_tip` and tangent to both cylinders.
                 let Ok(u_up) = Vec3::from_points(&p_far, &p_junc).normalized() else { continue };
@@ -10752,12 +10759,15 @@ fn try_apply_crease_terminal_sphere_fillets(
                     continue;
                 };
 
-                found_pair = Some((i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, is_convex));
+                found_pair = Some((
+                    i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, ease_to_r, is_convex,
+                ));
                 break 'search;
             }
         }
 
-        let Some((i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, is_convex)) = found_pair
+        let Some((i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, ease_to_r, is_convex)) =
+            found_pair
         else {
             break;
         };
@@ -10838,101 +10848,240 @@ fn try_apply_crease_terminal_sphere_fillets(
         let ext_cap = if is_convex { (0.25 * rr).clamp(0.05, 0.5) } else { m };
         let z_start = -ext_far;
         let z_end = t_cap + ext_cap;
-        let orig = p_far.translated(&u_up.scaled(z_start));
 
-        // Cross-section quad in plane `(orig, u_up)`: `[p_proj, b1, b_e, b2]`.
-        // Note: `t1` lies strictly on segment `[p_proj, b1]` and `t2` on `[p_proj, b2]` for
-        // every dihedral angle, so omitting `t1`/`t2` avoids collinear split faces on the tangent lines.
-        let v_op = Vec3::from_points(&orig, &p_ball);
-        let p_proj = orig.translated(&v_op.subtracted(&u_up.scaled(v_op.dot(&u_up))));
-        let t1 = p_proj.translated(&n1.scaled(-c_sign * rr));
-        let t2 = p_proj.translated(&n2.scaled(-c_sign * rr));
-        let b1 = t1.translated(&n1.scaled(s_m * m));
-        let b2 = t2.translated(&n2.scaled(s_m * m));
-        let b_e = orig.translated(&b_out.scaled(s_m * m / sin_h));
-        let mut poly = [p_proj, b1, b_e, b2];
-        if Vec3::from_points(&p_proj, &b1)
-            .crossed(&Vec3::from_points(&p_proj, &b2))
-            .dot(&u_up)
-            < 0.0
-        {
-            poly.reverse();
-        }
+        let make_col = |p_center_ref: Pnt, r_col: f64, t0: f64, t1_end: f64| -> Result<Shape> {
+            let orig_c = p_far.translated(&u_up.scaled(t0));
+            let v_op = Vec3::from_points(&orig_c, &p_center_ref);
+            let p_proj = orig_c.translated(&v_op.subtracted(&u_up.scaled(v_op.dot(&u_up))));
+            let t1 = p_proj.translated(&n1.scaled(-c_sign * r_col));
+            let t2 = p_proj.translated(&n2.scaled(-c_sign * r_col));
+            let b1 = t1.translated(&n1.scaled(s_m * m));
+            let b2 = t2.translated(&n2.scaled(s_m * m));
+            let b_e = orig_c.translated(&b_out.scaled(s_m * m / sin_h));
+            let mut poly = [p_proj, b1, b_e, b2];
+            if Vec3::from_points(&p_proj, &b1)
+                .crossed(&Vec3::from_points(&p_proj, &b2))
+                .dot(&u_up)
+                < 0.0
+            {
+                poly.reverse();
+            }
+            let pln_ax3 = Ax3::new(orig_c, Dir::from_vec(u_up)?, Dir::from_vec(n1)?)?;
+            let hs_pln = Arc::new(Surface::Plane(Plane::new(pln_ax3)));
+            let bb = BRepBuilder;
+            let verts: Vec<Vertex> = poly.iter().map(|pt| bb.make_vertex(pt, 1e-7)).collect();
+            let w = bb.make_wire();
+            for i in 0..poly.len() {
+                let pa = poly[i];
+                let pb = poly[(i + 1) % poly.len()];
+                let dv = Vec3::from_points(&pa, &pb);
+                let lc = Arc::new(Curve::Line(Line::from_pnt_dir(pa, Dir::from_vec(dv)?)));
+                let e = occt_brepbuilder::MakeEdge::curve_vertices_params(
+                    &lc,
+                    &verts[i],
+                    &verts[(i + 1) % poly.len()],
+                    0.0,
+                    dv.magnitude(),
+                )?
+                .edge()?
+                .clone();
+                bb.add(w.as_shape(), e.as_shape())?;
+            }
+            w.as_shape().set_closed(true);
+            let f_base = occt_brepbuilder::MakeFace::surface_wire(&hs_pln, &w, false)?
+                .face_result()?
+                .clone();
+            let mut col_s = MakePrism::new(f_base.as_shape(), &u_up.scaled(t1_end - t0), true, true)
+                .map_err(|e| Error::Message(e.to_string()))?
+                .shape
+                .clone();
+            if shape_volume(&col_s) < 0.0 {
+                col_s = col_s.reversed();
+            }
+            Ok(col_s)
+        };
 
-        let pln_ax3 = Ax3::new(orig, Dir::from_vec(u_up)?, Dir::from_vec(n1)?)?;
-        let hs_pln = Arc::new(Surface::Plane(Plane::new(pln_ax3)));
-        let bb = BRepBuilder;
-        let verts: Vec<Vertex> = poly.iter().map(|pt| bb.make_vertex(pt, 1e-7)).collect();
-        let w = bb.make_wire();
-        for i in 0..poly.len() {
-            let pa = poly[i];
-            let pb = poly[(i + 1) % poly.len()];
-            let dv = Vec3::from_points(&pa, &pb);
-            let lc = Arc::new(Curve::Line(Line::from_pnt_dir(pa, Dir::from_vec(dv)?)));
-            let e = occt_brepbuilder::MakeEdge::curve_vertices_params(
-                &lc,
-                &verts[i],
-                &verts[(i + 1) % poly.len()],
-                0.0,
-                dv.magnitude(),
-            )?
-            .edge()?
-            .clone();
-            bb.add(w.as_shape(), e.as_shape())?;
-        }
-        w.as_shape().set_closed(true);
-        let f_base = occt_brepbuilder::MakeFace::surface_wire(&hs_pln, &w, false)?
-            .face_result()?
-            .clone();
-        let mut col = MakePrism::new(f_base.as_shape(), &u_up.scaled(z_end - z_start), true, true)
-            .map_err(|e| Error::Message(e.to_string()))?
-            .shape
-            .clone();
-        if shape_volume(&col) < 0.0 {
-            col = col.reversed();
-        }
-
-        // Upright cylinder ending cleanly at `p_ball` (with seam aimed away from the active arc)
-        // and sphere centered at `p_ball` (with poles aimed away from the corner octant).
-        let cyl_h = t_p + ext_far + 0.5;
-        let cyl_base = p_ball.translated(&u_up.scaled(-cyl_h));
-        let cyl_xref = b_out.scaled(-s_m);
-        let cyl_ax2 = Ax2::new(cyl_base, Dir::from_vec(u_up)?, Dir::from_vec(cyl_xref)?)?;
-        let mut cyl_s = occt_prim::api::MakeOneAxis::cylinder_axes(cyl_ax2, rr, cyl_h)
-            .solid()
-            .map_err(|e| Error::Message(e.to_string()))?
-            .clone()
-            .into_shape();
-        if shape_volume(&cyl_s) < 0.0 {
-            cyl_s = cyl_s.reversed();
-        }
+        let is_cap_at = |f_sh: &Shape, t_cut: f64| -> bool {
+            let Ok(ff) = to_face(f_sh) else { return false };
+            let (Some(hs), loc) = brep_tool::surface(&ff) else { return false };
+            let hs_w = if loc.is_identity() {
+                hs
+            } else if let Ok(s) = hs.transformed(loc.transformation()) {
+                Arc::new(s)
+            } else {
+                return false;
+            };
+            if let Surface::Plane(pl) = hs_w.as_ref() {
+                let pn = Vec3::from_dir(pl.position().direction());
+                if pn.dot(&u_up).abs() > 1.0 - 1e-4 {
+                    let pt = Vec3::from_points(&p_far, pl.location()).dot(&u_up);
+                    return (pt - t_cut).abs() < 1e-3;
+                }
+            }
+            false
+        };
 
         let pole_v = n1.subtracted(&n2).normalized()?;
         let xref_v = n1.added(&n2).normalized()?;
-        let sph_ax2 = Ax2::new(p_ball, Dir::from_vec(pole_v)?, Dir::from_vec(xref_v)?)?;
-        let mut sph_s = occt_prim::api::MakeOneAxis::sphere_axes(sph_ax2, rr)
-            .solid()
-            .map_err(|e| Error::Message(e.to_string()))?
-            .clone()
-            .into_shape();
-        if shape_volume(&sph_s) < 0.0 {
-            sph_s = sph_s.reversed();
+        let cyl_xref = b_out.scaled(-s_m);
+
+        // When `rr > R_prev` (wider upright running into equal earlier rounds of radius `R_prev`),
+        // smoothly ease the upright radius from `rr` down to `R_prev` inside the corner zone with
+        // an exact degree-(3,2) rational Bézier S-curve (`r' = 0` at both ends), then terminate on
+        // `Sphere(P_R, R_prev)` so the transition meets both earlier rounds and the floor with
+        // exact C1 tangency and zero cliff/crease.
+        let mut smooth_tool: Option<Shape> = None;
+        if let Some(r_prev) = ease_to_r {
+            if let Some(p_ball_r) = solve_3x3(
+                n1,
+                d1 + c_sign * r_prev,
+                n2,
+                d2 + c_sign * r_prev,
+                n_cap,
+                d_cap + c_sign * r_prev,
+            ) {
+                let t_r = Vec3::from_points(&p_far, &p_ball_r).dot(&u_up);
+                let l_trans = ((t_r - t_p) + 0.5 * rr).clamp(0.4 * r_prev, 1.5 * rr);
+                let t_ease = t_r - l_trans;
+                if t_r > t_p + 1e-5 && t_cap > t_r + 1e-4 && t_ease > z_start + 1e-3 {
+                    let built = (|| -> Result<Shape> {
+                        // 1. Upper constant-`rr` cylinder spandrel on `[z_start, t_ease]`.
+                        let col_up = make_col(p_ball, rr, z_start, t_ease)?;
+                        let cyl_h = (t_ease - z_start) + 1.0;
+                        let cyl_base = p_ball.translated(&u_up.scaled(z_start - t_p - 0.5));
+                        let cyl_ax2 = Ax2::new(cyl_base, Dir::from_vec(u_up)?, Dir::from_vec(cyl_xref)?)?;
+                        let mut cyl_s = occt_prim::api::MakeOneAxis::cylinder_axes(cyl_ax2, rr, cyl_h)
+                            .solid()
+                            .map_err(|e| Error::Message(e.to_string()))?
+                            .clone()
+                            .into_shape();
+                        if shape_volume(&cyl_s) < 0.0 {
+                            cyl_s = cyl_s.reversed();
+                        }
+                        let c_up = Cut::new(col_up, cyl_s);
+                        if !c_up.is_done() || c_up.has_errors() || c_up.shape().is_null() {
+                            return Err(Error::NotDone("smooth crease upper cut failed"));
+                        }
+                        let tool_up = unwrap_single_solid(c_up.shape().clone())?;
+
+                        // 2. Smooth S-curve transition spandrel on `[t_ease, t_r]` (`rr -> r_prev`).
+                        let p_ease = p_far.translated(&u_up.scaled(t_ease));
+                        let (tool_tr, _) = build_smooth_var_rad_planar_tool(
+                            &p_ease,
+                            &Dir::from_vec(u_up)?,
+                            t_r - t_ease,
+                            &n1,
+                            &n2,
+                            is_convex,
+                            rr,
+                            r_prev,
+                            m,
+                        )?;
+
+                        // 3. Lower `Sphere(p_ball_r, r_prev)` corner spandrel on `[t_r, z_end]`.
+                        let col_lo = make_col(p_ball_r, r_prev, t_r, z_end)?;
+                        let sph_ax2 = Ax2::new(p_ball_r, Dir::from_vec(pole_v)?, Dir::from_vec(xref_v)?)?;
+                        let mut sph_s = occt_prim::api::MakeOneAxis::sphere_axes(sph_ax2, r_prev)
+                            .solid()
+                            .map_err(|e| Error::Message(e.to_string()))?
+                            .clone()
+                            .into_shape();
+                        if shape_volume(&sph_s) < 0.0 {
+                            sph_s = sph_s.reversed();
+                        }
+                        let c_lo = Cut::new(col_lo, sph_s);
+                        if !c_lo.is_done() || c_lo.has_errors() || c_lo.shape().is_null() {
+                            return Err(Error::NotDone("smooth crease lower cut failed"));
+                        }
+                        let tool_lo = unwrap_single_solid(c_lo.shape().clone())?;
+
+                        // 4. Sew the 3 pieces directly without internal caps at `t_ease` and `t_r`.
+                        let mut sew = Sewing::new(1e-5, true, true, true, false);
+                        for (part, drop_a, drop_b) in [
+                            (&tool_up, Some(t_ease), None),
+                            (&tool_tr, Some(t_ease), Some(t_r)),
+                            (&tool_lo, Some(t_r), None),
+                        ] {
+                            let mut ex = occt_topo::Explorer::find(part, ShapeEnum::Face);
+                            while ex.more() {
+                                let f = ex.current().clone();
+                                ex.next();
+                                if drop_a.is_some_and(|tc| is_cap_at(&f, tc))
+                                    || drop_b.is_some_and(|tc| is_cap_at(&f, tc))
+                                {
+                                    continue;
+                                }
+                                sew.add(&f).map_err(|e| Error::Message(e.to_string()))?;
+                            }
+                        }
+                        sew.perform().map_err(|e| Error::Message(e.to_string()))?;
+                        let sewn = sew.sewed_shape();
+                        let ex_sh = occt_topo::Explorer::find(sewn, ShapeEnum::Shell);
+                        if !ex_sh.more() {
+                            return Err(Error::NotDone("smooth crease sewing produced no shell"));
+                        }
+                        let sh = to_shell(ex_sh.current())?.clone();
+                        let mut solid = MakeSolid::from_shells(&[sh])?
+                            .solid()
+                            .clone()
+                            .into_shape();
+                        if shape_volume(&solid) < 0.0 {
+                            solid = solid.reversed();
+                        }
+                        Ok(solid)
+                    })();
+                    if let Ok(st) = built {
+                        smooth_tool = Some(st);
+                    }
+                }
+            }
         }
 
-        let cut1 = Cut::new(col, cyl_s);
-        if !cut1.is_done() || cut1.has_errors() || cut1.shape().is_null() {
-            break;
-        }
-        let cut2 = Cut::new(cut1.shape().clone(), sph_s);
-        if !cut2.is_done() || cut2.has_errors() || cut2.shape().is_null() {
-            break;
-        }
-        let Ok(mut tool) = unwrap_single_solid(cut2.shape().clone()) else {
-            break;
+        let tool = if let Some(st) = smooth_tool {
+            st
+        } else {
+            let col = make_col(p_ball, rr, z_start, z_end)?;
+
+            // Upright cylinder ending cleanly at `p_ball` (with seam aimed away from the active arc)
+            // and sphere centered at `p_ball` (with poles aimed away from the corner octant).
+            let cyl_h = t_p + ext_far + 0.5;
+            let cyl_base = p_ball.translated(&u_up.scaled(-cyl_h));
+            let cyl_ax2 = Ax2::new(cyl_base, Dir::from_vec(u_up)?, Dir::from_vec(cyl_xref)?)?;
+            let mut cyl_s = occt_prim::api::MakeOneAxis::cylinder_axes(cyl_ax2, rr, cyl_h)
+                .solid()
+                .map_err(|e| Error::Message(e.to_string()))?
+                .clone()
+                .into_shape();
+            if shape_volume(&cyl_s) < 0.0 {
+                cyl_s = cyl_s.reversed();
+            }
+
+            let sph_ax2 = Ax2::new(p_ball, Dir::from_vec(pole_v)?, Dir::from_vec(xref_v)?)?;
+            let mut sph_s = occt_prim::api::MakeOneAxis::sphere_axes(sph_ax2, rr)
+                .solid()
+                .map_err(|e| Error::Message(e.to_string()))?
+                .clone()
+                .into_shape();
+            if shape_volume(&sph_s) < 0.0 {
+                sph_s = sph_s.reversed();
+            }
+
+            let cut1 = Cut::new(col, cyl_s);
+            if !cut1.is_done() || cut1.has_errors() || cut1.shape().is_null() {
+                break;
+            }
+            let cut2 = Cut::new(cut1.shape().clone(), sph_s);
+            if !cut2.is_done() || cut2.has_errors() || cut2.shape().is_null() {
+                break;
+            }
+            let Ok(mut t) = unwrap_single_solid(cut2.shape().clone()) else {
+                break;
+            };
+            if shape_volume(&t) < 0.0 {
+                t = t.reversed();
+            }
+            t
         };
-        if shape_volume(&tool) < 0.0 {
-            tool = tool.reversed();
-        }
 
         let (next_raw, bop_mod, bop_del): (Shape, Vec<(Shape, Vec<Shape>)>, Vec<Shape>) = if is_convex {
             let bop = Cut::new(current.clone(), tool);
@@ -11006,7 +11155,10 @@ fn try_apply_crease_terminal_sphere_fillets(
             ex_nf.next();
             if let Ok(ff) = to_face(&f_sh) {
                 if let (Some(hs), _) = brep_tool::surface(&ff) {
-                    if matches!(hs.as_ref(), Surface::Sphere(_) | Surface::Cylinder(_)) {
+                    if matches!(
+                        hs.as_ref(),
+                        Surface::Sphere(_) | Surface::Cylinder(_) | Surface::BSpline(_)
+                    ) {
                         new_blends.push(f_sh);
                     }
                 }
@@ -11019,6 +11171,515 @@ fn try_apply_crease_terminal_sphere_fillets(
         prepared.remove(hi_rm);
         prepared.remove(lo_rm);
         *current = next;
+        *current_vol = Some(vol_after);
+    }
+
+    Ok(())
+}
+
+/// Exact analytic terminal-sphere corner solver for a 3-spec convex tangent chain
+/// `(PlanarCylinderLine side–crown, RollingBall side–torus, PlanarPlanar side–end)`
+/// where the side round's radius `rb` reaches or exceeds the earlier end torus's minor radius `ra`
+/// (`rb >= ra * (1 - 1e-3)`).
+///
+/// The two runs stop cleanly at the terminal ball `P` tangent to `F_side`, `F_crown`, and `F_end`,
+/// removing the crown-side spandrel up to `x_p`, the end-side spandrel below `z_p`, and the corner
+/// quadrant past `P` less `Sphere(P, rb)`.
+fn try_apply_torus_bridge_terminal_sphere_fillets(
+    current: &mut Shape,
+    current_vol: &mut Option<f64>,
+    prepared: &mut Vec<PreparedSpec>,
+    gen_tracks: &mut Vec<(Shape, Vec<Shape>)>,
+    mod_tracks: &mut Vec<(Shape, Vec<Shape>)>,
+) -> Result<()> {
+    loop {
+        let vol_before = current_vol.unwrap_or_else(|| shape_volume(current));
+
+        // Find a matching convex 3-spec chain `(i_along, i_bridge, i_down)`.
+        #[allow(clippy::type_complexity)]
+        let mut found: Option<(
+            usize,
+            usize,
+            usize,
+            Pnt,  // p_far_along
+            Pnt,  // p_junc_along
+            Pnt,  // p_junc_down
+            Pnt,  // p_far_down
+            Pnt,  // cyl_origin
+            Vec3, // u_x
+            Vec3, // u_y (= n_side)
+            Vec3, // u_z
+            f64,  // cyl_radius
+            f64,  // ra (torus minor radius)
+            f64,  // rb
+        )> = None;
+
+        'search: for i_along in 0..prepared.len() {
+            let (
+                OpParams::Fillet { r1: rb, variable: false, .. },
+                PreparedGeom::PlanarCylinderLine {
+                    p0: a0,
+                    p1: a1,
+                    u_e: cyl_axis,
+                    n_p: n_side,
+                    c_cyl_p0: cyl_origin,
+                    r_cyl: cyl_radius,
+                    cyl_is_outer: true,
+                    is_convex: true,
+                    ..
+                },
+            ) = (&prepared[i_along].op, &prepared[i_along].geom)
+            else {
+                continue;
+            };
+            let rb = *rb;
+            let (a0, a1, n_side, cyl_origin, cyl_axis, cyl_radius) =
+                (*a0, *a1, *n_side, *cyl_origin, *cyl_axis, *cyl_radius);
+            if rb >= cyl_radius - 1e-4 {
+                continue;
+            }
+
+            for i_bridge in 0..prepared.len() {
+                if i_bridge == i_along {
+                    continue;
+                }
+                let (
+                    OpParams::Fillet { r1: rb2, variable: false, .. },
+                    PreparedGeom::RollingBall {
+                        p_start: b0,
+                        p_end: b1,
+                        f1_fp: bf1,
+                        f2_fp: bf2,
+                        is_convex: true,
+                        is_self_closed: false,
+                        ..
+                    },
+                ) = (&prepared[i_bridge].op, &prepared[i_bridge].geom)
+                else {
+                    continue;
+                };
+                if (*rb2 - rb).abs() > 1e-6 {
+                    continue;
+                }
+
+                // Match junction between `i_along` and `i_bridge`.
+                let (p_far_along, p_junc_along, p_bridge_other) = if b0.distance(&a1) < 1e-3 {
+                    (a0, a1, *b1)
+                } else if b1.distance(&a1) < 1e-3 {
+                    (a0, a1, *b0)
+                } else if b0.distance(&a0) < 1e-3 {
+                    (a1, a0, *b1)
+                } else if b1.distance(&a0) < 1e-3 {
+                    (a1, a0, *b0)
+                } else {
+                    continue;
+                };
+
+                // Verify `i_bridge` lies between `F_side` (plane) and a torus of minor radius `ra <= rb`.
+                let mut torus_minor: Option<f64> = None;
+                let mut has_side_plane = false;
+                let mut ex_f = occt_topo::Explorer::find(current, ShapeEnum::Face);
+                while ex_f.more() {
+                    let f_sh = ex_f.current().clone();
+                    ex_f.next();
+                    let Ok(face) = to_face(&f_sh) else { continue };
+                    let fp = FaceFingerprint::from_face(&face);
+                    if !fp.matches(bf1) && !fp.matches(bf2) {
+                        continue;
+                    }
+                    let (Some(hs), loc) = brep_tool::surface(&face) else { continue };
+                    let hs_w = if loc.is_identity() {
+                        hs
+                    } else if let Ok(s) = hs.transformed(loc.transformation()) {
+                        Arc::new(s)
+                    } else {
+                        continue;
+                    };
+                    match hs_w.as_ref() {
+                        Surface::Torus(tor) => torus_minor = Some(tor.minor_radius()),
+                        Surface::Plane(pl) => {
+                            let pn = Vec3::from_dir(pl.position().direction());
+                            if pn.dot(&n_side).abs() > 1.0 - 1e-3 {
+                                has_side_plane = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(ra) = torus_minor else { continue };
+                if !has_side_plane || rb < ra * (1.0 - 1e-3) {
+                    continue;
+                }
+
+                // Match `i_down` (`PlanarPlanar` convex edge meeting `p_bridge_other`).
+                for i_down in 0..prepared.len() {
+                    if i_down == i_along || i_down == i_bridge {
+                        continue;
+                    }
+                    let (
+                        OpParams::Fillet { r1: rb3, variable: false, .. },
+                        PreparedGeom::PlanarPlanar {
+                            p0: d0,
+                            p1: d1,
+                            n1,
+                            n2,
+                            is_convex: true,
+                            swallowed_tiny_face: false,
+                            ..
+                        },
+                    ) = (&prepared[i_down].op, &prepared[i_down].geom)
+                    else {
+                        continue;
+                    };
+                    if (*rb3 - rb).abs() > 1e-6 {
+                        continue;
+                    }
+                    let (p_junc_down, p_far_down) = if d0.distance(&p_bridge_other) < 1e-3 {
+                        (*d0, *d1)
+                    } else if d1.distance(&p_bridge_other) < 1e-3 {
+                        (*d1, *d0)
+                    } else {
+                        continue;
+                    };
+
+                    // Extract `n_end` orthogonal to `n_side` and aligned with `u_x`.
+                    let n_end = if n1.dot(&n_side) > 1.0 - 1e-3 {
+                        *n2
+                    } else if n2.dot(&n_side) > 1.0 - 1e-3 {
+                        *n1
+                    } else {
+                        continue;
+                    };
+                    if n_end.dot(&n_side).abs() > 1e-3 {
+                        continue;
+                    }
+                    let Ok(u_x_raw) = Vec3::from_points(&p_far_along, &p_junc_along).normalized()
+                    else {
+                        continue;
+                    };
+                    if u_x_raw.dot(&n_end) < 1.0 - 1e-3
+                        || Vec3::from_dir(&cyl_axis).dot(&u_x_raw).abs() < 1.0 - 1e-3
+                    {
+                        continue;
+                    }
+                    let u_x = u_x_raw;
+                    let u_y = n_side;
+                    let Ok(mut u_z) = u_x.crossed(&u_y).normalized() else { continue };
+                    if Vec3::from_points(&cyl_origin, &p_junc_along).dot(&u_z) < 0.0 {
+                        u_z = u_z.reversed();
+                    }
+
+                    found = Some((
+                        i_along,
+                        i_bridge,
+                        i_down,
+                        p_far_along,
+                        p_junc_along,
+                        p_junc_down,
+                        p_far_down,
+                        cyl_origin,
+                        u_x,
+                        u_y,
+                        u_z,
+                        cyl_radius,
+                        ra,
+                        rb,
+                    ));
+                    break 'search;
+                }
+            }
+        }
+
+        let Some((
+            i_along,
+            i_bridge,
+            i_down,
+            p_far_along,
+            p_junc_along,
+            p_junc_down,
+            p_far_down,
+            cyl_origin,
+            u_x,
+            u_y,
+            u_z,
+            r_c,
+            ra,
+            rb,
+        )) = found
+        else {
+            break;
+        };
+
+        let to_local = |p: &Pnt| -> (f64, f64, f64) {
+            let v = Vec3::from_points(&cyl_origin, p);
+            (v.dot(&u_x), v.dot(&u_y), v.dot(&u_z))
+        };
+        let to_world = |x: f64, y: f64, z: f64| -> Pnt {
+            cyl_origin
+                .translated(&u_x.scaled(x))
+                .translated(&u_y.scaled(y))
+                .translated(&u_z.scaled(z))
+        };
+
+        let (x_far, _, _) = to_local(&p_far_along);
+        let (_, y_side, _) = to_local(&p_junc_along);
+        let (x_end, _, _) = to_local(&p_junc_down);
+        let (_, _, z_bot) = to_local(&p_far_down);
+
+        let x_p = x_end - rb;
+        let y_p = y_side - rb;
+        let r_inner = r_c - rb;
+        let z_p_sq = r_inner * r_inner - y_p * y_p;
+        if z_p_sq <= 1e-6 {
+            break;
+        }
+        let z_p = z_p_sq.sqrt();
+        if x_p <= x_far + 1e-4 || z_p <= z_bot + 1e-4 {
+            break;
+        }
+        let p_turn = to_world(x_p, y_p, z_p);
+
+        let mut clf = SolidClassifier::new(current).map_err(|e| Error::Message(e.to_string()))?;
+        let m = (0.35 * rb).clamp(0.1, 1.0);
+        let ext_x = safe_convex_end_extension(
+            &mut clf,
+            &p_far_along,
+            &u_x.reversed(),
+            &u_y.reversed(),
+            rb,
+            x_end - x_far,
+        );
+        let ext_z = safe_convex_end_extension(
+            &mut clf,
+            &p_far_down,
+            &u_z.reversed(),
+            &u_x.added(&u_y).reversed().normalized()?,
+            rb,
+            z_p - z_bot,
+        );
+
+        let make_prism_from_quad = |poly_in: [Pnt; 4], sweep: Vec3, n_ref: Vec3| -> Result<Shape> {
+            let dir_s = sweep.normalized()?;
+            let mut poly = poly_in;
+            if Vec3::from_points(&poly[0], &poly[1])
+                .crossed(&Vec3::from_points(&poly[0], &poly[2]))
+                .dot(&dir_s)
+                < 0.0
+            {
+                poly.reverse();
+            }
+            let pln_ax3 = Ax3::new(poly[0], Dir::from_vec(dir_s)?, Dir::from_vec(n_ref)?)?;
+            let hs_pln = Arc::new(Surface::Plane(Plane::new(pln_ax3)));
+            let bb = BRepBuilder;
+            let verts: Vec<Vertex> = poly.iter().map(|pt| bb.make_vertex(pt, 1e-7)).collect();
+            let w = bb.make_wire();
+            for i in 0..4 {
+                let pa = poly[i];
+                let pb = poly[(i + 1) % 4];
+                let dv = Vec3::from_points(&pa, &pb);
+                let lc = Arc::new(Curve::Line(Line::from_pnt_dir(pa, Dir::from_vec(dv)?)));
+                let e = occt_brepbuilder::MakeEdge::curve_vertices_params(
+                    &lc,
+                    &verts[i],
+                    &verts[(i + 1) % 4],
+                    0.0,
+                    dv.magnitude(),
+                )?
+                .edge()?
+                .clone();
+                bb.add(w.as_shape(), e.as_shape())?;
+            }
+            w.as_shape().set_closed(true);
+            let f_base = occt_brepbuilder::MakeFace::surface_wire(&hs_pln, &w, false)?
+                .face_result()?
+                .clone();
+            let mut s = MakePrism::new(f_base.as_shape(), &sweep, true, true)
+                .map_err(|e| Error::Message(e.to_string()))?
+                .shape
+                .clone();
+            if shape_volume(&s) < 0.0 {
+                s = s.reversed();
+            }
+            Ok(s)
+        };
+
+        // 1. `tool_along`: crown-side spandrel prism on `[x_far - ext_x, x_p]`, bounded cleanly
+        //    by `z = z_p` (through `T_side`) and the radial line through `P` and `T_crown`.
+        let v_rad_y = y_p / r_inner;
+        let v_rad_z = z_p / r_inner;
+        let b_crown_y = y_p + (rb + m) * v_rad_y;
+        let b_crown_z = z_p + (rb + m) * v_rad_z;
+        let z_top = ((r_c + m) - (y_side + m) * v_rad_y) / v_rad_z;
+        let x_start = x_far - ext_x;
+        let quad_along = [
+            to_world(x_start, y_p, z_p),
+            to_world(x_start, y_side + m, z_p),
+            to_world(x_start, y_side + m, z_top),
+            to_world(x_start, b_crown_y, b_crown_z),
+        ];
+        let col_along = make_prism_from_quad(quad_along, u_x.scaled(x_p - x_start), u_y)?;
+        let cyl_ax_len = (x_p - x_start) + 1.0;
+        let cyl_along_ax2 = Ax2::new(
+            to_world(x_start - 0.5, y_p, z_p),
+            Dir::from_vec(u_x)?,
+            Dir::from_vec(u_y.reversed())?,
+        )?;
+        let mut cyl_along = MakeOneAxis::cylinder_axes(cyl_along_ax2, rb, cyl_ax_len)
+            .solid()
+            .map_err(|e| Error::Message(e.to_string()))?
+            .clone()
+            .into_shape();
+        if shape_volume(&cyl_along) < 0.0 {
+            cyl_along = cyl_along.reversed();
+        }
+        let cut_along = Cut::new(col_along, cyl_along);
+        if !cut_along.is_done() || cut_along.has_errors() || cut_along.shape().is_null() {
+            break;
+        }
+        let Ok(mut tool_along) = unwrap_single_solid(cut_along.shape().clone()) else {
+            break;
+        };
+        if shape_volume(&tool_along) < 0.0 {
+            tool_along = tool_along.reversed();
+        }
+
+        // 2. `tool_down`: end-side spandrel prism on `[z_bot - ext_z, z_p]`.
+        let z_start = z_bot - ext_z;
+        let quad_down = [
+            to_world(x_p, y_p, z_start),
+            to_world(x_end + m, y_p, z_start),
+            to_world(x_end + m, y_side + m, z_start),
+            to_world(x_p, y_side + m, z_start),
+        ];
+        let col_down = make_prism_from_quad(quad_down, u_z.scaled(z_p - z_start), u_x)?;
+        let cyl_down_len = (z_p - z_start) + 1.0;
+        let cyl_down_xref = u_x.added(&u_y).reversed().normalized()?;
+        let cyl_down_ax2 = Ax2::new(
+            to_world(x_p, y_p, z_start - 0.5),
+            Dir::from_vec(u_z)?,
+            Dir::from_vec(cyl_down_xref)?,
+        )?;
+        let mut cyl_down = MakeOneAxis::cylinder_axes(cyl_down_ax2, rb, cyl_down_len)
+            .solid()
+            .map_err(|e| Error::Message(e.to_string()))?
+            .clone()
+            .into_shape();
+        if shape_volume(&cyl_down) < 0.0 {
+            cyl_down = cyl_down.reversed();
+        }
+        let cut_down = Cut::new(col_down, cyl_down);
+        if !cut_down.is_done() || cut_down.has_errors() || cut_down.shape().is_null() {
+            break;
+        }
+        let Ok(mut tool_down) = unwrap_single_solid(cut_down.shape().clone()) else {
+            break;
+        };
+        if shape_volume(&tool_down) < 0.0 {
+            tool_down = tool_down.reversed();
+        }
+
+        // 3. `tool_corner`: at the exact limit `rb <= ra + 1e-6`, the radial plane through `P`
+        //    and `T_crown` cuts the `ra`-torus in the exact sphere circle (matching the exact
+        //    limit wedge). When `rb > ra + 1e-6`, use the full corner quadrant box
+        //    `[x_p..x_end+m] × [y_p..y_side+m] × [z_p..z_corner_top]` so the cut stays transverse
+        //    to the narrower `ra`-torus without grazing slivers.
+        let col_corner = if rb <= ra + 1e-6 {
+            let quad_corner = [
+                to_world(x_p, y_p, z_p),
+                to_world(x_p, y_side + m, z_p),
+                to_world(x_p, y_side + m, z_top),
+                to_world(x_p, b_crown_y, b_crown_z),
+            ];
+            make_prism_from_quad(quad_corner, u_x.scaled(x_end + m - x_p), u_y)?
+        } else {
+            let z_corner_top = (r_c + m).max(z_top);
+            let quad_corner = [
+                to_world(x_p, y_p, z_p),
+                to_world(x_end + m, y_p, z_p),
+                to_world(x_end + m, y_side + m, z_p),
+                to_world(x_p, y_side + m, z_p),
+            ];
+            make_prism_from_quad(quad_corner, u_z.scaled(z_corner_top - z_p), u_x)?
+        };
+        let pole_v = u_x.subtracted(&u_y).normalized()?;
+        let xref_v = u_x.added(&u_y).normalized()?;
+        let sph_ax2 = Ax2::new(p_turn, Dir::from_vec(pole_v)?, Dir::from_vec(xref_v)?)?;
+        let mut sph_s = MakeOneAxis::sphere_axes(sph_ax2, rb)
+            .solid()
+            .map_err(|e| Error::Message(e.to_string()))?
+            .clone()
+            .into_shape();
+        if shape_volume(&sph_s) < 0.0 {
+            sph_s = sph_s.reversed();
+        }
+        let cut_corner = Cut::new(col_corner, sph_s);
+        if !cut_corner.is_done() || cut_corner.has_errors() || cut_corner.shape().is_null() {
+            break;
+        }
+        let Ok(mut tool_corner) = unwrap_single_solid(cut_corner.shape().clone()) else {
+            break;
+        };
+        if shape_volume(&tool_corner) < 0.0 {
+            tool_corner = tool_corner.reversed();
+        }
+
+        // Apply the three cuts sequentially to `current`, tracking face modifications at each step.
+        let mut working = current.clone();
+        let mut trial_mod_tracks = mod_tracks.clone();
+        let mut ok = true;
+        for tool in [tool_along, tool_down, tool_corner] {
+            let bop = Cut::new(working.clone(), tool);
+            if !bop.is_done() || bop.has_errors() || bop.shape().is_null() {
+                ok = false;
+                break;
+            }
+            let Ok(next_s) = unwrap_single_solid(bop.shape().clone()) else {
+                ok = false;
+                break;
+            };
+            for (_, shapes) in trial_mod_tracks.iter_mut() {
+                advance_history_shapes(
+                    shapes,
+                    |s| bop.modified(s).to_vec(),
+                    |s| bop.is_deleted(s),
+                );
+            }
+            working = next_s;
+        }
+        if !ok {
+            break;
+        }
+
+        let vol_after = shape_volume(&working);
+        if !vol_after.is_finite() || vol_after <= 1e-9 || vol_after >= vol_before - 1e-12 {
+            break;
+        }
+
+        *mod_tracks = trial_mod_tracks;
+
+        let mut new_blends = Vec::new();
+        let mut ex_nf = occt_topo::Explorer::find(&working, ShapeEnum::Face);
+        while ex_nf.more() {
+            let f_sh = ex_nf.current().clone();
+            ex_nf.next();
+            if let Ok(ff) = to_face(&f_sh) {
+                if let (Some(hs), _) = brep_tool::surface(&ff) {
+                    if matches!(hs.as_ref(), Surface::Sphere(_) | Surface::Cylinder(_)) {
+                        new_blends.push(f_sh);
+                    }
+                }
+            }
+        }
+        for &idx in &[i_along, i_bridge, i_down] {
+            gen_tracks.push((prepared[idx].orig_edge.as_shape().clone(), new_blends.clone()));
+        }
+
+        let mut rm = [i_along, i_bridge, i_down];
+        rm.sort_unstable();
+        for &idx in rm.iter().rev() {
+            prepared.remove(idx);
+        }
+        *current = working;
         *current_vol = Some(vol_after);
     }
 
@@ -11114,6 +11775,13 @@ fn run_general_ops(
     let mut current_vol: Option<f64> =
         round_corner_networks(&unwrapped, &mut current, &mut prepared, &mut gen_tracks, &mut mod_tracks)?;
     try_apply_crease_terminal_sphere_fillets(
+        &mut current,
+        &mut current_vol,
+        &mut prepared,
+        &mut gen_tracks,
+        &mut mod_tracks,
+    )?;
+    try_apply_torus_bridge_terminal_sphere_fillets(
         &mut current,
         &mut current_vol,
         &mut prepared,
@@ -11218,10 +11886,26 @@ fn run_general_ops(
                 };
                 if let Ok(Some((next, blends, mod_pairs))) = direct_res {
                     let vol_after = shape_volume(&next);
-                    let vol_ok = vol_after.is_finite()
+                    let mut vol_ok = vol_after.is_finite()
                         && vol_after > 1e-9
                         && ((*is_convex && vol_after < vol_before - 1e-12)
                             || (!*is_convex && vol_after > vol_before + 1e-12));
+                    if !vol_ok {
+                        // On trimmed multi-span B-splines (e.g. repeated C¹ knots), quick Gauss
+                        // quadrature in `shape_volume` can differ from exact volume by more than
+                        // the blend's volume. Re-verify with adaptive high-accuracy volume props.
+                        if let (Ok((pb, _)), Ok((pa, _))) = (
+                            occt_gprop::brep_gprop::volume_properties_full(&current, 1e-7, false),
+                            occt_gprop::brep_gprop::volume_properties_full(&next, 1e-7, false),
+                        ) {
+                            let vb_exact = pb.mass();
+                            let va_exact = pa.mass();
+                            vol_ok = va_exact.is_finite()
+                                && va_exact > 1e-9
+                                && ((*is_convex && va_exact < vb_exact - 1e-12)
+                                    || (!*is_convex && va_exact > vb_exact + 1e-12));
+                        }
+                    }
                     if vol_ok {
                         apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                         for &sp_idx in spec_indices {
