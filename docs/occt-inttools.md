@@ -57,6 +57,10 @@ Port of Open CASCADE Technology (OCCT) 8.0.2 `ModelingAlgorithms/TKBO/IntTools` 
 
 ## Different from OCCT
 
+- `BeanFaceIntersector`: the box of a piece of a B-spline face is let out by the bound its poles give for how far it bends
+  between the points of the grid (`int_cs::PatchBulge` in occt-extrema2), or by the bend measured on the grid for rational
+  and periodic faces, both for the steps within the piece. OCCT has one estimate for the whole face, which depends on how
+  the face lies and can be far too small or too large (`tests/askew_spline_faces.rs`; see `STATUS.md`).
 - `BeanFaceIntersector` keeps the boxes of a face's parts in the context, without a tolerance, and every edge enlarges
   them by its own. OCCT keeps them enlarged by the tolerance of the first edge that needed them, so what comes out for
   an edge can depend on the edges before it, and in parallel mode on which thread was quicker (`tests/order.rs`: one

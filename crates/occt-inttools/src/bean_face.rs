@@ -10,16 +10,16 @@ use occt_extrema2::curve::AdCurve;
 use occt_extrema2::ext_cs::ExtCS;
 use occt_extrema2::gen_ext_cs::GenExtCS;
 use occt_extrema2::gen_locate_ext_ps::GenLocateExtPS;
-use occt_extrema2::int_cs::HInter;
+use occt_extrema2::int_cs::{HInter, PatchBulge};
 use occt_geom::{CurveType, GeomAdaptorCurve, GeomCurve, GeomSurface, HSurface, Surface, SurfaceType};
 use occt_geomint::geom_int::adjust_periodic;
-use occt_gp::{elclib, elslib, precision, Ax1, Lin, Pnt, Vec3};
+use occt_gp::{elclib, elslib, precision, Ax1, Lin, Pnt, Vec3, XYZ};
 use occt_topo::brep::tool as bt;
 use occt_topo::{Edge, Face};
 
 use crate::bnd_curve_helper::add_curve_adaptor_range;
 use crate::context::Context;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::helpers::{cmax, cmin};
 use crate::marked_range_set::MarkedRangeSet;
 use crate::range::Range;
@@ -34,6 +34,8 @@ pub struct BeanFaceIntersector {
     my_curve: Option<BRepAdaptorCurve>,
     my_surface: Option<BRepAdaptorSurface>,
     my_trsf_surface: Option<HSurface>,
+    /// How far the surface may reach beyond points on it, where that is known.
+    my_bulge: Option<PatchBulge>,
     my_first_parameter: f64,
     my_last_parameter: f64,
     my_u_min: f64,
@@ -62,6 +64,7 @@ impl BeanFaceIntersector {
             my_curve: None,
             my_surface: None,
             my_trsf_surface: None,
+            my_bulge: None,
             my_first_parameter: 0.0,
             my_last_parameter: 0.0,
             my_u_min: 0.0,
@@ -1076,6 +1079,7 @@ impl BeanFaceIntersector {
             }
             if let Some(ref ts) = self.my_trsf_surface {
                 if let Surface::BSpline(ref bs) = ts.as_ref() {
+                    self.my_bulge = PatchBulge::new(&sa, [self.my_u_min, self.my_u_max], [self.my_v_min, self.my_v_max])?;
                     compute_grid_points(
                         &sa,
                         bs.u_knots(),
@@ -1085,6 +1089,7 @@ impl BeanFaceIntersector {
                         self.my_v_min,
                         self.my_v_max,
                         self.my_face_tolerance,
+                        self.my_bulge.is_some(),
                         &mut surf_data,
                     )?;
                 }
@@ -1096,6 +1101,7 @@ impl BeanFaceIntersector {
                     self.my_u_max,
                     self.my_v_min,
                     self.my_v_max,
+                    self.my_bulge.as_ref(),
                     &mut surf_data,
                 )?;
                 surf_data.add_box(surf_range, f_box);
@@ -1411,6 +1417,7 @@ impl BeanFaceIntersector {
                             cur_par_u,
                             prev_par_v,
                             cur_par_v,
+                            self.my_bulge.as_ref(),
                             surf_data,
                         )?;
                     } else {
@@ -1633,10 +1640,11 @@ fn get_surface_box(
     u2: f64,
     v1: f64,
     v2: f64,
+    bulge: Option<&PatchBulge>,
     sdata: &mut SurfaceRangeLocalizeData,
 ) -> Result<BndBox> {
     let mut total = BndBox::new();
-    build_box(surf, u1, u2, v1, v2, sdata, &mut total)?;
+    build_box(surf, u1, u2, v1, v2, bulge, sdata, &mut total)?;
     Ok(total)
 }
 
@@ -1650,6 +1658,7 @@ fn compute_grid_points(
     v1: f64,
     v2: f64,
     tol: f64,
+    bulge_known: bool,
     sdata: &mut SurfaceRangeLocalizeData,
 ) -> Result<()> {
     let nb_samples = [surf.u_degree()?, surf.v_degree()?];
@@ -1749,105 +1758,39 @@ fn compute_grid_points(
         }
     }
 
-    let calc_defl = nb_grid[0] < 30 && nb_grid[1] < 30;
-    let mut grid_box = BndBox::new();
-    let mut ext_box = BndBox::new();
-    let nu_g = nb_grid[0] as usize;
-    let nv_g = nb_grid[1] as usize;
-    let mut grid_pts: Vec<Pnt> = if calc_defl {
-        vec![Pnt::default(); nu_g * nv_g]
-    } else {
-        Vec::new()
-    };
-    let mut ext_pts: Vec<Pnt> = if calc_defl {
-        vec![Pnt::default(); nu_g * nv_g]
-    } else {
-        Vec::new()
-    };
-    let mut du = 0.0;
     for i in 1..=nb_grid[0] {
         let pu = sdata.get_u_param(i);
-        if calc_defl && i < nb_grid[0] {
-            du = 0.5 * (sdata.get_u_param(i + 1) - pu);
-        }
         for j in 1..=nb_grid[1] {
-            let pv = sdata.get_v_param(j);
-            if calc_defl {
-                let d1 = surf.d1(pu, pv)?;
-                sdata.set_grid_point(i, j, d1.p);
-                grid_box.add_pnt(&d1.p);
-                let idx = (i as usize - 1) * nv_g + (j as usize - 1);
-                grid_pts[idx] = d1.p;
-                if i < nb_grid[0] && j < nb_grid[1] {
-                    let dv = 0.5 * (sdata.get_v_param(j + 1) - pv);
-                    let shift = Vec3::from_xyz(d1.d1u.xyz() * du + d1.d1v.xyz() * dv);
-                    let p2 = d1.p.translated(&shift);
-                    ext_box.add_pnt(&p2);
-                    ext_pts[idx] = p2;
-                }
-            } else {
-                let p = surf.value(pu, pv)?;
-                sdata.set_grid_point(i, j, p);
-            }
+            let p = surf.value(pu, sdata.get_v_param(j))?;
+            sdata.set_grid_point(i, j, p);
         }
     }
 
-    let mut def = 0.0;
-    if calc_defl {
-        let (xmin, ymin, zmin, xmax, ymax, zmax) = grid_box.get().map_err(|_| crate::error::Error::Domain("void grid_box"))?;
-        let (xmin1, ymin1, zmin1, xmax1, ymax1, zmax1) = ext_box.get().map_err(|_| crate::error::Error::Domain("void ext_box"))?;
-        let mut ext_cnt = 0;
-        if xmin1 < xmin {
-            def = cmax(xmin - xmin1, def);
-            ext_cnt += 1;
-        }
-        if ymin1 < ymin {
-            def = cmax(ymin - ymin1, def);
-            ext_cnt += 1;
-        }
-        if zmin1 < zmin {
-            def = cmax(zmin - zmin1, def);
-            ext_cnt += 1;
-        }
-        if xmax1 > xmax {
-            def = cmax(xmax1 - xmax, def);
-            ext_cnt += 1;
-        }
-        if ymax1 > ymax {
-            def = cmax(ymax1 - ymax, def);
-            ext_cnt += 1;
-        }
-        if zmax1 > zmax {
-            def = cmax(zmax1 - zmax, def);
-            ext_cnt += 1;
-        }
-        if ext_cnt < 3 {
-            def /= 2.0;
-        }
-        // Rotation-invariant cell-local sagitta bound: when a curved surface is rotated,
-        // tangent extrapolations at interior hills can lie inside the global AABB of its
-        // corners so `ext_box` vs `grid_box` collapses to 0 and `build_box` prunes valid
-        // intersections. For each grid cell, `0.5 * |p2 - p_mid|` vanishes identically on
-        // planes and equals the exact parabolic sagitta on quadratics.
-        for i in 0..nu_g.saturating_sub(1) {
-            for j in 0..nv_g.saturating_sub(1) {
-                let p00 = grid_pts[i * nv_g + j];
-                let p10 = grid_pts[(i + 1) * nv_g + j];
-                let p01 = grid_pts[i * nv_g + j + 1];
-                let p11 = grid_pts[(i + 1) * nv_g + j + 1];
-                let p_mid = Pnt::from_xyz((p00.xyz() + p10.xyz() + p01.xyz() + p11.xyz()) * 0.25);
-                let p2 = ext_pts[i * nv_g + j];
-                let local_sag = 0.5 * p2.distance(&p_mid);
-                if local_sag > def {
-                    def = local_sag;
+    // How far the surface bends away from its chords along u and along v, for a chord one parameter long. OCCT takes how
+    // far the whole surface reaches beyond its points along x, y and z, and nothing at all from 30 points a side: see
+    // `build_box`. Twice what is measured in the middle of the chords, to be on the safe side.
+    let mut bend = [0.0f64; 2];
+    if !bulge_known {
+        for i in 1..=nb_grid[0] {
+            for j in 1..=nb_grid[1] {
+                let (u, v, p) = (sdata.get_u_param(i), sdata.get_v_param(j), sdata.get_grid_point(i, j).xyz());
+                let mut measure = |k: usize, length: f64, next: XYZ, middle: XYZ| {
+                    if length > 0.0 {
+                        bend[k] = bend[k].max(2.0 * (middle - (p + next) * 0.5).modulus() / (length * length));
+                    }
+                };
+                if i < nb_grid[0] {
+                    let to = sdata.get_u_param(i + 1);
+                    measure(0, to - u, sdata.get_grid_point(i + 1, j).xyz(), surf.value(0.5 * (u + to), v)?.xyz());
+                }
+                if j < nb_grid[1] {
+                    let to = sdata.get_v_param(j + 1);
+                    measure(1, to - v, sdata.get_grid_point(i, j + 1).xyz(), surf.value(u, 0.5 * (v + to))?.xyz());
                 }
             }
         }
     }
-    if tol > def {
-        def = 2.0 * tol;
-    }
-    sdata.set_grid_deflection(def);
+    sdata.set_grid_bend(bend);
     Ok(())
 }
 
@@ -1857,6 +1800,7 @@ fn build_box(
     u2: f64,
     v1: f64,
     v2: f64,
+    bulge: Option<&PatchBulge>,
     sdata: &mut SurfaceRangeLocalizeData,
     box_out: &mut BndBox,
 ) -> Result<()> {
@@ -1880,23 +1824,32 @@ fn build_box(
         box_out.add_pnt(&surf.value(u1, p)?);
         box_out.add_pnt(&surf.value(u2, p)?);
     }
-    let mut def = sdata.get_grid_deflection();
-    if nb_u == 0 && nb_v == 0 {
-        let nu = sdata.get_range_u_grid();
-        let nv = sdata.get_range_v_grid();
-        if nu >= 2 && nv >= 2 {
-            let h_u = (sdata.get_u_param(nu) - sdata.get_u_param(1)) / ((nu - 1) as f64);
-            let h_v = (sdata.get_v_param(nv) - sdata.get_v_param(1)) / ((nv - 1) as f64);
-            if h_u > precision::p_confusion() && h_v > precision::p_confusion() {
-                let r = ((u2 - u1) / h_u).max((v2 - v1) / h_v).min(1.0);
-                if r < 1.0 {
-                    box_out.add_pnt(&surf.value(0.5 * (u1 + u2), 0.5 * (v1 + v2))?);
-                    def *= r * r;
-                }
-            }
+    // Departure from OCCT, which lets out every box by one estimate for the whole surface, made from how far that
+    // reaches beyond its points along x, y and z. For a surface that lies askew it is too small, and a patch that the
+    // curve crosses is passed over; for small patches it is much too large.
+    let widest = |from: f64, to: f64, within: &mut dyn Iterator<Item = f64>| {
+        let mut last = from;
+        let mut most: f64 = 0.0;
+        for p in within.chain([to]) {
+            most = most.max(p - last);
+            last = p;
         }
-    }
-    box_out.enlarge(def);
+        most
+    };
+    let steps = [
+        widest(u1, u2, &mut (1..=nb_u).map(|i| sdata.get_u_param_in_frame(i))),
+        widest(v1, v2, &mut (1..=nb_v).map(|j| sdata.get_v_param_in_frame(j))),
+    ];
+    let Some(bulge) = bulge else {
+        let [along_u, along_v] = sdata.get_grid_bend();
+        box_out.enlarge(along_u * steps[0] * steps[0] + along_v * steps[1] * steps[1]);
+        return Ok(());
+    };
+    let [down, up] = bulge.beyond([u1, u2], [v1, v2], steps);
+    let void = |_| Error::Domain("a surface patch without points");
+    let (low, high) = (box_out.corner_min().map_err(void)?, box_out.corner_max().map_err(void)?);
+    box_out.add_pnt(&Pnt::from_xyz(low.xyz() - down));
+    box_out.add_pnt(&Pnt::from_xyz(high.xyz() + up));
     Ok(())
 }
 

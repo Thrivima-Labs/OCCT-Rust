@@ -10,6 +10,7 @@
 
 pub(crate) mod all_roots;
 mod apart;
+pub use apart::PatchBulge;
 pub mod curves_face;
 pub mod exact;
 pub mod intf;
