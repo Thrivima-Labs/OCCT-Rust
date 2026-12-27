@@ -387,19 +387,57 @@ impl RangeSplitter {
         let Ok(sph) = self.surface.sphere() else {
             return Vec::new();
         };
-        let mut step = 0.7
-            * TangentialDeflection::arc_angular_step(
-                sph.radius(),
-                self.face_deflection,
-                params.angle,
-                params.min_size,
-            );
+        let arc_step = TangentialDeflection::arc_angular_step(
+            sph.radius(),
+            self.face_deflection,
+            params.angle,
+            params.min_size,
+        );
+        let step = 0.7 * arc_step;
         let diff_u = (self.range_u.1 - self.range_u.0).abs();
         let diff_v = (self.range_v.1 - self.range_v.0).abs();
-        const MAX_SPHERE_NODES: f64 = 180_000.0;
-        if step > 0.0 && (diff_u / step) * (diff_v / step) > MAX_SPHERE_NODES {
-            step = (diff_u * diff_v / MAX_SPHERE_NODES).sqrt();
+
+        // For huge multi-meter spheres at fine chord tolerance (e.g. R=10m, tol=0.01mm),
+        // the uniform 0.7*arc_step UV grid would generate millions of points and cluster near
+        // poles. Use exact `arc_step` (which already meets `face_deflection`) with cos(v)-scaled
+        // longitude spacing and an upper bound so accuracy and speed both hold.
+        if step > 0.0 && (diff_u / step) * (diff_v / step) > 100_000.0 {
+            const MAX_LARGE_SPHERE_NODES: f64 = 550_000.0;
+            let mut dv_step = arc_step;
+            // Average cos(v) over [range_v.0, range_v.1]: (sin(v1) - sin(v0)) / diff_v.
+            let avg_cos = if diff_v > 1e-9 {
+                ((self.range_v.1.sin() - self.range_v.0.sin()).abs() / diff_v).clamp(0.1, 1.0)
+            } else {
+                self.range_v.0.cos().abs().clamp(0.1, 1.0)
+            };
+            let est_nodes = (diff_u * diff_v * avg_cos) / (dv_step * dv_step);
+            if est_nodes > MAX_LARGE_SPHERE_NODES {
+                dv_step = (diff_u * diff_v * avg_cos / MAX_LARGE_SPHERE_NODES).sqrt();
+            }
+            let nb_v = ((diff_v / dv_step) as i32).max(1);
+            let dv = diff_v / (nb_v + 1) as f64;
+            let v_max = self.range_v.1 - precision::p_confusion();
+            let u_max = self.range_u.1 - precision::p_confusion();
+            let mut shift = false;
+            let mut nodes = Vec::new();
+            let mut pas_v = self.range_v.0 + dv;
+            while pas_v < v_max {
+                let cos_v = pas_v.cos().abs().max(0.05);
+                let du_target = (dv_step / cos_v).min(diff_u * 0.25);
+                let nb_u = ((diff_u / du_target) as i32).max(1);
+                let du = diff_u / (nb_u + 1) as f64;
+                shift = !shift;
+                let d = if shift { 0.5 * du } else { 0.0 };
+                let mut pas_u = self.range_u.0 + d;
+                while pas_u < u_max {
+                    nodes.push(Pnt2d::new(pas_u, pas_v));
+                    pas_u += du;
+                }
+                pas_v += dv;
+            }
+            return nodes;
         }
+
         let compute_step = |range: (f64, f64), s: f64| -> (f64, f64) {
             let diff = range.1 - range.0;
             let step_out = diff / ((diff / s) as i32 + 1) as f64;

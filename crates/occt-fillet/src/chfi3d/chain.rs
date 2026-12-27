@@ -358,6 +358,77 @@ pub(crate) fn expand_fillet_chains(
                     "linear variable-radius fillet on a closed chain requires equal end radii",
                 ));
             }
+            // For an open linear variable-radius chain of 2+ tangent edges (e.g., an intersection
+            // curve split across a seam/midpoint), distribute [r1, r2] linearly by arc length!
+            if !is_closed && chain.len() >= 2 && sp.law == RadiusLaw::Linear {
+                let edge_len = |e: &Edge| -> f64 {
+                    let Ok((Some(c3), t0, t1)) = brep_tool::curve_transformed(e) else {
+                        return 1.0;
+                    };
+                    let n = 32usize;
+                    let mut len = 0.0;
+                    let Ok(mut prev) = c3.d0(t0) else { return 1.0 };
+                    for i in 1..=n {
+                        let t = t0 + (t1 - t0) * (i as f64 / n as f64);
+                        if let Ok(cur) = c3.d0(t) {
+                            len += prev.distance(&cur);
+                            prev = cur;
+                        }
+                    }
+                    len.max(1e-6)
+                };
+                // Determine each edge's walk orientation along `chain[0] -> ... -> chain[m-1]`.
+                let endpoints: Vec<Option<(Vertex, Vertex)>> = chain
+                    .iter()
+                    .map(|e| edge_endpoints_and_tangents(e).map(|(v0, _, v1, _)| (v0, v1)))
+                    .collect();
+                if endpoints.iter().all(|ep| ep.is_some()) {
+                    let mut rev_flags = vec![false; chain.len()];
+                    let (a0, a1) = endpoints[0].as_ref().unwrap();
+                    let (b0, b1) = endpoints[1].as_ref().unwrap();
+                    let mut cur_v = if a1.as_shape().is_same(b0.as_shape())
+                        || a1.as_shape().is_same(b1.as_shape())
+                    {
+                        rev_flags[0] = false;
+                        a1.clone()
+                    } else {
+                        rev_flags[0] = true;
+                        a0.clone()
+                    };
+                    let mut ok_walk = true;
+                    for k in 1..chain.len() {
+                        let (e0, e1) = endpoints[k].as_ref().unwrap();
+                        if e0.as_shape().is_same(cur_v.as_shape()) {
+                            rev_flags[k] = false;
+                            cur_v = e1.clone();
+                        } else if e1.as_shape().is_same(cur_v.as_shape()) {
+                            rev_flags[k] = true;
+                            cur_v = e0.clone();
+                        } else {
+                            ok_walk = false;
+                            break;
+                        }
+                    }
+                    if ok_walk {
+                        let lens: Vec<f64> = chain.iter().map(edge_len).collect();
+                        let total: f64 = lens.iter().sum();
+                        let mut cum = 0.0;
+                        for (k, e) in chain.into_iter().enumerate() {
+                            let ra = sp.r1 + (sp.r2 - sp.r1) * (cum / total);
+                            cum += lens[k];
+                            let rb = sp.r1 + (sp.r2 - sp.r1) * (cum / total);
+                            let (r1_k, r2_k) = if rev_flags[k] { (rb, ra) } else { (ra, rb) };
+                            out.push(FilletEdgeSpec {
+                                edge: e,
+                                r1: r1_k,
+                                r2: r2_k,
+                                ..sp.clone()
+                            });
+                        }
+                        continue;
+                    }
+                }
+            }
             // Keep single-edge variable fillet spec unchanged.
             out.push(sp.clone());
             continue;

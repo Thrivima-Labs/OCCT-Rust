@@ -17,9 +17,10 @@ use occt_brepbuilder::MakeFace;
 use occt_classify::brep_class::FaceClassifier;
 use occt_classify::brep_class3d::SolidClassifier;
 use occt_geom::{
-    Curve, CylindricalSurface, GeomSurface, HSurface, Plane, Surface,
+    Circle, Curve, CylindricalSurface, Ellipse, GeomSurface, HSurface, Plane, SphericalSurface,
+    Surface, SurfaceOfLinearExtrusion,
 };
-use occt_gp::{Ax3, Dir, Pnt, Pnt2d, Vec3};
+use occt_gp::{Ax2, Ax3, Dir, Pnt, Pnt2d, Vec3};
 use occt_gprop::volume_properties;
 use occt_inttools::Context;
 use occt_topo::brep::tool as bt;
@@ -342,7 +343,10 @@ impl RemoveFeatures {
             let surf_opt = bt::surface_transformed(f)
                 .ok()
                 .flatten()
-                .map(|s| (canonize_surface(s), orient_sign));
+                .map(|s| {
+                    let (cs, flip) = canonize_surface(s, f);
+                    (cs, orient_sign * flip)
+                });
             face_surfs.push(surf_opt);
 
             let mut es = Vec::new();
@@ -586,7 +590,11 @@ impl RemoveFeatures {
                     if dot < 0.0 {
                         // Cell lies on the air side of this target surface: allowed ONLY
                         // if this face is an internal partition strictly inside the original solid.
-                        let primary_in = orig_clf.perform(&q, 1.0e-4).is_ok()
+                        // Nudge slightly into the cell (along -n_cf) so boundary faces of
+                        // orig_solid (e.g. kept holes) classify deterministically as Out.
+                        let nudge = (cell_diag * 1.0e-3).clamp(1.0e-4, 1.0e-2);
+                        let q_cell = q.translated(&n_cf.multiplied(-nudge));
+                        let primary_in = orig_clf.perform(&q_cell, 1.0e-4).is_ok()
                             && orig_clf.state() == State::In;
                         if !primary_in {
                             accept = false;
@@ -594,8 +602,9 @@ impl RemoveFeatures {
                         }
                         // Also guard against a single sample landing inside a concave fillet
                         // when the face extends into exterior air.
-                        let any_out = samples[1..].iter().any(|&(sq, _)| {
-                            orig_clf.perform(&sq, 1.0e-4).is_ok()
+                        let any_out = samples[1..].iter().any(|&(sq, sn)| {
+                            let sq_cell = sq.translated(&sn.multiplied(-nudge));
+                            orig_clf.perform(&sq_cell, 1.0e-4).is_ok()
                                 && orig_clf.state() == State::Out
                         });
                         if any_out {
@@ -692,21 +701,148 @@ fn unwrap_surface(surf: &Surface) -> &Surface {
     }
 }
 
-fn canonize_surface(surf: HSurface) -> HSurface {
+fn unwrap_curve(c: &Curve) -> &Curve {
+    match c {
+        Curve::Trimmed(tc) => unwrap_curve(tc.basis_curve().as_ref()),
+        other => other,
+    }
+}
+
+/// Exact recovery of a full `Circle` or `Ellipse` from a 3-pole rational quadratic
+/// Bezier or single-span degree-2 rational BSpline conic arc with `0 < w < 1`.
+fn canonize_conic_curve(c: &Curve) -> Option<Curve> {
+    let (p0, p1, p2, w0, w1, w2) = match unwrap_curve(c) {
+        Curve::Bezier(bz) => {
+            if bz.degree() != 2 || !bz.is_rational() {
+                return None;
+            }
+            let poles = bz.poles();
+            let weights = bz.weights();
+            if poles.len() != 3 || weights.len() != 3 {
+                return None;
+            }
+            (poles[0], poles[1], poles[2], weights[0], weights[1], weights[2])
+        }
+        Curve::BSpline(bs) => {
+            if bs.degree() != 2 || !bs.is_rational() || bs.poles().len() != 3 {
+                return None;
+            }
+            let poles = bs.poles();
+            let weights = bs.weights();
+            if weights.len() != 3 {
+                return None;
+            }
+            (poles[0], poles[1], poles[2], weights[0], weights[1], weights[2])
+        }
+        _ => return None,
+    };
+
+    if !(w0 > 0.0 && w1 > 0.0 && w2 > 0.0) {
+        return None;
+    }
+    let w = w1 / (w0 * w2).sqrt();
+    if !(w > 1.0e-6 && w < 1.0 - 1.0e-6) {
+        return None;
+    }
+    let w2_sq = w * w;
+    let one_m_w2 = 1.0 - w2_sq;
+    let m = Pnt::new(
+        0.5 * (p0.x() + p2.x()),
+        0.5 * (p0.y() + p2.y()),
+        0.5 * (p0.z() + p2.z()),
+    );
+    let mp1 = Vec3::from_points(&p1, &m);
+    let center = m.translated(&mp1.multiplied(w2_sq / one_m_w2));
+
+    let e1 = Vec3::from_points(&p0, &p2).multiplied(0.5 / one_m_w2.sqrt());
+    let e2 = Vec3::from_points(&center, &m).multiplied(1.0 / w);
+    let n_vec = e2.crossed(&e1);
+    let n_dir = Dir::from_vec(n_vec).ok()?;
+
+    let e1_sq = e1.square_magnitude();
+    let e2_sq = e2.square_magnitude();
+    let e12 = e1.dot(&e2);
+    let phi = 0.5 * (2.0 * e12).atan2(e1_sq - e2_sq);
+    let (sp, cp) = phi.sin_cos();
+    let mut a_vec = e1.multiplied(cp).added(&e2.multiplied(sp));
+    let mut b_vec = e1.multiplied(-sp).added(&e2.multiplied(cp));
+    let mut major_r = a_vec.magnitude();
+    let mut minor_r = b_vec.magnitude();
+    if minor_r > major_r {
+        std::mem::swap(&mut a_vec, &mut b_vec);
+        std::mem::swap(&mut major_r, &mut minor_r);
+    }
+    if !(minor_r > 1.0e-9 && major_r > 1.0e-9) {
+        return None;
+    }
+    let x_dir = Dir::from_vec(a_vec).ok()?;
+    let ax2 = Ax2::new(center, n_dir, x_dir).ok()?;
+    if (major_r - minor_r).abs() <= 1.0e-7 * major_r {
+        let r = 0.5 * (major_r + minor_r);
+        Some(Curve::Circle(Circle::new(ax2, r).ok()?))
+    } else {
+        Some(Curve::Ellipse(Ellipse::new(ax2, major_r, minor_r).ok()?))
+    }
+}
+
+/// Compares the geometric normal of `new_surf` against `orig_surf` at a midpoint on `face`
+/// and returns `+1.0` if aligned or `-1.0` if opposite.
+fn normal_alignment_sign(orig_surf: &Surface, new_surf: &Surface, face: &Face) -> f64 {
+    let mut ctx = Context::new();
+    let Ok((u1, u2, v1, v2)) = ctx.uv_bounds(face) else {
+        return 1.0;
+    };
+    if !u1.is_finite() || !u2.is_finite() || !v1.is_finite() || !v2.is_finite() {
+        return 1.0;
+    }
+    let um = 0.5 * (u1 + u2);
+    let vm = 0.5 * (v1 + v2);
+    let Ok(d1) = orig_surf.d1(um, vm) else {
+        return 1.0;
+    };
+    let n_orig = d1.d1u.crossed(&d1.d1v);
+    if n_orig.square_magnitude() < 1.0e-20 {
+        return 1.0;
+    }
+    if let Some((_, n_new)) = surface_dist_and_normal(new_surf, 1.0, d1.p) {
+        if n_orig.dot(&n_new) < 0.0 {
+            return -1.0;
+        }
+    }
+    1.0
+}
+
+fn canonize_surface(surf: HSurface, face: &Face) -> (HSurface, f64) {
+    let orig = surf.clone();
     match unwrap_surface(surf.as_ref()) {
         Surface::LinearExtrusion(les) => {
-            let mut basis = les.basis_curve().as_ref();
-            while let Curve::Trimmed(tc) = basis {
-                basis = tc.basis_curve().as_ref();
-            }
+            let basis = unwrap_curve(les.basis_curve().as_ref());
             let dir = *les.direction();
-            match basis {
+            let owned_conic;
+            let eff_basis = if let Some(c) = canonize_conic_curve(basis) {
+                owned_conic = c;
+                &owned_conic
+            } else {
+                basis
+            };
+            match eff_basis {
                 Curve::Circle(circ) => {
                     if circ.position().direction().is_parallel(&dir, 1.0e-7) {
                         let ax = Ax3::from_pnt_dir(*circ.location(), dir);
                         if let Ok(cyl) = CylindricalSurface::new(ax, circ.radius()) {
-                            return Arc::new(Surface::Cylinder(cyl));
+                            let ns: HSurface = Arc::new(Surface::Cylinder(cyl));
+                            let flip = normal_alignment_sign(orig.as_ref(), ns.as_ref(), face);
+                            return (ns, flip);
                         }
+                    }
+                }
+                Curve::Ellipse(ell) => {
+                    if ell.position().direction().is_parallel(&dir, 1.0e-7) {
+                        let ns: HSurface = Arc::new(Surface::LinearExtrusion(
+                            SurfaceOfLinearExtrusion::new(Arc::new(Curve::Ellipse(*ell)), dir),
+                        ));
+                        let flip = normal_alignment_sign(orig.as_ref(), ns.as_ref(), face);
+                        return (ns, flip);
                     }
                 }
                 Curve::Line(line) => {
@@ -714,47 +850,76 @@ fn canonize_surface(surf: HSurface) -> HSurface {
                     let n_vec = Vec3::from_dir(&b_dir).crossed(&Vec3::from_dir(&dir));
                     if let Ok(n_dir) = Dir::from_vec(n_vec) {
                         let ax = Ax3::from_pnt_dir(*line.position().location(), n_dir);
-                        return Arc::new(Surface::Plane(Plane::new(ax)));
+                        let ns: HSurface = Arc::new(Surface::Plane(Plane::new(ax)));
+                        let flip = normal_alignment_sign(orig.as_ref(), ns.as_ref(), face);
+                        return (ns, flip);
                     }
                 }
                 _ => {}
             }
-            surf
+            (surf, 1.0)
         }
         Surface::Revolution(rs) => {
-            let mut basis = rs.basis_curve().as_ref();
-            while let Curve::Trimmed(tc) = basis {
-                basis = tc.basis_curve().as_ref();
-            }
-            if let Curve::Line(line) = basis {
-                let dir = *rs.axis().direction();
-                let b_dir = *line.position().direction();
-                if b_dir.is_parallel(&dir, 1.0e-7) {
-                    let loc = *rs.axis().location();
-                    let r = line.lin().distance(&loc);
-                    if r > 1.0e-9 {
-                        let ax = Ax3::from_pnt_dir(loc, dir);
-                        if let Ok(cyl) = CylindricalSurface::new(ax, r) {
-                            return Arc::new(Surface::Cylinder(cyl));
+            let basis = unwrap_curve(rs.basis_curve().as_ref());
+            let owned_conic;
+            let eff_basis = if let Some(c) = canonize_conic_curve(basis) {
+                owned_conic = c;
+                &owned_conic
+            } else {
+                basis
+            };
+            match eff_basis {
+                Curve::Line(line) => {
+                    let dir = *rs.axis().direction();
+                    let b_dir = *line.position().direction();
+                    if b_dir.is_parallel(&dir, 1.0e-7) {
+                        let loc = *rs.axis().location();
+                        let r = line.lin().distance(&loc);
+                        if r > 1.0e-9 {
+                            let ax = Ax3::from_pnt_dir(loc, dir);
+                            if let Ok(cyl) = CylindricalSurface::new(ax, r) {
+                                let ns: HSurface = Arc::new(Surface::Cylinder(cyl));
+                                let flip = normal_alignment_sign(orig.as_ref(), ns.as_ref(), face);
+                                return (ns, flip);
+                            }
                         }
                     }
                 }
+                Curve::Circle(circ) => {
+                    let ax_dir = *rs.axis().direction();
+                    let c_dir = *circ.position().direction();
+                    let ax_lin = occt_gp::Lin::new(rs.axis());
+                    if c_dir.is_normal(&ax_dir, 1.0e-6)
+                        && ax_lin.distance(circ.location()) < 1.0e-5
+                    {
+                        let ax3 = Ax3::from_pnt_dir(*circ.location(), ax_dir);
+                        if let Ok(sph) = SphericalSurface::new(ax3, circ.radius()) {
+                            let ns: HSurface = Arc::new(Surface::Sphere(sph));
+                            let flip = normal_alignment_sign(orig.as_ref(), ns.as_ref(), face);
+                            return (ns, flip);
+                        }
+                    }
+                }
+                _ => {}
             }
-            surf
+            (surf, 1.0)
         }
-        _ => surf,
+        _ => (surf, 1.0),
     }
 }
 
 fn is_analytic_surface(surf: &Surface) -> bool {
-    matches!(
-        unwrap_surface(surf),
+    match unwrap_surface(surf) {
         Surface::Plane(_)
-            | Surface::Cylinder(_)
-            | Surface::Cone(_)
-            | Surface::Sphere(_)
-            | Surface::Torus(_)
-    )
+        | Surface::Cylinder(_)
+        | Surface::Cone(_)
+        | Surface::Sphere(_)
+        | Surface::Torus(_) => true,
+        Surface::LinearExtrusion(les) => {
+            matches!(unwrap_curve(les.basis_curve().as_ref()), Curve::Ellipse(_))
+        }
+        _ => false,
+    }
 }
 
 fn build_closed_sphere_solid(surf: &HSurface, tol: f64) -> Option<Shape> {
@@ -848,6 +1013,52 @@ fn surface_dist_and_normal(surf: &Surface, orient_sign: f64, p: Pnt) -> Option<(
             let sgn = orient_sign * if ax.direct() { 1.0 } else { -1.0 };
             Some(((tr - tor.minor_radius()) * sgn, e_t.multiplied(sgn)))
         }
+        Surface::LinearExtrusion(les) => {
+            let Curve::Ellipse(ell) = unwrap_curve(les.basis_curve().as_ref()) else {
+                return None;
+            };
+            let ax = ell.position();
+            let a = ell.major_radius();
+            let b = ell.minor_radius();
+            let xd = Vec3::from_dir(ax.x_direction());
+            let yd = Vec3::from_dir(ax.y_direction());
+            let v = Vec3::from_points(ax.location(), &p);
+            let px = v.dot(&xd);
+            let py = v.dot(&yd);
+            let mut t = (py / b).atan2(px / a);
+            for _ in 0..8 {
+                let (st, ct) = t.sin_cos();
+                let dx = a * ct - px;
+                let dy = b * st - py;
+                let fp = -a * st * dx + b * ct * dy;
+                let fpp = -a * ct * dx + a * a * st * st - b * st * dy + b * b * ct * ct;
+                if fpp.abs() < 1.0e-18 {
+                    break;
+                }
+                let dt = fp / fpp;
+                t -= dt;
+                if dt.abs() < 1.0e-12 {
+                    break;
+                }
+            }
+            let (st, ct) = t.sin_cos();
+            let ex = a * ct;
+            let ey = b * st;
+            let mut n2 = xd.multiplied(ct / a).added(&yd.multiplied(st / b));
+            if n2.normalize().is_err() {
+                return None;
+            }
+            let dir_sgn = if Vec3::from_dir(ax.direction()).dot(&Vec3::from_dir(les.direction())) >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let sgn = orient_sign * dir_sgn;
+            let sd_out = (px - ex) * (ct / a) + (py - ey) * (st / b);
+            let inv_n = 1.0 / ((ct / a).powi(2) + (st / b).powi(2)).sqrt();
+            let sd = (sd_out * inv_n) * sgn;
+            Some((sd, n2.multiplied(sgn)))
+        }
         _ => None,
     }
 }
@@ -921,6 +1132,46 @@ fn surfaces_coincident(a: &Surface, sa: f64, b: &Surface, sb: f64) -> bool {
                 && (t1.minor_radius() - t2.minor_radius()).abs() < 1.0e-5
                 && (sg1 - sg2).abs() < 1.0e-5
         }
+        (Surface::LinearExtrusion(l1), Surface::LinearExtrusion(l2)) => {
+            let (Curve::Ellipse(e1), Curve::Ellipse(e2)) = (
+                unwrap_curve(l1.basis_curve().as_ref()),
+                unwrap_curve(l2.basis_curve().as_ref()),
+            ) else {
+                return false;
+            };
+            let d1 = Vec3::from_dir(l1.direction());
+            let d2 = Vec3::from_dir(l2.direction());
+            if d1.dot(&d2).abs() < 1.0 - 1.0e-6 {
+                return false;
+            }
+            if (e1.major_radius() - e2.major_radius()).abs() > 1.0e-5
+                || (e1.minor_radius() - e2.minor_radius()).abs() > 1.0e-5
+            {
+                return false;
+            }
+            let x1 = Vec3::from_dir(e1.position().x_direction());
+            let x2 = Vec3::from_dir(e2.position().x_direction());
+            if x1.dot(&x2).abs() < 1.0 - 1.0e-6 {
+                return false;
+            }
+            let dv = Vec3::from_points(e1.location(), e2.location());
+            if dv.subtracted(&d1.multiplied(dv.dot(&d1))).magnitude() > 1.0e-5 {
+                return false;
+            }
+            let s1 = sa
+                * if Vec3::from_dir(e1.position().direction()).dot(&d1) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+            let s2 = sb
+                * if Vec3::from_dir(e2.position().direction()).dot(&d2) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+            (s1 - s2).abs() < 1.0e-5
+        }
         _ => false,
     }
 }
@@ -990,6 +1241,18 @@ fn make_enlarged_face(surf: &HSurface, bbox: &BndBox, tol: f64) -> Option<Face> 
             .face_result()
             .ok()
             .cloned(),
+        Surface::LinearExtrusion(les) => {
+            let Curve::Ellipse(ell) = unwrap_curve(les.basis_curve().as_ref()) else {
+                return None;
+            };
+            let v = Vec3::from_points(ell.location(), &center);
+            let vc = v.dot(&Vec3::from_dir(les.direction()));
+            MakeFace::surface_bounds(surf, 0.0, TAU, vc - span, vc + span, tol)
+                .ok()?
+                .face_result()
+                .ok()
+                .cloned()
+        }
         _ => None,
     }
 }
@@ -1111,7 +1374,10 @@ fn record_history(
             bt::surface_transformed(rf)
                 .ok()
                 .flatten()
-                .map(|s| (canonize_surface(s), sgn))
+                .map(|s| {
+                    let (cs, flip) = canonize_surface(s, rf);
+                    (cs, sgn * flip)
+                })
         })
         .collect();
 

@@ -1,13 +1,23 @@
 //! Port of OCCT 8.0.2 `ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_Section.{hxx,cxx}`.
 //! Licensed under LGPL-2.1-only WITH OCCT-exception-1.0.
 
+use std::sync::Arc;
+
+use occt_bnd::brep_bnd_lib;
+use occt_bnd::BndBox;
 use occt_bopds::{PaveFiller, SectionAttribute};
-use occt_topo::Shape;
+use occt_brepbuilder::MakeFace;
+use occt_geom::{Plane, Surface};
+use occt_gp::{Pnt, Vec3};
+use occt_topo::brep::tool as brep_tool;
+use occt_topo::{Builder as BRepBuilder, Shape, ShapeEnum};
 
 use crate::bopalgo::Section as AlgoSection;
 use crate::brepalgoapi::algo::{AlgoState, Built};
+use crate::brepalgoapi::common::Common;
 use crate::error::{BopAlertKind, BopReport};
 use crate::history::History;
+use crate::shape_ext::{map_shapes_and_ancestors, IndexedDataMap, ShapeExt, ShapeKey};
 
 /// Section curve/vertex intersection API wrapper (`BRepAlgoAPI_Section`).
 pub struct SectionApi {
@@ -145,5 +155,76 @@ impl SectionApi {
 
     pub fn history(&self) -> Option<&History> {
         self.history.as_ref()
+    }
+
+    /// Computes the closed boundary edges of the 2D planar cross-section `solid ∩ plane`.
+    ///
+    /// Unlike raw surface-surface `SectionApi` (which also keeps internal crease edges
+    /// where the plane lies partially in a face of the solid and partially cuts through it),
+    /// this computes the planar common region via `Common(solid, bounded_plane)` and keeps
+    /// only the outer/hole boundary edges (edges incident to an odd number of planar faces).
+    pub fn planar_section_boundary(solid: &Shape, plane: &Plane, tol: f64) -> Option<Shape> {
+        let mut bbox = BndBox::new();
+        brep_bnd_lib::add(solid, &mut bbox, false).ok()?;
+        let (xmin, ymin, zmin, xmax, ymax, zmax) = bbox.get().ok()?;
+        let pln = plane.pln();
+        let ax = pln.position();
+        let o = ax.location();
+        let xd = Vec3::from_xyz(ax.x_direction().xyz());
+        let yd = Vec3::from_xyz(ax.y_direction().xyz());
+        let mut umin = f64::INFINITY;
+        let mut umax = f64::NEG_INFINITY;
+        let mut vmin = f64::INFINITY;
+        let mut vmax = f64::NEG_INFINITY;
+        for &x in &[xmin, xmax] {
+            for &y in &[ymin, ymax] {
+                for &z in &[zmin, zmax] {
+                    let v = Vec3::from_points(o, &Pnt::new(x, y, z));
+                    let u = v.dot(&xd);
+                    let w = v.dot(&yd);
+                    umin = umin.min(u);
+                    umax = umax.max(u);
+                    vmin = vmin.min(w);
+                    vmax = vmax.max(w);
+                }
+            }
+        }
+        let diag = ((xmax - xmin).powi(2) + (ymax - ymin).powi(2) + (zmax - zmin).powi(2)).sqrt();
+        let pad = (diag * 0.5).max(10.0);
+        let surf = Arc::new(Surface::Plane(*plane));
+        let plane_face = MakeFace::surface_bounds(&surf, umin - pad, umax + pad, vmin - pad, vmax + pad, tol)
+            .ok()?
+            .face_result()
+            .ok()?
+            .clone();
+
+        let common = Common::new(solid.clone(), plane_face.into_shape());
+        if !common.is_done() {
+            return None;
+        }
+        let res = common.shape();
+        let mut ef: IndexedDataMap<ShapeKey, Vec<Shape>> = IndexedDataMap::new();
+        map_shapes_and_ancestors(res, ShapeEnum::Edge, ShapeEnum::Face, &mut ef);
+        let bb = BRepBuilder;
+        let out = bb.make_compound().into_shape();
+        for i in 0..ef.len() {
+            let (ek, faces) = ef.get_index(i).unwrap();
+            if let Some(e) = ek.0.as_edge() {
+                if brep_tool::degenerated(&e) {
+                    continue;
+                }
+            }
+            let mut distinct: Vec<ShapeKey> = Vec::with_capacity(faces.len());
+            for f in faces {
+                let fk = ShapeKey(f.clone());
+                if !distinct.contains(&fk) {
+                    distinct.push(fk);
+                }
+            }
+            if distinct.len() % 2 == 1 {
+                let _ = bb.add(&out, &ek.0);
+            }
+        }
+        Some(out)
     }
 }
