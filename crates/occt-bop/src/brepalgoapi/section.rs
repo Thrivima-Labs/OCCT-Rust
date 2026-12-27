@@ -164,8 +164,15 @@ impl SectionApi {
     /// this computes the planar common region via `Common(solid, bounded_plane)` and keeps
     /// only the outer/hole boundary edges (edges incident to an odd number of planar faces).
     pub fn planar_section_boundary(solid: &Shape, plane: &Plane, tol: f64) -> Option<Shape> {
+        let bb = BRepBuilder;
+        if !occt_topo::Explorer::find(solid, ShapeEnum::Solid).more() {
+            return Some(bb.make_compound().into_shape());
+        }
         let mut bbox = BndBox::new();
         brep_bnd_lib::add(solid, &mut bbox, false).ok()?;
+        if bbox.is_void() {
+            return Some(bb.make_compound().into_shape());
+        }
         let (xmin, ymin, zmin, xmax, ymax, zmax) = bbox.get().ok()?;
         let pln = plane.pln();
         let ax = pln.position();
@@ -226,5 +233,51 @@ impl SectionApi {
             }
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Fuse;
+    use occt_gp::{Ax2, Dir};
+    use occt_gprop::brep_gprop;
+    use occt_prim::api::MakeBox;
+    use occt_topo::Explorer;
+
+    #[test]
+    fn planar_section_boundary_empty_and_step_ledge() {
+        let plane = Plane::from_pnt_dir(Pnt::new(0.0, 0.0, 5.0), Dir::new(0.0, 0.0, 1.0).unwrap());
+
+        // Empty compound returns empty compound (not None).
+        let empty = BRepBuilder.make_compound().into_shape();
+        let sec_empty = SectionApi::planar_section_boundary(&empty, &plane, 1e-7).unwrap();
+        assert!(!Explorer::find(&sec_empty, ShapeEnum::Edge).more());
+
+        // Stepped solid: 20x20x5 base + 10x20x5 upper block, sectioned at ledge z=5.
+        // Outer boundary is the full 20x20 square (perimeter 80), with internal crease dropped.
+        let base = MakeBox::new(20.0, 20.0, 5.0).solid().unwrap().into_shape();
+        let top = MakeBox::from_axes(
+            Ax2::new(
+                Pnt::new(0.0, 0.0, 5.0),
+                Dir::new(0.0, 0.0, 1.0).unwrap(),
+                Dir::new(1.0, 0.0, 0.0).unwrap(),
+            )
+            .unwrap(),
+            10.0,
+            20.0,
+            5.0,
+        )
+        .solid()
+        .unwrap()
+        .into_shape();
+        let step = Fuse::new(base, top).shape().clone();
+        let sec = SectionApi::planar_section_boundary(&step, &plane, 1e-7).unwrap();
+        let props = brep_gprop::linear_properties(&sec, false).unwrap();
+        assert!(
+            (props.mass() - 80.0).abs() < 1e-6,
+            "expected perimeter 80.0, got {}",
+            props.mass()
+        );
     }
 }
