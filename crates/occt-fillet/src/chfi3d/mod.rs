@@ -24,6 +24,7 @@ pub mod fil_builder;
 pub(crate) mod general_builder;
 pub(crate) mod mitre_chamfer;
 pub(crate) mod polyhedron_fillet;
+pub(crate) mod rim_loop;
 pub(crate) mod rolling_ball;
 pub mod solid_builder;
 pub(crate) mod spline_blends;

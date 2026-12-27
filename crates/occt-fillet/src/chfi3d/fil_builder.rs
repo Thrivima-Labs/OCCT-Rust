@@ -388,7 +388,8 @@ impl ChFi3dFilBuilder {
             }
         };
 
-        let built = build_fillet(&self.base.my_shape, &expanded).or_else(|e| {
+        let pre = crate::chfi3d::spline_blends::try_pre_fillet(&self.base.my_shape, &expanded);
+        let built = pre.map_or_else(|| build_fillet(&self.base.my_shape, &expanded), Ok).or_else(|e| {
             crate::chfi3d::spline_blends::try_fallback_fillet(&self.base.my_shape, &expanded)
                 .map_err(|_| e)
         });
