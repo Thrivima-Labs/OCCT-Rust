@@ -283,8 +283,54 @@ impl Delaun {
     }
 
     pub fn add_vertices(&mut self, vertices: &mut [usize]) {
-        heap_sort_vertices(&self.mesh_data, vertices);
-        self.create_triangles_on_new_vertices(vertices);
+        if vertices.len() <= 8_000 {
+            heap_sort_vertices(&self.mesh_data, vertices);
+            self.create_triangles_on_new_vertices(vertices);
+            return;
+        }
+        // Geometric wave insertion for large interior point clouds: sorting strictly by X
+        // creates O(N) domain-spanning skinny triangles that flood CircleTool. Seeding a
+        // spatially uniform coarse subset first shrinks all circumcircles before regridding
+        // CircleTool, making the remaining insertions O(1) per vertex.
+        let n = vertices.len();
+        let target1 = 1024usize;
+        let thresh1 = ((target1 as u64) << 32) / (n as u64).max(1);
+        let mut wave1 = Vec::with_capacity(target1 * 2);
+        let mut rest = Vec::with_capacity(n);
+        for (i, &v) in vertices.iter().enumerate() {
+            let h = (i as u64).wrapping_mul(2654435761) & 0xffff_ffff;
+            if h < thresh1 {
+                wave1.push(v);
+            } else {
+                rest.push(v);
+            }
+        }
+        self.insert_vertices_raw(&wave1);
+        let side = (((self.mesh_data.nb_nodes() + rest.len()) as f64)
+            .sqrt()
+            .ceil() as i32)
+            .clamp(32, 256);
+        self.circles.regrid(side, side);
+        if rest.len() > 32_000 {
+            let target2 = 8192usize;
+            let thresh2 = ((target2 as u64) << 32) / (rest.len() as u64).max(1);
+            let mut wave2 = Vec::with_capacity(target2 * 2);
+            let mut wave3 = Vec::with_capacity(rest.len());
+            for (i, &v) in rest.iter().enumerate() {
+                let h = (i as u64).wrapping_mul(2246822519) & 0xffff_ffff;
+                if h < thresh2 {
+                    wave2.push(v);
+                } else {
+                    wave3.push(v);
+                }
+            }
+            self.insert_vertices_raw(&wave2);
+            self.circles.regrid(side, side);
+            self.insert_vertices_raw(&wave3);
+        } else {
+            self.insert_vertices_raw(&rest);
+        }
+        self.process_constraints();
     }
 
     pub fn process_constraints(&mut self) {
@@ -388,6 +434,11 @@ impl Delaun {
     }
 
     fn create_triangles_on_new_vertices(&mut self, vertex_indices: &[usize]) {
+        self.insert_vertices_raw(vertex_indices);
+        self.process_constraints();
+    }
+
+    fn insert_vertices_raw(&mut self, vertex_indices: &[usize]) {
         let (tol_u, tol_v) = self.mesh_data.data().get_tolerance();
         let sq_tol = tol_u * tol_u + tol_v * tol_v;
 
@@ -421,37 +472,60 @@ impl Delaun {
             }
 
             if tri_id > 0 {
-                self.delete_triangle(tri_id, &mut loop_edges);
+                if circles_list.len() <= 16 {
+                    self.delete_triangle(tri_id, &mut loop_edges);
 
-                let mut is_modify = true;
-                while is_modify && !circles_list.is_empty() {
-                    is_modify = false;
-                    let mut remove_pos = None;
-                    for (pos, &cid) in circles_list.iter().enumerate() {
-                        let elem = self.mesh_data.get_element(cid);
-                        if elem.movability == DegreeOfFreedom::Deleted {
-                            continue;
+                    let mut is_modify = true;
+                    while is_modify && !circles_list.is_empty() {
+                        is_modify = false;
+                        let mut remove_pos = None;
+                        for (pos, &cid) in circles_list.iter().enumerate() {
+                            let elem = self.mesh_data.get_element(cid);
+                            if elem.movability == DegreeOfFreedom::Deleted {
+                                continue;
+                            }
+                            if loop_edges.contains_key(&elem.edges[0])
+                                || loop_edges.contains_key(&elem.edges[1])
+                                || loop_edges.contains_key(&elem.edges[2])
+                            {
+                                is_modify = true;
+                                self.delete_triangle(cid, &mut loop_edges);
+                                remove_pos = Some(pos);
+                                break;
+                            }
                         }
-                        if loop_edges.contains_key(&elem.edges[0])
-                            || loop_edges.contains_key(&elem.edges[1])
-                            || loop_edges.contains_key(&elem.edges[2])
-                        {
-                            is_modify = true;
-                            self.delete_triangle(cid, &mut loop_edges);
-                            remove_pos = Some(pos);
-                            break;
+                        if let Some(pos) = remove_pos {
+                            circles_list.remove(pos);
                         }
                     }
-                    if let Some(pos) = remove_pos {
-                        circles_list.remove(pos);
+                } else {
+                    // O(K) BFS connected-component cavity deletion (equivalent to the O(K^2) loop
+                    // above, avoiding quadratic blowup on co-circular / high-density boundaries).
+                    let mut cand: std::collections::HashSet<usize> =
+                        circles_list.into_iter().collect();
+                    let first_edges = self.mesh_data.get_element(tri_id).edges;
+                    self.delete_triangle(tri_id, &mut loop_edges);
+                    let mut edge_queue: VecDeque<usize> = first_edges.into_iter().collect();
+                    while let Some(eid) = edge_queue.pop_front() {
+                        let pair = *self.mesh_data.elements_connected_to(eid);
+                        for k in 1..=pair.extent() {
+                            let adj = pair.index(k) as usize;
+                            if cand.remove(&adj) {
+                                let elem = *self.mesh_data.get_element(adj);
+                                if elem.movability != DegreeOfFreedom::Deleted {
+                                    self.delete_triangle(adj, &mut loop_edges);
+                                    for ne in elem.edges {
+                                        edge_queue.push_back(ne);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
                 self.create_triangles(vidx, &mut loop_edges);
             }
         }
-
-        self.process_constraints();
     }
 
     fn get_edges_by_type(&self, edge_type: DegreeOfFreedom) -> BTreeSet<usize> {

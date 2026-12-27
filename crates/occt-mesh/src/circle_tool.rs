@@ -122,6 +122,10 @@ pub struct CircleTool {
     selector: CircleInspector,
     face_min: XY,
     face_max: XY,
+    cell_size: (f64, f64),
+    /// Circles whose clamped bounding box spans many cells (e.g. super-triangle faces):
+    /// kept in a single compact list rather than flooding every grid cell.
+    huge_circles: Vec<usize>,
 }
 
 impl CircleTool {
@@ -132,6 +136,8 @@ impl CircleTool {
             selector: CircleInspector::new(tol, reserved_size.max(64)),
             face_min: XY::new(0.0, 0.0),
             face_max: XY::new(0.0, 0.0),
+            cell_size: (10.0, 10.0),
+            huge_circles: Vec::new(),
         }
     }
 
@@ -141,7 +147,9 @@ impl CircleTool {
     }
 
     pub fn set_cell_size(&mut self, size_u: f64, size_v: f64) {
+        self.cell_size = (size_u, size_v);
         self.cell_filter.reset_sizes(&[size_u, size_v]);
+        self.huge_circles.clear();
     }
 
     /// `BRepMesh_CircleTool::MakeCircle`.
@@ -178,16 +186,27 @@ impl CircleTool {
         Some((loc, radius))
     }
 
-    fn bind_raw(&mut self, index: usize, loc: XY, radius: f64) {
-        let circle = Circle::new(loc, radius);
+    fn insert_circle_box(&mut self, index: usize, loc: XY, radius: f64) {
         let max_x = (loc.x() + radius).min(self.face_max.x());
         let min_x = (loc.x() - radius).max(self.face_min.x());
         let max_y = (loc.y() + radius).min(self.face_max.y());
         let min_y = (loc.y() - radius).max(self.face_min.y());
-        let min_p = XY::new(min_x, min_y);
-        let max_p = XY::new(max_x, max_y);
-        self.cell_filter.add_box(index, &min_p, &max_p);
+        let (cu, cv) = self.cell_size;
+        let span_x = if cu > 0.0 { ((max_x - min_x) / cu).ceil().max(1.0) } else { 1.0 };
+        let span_y = if cv > 0.0 { ((max_y - min_y) / cv).ceil().max(1.0) } else { 1.0 };
+        if span_x * span_y > 64.0 {
+            self.huge_circles.push(index);
+        } else {
+            let min_p = XY::new(min_x, min_y);
+            let max_p = XY::new(max_x, max_y);
+            self.cell_filter.add_box(index, &min_p, &max_p);
+        }
+    }
+
+    fn bind_raw(&mut self, index: usize, loc: XY, radius: f64) {
+        let circle = Circle::new(loc, radius);
         self.selector.bind(index, circle);
+        self.insert_circle_box(index, loc, radius);
     }
 
     pub fn bind_triangle(&mut self, index: usize, p1: &XY, p2: &XY, p3: &XY) -> bool {
@@ -206,9 +225,41 @@ impl CircleTool {
         }
     }
 
+    /// Re-bucket all live circumcircles into a finer `(cells_u, cells_v)` grid when node count
+    /// outgrows the initial boundary-only cell estimate (keeps `select` O(1) on huge faces).
+    pub fn regrid(&mut self, cells_u: i32, cells_v: i32) {
+        let dx = self.face_max.x() - self.face_min.x();
+        let dy = self.face_max.y() - self.face_min.y();
+        if dx <= 0.0 || dy <= 0.0 || cells_u < 2 || cells_v < 2 {
+            return;
+        }
+        let su = dx / cells_u as f64;
+        let sv = dy / cells_v as f64;
+        self.cell_size = (su, sv);
+        self.cell_filter.reset_sizes(&[su, sv]);
+        self.huge_circles.clear();
+        let circles: Vec<(usize, XY, f64)> = self
+            .selector
+            .circles
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| {
+                let r = c.radius();
+                (r > 0.0).then_some((idx, *c.location(), r))
+            })
+            .collect();
+        for (idx, loc, r) in circles {
+            self.insert_circle_box(idx, loc, r);
+        }
+    }
+
     pub fn select(&mut self, point: &XY) -> Vec<usize> {
         self.selector.set_point(*point);
         self.cell_filter.inspect(point, &mut self.selector);
+        if !self.huge_circles.is_empty() {
+            let sel = &mut self.selector;
+            self.huge_circles.retain(|&idx| sel.inspect(&idx) == Action::Keep);
+        }
         self.selector.shot_circles().to_vec()
     }
 }

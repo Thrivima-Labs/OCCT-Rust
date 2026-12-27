@@ -457,11 +457,16 @@ fn update_edge_on_plane(f: &Face, e: &Edge) -> Result<()> {
 
 /// Lightweight port of `GeomLib_IsPlanarSurface` for surfaces produced by `GeomFill_Sweep`.
 fn check_planar_surface(s: &HSurface, tol: f64) -> Option<Pln> {
+    use occt_gp::precision::is_infinite;
     match s.as_ref() {
         Surface::Plane(pl) => Some(pl.pln()),
+        Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) | Surface::Torus(_) => None,
         Surface::Revolution(rev) => {
             let ga = GeomAdaptorSurface::new(s).ok()?;
             let (u1, u2, v1, v2) = ga.bounds();
+            if is_infinite(u1) || is_infinite(u2) || is_infinite(v1) || is_infinite(v2) {
+                return None;
+            }
             let mut d1 = ga.d1((u1 + u2) * 0.5, (v1 + v2) * 0.5).ok()?;
             if d1.d1u.magnitude() <= 1e-16 || d1.d1v.magnitude() <= 1e-16 {
                 let nu = (u1 + u2) * 0.5 + (u2 - u1) * 0.1;
@@ -498,44 +503,73 @@ fn check_planar_surface(s: &HSurface, tol: f64) -> Option<Pln> {
             Some(pl)
         }
         Surface::RectangularTrimmed(rt) => {
-            if let Surface::Revolution(rev) = rt.basis_surface().as_ref() {
-                let ga = GeomAdaptorSurface::new(s).ok()?;
-                let (u1, u2, v1, v2) = ga.bounds();
-                let mut d1 = ga.d1((u1 + u2) * 0.5, (v1 + v2) * 0.5).ok()?;
-                if d1.d1u.magnitude() <= 1e-16 || d1.d1v.magnitude() <= 1e-16 {
-                    let nu = (u1 + u2) * 0.5 + (u2 - u1) * 0.1;
-                    let nv = (v1 + v2) * 0.5 + (v2 - v1) * 0.1;
-                    d1 = ga.d1(nu, nv).ok()?;
-                }
-                let dn = d1.d1u.crossed(&d1.d1v);
-                if dn.magnitude() <= 1.0e-7 {
-                    return None;
-                }
-                let mut dir = *rev.axis().direction();
-                let mut ang = Vec3::from_xyz(dir.xyz()).angle(&dn).ok()?;
-                if ang > std::f64::consts::FRAC_PI_2 {
-                    ang = std::f64::consts::PI - ang;
-                    dir = dir.reversed();
-                }
-                if ang >= 0.1 {
-                    return None;
-                }
-                let du_dir = Dir::from_vec(d1.d1u).ok()?;
-                let mut axe = Ax3::from_pnt_dir(d1.p, dir);
-                let _ = axe.set_x_direction(&du_dir);
-                let pl = Pln::new(axe);
-                let c_iso: HCurve = Arc::new(s.u_iso(u1).ok()?);
-                let eff_tol = if tol <= 0.0 { confusion() } else { tol };
-                for i in 0..=10 {
-                    let t = v1 + (v2 - v1) * (i as f64 / 10.0);
-                    let p = c_iso.value(t).ok()?;
-                    if pl.distance(&p) > eff_tol {
+            match rt.basis_surface().as_ref() {
+                Surface::Plane(pl) => Some(pl.pln()),
+                Surface::Cylinder(_)
+                | Surface::Cone(_)
+                | Surface::Sphere(_)
+                | Surface::Torus(_) => None,
+                Surface::Revolution(rev) => {
+                    let ga = GeomAdaptorSurface::new(s).ok()?;
+                    let (u1, u2, v1, v2) = ga.bounds();
+                    if is_infinite(u1) || is_infinite(u2) || is_infinite(v1) || is_infinite(v2) {
                         return None;
                     }
+                    let mut d1 = ga.d1((u1 + u2) * 0.5, (v1 + v2) * 0.5).ok()?;
+                    if d1.d1u.magnitude() <= 1e-16 || d1.d1v.magnitude() <= 1e-16 {
+                        let nu = (u1 + u2) * 0.5 + (u2 - u1) * 0.1;
+                        let nv = (v1 + v2) * 0.5 + (v2 - v1) * 0.1;
+                        d1 = ga.d1(nu, nv).ok()?;
+                    }
+                    let dn = d1.d1u.crossed(&d1.d1v);
+                    if dn.magnitude() <= 1.0e-7 {
+                        return None;
+                    }
+                    let mut dir = *rev.axis().direction();
+                    let mut ang = Vec3::from_xyz(dir.xyz()).angle(&dn).ok()?;
+                    if ang > std::f64::consts::FRAC_PI_2 {
+                        ang = std::f64::consts::PI - ang;
+                        dir = dir.reversed();
+                    }
+                    if ang >= 0.1 {
+                        return None;
+                    }
+                    let du_dir = Dir::from_vec(d1.d1u).ok()?;
+                    let mut axe = Ax3::from_pnt_dir(d1.p, dir);
+                    let _ = axe.set_x_direction(&du_dir);
+                    let pl = Pln::new(axe);
+                    let c_iso: HCurve = Arc::new(s.u_iso(u1).ok()?);
+                    let eff_tol = if tol <= 0.0 { confusion() } else { tol };
+                    for i in 0..=10 {
+                        let t = v1 + (v2 - v1) * (i as f64 / 10.0);
+                        let p = c_iso.value(t).ok()?;
+                        if pl.distance(&p) > eff_tol {
+                            return None;
+                        }
+                    }
+                    Some(pl)
                 }
-                Some(pl)
-            } else {
-                check_planar_surface(rt.basis_surface(), tol)
+                Surface::BSpline(_) | Surface::Bezier(_) => {
+                    check_planar_surface(rt.basis_surface(), tol)
+                }
+                _ => {
+                    let ga = GeomAdaptorSurface::new(s).ok()?;
+                    let (u1, u2, v1, v2) = ga.bounds();
+                    if is_infinite(u1) || is_infinite(u2) || is_infinite(v1) || is_infinite(v2) {
+                        return None;
+                    }
+                    let mut pts = Vec::with_capacity(25);
+                    for i in 0..5 {
+                        let u = u1 + (u2 - u1) * (i as f64 / 4.0);
+                        for j in 0..5 {
+                            let v = v1 + (v2 - v1) * (j as f64 / 4.0);
+                            if let Ok(p) = ga.value(u, v) {
+                                pts.push(p);
+                            }
+                        }
+                    }
+                    fit_plane_to_points(&pts, tol)
+                }
             }
         }
         Surface::BSpline(bs) => {
@@ -555,7 +589,7 @@ fn check_planar_surface(s: &HSurface, tol: f64) -> Option<Pln> {
         _ => {
             let ga = GeomAdaptorSurface::new(s).ok()?;
             let (u1, u2, v1, v2) = ga.bounds();
-            if !u1.is_finite() || !u2.is_finite() || !v1.is_finite() || !v2.is_finite() {
+            if is_infinite(u1) || is_infinite(u2) || is_infinite(v1) || is_infinite(v2) {
                 return None;
             }
             let mut pts = Vec::with_capacity(25);

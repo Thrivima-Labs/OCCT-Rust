@@ -5,9 +5,14 @@ use occt_bnd::geom_bnd_lib;
 use occt_bnd::BndBox;
 use occt_brepadaptor::CurveAdaptor;
 use occt_geom::{CurveType, GeomAdaptorCurve};
-use occt_gp::precision;
+use occt_gp::{precision, Pnt, TrsfForm};
 
 use crate::error::Result;
+
+/// An edge with a curve of its own that its location moves.
+fn is_moved(c: &CurveAdaptor) -> bool {
+    matches!(c, CurveAdaptor::BRep(bac) if bac.is_3d_curve() && bac.trsf().form() != TrsfForm::Identity)
+}
 
 /// Port of `BndLib_Add3dCurve::Add(C, UMin, UMax, Tol, B)`.
 pub(crate) fn add_curve_adaptor_range(
@@ -48,10 +53,23 @@ pub(crate) fn add_curve_adaptor_range(
             b.add(&bx);
             return Ok(());
         }
+        // A moved edge gives its curve already moved. Points taken along it are no bound for it.
+        CurveType::BezierCurve if is_moved(c) => {
+            b.add(&geom_bnd_lib::bezier_box(&c.bezier()?, u_min, u_max, tol)?);
+            return Ok(());
+        }
+        CurveType::BSplineCurve if is_moved(c) => {
+            b.add(&geom_bnd_lib::bspline_box(&c.bspline()?, u_min, u_max, tol)?);
+            return Ok(());
+        }
         _ => {}
     }
 
     match c {
+        CurveAdaptor::BRep(bac) if is_moved(c) && c.get_type() == CurveType::OffsetCurve => {
+            b.add(&geom_bnd_lib::offset_box(&bac.offset_curve()?, u_min, u_max, tol)?);
+            return Ok(());
+        }
         CurveAdaptor::Geom(gac) => {
             geom_bnd_lib::add_curve_range(gac, u_min, u_max, tol, b)?;
             return Ok(());
@@ -65,7 +83,7 @@ pub(crate) fn add_curve_adaptor_range(
         _ => {}
     }
 
-    // Fallback: sample curve points (33 samples or nb_poles for spline curves).
+    // Fallback: points along the curve, widened by how far it leaves the chords between them.
     let a_first = u_min;
     let a_last = u_max;
     if precision::is_infinite(a_first) || precision::is_infinite(a_last) {
@@ -79,11 +97,19 @@ pub(crate) fn add_curve_adaptor_range(
     };
     let n = nb_p.max(2);
     let dt = (a_last - a_first) / ((n - 1) as f64);
+    let mut sag = 0.0f64;
+    let mut last: Option<(f64, Pnt)> = None;
     for i in 0..n {
         let u = if i == n - 1 { a_last } else { a_first + (i as f64) * dt };
-        b.add_pnt(&c.value(u)?);
+        let p = c.value(u)?;
+        if let Some((v, q)) = last {
+            let m = c.value((u + v) / 2.0)?;
+            sag = sag.max(m.distance(&Pnt::from_xyz((p.xyz() + q.xyz()) * 0.5)));
+        }
+        b.add_pnt(&p);
+        last = Some((u, p));
     }
-    b.enlarge(tol);
+    b.enlarge(tol + 2.0 * sag);
     Ok(())
 }
 

@@ -146,6 +146,17 @@ pub enum VariableSection {
     Envelope,
 }
 
+/// The corner where two rounds of one convexity meet across a sharp edge of the other, as at the top of
+/// the inside corner of an L. Not in OCCT, which has one answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CornerStyle {
+    /// Each round runs on past the end of its edge, and the two are trimmed against each other.
+    #[default]
+    Miter,
+    /// The ball swings round the end of the sharp edge from one round to the other: a piece of a torus.
+    Ball,
+}
+
 /// A non-circular blend on one edge: the section and its setbacks.
 #[derive(Clone, Debug)]
 pub struct SectionBlend {

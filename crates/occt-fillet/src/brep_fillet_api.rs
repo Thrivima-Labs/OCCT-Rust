@@ -14,7 +14,7 @@ use occt_blend::chfids::ChamfMode;
 use occt_geom::Shape as GeomAbsShape;
 use occt_topo::{Edge, Face, Shape, Vertex};
 
-use crate::chfi3d::{BlendSection, ChFi3dChBuilder, ChFi3dFilBuilder, FilletShape, VariableSection};
+use crate::chfi3d::{BlendSection, ChFi3dChBuilder, ChFi3dFilBuilder, FilletShape, CornerStyle, VariableSection};
 use crate::error::Result;
 
 /// Port of `BRepFilletAPI_LocalOperation`.
@@ -129,6 +129,16 @@ impl MakeFillet {
     /// (`VariableSection::Envelope`) instead of OCCT's circles square to the spine. Not in OCCT.
     pub fn set_variable_section(&mut self, ic: usize, vs: VariableSection) -> Result<()> {
         self.my_builder.set_variable_section(ic, vs)
+    }
+
+    /// The corner where two of these rounds, of one convexity, meet across a sharp edge of the other:
+    /// mitred (the default) or rolled by the ball. Not in OCCT.
+    pub fn set_corner_style(&mut self, corner: CornerStyle) {
+        self.my_builder.set_corner_style(corner);
+    }
+
+    pub fn corner_style(&self) -> CornerStyle {
+        self.my_builder.corner_style()
     }
 
     pub fn contour(&self, e: &Edge) -> usize {

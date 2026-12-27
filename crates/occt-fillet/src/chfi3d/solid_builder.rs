@@ -34,7 +34,7 @@ use occt_topo::{
     Orientation, Shape, ShapeEnum, Shell, Solid, Vertex,
 };
 
-use crate::chfi3d::blend_section::{SectionBlend, VariableSection};
+use crate::chfi3d::blend_section::{SectionBlend, CornerStyle, VariableSection};
 use crate::error::{Error, Result};
 
 const TOL: f64 = 1e-7;
@@ -133,6 +133,8 @@ pub struct FilletEdgeSpec {
     pub section: Option<SectionBlend>,
     /// The surface a variable radius makes from its balls.
     pub var_section: VariableSection,
+    /// The corner where this round meets another across a sharp edge of the other convexity.
+    pub corner: CornerStyle,
 }
 
 /// Specification of a single chamfer edge request.
@@ -3476,6 +3478,16 @@ fn try_build_concave_plane_cyl_fillet(
         // Boss height is consumed or ridden over (e.g. smooth top round): let general_builder /
         // corner_network handle riding over the boss rim or report RadiusTooBig cleanly.
         return Ok(None);
+    }
+
+    // If the cylinder wall `cf` has inner hole wire(s) (e.g., horizontal bore through boss),
+    // fall back to `general_builder` so it preserves the bore and handles rim-riding!
+    {
+        let mut wmap = IndexedMapOfShape::new();
+        top_exp::map_shapes(cf.as_shape(), ShapeEnum::Wire, &mut wmap);
+        if wmap.extent() > 1 {
+            return Ok(None);
+        }
     }
 
     // Build exact concave quarter-torus face by direct face replacement:

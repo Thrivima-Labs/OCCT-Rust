@@ -33,7 +33,7 @@ use occt_bopds::PaveFiller;
 use occt_classify::brep_class3d::SolidClassifier;
 use occt_geom::geom2d::{BSplineCurve2d, Circle2d, Curve2d, GeomCurve2d, HCurve2d, Line2d};
 use occt_geom::{Curve, GeomCurve, GeomSurface, HCurve, HSurface, SphericalSurface, Surface};
-use occt_gp::{Ax22d, Ax3, Dir2d, Pnt2d};
+use occt_gp::{Ax22d, Ax3, Dir2d, Pnt2d, Vec3};
 use occt_topo::brep::tool as brep_tool;
 use occt_topo::brep::Continuity;
 use occt_topo::top_abs::State;
@@ -196,10 +196,12 @@ pub(crate) fn networks(
         group.sort_unstable();
         let r = wanted[first].1;
         let rounds: Vec<usize> = group.iter().map(|&j| idx[j].expect("filtered")).collect();
-        let plain = group.iter().all(|&j| (wanted[j].1 - r).abs() <= 1e-12 * r)
-            && rounds.iter().all(|&e| {
-                body.edges[e].faces.len() == 2 && body.turn(e).is_some_and(|t| t < -1e-3)
-            })
+        let alike = group.iter().all(|&j| (wanted[j].1 - r).abs() <= 1e-12 * r);
+        let plain = rounds
+            .iter()
+            .all(|&e| body.edges[e].faces.len() == 2 && body.turn(e).is_some_and(|t| t < -1e-3))
+            // Rounds of several radii are for the other steps where they meet between planes.
+            && (alike || verts.iter().any(|&v| body.curved_corner(v, &rounds)))
             && !verts.iter().any(|v| taken.contains(v));
         let spots: Option<Vec<Spot>> = if plain {
             verts.iter().map(|&v| body.spot(v, &rounds)).collect()
@@ -229,13 +231,29 @@ pub(crate) fn networks(
                     });
                 }
             }
-            Some(_) => {
+            Some(spots) => {
                 let planar = rounds
                     .iter()
                     .flat_map(|&e| &body.edges[e].faces)
                     .all(|&(f, _)| matches!(body.supports[f].surf.as_ref(), Surface::Plane(_)));
-                // Between planes the steps below round convex corners exactly.
-                if !(convex && planar) {
+                // Between planes the steps below round convex corners exactly, and those in a niche whose
+                // walls stand upright on the face the rounds share.
+                let axis = |f: usize| match body.supports[f].surf.as_ref() {
+                    Surface::Plane(p) => Some(Vec3::from_dir(p.position().direction())),
+                    _ => None,
+                };
+                let niche = |s: &Spot| match s {
+                    Spot::Two { common, crease, .. } => {
+                        let floor = axis(*common);
+                        body.turn(*crease).is_some_and(|t| t < 0.0)
+                            && body.edges[*crease].faces.iter().all(|&(f, _)| {
+                                floor.zip(axis(f)).is_some_and(|(n, m)| n.dot(&m).abs() < 1e-9)
+                            })
+                    }
+                    _ => false,
+                };
+                let inner = spots.iter().any(niche);
+                if !(planar && (convex || inner)) {
                     out.push(Network {
                         edges: group,
                         optional: planar || convex,
@@ -327,7 +345,7 @@ fn round_concave(solid: &Shape, wanted: &[(Shape, f64)]) -> Result<Rounded> {
         let sup = q.faces.map(|f| body.supports[f].clone());
         let k = paths.len();
         let fades = [0, 1].map(|end| {
-            let here = |s: &Spot| matches!(s, Spot::Fade { round, .. } if *round == (k, end));
+            let here = |s: &Spot| matches!(s, Spot::Fade { rounds, .. } if rounds.contains(&(k, end)));
             spots.iter().any(|s| here(&s.1))
         });
         paths.push(Path::along_edge(
@@ -1072,7 +1090,8 @@ impl<'b> Build<'b> {
                     *p = go_over(body, &mut rounds, &mut paths, v, at.map(part), others)?;
                     continue;
                 }
-                Spot::End { round, .. } | Spot::Fade { round, .. } => std::slice::from_ref(round),
+                Spot::End { round, .. } => std::slice::from_ref(round),
+                Spot::Fade { rounds, .. } => rounds,
                 Spot::Two { rounds, .. } => rounds,
                 Spot::Three { rounds, .. } => rounds,
             };
@@ -1262,7 +1281,10 @@ impl<'b> Build<'b> {
                 Spot::End { round, sides, wall } => {
                     self.end_on_wall(v, at(*round), *sides, *wall)?
                 }
-                Spot::Fade { round, sides } => self.fade_out(v, at(*round), *sides)?,
+                Spot::Fade { rounds, sides } => {
+                    let rounds: Vec<_> = rounds.iter().map(|&r| at(r)).collect();
+                    self.fade_out(v, &rounds, sides)?
+                }
                 Spot::Two {
                     rounds,
                     common,
@@ -1343,41 +1365,43 @@ impl<'b> Build<'b> {
         Ok(())
     }
 
-    /// A round ends in the point where its two contacts and the edges `sides` come together.
-    fn fade_out(&mut self, v: &Vertex, (k, end): (usize, usize), sides: [usize; 2]) -> Result<()> {
-        let path = &self.paths[k];
-        let ball = path.at(path.at_vertex[end])?;
-        let here = self.vertex(ball.p[0]);
+    /// Rounds end in the point where their contacts and the edges `sides` come together.
+    fn fade_out(&mut self, v: &Vertex, rounds: &[(usize, usize)], sides: &[usize]) -> Result<()> {
+        let balls = rounds
+            .iter()
+            .map(|&(k, end)| self.paths[k].at(self.paths[k].at_vertex[end]))
+            .collect::<Result<Vec<_>>>()?;
+        if balls.iter().any(|b| dist(b.p[0], balls[0].p[0]) > TOL) {
+            return Err(Error::NotDone("rounds that fade out do not end in one point"));
+        }
+        let here = self.vertex(balls[0].p[0]);
         let addr = v.as_shape().tshape_addr();
-        for side in sides {
+        for &side in sides {
             let end = self.body.edges[side].end_at(addr);
             let end = end.ok_or(Error::NotDone("a corner's edge is not at it"))?;
             self.trim(side, end, &here)?;
         }
-        // The section there is the point, but not on the round's surface.
-        let surf = &self.surfs[k];
-        let (p, q) = (surf.uv(ball.a, 0.0), surf.uv(ball.a, 1.0));
-        let d = (q.0 - p.0, q.1 - p.1);
-        let bb = &self.bb;
-        let e = bb.make_edge(None, TOL);
-        bb.degenerated(&e, true)?;
-        let (pc, s, at) = (line2(p, d)?, Some(&surf.surf), Location::default());
-        bb.update_edge_pcurve(&e, Some(pc), s, &at, TOL)?;
-        bb.range(&e, 0.0, d.0.hypot(d.1), false)?;
-        bb.add(
-            e.as_shape(),
-            &here.as_shape().oriented(Orientation::Forward),
-        )?;
-        bb.add(
-            e.as_shape(),
-            &here.as_shape().oriented(Orientation::Reversed),
-        )?;
-        self.ends[k][end] = RoundEnd {
-            a: [ball.a; 2],
-            v: [Some(here.clone()), Some(here)],
-            cut: vec![(e, true)],
-            ..Default::default()
-        };
+        for (&(k, end), ball) in rounds.iter().zip(&balls) {
+            // The section there is the point, but not on the round's surface.
+            let surf = &self.surfs[k];
+            let (p, q) = (surf.uv(ball.a, 0.0), surf.uv(ball.a, 1.0));
+            let d = (q.0 - p.0, q.1 - p.1);
+            let bb = &self.bb;
+            let e = bb.make_edge(None, TOL);
+            bb.degenerated(&e, true)?;
+            let (pc, s, at) = (line2(p, d)?, Some(&surf.surf), Location::default());
+            bb.update_edge_pcurve(&e, Some(pc), s, &at, TOL)?;
+            bb.range(&e, 0.0, d.0.hypot(d.1), false)?;
+            for way in [Orientation::Forward, Orientation::Reversed] {
+                bb.add(e.as_shape(), &here.as_shape().oriented(way))?;
+            }
+            self.ends[k][end] = RoundEnd {
+                a: [ball.a; 2],
+                v: [Some(here.clone()), Some(here.clone())],
+                cut: vec![(e, true)],
+                ..Default::default()
+            };
+        }
         Ok(())
     }
 
@@ -1402,6 +1426,7 @@ impl<'b> Build<'b> {
             arm(1),
             &body.supports[far[0]],
             &body.supports[far[1]],
+            body.turn(crease).is_some_and(|t| t < 0.0),
         )?;
         let (l, o) = if cut.swapped { (1, 0) } else { (0, 1) };
         let (kl, ko) = (at[l].0, at[o].0);

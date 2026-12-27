@@ -100,6 +100,7 @@ impl Kinds {
 fn extrema2_dss() {
     let mut tl = Tally::default();
     let mut kinds = Kinds::default();
+    let mut inside_compounds = 0;
     let mut agree_sets = (0u64, 0u64);
     let only = std::env::var("E2_ONLY").ok().map(|s| s.parse::<usize>().unwrap());
     let mut skipped_names = std::collections::BTreeMap::<String, u64>::new();
@@ -361,6 +362,13 @@ fn extrema2_dss() {
                     continue;
                 }
             }
+            if k == "dss" && r.v.get(1) == Some(&1.0) && fs(&g["v"]).get(1) == Some(&0.0) {
+                // Inside a solid of a compound counts as inside, where OCCT measures to the compound's skin.
+                assert!([&s1, &s2].iter().any(|s| s.shape_type() == ShapeEnum::Compound), "{what}");
+                assert_eq!(r.v[3], 0.0, "{what}");
+                inside_compounds += 1;
+                continue;
+            }
             tl.check(&r, &what, g);
         }
     }
@@ -371,5 +379,8 @@ fn extrema2_dss() {
         eprintln!("  skipped {k}: {n}");
     }
     eprintln!("  DistShapeShape: done/inner/count equal in {} of {} runs", agree_sets.1, agree_sets.0);
+    if only.is_none() {
+        assert_eq!(inside_compounds, 3);
+    }
     tl.finish("extrema2_dss");
 }

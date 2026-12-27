@@ -19,7 +19,7 @@ use occt_extrema::{ExtPC as ExtremaExtPC, POnCurv, POnSurf};
 use occt_geom::{Curve, GeomAdaptorCurve, GeomAdaptorSurface, GeomCurve, GeomSurface, HCurve, HSurface, Shape as Cont, Surface};
 use occt_gp::{precision, Pnt, Pnt2d};
 use occt_topo::brep::tool as bt;
-use occt_topo::{Edge, Face, IndexedMapOfShape, Shape, ShapeEnum, State, Vertex};
+use occt_topo::{Edge, Explorer, Face, IndexedMapOfShape, Shape, ShapeEnum, State, Vertex};
 use std::sync::Arc;
 
 use crate::curve::AdCurve;
@@ -1251,6 +1251,7 @@ pub struct DistShapeShape {
     bf1: Vec<BndBox>,
     bf2: Vec<BndBox>,
     nb_threads: usize,
+    solid_tol: f64,
 }
 
 impl Default for DistShapeShape {
@@ -1281,8 +1282,28 @@ impl Default for DistShapeShape {
             bf1: vec![],
             bf2: vec![],
             nb_threads: 1,
+            solid_tol: 0.001,
         }
     }
+}
+
+/// The solids whose inside counts: the shape itself, or every solid of a compound. A boolean hands over a
+/// compound, and what lies inside one of its solids is at distance 0 all the same. (OCCT looks at the type of
+/// the shape alone and measures to the skin of such a compound.)
+fn solids_of(s: &Shape) -> Vec<Shape> {
+    let mut out = vec![];
+    match s.shape_type() {
+        ShapeEnum::Solid | ShapeEnum::CompSolid => out.push(s.clone()),
+        ShapeEnum::Compound => {
+            let mut ex = Explorer::find(s, ShapeEnum::Solid);
+            while ex.more() {
+                out.push(ex.current().clone());
+                ex.next();
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn decomposition(s: &Shape, mv: &mut IndexedMapOfShape, me: &mut IndexedMapOfShape, mf: &mut IndexedMapOfShape) {
@@ -1346,6 +1367,27 @@ impl DistShapeShape {
         d.load_s2(s2);
         d.perform()?;
         Ok(d)
+    }
+    /// Distance between two shapes using a custom tolerance for the solid-containment check
+    /// (defaults to OCCT's `0.001` in [`Self::new`]; pass `precision::confusion()` for exact
+    /// solid-to-solid distance when gaps may be smaller than `1e-3`).
+    pub fn with_solid_tolerance(
+        s1: &Shape,
+        s2: &Shape,
+        solid_tol: f64,
+        flag: ExtFlag,
+        algo: ExtAlgo,
+        nb_threads: usize,
+    ) -> Result<Self> {
+        let mut d = DistShapeShape { flag, algo, nb_threads, solid_tol, ..Default::default() };
+        d.load_s1(s1);
+        d.load_s2(s2);
+        d.perform()?;
+        Ok(d)
+    }
+    /// Set the tolerance used by the solid-containment check (`SolidTreatment`).
+    pub fn set_solid_tolerance(&mut self, tol: f64) {
+        self.solid_tol = tol;
     }
     /// The thread pool size OCCT's task split assumes (OSD_ThreadPool::DefaultPool()->NbThreads()).
     pub fn set_nb_threads(&mut self, n: usize) {
@@ -1532,7 +1574,7 @@ impl DistShapeShape {
         for i in 1..=map_size {
             arrays[(i - 1) / task].push(Vertex::from_shape_unchecked(vmap.find_key(i).clone()));
         }
-        const TOLERANCE: f64 = 0.001;
+        let tolerance = self.solid_tol;
         for arr in &arrays {
             // Each task builds its classifier, then checks IsDone before each vertex: a task run after the
             // inner point was found stops at once.
@@ -1542,7 +1584,7 @@ impl DistShapeShape {
                     break;
                 }
                 let p = bt::pnt(v);
-                classifier.perform(&p, TOLERANCE).map_err(cls)?;
+                classifier.perform(&p, tolerance).map_err(cls)?;
                 if classifier.state() == State::In {
                     self.inner_sol = true;
                     self.dist_ref = 0.;
@@ -1565,16 +1607,12 @@ impl DistShapeShape {
         if self.shape1.is_null() || self.shape2.is_null() {
             return Ok(false);
         }
-        let solid = |s: &Shape| matches!(s.shape_type(), ShapeEnum::Solid | ShapeEnum::CompSolid);
-        let is_solid1 = solid(&self.shape1);
-        let is_solid2 = solid(&self.shape2);
-        if is_solid1 {
-            let (s, m) = (self.shape1.clone(), self.map_v2.clone());
-            self.solid_treatment(&s, &m)?;
-        }
-        if is_solid2 && !self.inner_sol {
-            let (s, m) = (self.shape2.clone(), self.map_v1.clone());
-            self.solid_treatment(&s, &m)?;
+        for (shape, vmap) in [(self.shape1.clone(), self.map_v2.clone()), (self.shape2.clone(), self.map_v1.clone())] {
+            for s in solids_of(&shape) {
+                if !self.inner_sol {
+                    self.solid_treatment(&s, &vmap)?;
+                }
+            }
         }
         if !self.inner_sol {
             if !self.init_s1 {

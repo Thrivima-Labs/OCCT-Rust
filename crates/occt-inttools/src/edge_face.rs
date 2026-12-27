@@ -291,6 +291,52 @@ impl EdgeFace {
             return Ok(());
         }
 
+        // Exact 2D-projected intersection for BSpline/Bezier edges against a SurfaceOfExtrusion:
+        // avoids shallow-angle tangency drift in BeanFaceIntersector and matches parallel_extrusion
+        // Face-Face curve endpoints to 1e-12.
+        if matches!(ct, CurveType::BSplineCurve | CurveType::BezierCurve)
+            && sa.get_type()? == SurfaceType::SurfaceOfExtrusion
+        {
+            if let Ok((Some(c_edge), _, _)) = bt::curve_transformed(&edge) {
+                if let Ok(Some(hs_surf)) = bt::surface_transformed(&face) {
+                    if let Ok((u1, u2, v1, v2)) = ctx.uv_bounds(&face) {
+                        if let Ok(ga_s) = occt_geom::GeomAdaptorSurface::with_bounds(
+                            &hs_surf, u1, u2, v1, v2, 0.0, 0.0,
+                        ) {
+                            let tr = (self.my_range.first(), self.my_range.last());
+                            if let Some(params) = crate::parallel_extrusion::intersect_edge_extrusion(
+                                &c_edge,
+                                tr,
+                                &face,
+                                &ga_s,
+                                (u1, u2, v1, v2),
+                                self.my_criteria,
+                                ctx,
+                            )? {
+                                let dt = ca.resolution(self.my_criteria)?.min(1.0e-6);
+                                for t_int in params {
+                                    let p = ca.value(t_int)?;
+                                    let r0 = (t_int - dt).max(tr.0);
+                                    let r1 = (t_int + dt).min(tr.1);
+                                    let mut cp = cp_tmpl.clone();
+                                    cp.set_type(ShapeEnum::Vertex);
+                                    cp.set_range1_bounds(r0, r1);
+                                    cp.set_vertex_parameter1(t_int);
+                                    cp.set_bounding_points(p, p);
+                                    self.my_seq_of_common_prts.push(cp);
+                                }
+                                if !self.my_seq_of_common_prts.is_empty() {
+                                    self.my_min_distance = 0.0;
+                                }
+                                self.my_is_done = true;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut bfi = BeanFaceIntersector::from_adaptors(bac.clone(), bas.clone(), tol_e, tol_f)?;
         bfi.set_bean_parameters(self.my_range.first(), self.my_range.last());
         bfi.perform(ctx)?;

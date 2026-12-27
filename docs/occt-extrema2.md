@@ -140,6 +140,12 @@ release build are not raised: their inputs are avoided by the oracles instead (b
 parallel result whose points are missing reads past OCCT's sequence; the port returns `Err(OutOfRange)` and the
 oracle does not ask for points of a parallel result.
 
+## Different from OCCT
+
+- `DistShapeShape`: a point inside a solid of a compound is at distance 0, as it is inside a single solid. Booleans
+  hand over compounds. OCCT looks at the shape's own type alone and measures to the skin of such a compound. Three of
+  the golden's records are of this kind (`tests/extrema2_dss.rs`).
+
 ## Faithful quirks kept on purpose
 
 - `Extrema_ExtCS`, line branch with a degenerate clipped range: the curve point stored with each solution is
