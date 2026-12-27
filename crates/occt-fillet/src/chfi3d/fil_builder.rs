@@ -388,9 +388,15 @@ impl ChFi3dFilBuilder {
             }
         };
 
-        let pre = crate::chfi3d::spline_blends::try_pre_fillet(&self.base.my_shape, &expanded);
-        let built = pre.map_or_else(|| build_fillet(&self.base.my_shape, &expanded), Ok).or_else(|e| {
-            crate::chfi3d::spline_blends::try_fallback_fillet(&self.base.my_shape, &expanded)
+        let build = |shape: &Shape, specs: &[FilletEdgeSpec]| {
+            let pre = crate::chfi3d::spline_blends::try_pre_fillet(shape, specs);
+            pre.map_or_else(|| build_fillet(shape, specs), Ok).or_else(|e| {
+                crate::chfi3d::spline_blends::try_fallback_fillet(shape, specs).map_err(|_| e)
+            })
+        };
+        let turned = crate::chfi3d::turned_edge::fillet_turned(&self.base.my_shape, &expanded);
+        let built = turned.or_else(|_| build(&self.base.my_shape, &expanded)).or_else(|e| {
+            crate::chfi3d::sphere_grid::with_turned_grids(&self.base.my_shape, &expanded, |s| s.edge.clone(), build)
                 .map_err(|_| e)
         });
         match built {

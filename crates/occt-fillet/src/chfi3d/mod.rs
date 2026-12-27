@@ -27,7 +27,9 @@ pub(crate) mod polyhedron_fillet;
 pub(crate) mod rim_loop;
 pub(crate) mod rolling_ball;
 pub mod solid_builder;
+pub(crate) mod sphere_grid;
 pub(crate) mod spline_blends;
+pub(crate) mod turned_edge;
 
 pub use blend_section::{BlendSection, SectionBlend, CornerStyle, VariableSection};
 pub use builder::{search_sing, ChFi3dBuilder, FilletShape};

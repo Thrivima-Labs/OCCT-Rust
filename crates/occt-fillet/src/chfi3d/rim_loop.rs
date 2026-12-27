@@ -151,7 +151,7 @@ fn corner(from: &Run, to: &Run, s: &Section) -> Result<Corner> {
 }
 
 /// The poles, and the multiplicities of the knots `x`, of the cubic through `p` with the derivatives `d`.
-fn hermite<const N: usize>(x: &[f64], p: &[[f64; N]], d: &[[f64; N]]) -> (Vec<[f64; N]>, Vec<i32>) {
+pub(crate) fn hermite<const N: usize>(x: &[f64], p: &[[f64; N]], d: &[[f64; N]]) -> (Vec<[f64; N]>, Vec<i32>) {
     let n = x.len() - 1;
     let toward = |i: usize, h: f64| std::array::from_fn(|k| p[i][k] + d[i][k] * h / 3.);
     let mut poles = vec![p[0]];
@@ -173,13 +173,13 @@ fn vector(v: &Vec3) -> [f64; 3] {
     [v.x(), v.y(), v.z()]
 }
 
-fn curve3(x: &[f64], p: &[Pnt], d: &[Vec3]) -> Result<HCurve> {
+pub(crate) fn curve3(x: &[f64], p: &[Pnt], d: &[Vec3]) -> Result<HCurve> {
     let (poles, mults) = hermite(x, &p.iter().map(array).collect::<Vec<_>>(), &d.iter().map(vector).collect::<Vec<_>>());
     let poles = poles.iter().map(|q| Pnt::new(q[0], q[1], q[2])).collect();
     Ok(Arc::new(Curve::BSpline(BSplineCurve::new(poles, x.to_vec(), mults, 3, false)?)))
 }
 
-fn curve2(x: &[f64], p: &[[f64; 2]], d: &[[f64; 2]]) -> Result<Arc<Curve2d>> {
+pub(crate) fn curve2(x: &[f64], p: &[[f64; 2]], d: &[[f64; 2]]) -> Result<Arc<Curve2d>> {
     let (poles, mults) = hermite(x, p, d);
     let poles = poles.iter().map(|q| Pnt2d::new(q[0], q[1])).collect();
     Ok(Arc::new(Curve2d::BSpline(BSplineCurve2d::new(poles, x.to_vec(), mults, 3, false)?)))
@@ -276,7 +276,7 @@ fn blend_surface(run: &Run, s: &Section, range: [f64; 2]) -> Result<(BSplineSurf
     }
 }
 
-fn plane_normal(face: &Face) -> Option<Vec3> {
+pub(crate) fn plane_normal(face: &Face) -> Option<Vec3> {
     let (surface, at) = brep_tool::surface(face);
     let Surface::Plane(plane) = surface?.as_ref().clone() else { return None };
     if !at.is_identity() {
@@ -288,7 +288,7 @@ fn plane_normal(face: &Face) -> Option<Vec3> {
 }
 
 /// The edges of a shape, as they are turned in it.
-fn edges_of(s: &Shape) -> Vec<Edge> {
+pub(crate) fn edges_of(s: &Shape) -> Vec<Edge> {
     let mut x = Explorer::find(s, ShapeEnum::Edge);
     let mut out = vec![];
     while x.more() {
@@ -298,21 +298,21 @@ fn edges_of(s: &Shape) -> Vec<Edge> {
     out
 }
 
-fn same(a: &Edge, b: &Edge) -> bool {
+pub(crate) fn same(a: &Edge, b: &Edge) -> bool {
     a.as_shape().is_same(b.as_shape())
 }
 
-fn volume(s: &Shape) -> f64 {
+pub(crate) fn volume(s: &Shape) -> f64 {
     brep_gprop::volume_properties(s, false, false).map_or(f64::NAN, |g| g.mass())
 }
 
 /// An edge under construction with its curves on faces, whose tolerance is what they need.
-struct NewEdge {
-    edge: Edge,
+pub(crate) struct NewEdge {
+    pub(crate) edge: Edge,
 }
 
 impl NewEdge {
-    fn new(curve: HCurve, range: [f64; 2], ends: [&Vertex; 2]) -> Result<NewEdge> {
+    pub(crate) fn new(curve: HCurve, range: [f64; 2], ends: [&Vertex; 2]) -> Result<NewEdge> {
         let b = BRepBuilder;
         let edge = b.make_edge(Some(curve), TOL);
         b.range(&edge, range[0], range[1], false)?;
@@ -320,25 +320,25 @@ impl NewEdge {
     }
 
     /// The same edge between other parameters, which may lie past its ends.
-    fn cut(edge: &Edge, range: [f64; 2], ends: [&Vertex; 2]) -> Result<NewEdge> {
+    pub(crate) fn cut(edge: &Edge, range: [f64; 2], ends: [&Vertex; 2]) -> Result<NewEdge> {
         let copy = to_edge(&edge.as_shape().empty_copied().oriented(Orientation::Forward))?;
         BRepBuilder.range(&copy, range[0], range[1], false)?;
         NewEdge { edge: copy }.with_ends(ends)
     }
 
-    fn with_ends(self, ends: [&Vertex; 2]) -> Result<NewEdge> {
+    pub(crate) fn with_ends(self, ends: [&Vertex; 2]) -> Result<NewEdge> {
         for (v, o) in ends.iter().zip([Orientation::Forward, Orientation::Reversed]) {
             BRepBuilder.add(self.edge.as_shape(), &v.as_shape().oriented(o))?;
         }
         Ok(self)
     }
 
-    fn lies_on(&self, face: &Face, curve: Arc<Curve2d>) -> Result<()> {
+    pub(crate) fn lies_on(&self, face: &Face, curve: Arc<Curve2d>) -> Result<()> {
         Ok(BRepBuilder.update_edge_pcurve_face(&self.edge, Some(curve), face, TOL)?)
     }
 
     /// Settles the tolerances against the faces the edge bounds.
-    fn settle(&self, faces: &[&Face]) -> Result<()> {
+    pub(crate) fn settle(&self, faces: &[&Face]) -> Result<()> {
         let b = BRepBuilder;
         b.same_parameter(&self.edge, true)?;
         b.same_range(&self.edge, true)?;
@@ -372,7 +372,7 @@ impl NewEdge {
 }
 
 /// The face with some of its edges replaced by others that run the same way.
-fn with_edges(face: &Face, replace: &[(Edge, Vec<Edge>)]) -> Result<Face> {
+pub(crate) fn with_edges(face: &Face, replace: &[(Edge, Vec<Edge>)]) -> Result<Face> {
     let b = BRepBuilder;
     let new = to_face(&face.as_shape().empty_copied())?;
     let mut x = Explorer::find(face.as_shape(), ShapeEnum::Wire);
@@ -708,7 +708,7 @@ fn blend_rim(input: &Shape, edges: &[&Edge], s: Section) -> Result<(Shape, Fille
 
     // The solid with the new faces in the old ones' places.
     let blends: Vec<Face> = blends.into_iter().flatten().collect();
-    let solid = to_solid_like(input, &faces, &flat, &blends)?;
+    let solid = to_solid_like(input, &faces, &flat, &blends, &[])?;
     let (was, is) = (volume(input), volume(&solid));
     if !(is > 0. && is < was) {
         return Err(Error::NotDone("the rim's blend did not remove material"));
@@ -724,7 +724,7 @@ fn blend_rim(input: &Shape, edges: &[&Edge], s: Section) -> Result<(Shape, Fille
 }
 
 /// `input` with faces replaced, and `more` added to the shell that holds `beside`.
-fn to_solid_like(input: &Shape, replace: &[(Face, Face)], beside: &Face, more: &[Face]) -> Result<Shape> {
+pub(crate) fn to_solid_like(input: &Shape, replace: &[(Face, Face)], beside: &Face, more: &[Face], gone: &[Face]) -> Result<Shape> {
     let b = BRepBuilder;
     let solid = b.make_solid();
     let mut solids = Explorer::find(input, ShapeEnum::Solid);
@@ -738,6 +738,10 @@ fn to_solid_like(input: &Shape, replace: &[(Face, Face)], beside: &Face, more: &
         let shell = b.make_shell();
         let mut f = Explorer::find(x.current(), ShapeEnum::Face);
         while f.more() {
+            if gone.iter().any(|g| g.as_shape().is_same(f.current())) {
+                f.next();
+                continue;
+            }
             let new = replace.iter().find(|(old, _)| old.as_shape().is_same(f.current()));
             b.add(shell.as_shape(), new.map_or(f.current(), |(_, n)| n.as_shape()))?;
             if beside.as_shape().is_same(f.current()) {
