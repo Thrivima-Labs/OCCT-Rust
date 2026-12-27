@@ -4,7 +4,7 @@
 
 //! ISO 10303-21 STEP AP214 writer (`write_step`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use occt_geom::geom2d::GeomCurve2d;
@@ -807,6 +807,9 @@ impl StepWriter {
         if radius <= 1e-12 {
             return None;
         }
+        // An edge the face uses twice is the sphere's seam. In another frame it would be a slit
+        // across the face, ending in the open at the old pole, so such a face keeps its frame.
+        let mut seen = HashSet::new();
         let mut dirs: Vec<Vec3> = Vec::new();
         let mut ex = Explorer::find(face.as_shape(), ShapeEnum::Edge);
         while ex.more() {
@@ -821,6 +824,9 @@ impl StepWriter {
                     }
                 }
                 continue;
+            }
+            if !seen.insert(e.tshape_addr()) {
+                return None;
             }
             let edge_fwd = e.oriented(Orientation::Forward);
             if let Ok((Some(c), first, last)) = bt::curve_transformed(&edge_fwd) {

@@ -70,7 +70,7 @@ use crate::chfi3d::solid_builder::{
 };
 // `SectionShape` is the public non-circular section of `MakeFillet::add_section`; `BlendSection`
 // (from rolling_ball) is the straight-or-arc section of the variable-radius tools.
-use crate::chfi3d::blend_section::{BlendSection as SectionShape, SectionNet, VariableSection};
+use crate::chfi3d::blend_section::{BlendSection as SectionShape, SectionNet, CornerStyle, VariableSection};
 use crate::error::{Error, Result};
 
 const TOL: f64 = precision::confusion();
@@ -232,6 +232,7 @@ enum OpParams {
         law: RadiusLaw,
         /// A variable radius makes the envelope of its rolling balls, not OCCT's circles square to the spine.
         envelope: bool,
+        corner: CornerStyle,
     },
     Chamfer {
         method: ChamfMethod,
@@ -1486,6 +1487,8 @@ fn try_build_planar_oblique_cyl_roll_tool(
             current_solid, current_vol, all_prepared, spec_idx, p1, &ue_v,
             n1, n2, w1, w2, d1, d2, f1_fp, f2_fp,
         );
+        refuse_rolled_corner(all_prepared, spec_idx, p0, &c0)?;
+        refuse_rolled_corner(all_prepared, spec_idx, p1, &c1)?;
         (c0, c1)
     } else {
         let c0 = concave_planar_end_clip(
@@ -4869,6 +4872,19 @@ enum ConcaveEndClip {
     },
 }
 
+/// `convex_blind_end_clip` mitres two rounds that meet. Where the ball is to roll round that corner
+/// (`CornerStyle::Ball`) there is no builder for it here, so say so rather than hand over the mitre.
+fn refuse_rolled_corner(all: &[PreparedSpec], idx: usize, end: &Pnt, clip: &Option<ConcaveEndClip>) -> Result<()> {
+    let meets = |(j, o): (usize, &PreparedSpec)| {
+        j != idx && matches!(&o.geom, PreparedGeom::PlanarPlanar { p0, p1, .. } if p0.distance(end) < 1e-4 || p1.distance(end) < 1e-4)
+    };
+    let ball = matches!(all[idx].op, OpParams::Fillet { corner: CornerStyle::Ball, .. });
+    if ball && clip.is_some() && all.iter().enumerate().any(meets) {
+        return Err(Error::NotImplemented("a corner rolled by the ball, but for a right prism with every convex edge rounded"));
+    }
+    Ok(())
+}
+
 /// Detect a curved or oblique **blind floor/wall face** (`dir_out · n_end < -0.05`) at one end of
 /// a CONVEX straight edge (`PlanarPlanar`), so the convex Cut tool can extend past the sloped/curved
 /// floor and be clipped flush to `S_end` (cutting 100% of the boss/step right down to `S_end` with
@@ -6239,6 +6255,8 @@ fn build_step_tool(
                     f1_fp,
                     f2_fp,
                 );
+                refuse_rolled_corner(all_prepared, spec_idx, p0, &c0)?;
+                refuse_rolled_corner(all_prepared, spec_idx, p1, &c1)?;
                 let e0 = if c0.is_some() {
                     req_ext_for(&c0, &ue_v.reversed())
                 } else if cyl0.is_some() {
@@ -8076,6 +8094,7 @@ fn extract_planar_chain_candidate(
                     variable: true,
                     law: RadiusLaw::CubicS | RadiusLaw::Linear,
                     envelope: false,
+                    ..
                 } => (true, *r1, *r1, *r1, *r2),
                 OpParams::Fillet { variable: true, .. } => return None,
                 OpParams::Chamfer { method, d1, d2, angle, ref_face_fp, .. } => {
@@ -11247,7 +11266,7 @@ fn run_general_ops(
         // full/partial Plane-Cylinder fillets (avoids SolidClassifier non-analytic limitations on BSpline tools).
         if let ExecutionStep::Single(sp_idx) = step {
             let sp = &prepared[*sp_idx];
-            if let OpParams::Fillet { r1, r2, variable: true, law, envelope } = &sp.op {
+            if let OpParams::Fillet { r1, r2, variable: true, law, envelope, .. } = &sp.op {
                 let direct_res = match &sp.geom {
                     PreparedGeom::PlanarPlanar { p0, p1, u_e, len, n1, n2, is_convex, .. } => {
                         apply_var_rad_planar_direct(
@@ -11805,6 +11824,7 @@ pub(crate) fn build_general_fillet(
                 variable: sp.variable,
                 law: sp.law.clone(),
                 envelope: sp.var_section == VariableSection::Envelope,
+                corner: sp.corner,
             },
         };
         raw.push((sp.edge.clone(), op));
@@ -11871,6 +11891,7 @@ pub(crate) fn build_general_variable_chamfer(
             variable: true,
             law: RadiusLaw::Linear,
             envelope: false,
+            corner: CornerStyle::default(),
         },
     )];
     let prepared = prepare_specs(input, raw)?;

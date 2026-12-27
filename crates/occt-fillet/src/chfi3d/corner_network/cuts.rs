@@ -121,7 +121,9 @@ struct Ball {
     d_q: V3,
 }
 
-/// Two rounds of one radius cut by each other at a corner (ChFi3d_Builder::PerformTwoCornerbyInter).
+/// Two rounds cut by each other at a corner (ChFi3d_Builder::PerformTwoCornerbyInter): beyond a convex
+/// crease each runs on until it meets the other, at an `inner` corner, whose crease is concave, until
+/// the other covers it.
 ///
 /// `lead` is the round whose far contact the crossing reaches first. There (`f1`) its own far face,
 /// carried on past the corner's crease, takes over as what bounds the other round, up to the crease
@@ -141,11 +143,11 @@ pub(super) struct TwoCut {
     pub other_a: [f64; 2],
 }
 
-pub(super) fn two_cut(x: Arm, y: Arm, fx: &Support, fy: &Support) -> Result<TwoCut> {
-    if let Some(c) = two_cut_led_by(x, y, fx)? {
+pub(super) fn two_cut(x: Arm, y: Arm, fx: &Support, fy: &Support, inner: bool) -> Result<TwoCut> {
+    if let Some(c) = two_cut_led_by(x, y, fx, inner)? {
         return Ok(c);
     }
-    if let Some(mut c) = two_cut_led_by(y, x, fy)? {
+    if let Some(mut c) = two_cut_led_by(y, x, fy, inner)? {
         c.swapped = true;
         return Ok(c);
     }
@@ -159,7 +161,7 @@ fn too_flat() -> Error {
 }
 
 /// `None` when the crossing leaves `y` over its far contact before it does `x`.
-fn two_cut_led_by(x: Arm, y: Arm, far: &Support) -> Result<Option<TwoCut>> {
+fn two_cut_led_by(x: Arm, y: Arm, far: &Support, inner: bool) -> Result<Option<TwoCut>> {
     let r = x.path.r;
     let lost = || Error::NotDone("the crossing of two rounds at a corner could not be followed");
     let short = || Error::NotDone("two rounds of a corner do not reach each other");
@@ -301,7 +303,7 @@ fn two_cut_led_by(x: Arm, y: Arm, far: &Support) -> Result<Option<TwoCut>> {
             z[8] = y.surf.q_at(v[2], e[y.near()], e[1 - y.near()]);
             Some(z)
         };
-        // On the kept side of each round its surface runs out of the other's ball.
+        // On the kept side of each round its surface runs out of the other's ball, at an inner corner into it.
         let kept = |z: &[f64; 9]| -> bool {
             let Some(v) = places(z, q) else { return false };
             let (Some((p, pa, _)), Some((_, qa, _))) = (x.at(v[0], v[2]), y.at(v[1], v[3])) else {
@@ -310,7 +312,8 @@ fn two_cut_led_by(x: Arm, y: Arm, far: &Support) -> Result<Option<TwoCut>> {
             let (Ok(cx), Ok(cy)) = (x.path.at(v[0]), y.path.at(v[1])) else {
                 return false;
             };
-            dot(sub(p, cy.c), pa) * x.out() > 0.0 && dot(sub(p, cx.c), qa) * y.out() > 0.0
+            let way = if inner { -1.0 } else { 1.0 };
+            way * dot(sub(p, cy.c), pa) * x.out() > 0.0 && way * dot(sub(p, cx.c), qa) * y.out() > 0.0
         };
         let found = ahead
             .and_then(|g| touch(q, g))

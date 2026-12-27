@@ -44,6 +44,7 @@ use occt_topo::{
     IndexedMapOfShape, Orientation, Shape, ShapeEnum, Vertex,
 };
 
+use crate::chfi3d::closed_skin::{closed_skin, Run, Section, Skin};
 use crate::chfi3d::solid_builder::{eval_radius_law, RadiusLaw};
 use crate::error::{Error, Result};
 
@@ -922,7 +923,7 @@ fn sample_rolling_ball_sections(
     r2: f64,
     k_arc_pts: usize,
 ) -> Result<Vec<CrossSection>> {
-    sample_rolling_ball_sections_ext(chain, is_closed, is_convex, r1, r2, k_arc_pts, [None, None], false)
+    sample_rolling_ball_sections_ext(chain, is_closed, is_convex, r1, r2, k_arc_pts, [None, None], false, None)
         .map(|(sections, _)| sections)
 }
 
@@ -933,7 +934,7 @@ fn sample_rolling_ball_sections_for_direct(
     r2: f64,
     k_arc_pts: usize,
 ) -> Result<Vec<CrossSection>> {
-    sample_rolling_ball_sections_ext(chain, false, is_convex, r1, r2, k_arc_pts, [None, None], true)
+    sample_rolling_ball_sections_ext(chain, false, is_convex, r1, r2, k_arc_pts, [None, None], true, None)
         .map(|(sections, _)| sections)
 }
 
@@ -950,6 +951,8 @@ pub(crate) struct ConcaveEndPlane {
 /// until their whole section lies beyond that plane, so the blend can be cut back to the plane as
 /// OCCT's ElSpine runs past the spine and the blend is intersected with the face at the end
 /// (ChFi3d_Builder::PerformIntersectionAtEnd). Returns which ends were carried past.
+///
+/// `at`: the parameters of the stations on each edge of the chain, instead of even ones.
 #[allow(clippy::too_many_arguments)]
 fn sample_rolling_ball_sections_ext(
     chain: &[RollingBallSegment],
@@ -960,6 +963,7 @@ fn sample_rolling_ball_sections_ext(
     k_arc_pts: usize,
     ends: [Option<ConcaveEndPlane>; 2],
     extend_both_for_direct: bool,
+    at: Option<&[Vec<f64>]>,
 ) -> Result<(Vec<CrossSection>, [bool; 2])> {
     if chain.is_empty() {
         return Err(Error::NotDone("empty rolling-ball chain"));
@@ -974,7 +978,7 @@ fn sample_rolling_ball_sections_ext(
         let (Some(c_arc), _, u0, u1) = brep_tool::curve(&seg.edge) else {
             return Err(Error::Construction("missing 3D curve on rolling-ball edge"));
         };
-        let n_tbl = 1024usize;
+        let n_tbl = if at.is_some() { 1 } else { 1024usize };
         let mut ts = Vec::with_capacity(n_tbl + 1);
         let mut ss = Vec::with_capacity(n_tbl + 1);
         let mut l = 0.0;
@@ -1090,13 +1094,21 @@ fn sample_rolling_ball_sections_ext(
 
         let n_seg = seg_counts[seg_idx];
         let include_end = !is_closed && seg_idx + 1 == chain.len();
-        let i_end = if include_end { n_seg } else { n_seg - 1 };
+        let i_end = match at {
+            Some(at) if at[seg_idx].is_empty() => continue,
+            Some(at) => at[seg_idx].len() - 1,
+            None if include_end => n_seg,
+            None => n_seg - 1,
+        };
 
         let mut prev_sol: Option<Vector> = None;
 
         for i in 0..=i_end {
             let frac_seg = i as f64 / n_seg as f64;
-            let t = param_at_arc_frac(&seg_arc_tables[seg_idx], frac_seg);
+            let t = match at {
+                Some(at) => at[seg_idx][i],
+                None => param_at_arc_frac(&seg_arc_tables[seg_idx], frac_seg),
+            };
             let frac_global = global_step as f64 / total_steps.max(1) as f64;
             global_step += 1;
             let r_cur = r1 + (r2 - r1) * frac_global;
@@ -1231,7 +1243,8 @@ fn sample_rolling_ball_sections_ext(
                     bounds_arr,
                 )
             };
-            let sol_3d = if let Some(ref prev) = prev_sol {
+            // Stations of one's own choice can lie far apart, where the last ball leads astray.
+            let sol_3d = if let Some(prev) = prev_sol.as_ref().filter(|_| at.is_none()) {
                 try_3d([prev[1], prev[2], prev[3], prev[4]])
                     .or_else(|| {
                         let g = local_guess().ok()?;
@@ -2406,7 +2419,7 @@ pub(crate) fn build_rolling_ball_tool_to_end_planes(
     ends: [Option<ConcaveEndPlane>; 2],
 ) -> Result<(Shape, Vec<Shape>, [bool; 2])> {
     let k_arc = 9usize;
-    let (sections, extended) = sample_rolling_ball_sections_ext(chain, false, false, r1, r2, k_arc, ends, false)?;
+    let (sections, extended) = sample_rolling_ball_sections_ext(chain, false, false, r1, r2, k_arc, ends, false, None)?;
     let planes: Vec<ConcaveEndPlane> = (0..2).filter(|&k| extended[k]).filter_map(|k| ends[k]).collect();
     let (tool, blends) = skin_sections_to_tool_solid_to_planes(clf, &sections, false, false, &planes)?;
     Ok((tool, blends, extended))
@@ -2993,6 +3006,19 @@ fn surface_v_period(surf: &Surface) -> Option<f64> {
     }
 }
 
+/// How the place on `surf` changes along `c3` at `t`, where it is `uv`.
+fn change_on_surface(surf: &Surface, c3: &Curve, t: f64, uv: &Pnt2d) -> Option<Pnt2d> {
+    let (d, by) = (surf.d1(uv.x(), uv.y()).ok()?, c3.d1(t).ok()?.d1);
+    let (a, b, c) = (d.d1u.dot(&d.d1u), d.d1u.dot(&d.d1v), d.d1v.dot(&d.d1v));
+    let det = a * c - b * b;
+    // At a pole there is no answer.
+    if det <= 1e-8 * a * c || a.min(c) <= 1e-8 * a.max(c) * 1e-4 {
+        return None;
+    }
+    let (p, q) = (d.d1u.dot(&by), d.d1v.dot(&by));
+    Some(Pnt2d::new((c * p - b * q) / det, (a * q - b * p) / det))
+}
+
 /// Attach an accurate 2D pcurve for `edge` on `face` (underlying surface `surf`), aligning the
 /// periodic U-branch to `u_ref_mid` when provided.
 pub(crate) fn attach_accurate_pcurve_on_face(
@@ -3057,7 +3083,7 @@ pub(crate) fn attach_accurate_pcurve_on_face_uv(
     }
 
     // 2. General surface: sample 32 points, unwrap continuously, shift to u_ref_mid/v_ref_mid,
-    //    and fit a C1 cubic Hermite BSplineCurve2d (O(h^4) accuracy, <1e-8).
+    //    and fit a C1 cubic Hermite BSplineCurve2d, with more points where it leaves the edge.
     let u_period = surface_u_period(surf);
     let v_period = surface_v_period(surf);
     let n = 32usize;
@@ -3074,7 +3100,8 @@ pub(crate) fn attach_accurate_pcurve_on_face_uv(
     // non-convex periodic BSpline walls like bean lofts/sweeps).
     let (su0, su1, sv0, sv1) = surf.bounds();
     let proj_near = |p: &Pnt, hint: Option<Pnt2d>| -> Result<Pnt2d> {
-        if let (Surface::BSpline(_), Some(h)) = (surf, hint) {
+        let elementary = matches!(surf, Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) | Surface::Sphere(_) | Surface::Torus(_));
+        if let (false, Some(h)) = (elementary, hint) {
             let (mut u, mut v) = (h.x(), h.y());
             if let Some(per) = u_period {
                 while u < su0 {
@@ -3217,6 +3244,10 @@ pub(crate) fn attach_accurate_pcurve_on_face_uv(
     // Compute tangents by finite differences (with periodic unwrapping).
     let mut tangs = Vec::with_capacity(n);
     for i in 0..n {
+        if let Some(by) = change_on_surface(surf, &c3, knots[i], &pts[i]) {
+            tangs.push(by);
+            continue;
+        }
         let t = knots[i];
         let eps = ((t2 - t1) * 1e-5).max(1e-8);
         let at_sphere_pole = matches!(surf, Surface::Sphere(_))
@@ -3251,6 +3282,53 @@ pub(crate) fn attach_accurate_pcurve_on_face_uv(
         let dt = tp - tm;
         tangs.push(Pnt2d::new(du / dt, dv / dt));
     }
+
+    // More points where the cubic between two leaves the edge.
+    let wrap = |x: f64, near: f64, per: Option<f64>| per.map_or(x, |p| x - ((x - near) / p).round() * p);
+    let mut open = vec![true; n - 1];
+    while open.iter().any(|&o| o) && knots.len() < 4096 {
+        let (mut nk, mut np, mut nt, mut no) = (vec![knots[0]], vec![pts[0]], vec![tangs[0]], vec![]);
+        for i in 0..open.len() {
+            let h = knots[i + 1] - knots[i];
+            if open[i] && h > 1e-7 * (t2 - t1) {
+                let on = |f: f64| {
+                    let g = 1. - f;
+                    let (a, b, c, d) = (g * g * (1. + 2. * f), f * f * (3. - 2. * f), h * f * g * g, -h * f * f * g);
+                    let mix = |k: fn(&Pnt2d) -> f64| a * k(&pts[i]) + b * k(&pts[i + 1]) + c * k(&tangs[i]) + d * k(&tangs[i + 1]);
+                    Pnt2d::new(mix(Pnt2d::x), mix(Pnt2d::y))
+                };
+                let mut off = 0.0_f64;
+                for f in [0.25, 0.5, 0.75] {
+                    let q = on(f);
+                    off = off.max(surf.d0(q.x(), q.y())?.distance(&c3.d0(knots[i] + f * h)?));
+                }
+                if off > 1e-8 {
+                    let (t, q) = (knots[i] + 0.5 * h, on(0.5));
+                    let uv = proj_near(&c3.d0(t)?, Some(q))?;
+                    let uv = Pnt2d::new(wrap(uv.x(), q.x(), u_period), wrap(uv.y(), q.y(), v_period));
+                    // An edge that is off the surface itself is followed no better by more points.
+                    let better = surf.d0(q.x(), q.y())?.distance(&surf.d0(uv.x(), uv.y())?) > 1e-8;
+                    if let Some(by) = change_on_surface(surf, &c3, t, &uv).filter(|_| better) {
+                        nk.push(t);
+                        np.push(uv);
+                        nt.push(by);
+                        no.extend([true, true]);
+                    } else {
+                        no.push(false);
+                    }
+                } else {
+                    no.push(false);
+                }
+            } else {
+                no.push(false);
+            }
+            nk.push(knots[i + 1]);
+            np.push(pts[i + 1]);
+            nt.push(tangs[i + 1]);
+        }
+        (knots, pts, tangs, open) = (nk, np, nt, no);
+    }
+    let n = knots.len();
 
     // Cubic Hermite B-spline (exact C1, O(h^4) accuracy).
     let mut h_poles = Vec::with_capacity(2 * n);
@@ -4350,6 +4428,7 @@ fn sample_chamfer_sections_ext(
     d1: f64,
     d2: f64,
     k_pts: usize,
+    at: Option<&[Vec<f64>]>,
 ) -> Result<Vec<CrossSection>> {
     if chain.is_empty() || !d1.is_finite() || !d2.is_finite() || d1 <= 1e-9 || d2 <= 1e-9 {
         return Err(Error::Domain("chamfer distances must be positive"));
@@ -4361,7 +4440,7 @@ fn sample_chamfer_sections_ext(
         let (Some(c_arc), _, u0, u1) = brep_tool::curve(&seg.edge) else {
             return Err(Error::Construction("missing 3D curve on chamfer edge"));
         };
-        let n_tbl = 1024usize;
+        let n_tbl = if at.is_some() { 1 } else { 1024usize };
         let mut ts = Vec::with_capacity(n_tbl + 1);
         let mut ss = Vec::with_capacity(n_tbl + 1);
         let mut l = 0.0;
@@ -4489,10 +4568,17 @@ fn sample_chamfer_sections_ext(
         };
 
         let n_seg = seg_counts[seg_idx];
-        let i_end = if !is_closed && seg_idx == n_chain - 1 { n_seg } else { n_seg - 1 };
+        let i_end = match at {
+            Some(at) if at[seg_idx].is_empty() => continue,
+            Some(at) => at[seg_idx].len() - 1,
+            None if !is_closed && seg_idx == n_chain - 1 => n_seg,
+            None => n_seg - 1,
+        };
         for i in 0..=i_end {
             let frac_seg = i as f64 / n_seg as f64;
-            let t = if is_closed {
+            let t = if let Some(at) = at {
+                at[seg_idx][i]
+            } else if is_closed {
                 if seg.reversed {
                     c_u1 - frac_seg * (c_u1 - c_u0)
                 } else {
@@ -4619,7 +4705,7 @@ fn sample_chamfer_sections(
     d2: f64,
     k_pts: usize,
 ) -> Result<Vec<CrossSection>> {
-    sample_chamfer_sections_ext(chain, true, is_convex, d1, d2, k_pts)
+    sample_chamfer_sections_ext(chain, true, is_convex, d1, d2, k_pts, None)
 }
 
 /// Build a chamfer tool solid for a closed or open curved spine chain (Plane-BSpline,
@@ -4633,7 +4719,7 @@ pub(crate) fn build_chamfer_tool(
     d2: f64,
 ) -> Result<(Shape, Vec<Shape>)> {
     let k_pts = 4usize;
-    let sections = sample_chamfer_sections_ext(chain, is_closed, is_convex, d1, d2, k_pts)?;
+    let sections = sample_chamfer_sections_ext(chain, is_closed, is_convex, d1, d2, k_pts, None)?;
     skin_sections_to_tool_solid(clf, &sections, is_closed, is_convex)
 }
 
@@ -4665,7 +4751,67 @@ pub(crate) fn apply_closed_rolling_ball_direct(
             return Ok(res);
         }
     }
-    apply_closed_sections_direct(current, chain, &sections)
+    let skin = closed_skin_of(chain, |at| {
+        sample_rolling_ball_sections_ext(chain, true, is_convex, r1, r1, 3, [None, None], false, Some(at)).map(|(s, _)| s)
+    }, false);
+    let skin = match skin {
+        Err(e @ Error::RadiusTooBig(_)) => return Err(e),
+        skin => skin.ok(),
+    };
+    apply_closed_sections_direct(current, chain, &sections, skin)
+}
+
+/// The surface of a blend round the closed `chain` whose sections `sample` gives at parameters on each edge.
+fn closed_skin_of(
+    chain: &[RollingBallSegment],
+    sample: impl Fn(&[Vec<f64>]) -> Result<Vec<CrossSection>>,
+    is_chamfer: bool,
+) -> Result<Skin> {
+    let curves = chain
+        .iter()
+        .map(|seg| match brep_tool::curve(&seg.edge) {
+            (Some(c), _, a, b) => Ok((c, a, b)),
+            _ => Err(Error::Construction("missing 3D curve on an edge of a closed chain")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let speeds: Vec<_> = curves.iter().map(|(c, _, _)| move |t: f64| Ok(c.d1(t)?.d1.magnitude())).collect();
+    let sample = &sample;
+    let sections: Vec<_> = (0..chain.len())
+        .map(|k| {
+            move |ts: &[f64]| -> Result<Vec<Section>> {
+                let mut at = vec![vec![]; chain.len()];
+                at[k] = ts.to_vec();
+                sample(&at)?
+                    .iter()
+                    .map(|s| {
+                        let on = |p: &Pnt| [p.x(), p.y(), p.z(), 1.];
+                        if is_chamfer {
+                            return Ok(vec![on(&s.p2), on(&s.p1)]);
+                        }
+                        let (m, w) = arc_apex(s)?;
+                        Ok(vec![on(&s.p2), [m.x() * w, m.y() * w, m.z() * w, w], on(&s.p1)])
+                    })
+                    .collect()
+            }
+        })
+        .collect();
+    let runs: Vec<Run> = chain
+        .iter()
+        .enumerate()
+        .map(|(k, seg)| {
+            let (c, a, b) = &curves[k];
+            let (from, to) = if seg.reversed { (*b, *a) } else { (*a, *b) };
+            let mut knots = match c.as_ref() {
+                Curve::BSpline(s) => s.knots().iter().copied().filter(|&t| t > *a && t < *b).collect(),
+                _ => vec![],
+            };
+            if seg.reversed {
+                knots.reverse();
+            }
+            Run { from, to, knots, speed: &speeds[k], sections: &sections[k] }
+        })
+        .collect();
+    closed_skin(&runs, if is_chamfer { 1 } else { 2 }, !is_chamfer)
 }
 
 /// Direct topological B-Rep reconstruction for a closed tangent-continuous chain of vertical
@@ -6292,7 +6438,12 @@ pub(crate) fn apply_closed_chamfer_direct(
     }
     let k_pts = 4usize;
     let sections = sample_chamfer_sections(chain, is_convex, d1, d2, k_pts)?;
-    apply_closed_sections_direct(current, chain, &sections)
+    let skin = closed_skin_of(chain, |at| sample_chamfer_sections_ext(chain, true, is_convex, d1, d2, k_pts, Some(at)), true);
+    let skin = match skin {
+        Err(e @ Error::RadiusTooBig(_)) => return Err(e),
+        skin => skin.ok(),
+    };
+    apply_closed_sections_direct(current, chain, &sections, skin)
 }
 
 /// Direct topological B-Rep reconstruction for a variable-radius fillet (`r1 != r2`) around a
@@ -6377,7 +6528,7 @@ pub(crate) fn apply_var_rad_plane_cyl_direct(
         s1_out: 1.0,
         s2_out: 1.0,
     };
-    let res = apply_closed_sections_direct(current, &[seg], &sections)?;
+    let res = apply_closed_sections_direct(current, &[seg], &sections, None)?;
     Ok(Some(res))
 }
 
@@ -6442,6 +6593,26 @@ fn solve_periodic_cubic_bspline_1d(rhs: &[f64]) -> Vec<f64> {
     poles
 }
 
+/// The middle pole of a section's arc and its weight.
+fn arc_apex(sec: &CrossSection) -> Result<(Pnt, f64)> {
+    let (p1, p2, top) = (&sec.p1, &sec.p2, &sec.arc_pts[sec.arc_pts.len() / 2]);
+    let middle = Pnt::new(0.5 * (p1.x() + p2.x()), 0.5 * (p1.y() + p2.y()), 0.5 * (p1.z() + p2.z()));
+    let half_chord = 0.5 * p2.distance(p1);
+    let rise = Vec3::from_points(&middle, top);
+    let sag = rise.magnitude();
+    if sag < 1e-9 || half_chord < 1e-9 {
+        return Err(Error::Construction("degenerate circular arc in periodic blend"));
+    }
+    // With the half angle b of the arc: sag / half chord = tan(b / 2), and the pole is half chord * tan(b)
+    // from the chord.
+    let t = sag / half_chord;
+    let w = (1. - t * t) / (1. + t * t);
+    if w <= 0.05 {
+        return Err(Error::Construction("arc sweep too close to PI for single quadratic"));
+    }
+    Ok((middle.translated(&rise.scaled(2. / (1. - t * t))), w))
+}
+
 /// Build an exact `C^2` periodic cubic (U) × exact rational quadratic (V) `BSplineSurface`
 /// from closed rolling-ball cross-sections (zero seam artifacts, exact circular arcs in V!).
 ///
@@ -6500,42 +6671,9 @@ fn build_periodic_blend_surface(sections: &[CrossSection], is_chamfer: bool) -> 
     let mut hmw = Vec::with_capacity(n);
 
     for sec in sections {
-        let p2 = sec.p2;
-        let p1 = sec.p1;
-        // Midpoint of arc (index k/2) and endpoints determine exact circular arc apex M and weight w!
-        let k = sec.arc_pts.len();
-        let p_mid = sec.arc_pts[k / 2];
-        // Chord midpoint and sagitta vector:
-        let chord_mid = Pnt::new(
-            0.5 * (p2.x() + p1.x()),
-            0.5 * (p2.y() + p1.y()),
-            0.5 * (p2.z() + p1.z()),
-        );
-        let half_chord = 0.5 * p2.distance(&p1);
-        let sag_vec = Vec3::from_points(&chord_mid, &p_mid);
-        let sag = sag_vec.magnitude();
-        if sag < 1e-9 || half_chord < 1e-9 {
-            return Err(Error::Construction("degenerate circular arc in periodic blend"));
-        }
-        // For circular arc of half-angle beta = alpha/2:
-        //   sag / half_chord = tan(beta/2), cos(beta) = (1 - t^2) / (1 + t^2),
-        //   apex distance from chord_mid = half_chord * tan(beta) = sag * 2 / (1 - t^2).
-        let t = sag / half_chord;
-        let cos_beta = (1.0 - t * t) / (1.0 + t * t);
-        if cos_beta <= 0.05 {
-            return Err(Error::Construction("arc sweep too close to PI for single quadratic"));
-        }
-        let apex_dist = (half_chord * half_chord / sag + sag) * (1.0 / cos_beta - cos_beta) * 0.5;
-        // Note: R = (half_chord^2 + sag^2) / (2*sag), distance(chord_mid, M) = half_chord * tan(beta)
-        //       = half_chord * (2*t / (1 - t^2)) = 2 * sag / (1 - t^2)!
-        let _ = apex_dist;
-        let m_dist = 2.0 * sag / (1.0 - t * t);
-        let sag_dir = sag_vec.scaled(1.0 / sag);
-        let m_pt = chord_mid.translated(&sag_dir.scaled(m_dist));
-        let w = cos_beta;
-
-        p2s.push(p2);
-        p1s.push(p1);
+        let (m_pt, w) = arc_apex(sec)?;
+        p2s.push(sec.p2);
+        p1s.push(sec.p1);
         hmx.push(w * m_pt.x());
         hmy.push(w * m_pt.y());
         hmz.push(w * m_pt.z());
@@ -7478,7 +7616,7 @@ pub(crate) fn apply_open_chamfer_direct(
     if segments.len() != 1 {
         return Ok(None);
     }
-    let sections = sample_chamfer_sections_ext(segments, false, is_convex, d1, d2, 4)?;
+    let sections = sample_chamfer_sections_ext(segments, false, is_convex, d1, d2, 4, None)?;
     apply_open_same_pair_sections_direct(current, segments, &sections)
 }
 
@@ -8104,12 +8242,14 @@ fn apply_closed_sections_direct(
     current: &Shape,
     chain: &[RollingBallSegment],
     sections: &[CrossSection],
+    skin: Option<Skin>,
 ) -> Result<(Shape, Vec<Shape>, Vec<(Shape, Shape)>)> {
     let is_chamfer = sections.first().is_some_and(|s| s.arc_pts.len() <= 4);
 
     // Build ONE exact C^2 periodic cubic (U) × rational quadratic/linear (V) BSplineSurface
     // around the closed loop (zero seam ringing!), falling back to points_to_bspline_surface.
-    let mut blend_full = match build_periodic_blend_surface(sections, is_chamfer) {
+    let starts = skin.as_ref().map(|s| s.starts.clone());
+    let mut blend_full = match skin.map_or_else(|| build_periodic_blend_surface(sections, is_chamfer), |s| Ok(s.surface)) {
         Ok(s) => s,
         Err(_) => {
             let arc_grid: Vec<Vec<[f64; 3]>> = sections
@@ -8270,7 +8410,10 @@ fn apply_closed_sections_direct(
     } else {
         u_splits.push(u0);
         let mut prev_idx = 0usize;
-        for seg in chain.iter().skip(1) {
+        if let Some(starts) = &starts {
+            u_splits.extend(&starts[1..]);
+        }
+        for seg in chain.iter().skip(if starts.is_some() { n_pieces } else { 1 }) {
             let (p_junc, _) = seg_end_pts(seg)?;
             let mut best_idx = (prev_idx + 1).min(n_total - 1);
             let mut best_d = f64::INFINITY;
@@ -8289,13 +8432,16 @@ fn apply_closed_sections_direct(
         if blend_full.is_u_periodic() {
             let per = u1 - u0;
             let find_shared_edge_at = |fa: &Face, fb: &Face, p_junc: &Pnt| -> Option<Edge> {
-                if fa.as_shape().is_same(fb.as_shape()) {
-                    return None;
-                }
+                // Two edges of the rim on one face may part at that face's own seam.
+                let one = fa.as_shape().is_same(fb.as_shape());
                 let mut ex = Explorer::find(fa.as_shape(), ShapeEnum::Edge);
                 while ex.more() {
                     if let Ok(ea) = to_edge(ex.current()) {
                         let (va, vb) = top_exp::vertices(&ea, false);
+                        if one && !brep_tool::is_closed_on_face(&ea, fa) {
+                            ex.next();
+                            continue;
+                        }
                         if brep_tool::pnt(&va).distance(p_junc) < 1e-3
                             || brep_tool::pnt(&vb).distance(p_junc) < 1e-3
                         {

@@ -2445,7 +2445,9 @@ fn fix_sphere_meridian_pcurve(
                 all_ok = false;
             }
         }
-        if all_ok && max_err <= 1.0e-5 {
+        // Beside a pole a pcurve on the wrong meridian is hardly off in space, nor at a few samples.
+        let beside = || sphere_axis_distance(&sph, c3d, fprm, lprm).is_some_and(|d| d > precision::confusion() && d < 1.0e-2 * sph.radius());
+        if all_ok && max_err <= 1.0e-5 && !beside() {
             return c2d;
         }
     }
@@ -2532,6 +2534,26 @@ fn fix_sphere_meridian_pcurve(
     c2d
 }
 
+/// How near the curve comes to the axis through the sphere's poles.
+fn sphere_axis_distance(sph: &occt_gp::Sphere, c3d: &HCurve, fprm: f64, lprm: f64) -> Option<f64> {
+    const N: usize = 48;
+    let axis = sph.position().axis();
+    let line = occt_gp::Lin::new(*axis);
+    let at = |t: f64| c3d.d0(t).ok().map(|p| line.distance(&p));
+    let step = (lprm - fprm) / N as f64;
+    let far: Vec<f64> = (0..=N).map(|i| at(fprm + step * i as f64)).collect::<Option<_>>()?;
+    let i = (0..=N).min_by(|&a, &b| far[a].total_cmp(&far[b]))?;
+    let (mut a, mut b) = ((fprm + step * (i as f64 - 1.0)).max(fprm), (fprm + step * (i as f64 + 1.0)).min(lprm));
+    let mut best = far[i];
+    for _ in 0..60 {
+        let (p, q) = (a + (b - a) * 0.381966, b - (b - a) * 0.381966);
+        let (dp, dq) = (at(p)?, at(q)?);
+        best = best.min(dp).min(dq);
+        if dp < dq { b = q } else { a = p }
+    }
+    Some(best)
+}
+
 fn build_adaptive_sphere_pcurve(
     sph: &occt_gp::Sphere,
     hs: &GeomAdaptorSurface,
@@ -2594,7 +2616,7 @@ fn build_adaptive_sphere_pcurve(
     let mut u_lo = f64::INFINITY;
     let mut u_hi = f64::NEG_INFINITY;
     for pt in &uvs {
-        if pt.y().abs() >= std::f64::consts::FRAC_PI_2 - 1.0e-7 {
+        if rad * (std::f64::consts::FRAC_PI_2 - pt.y().abs()) <= precision::confusion() {
             return None;
         }
         u_lo = u_lo.min(pt.x());
@@ -2648,8 +2670,11 @@ fn build_adaptive_sphere_pcurve(
         .map(|i| eval_err(&best_c2d, ts[i], ts[i + 1]))
         .fold(0.0_f64, f64::max);
 
-    for round in 0..16 {
-        if best_err <= 1.0e-7 || ts.len() >= 513 {
+    // Beside a pole the longitude turns within a stretch too short for samples to notice in space, but an
+    // area or a volume taken over the face counts that turn, so it is followed as well.
+    let turns = |a: &Pnt2d, b: &Pnt2d| (b.x() - a.x()).abs() > 0.35;
+    for _ in 0..40 {
+        if (best_err <= 1.0e-7 && !uvs.windows(2).any(|w| turns(&w[0], &w[1]))) || ts.len() >= 513 {
             break;
         }
         let mut new_ts = Vec::with_capacity(ts.len() * 2);
@@ -2663,8 +2688,7 @@ fn build_adaptive_sphere_pcurve(
                 continue;
             }
             let err = eval_err(&best_c2d, ts[i], ts[i + 1]);
-            let du_big = (uvs[i + 1].x() - uvs[i].x()).abs() > 0.35;
-            if err > 1.0e-7 || (round < 4 && du_big) {
+            if err > 1.0e-7 || turns(&uvs[i], &uvs[i + 1]) {
                 let tm = 0.5 * (ts[i] + ts[i + 1]);
                 if let Ok(pm) = c3d.d0(tm) {
                     let (u, v) = elslib::sphere_parameters(pos, rad, &pm);
@@ -2686,7 +2710,7 @@ fn build_adaptive_sphere_pcurve(
             let err = (0..ts.len() - 1)
                 .map(|i| eval_err(&cand, ts[i], ts[i + 1]))
                 .fold(0.0_f64, f64::max);
-            if err < best_err {
+            if err < best_err.max(1.0e-7) {
                 best_err = err;
                 best_c2d = cand;
             }

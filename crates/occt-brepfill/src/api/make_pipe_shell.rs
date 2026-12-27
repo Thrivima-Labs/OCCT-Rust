@@ -20,7 +20,7 @@ use crate::{Error, Result};
 /// Port of OCCT 8.0.2 `BRepOffsetAPI_MakePipeShell`.
 pub struct MakePipeShell {
     my_pipe: PipeShell,
-    my_hole_wires: Vec<(Wire, bool, bool)>,
+    my_hole_wires: Vec<(Wire, Option<Vertex>, bool, bool)>,
     my_hole_pipes: Vec<PipeShell>,
     my_shape: Shape,
     my_done: bool,
@@ -74,24 +74,7 @@ impl MakePipeShell {
     }
 
     pub fn add(&mut self, profile: &Shape, with_contact: bool, with_correction: bool) -> Result<()> {
-        if profile.shape_type() == ShapeEnum::Face {
-            let face = topods::face(profile)?;
-            let outer = occt_brepbuilder::tools::outer_wire(&face)?;
-            let mut holes = Vec::new();
-            let mut wex = Explorer::find(profile, ShapeEnum::Wire);
-            while wex.more() {
-                let w = Wire::from_shape_unchecked(wex.current().clone());
-                if !w.as_shape().is_same(outer.as_shape()) {
-                    holes.push((w, with_contact, with_correction));
-                }
-                wex.next();
-            }
-            self.my_hole_wires = holes;
-            return self
-                .my_pipe
-                .add(outer.as_shape(), with_contact, with_correction);
-        }
-        self.my_pipe.add(profile, with_contact, with_correction)
+        self.add_profile(profile, None, with_contact, with_correction)
     }
 
     pub fn add_at(
@@ -101,8 +84,39 @@ impl MakePipeShell {
         with_contact: bool,
         with_correction: bool,
     ) -> Result<()> {
-        self.my_pipe
-            .add_at(profile, location, with_contact, with_correction)
+        self.add_profile(profile, Some(location), with_contact, with_correction)
+    }
+
+    /// Adds a section, at a vertex of the spine where one is given. A face is its outer wire, swept
+    /// with a pipe of its own for each hole.
+    fn add_profile(
+        &mut self,
+        profile: &Shape,
+        location: Option<&Vertex>,
+        with_contact: bool,
+        with_correction: bool,
+    ) -> Result<()> {
+        let outer;
+        let profile = if profile.shape_type() == ShapeEnum::Face {
+            outer = occt_brepbuilder::tools::outer_wire(&topods::face(profile)?)?;
+            let mut holes = Vec::new();
+            let mut wex = Explorer::find(profile, ShapeEnum::Wire);
+            while wex.more() {
+                let w = Wire::from_shape_unchecked(wex.current().clone());
+                if !w.as_shape().is_same(outer.as_shape()) {
+                    holes.push((w, location.cloned(), with_contact, with_correction));
+                }
+                wex.next();
+            }
+            self.my_hole_wires = holes;
+            outer.as_shape()
+        } else {
+            profile
+        };
+        match location {
+            Some(v) => self.my_pipe.add_at(profile, v, with_contact, with_correction),
+            None => self.my_pipe.add(profile, with_contact, with_correction),
+        }
     }
 
     pub fn set_law(
@@ -173,9 +187,12 @@ impl MakePipeShell {
         let ok = self.my_pipe.build()?;
         self.my_hole_pipes.clear();
         if ok && !self.my_hole_wires.is_empty() {
-            for (hw, wc, wcorr) in &self.my_hole_wires {
+            for (hw, at, wc, wcorr) in &self.my_hole_wires {
                 let mut hp = self.my_pipe.clone_config()?;
-                hp.add(hw.as_shape(), *wc, *wcorr)?;
+                match at {
+                    Some(v) => hp.add_at(hw.as_shape(), v, *wc, *wcorr)?,
+                    None => hp.add(hw.as_shape(), *wc, *wcorr)?,
+                }
                 if !hp.build()? {
                     self.my_done = false;
                     return Ok(());

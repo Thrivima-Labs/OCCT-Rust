@@ -59,6 +59,9 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKBool/BRepFill` (sweeps & lofts) and `Mo
     0.3 ms.
   - Plain (non-adaptive) GProp is off by about 2e-3 on faces with an interior C0 knot; use the `*_eps` variants.
 
+- **`MakePipeShell`** keeps the holes of a section that is added at a vertex of the spine
+  (`tests/pipe_shell_section_with_hole.rs`).
+
 ## Not ported / deferred
 
 - `BRepFill_AdvancedEvolved`, `BRepFill_Draft`, `BRepFill_TrimShellCorner`, `BRepFill_Filling`, `BRepFill_Evolved`, `BRepFill_OffsetWire` (BOP-dependent / secondary classes): stubbed in `src/deferred.rs` returning `Err(Error::NotImplemented(...))`.

@@ -68,6 +68,11 @@ pub(crate) fn try_pre_chamfer(
     {
         return None;
     }
+    if specs.iter().any(|s| on_a_spline(input, &s.edge)) {
+        if let Ok(res) = crate::chfi3d::rim_loop::chamfer_rim(input, specs) {
+            return Some(Ok(res));
+        }
+    }
     if specs.len() == 1 {
         if let Some(res) = try_skew_clipped_chamfer(input, &specs[0]) {
             return Some(res);
@@ -92,6 +97,9 @@ pub(crate) fn try_fallback_chamfer(
 ) -> Result<(Shape, FilletHistory)> {
     if specs.is_empty() || specs.iter().any(|s| s.law.is_some()) {
         return Err(Error::NotImplemented("spline chamfer fallback not applicable"));
+    }
+    if let Ok(res) = crate::chfi3d::rim_loop::chamfer_rim(input, specs) {
+        return Ok(res);
     }
     if specs.len() == 1 {
         if let Ok(res) = try_convexity_flip_chamfer(input, &specs[0]) {
@@ -118,6 +126,77 @@ pub(crate) fn try_fallback_chamfer(
     Err(Error::NotImplemented("spline chamfer fallback did not apply"))
 }
 
+/// Rounds that are a plane problem with an exact answer, where a face beside an edge is a spline: along
+/// the rim of a flat face, or along the straight crease of two extruded walls. The generic path rolls a
+/// ball and cuts, and there the round and the wall touch along a whole edge, which the cut finds by
+/// sampling.
+pub(crate) fn try_pre_fillet(input: &Shape, specs: &[FilletEdgeSpec]) -> Option<(Shape, FilletHistory)> {
+    if specs.iter().any(|s| s.variable || s.section.is_some()) || !specs.iter().any(|s| on_a_spline(input, &s.edge)) {
+        return None;
+    }
+    if let Ok(res) = crate::chfi3d::rim_loop::fillet_rim(input, specs) {
+        return Some(res);
+    }
+    let [spec] = specs else { return None };
+    straight_edge_geom(&spec.edge)?;
+    try_prismatic_wall_fillet(input, spec).ok()
+}
+
+/// Whether a face at the edge is a spline, or an extruded one.
+fn on_a_spline(solid: &Shape, edge: &Edge) -> bool {
+    let mut faces = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(solid, ShapeEnum::Edge, ShapeEnum::Face, &mut faces);
+    let at = faces.find_index(edge.as_shape());
+    at > 0
+        && faces.find_from_index(at).iter().any(|f| {
+            let surface = to_face(f).ok().and_then(|f| face_surface_world(&f));
+            match surface.as_deref() {
+                Some(Surface::BSpline(_) | Surface::Bezier(_)) => true,
+                Some(Surface::LinearExtrusion(e)) => matches!(e.basis_curve().as_ref(), Curve::BSpline(_) | Curve::Bezier(_)),
+                _ => false,
+            }
+        })
+}
+
+/// Which face became which, told by where they lie: a new face with an inner point on an old one is
+/// what is left of it, and the others were made for `edge`.
+fn history_by_place(input: &Shape, edge: &Edge, result: &Shape) -> Result<FilletHistory> {
+    let failed = |e: occt_inttools::Error| Error::Message(e.to_string());
+    let mut ctx = occt_inttools::Context::new();
+    let mut history = FilletHistory::default();
+    let old = collect_faces(input);
+    let mut lives = vec![false; old.len()];
+    for new in collect_faces(result) {
+        if let Some(i) = old.iter().position(|o| o.as_shape().is_same(new.as_shape())) {
+            lives[i] = true;
+            continue;
+        }
+        let Some((p, _)) = occt_bop::tools::point_in_face(&new, &mut ctx) else {
+            return Err(Error::NotDone("a face without an inner point"));
+        };
+        let mut from = None;
+        for (i, o) in old.iter().enumerate() {
+            if ctx.is_valid_point_for_face(&p, o, 1e-6).map_err(failed)? {
+                from = Some(i);
+                break;
+            }
+        }
+        match from {
+            Some(i) => {
+                lives[i] = true;
+                history.record_modified(old[i].as_shape(), new.as_shape().clone());
+            }
+            None => history.record_generated(edge.as_shape(), new.as_shape().clone()),
+        }
+    }
+    for (o, lives) in old.iter().zip(lives) {
+        if !lives {
+            history.record_deleted(o.as_shape());
+        }
+    }
+    Ok(history)
+}
+
 /// Fallback for fillets when `build_fillet` fails.
 pub(crate) fn try_fallback_fillet(
     input: &Shape,
@@ -125,6 +204,9 @@ pub(crate) fn try_fallback_fillet(
 ) -> Result<(Shape, FilletHistory)> {
     if specs.is_empty() || specs.iter().any(|s| s.variable || s.section.is_some()) {
         return Err(Error::NotImplemented("spline fillet fallback not applicable"));
+    }
+    if let Ok(res) = crate::chfi3d::rim_loop::fillet_rim(input, specs) {
+        return Ok(res);
     }
     if specs.len() == 1 {
         if let Ok(res) = try_convexity_flip_fillet(input, &specs[0]) {
@@ -463,7 +545,8 @@ fn try_prismatic_wall_fillet(
     let s = flat.shape();
     let e_mapped = map_unplaced_edge(&flat, &spec.edge)?;
     let res = build_prismatic_wall_blend(s, &e_mapped, PrismaticOp::Fillet(spec.r1), None)?;
-    Ok((res, FilletHistory::default()))
+    let history = history_by_place(input, &spec.edge, &res)?;
+    Ok((res, history))
 }
 
 fn try_prismatic_wall_chamfer(
@@ -492,7 +575,8 @@ fn try_prismatic_wall_chamfer(
         PrismaticOp::Chamfer(d1, d2),
         ref_mapped.as_ref(),
     )?;
-    Ok((res, FilletHistory::default()))
+    let history = history_by_place(input, &spec.edge, &res)?;
+    Ok((res, history))
 }
 
 struct WallCurve2D {

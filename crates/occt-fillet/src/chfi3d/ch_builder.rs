@@ -271,21 +271,29 @@ impl ChFi3dChBuilder {
             return Err(Error::NotDone("no active contours with distance set"));
         }
 
+        let active_specs = crate::chfi3d::chain::without_seams(&self.base.my_shape, active_specs, |s| &s.edge);
         let expanded =
             crate::chfi3d::chain::expand_chamfer_chains(&self.base.my_shape, &active_specs);
 
-        let built = if self.mitre {
-            crate::chfi3d::mitre_chamfer::build_mitred_chamfer(&self.base.my_shape, &expanded)
-        } else if let Some(pre) =
-            crate::chfi3d::spline_blends::try_pre_chamfer(&self.base.my_shape, &expanded)
-        {
-            pre.or_else(|_| build_chamfer(&self.base.my_shape, &expanded))
-        } else {
-            build_chamfer(&self.base.my_shape, &expanded).or_else(|e| {
-                crate::chfi3d::spline_blends::try_fallback_chamfer(&self.base.my_shape, &expanded)
-                    .map_err(|_| e)
+        let mitre = self.mitre;
+        let build = |shape: &Shape, specs: &[ChamferEdgeSpec]| {
+            if mitre {
+                return crate::chfi3d::mitre_chamfer::build_mitred_chamfer(shape, specs);
+            }
+            if let Some(pre) = crate::chfi3d::spline_blends::try_pre_chamfer(shape, specs) {
+                return pre.or_else(|_| build_chamfer(shape, specs));
+            }
+            build_chamfer(shape, specs).or_else(|e| {
+                crate::chfi3d::spline_blends::try_fallback_chamfer(shape, specs).map_err(|_| e)
             })
         };
+        let turned = crate::chfi3d::turned_edge::chamfer_turned(&self.base.my_shape, &expanded);
+        let shape = &self.base.my_shape;
+        let edge = |s: &ChamferEdgeSpec| s.edge.clone();
+        let built = turned
+            .or_else(|_| build(shape, &expanded))
+            .or_else(|e| crate::chfi3d::merged_walls::with_merged_walls(shape, &expanded, edge, &build).map_err(|_| e))
+            .or_else(|e| crate::chfi3d::sphere_grid::with_turned_grids(shape, &expanded, edge, &build).map_err(|_| e));
         match built {
             Ok((shape, hist)) => {
                 self.base.my_r_shape = Some(shape);

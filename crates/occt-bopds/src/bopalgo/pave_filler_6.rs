@@ -689,7 +689,12 @@ impl PaveFiller {
                                     || fi.pave_blocks_in().contains(&pb_out)
                             })
                             .unwrap_or(false);
-                        if !in_f1 || !in_f2 {
+                        // A curve that ends inside the edge (at a seam that the edge misses by a hair) has to split
+                        // it there, also where the edge lies on both faces already. OCCT goes on without that, and
+                        // the face with the seam is never closed along the edge.
+                        let (nv_out1, nv_out2) = pb_out.borrow().indices();
+                        let inside = [nv1, nv2].iter().any(|v| *v != nv_out1 && *v != nv_out2 && !mv_bounds.contains(v));
+                        if !in_f1 || !in_f2 || inside {
                             let ne = pb_out.borrow().edge();
                             let nc_tol = self.ds().interf_ff()[cur_ind].curves()[j].tolerance();
                             if tol_new < nc_tol {
@@ -707,12 +712,13 @@ impl PaveFiller {
                                     self.update_saved_tolerance(ne, tol_new, &mut mv_tol);
                                 }
                             }
-                            let nf_miss = if in_f1 { nf2 } else { nf1 };
-                            let entry = pb_faces_map.entry(pb_out.id()).or_default();
-                            if !entry.contains(&nf_miss) {
-                                entry.push(nf_miss);
+                            if !in_f1 || !in_f2 {
+                                let nf_miss = if in_f1 { nf2 } else { nf1 };
+                                let entry = pb_faces_map.entry(pb_out.id()).or_default();
+                                if !entry.contains(&nf_miss) {
+                                    entry.push(nf_miss);
+                                }
                             }
-                            let (nv_out1, nv_out2) = pb_out.borrow().indices();
                             if nv1 != nv_out1 && nv1 != nv_out2 && !mv_bounds.contains(&nv1) {
                                 let s = v1.as_shape().clone();
                                 if verts_on_rejected_set.insert(ShapeKey(s.clone())) {
