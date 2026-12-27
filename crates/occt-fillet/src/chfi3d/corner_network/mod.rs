@@ -33,7 +33,7 @@ use occt_bopds::PaveFiller;
 use occt_classify::brep_class3d::SolidClassifier;
 use occt_geom::geom2d::{BSplineCurve2d, Circle2d, Curve2d, GeomCurve2d, HCurve2d, Line2d};
 use occt_geom::{Curve, GeomCurve, GeomSurface, HCurve, HSurface, SphericalSurface, Surface};
-use occt_gp::{Ax22d, Ax3, Dir2d, Pnt2d};
+use occt_gp::{Ax22d, Ax3, Dir2d, Pnt2d, Vec3};
 use occt_topo::brep::tool as brep_tool;
 use occt_topo::brep::Continuity;
 use occt_topo::top_abs::State;
@@ -231,13 +231,29 @@ pub(crate) fn networks(
                     });
                 }
             }
-            Some(_) => {
+            Some(spots) => {
                 let planar = rounds
                     .iter()
                     .flat_map(|&e| &body.edges[e].faces)
                     .all(|&(f, _)| matches!(body.supports[f].surf.as_ref(), Surface::Plane(_)));
-                // Between planes the steps below round convex corners exactly.
-                if !(convex && planar) {
+                // Between planes the steps below round convex corners exactly, and those in a niche whose
+                // walls stand upright on the face the rounds share.
+                let axis = |f: usize| match body.supports[f].surf.as_ref() {
+                    Surface::Plane(p) => Some(Vec3::from_dir(p.position().direction())),
+                    _ => None,
+                };
+                let niche = |s: &Spot| match s {
+                    Spot::Two { common, crease, .. } => {
+                        let floor = axis(*common);
+                        body.turn(*crease).is_some_and(|t| t < 0.0)
+                            && body.edges[*crease].faces.iter().all(|&(f, _)| {
+                                floor.zip(axis(f)).is_some_and(|(n, m)| n.dot(&m).abs() < 1e-9)
+                            })
+                    }
+                    _ => false,
+                };
+                let inner = spots.iter().any(niche);
+                if !(planar && (convex || inner)) {
                     out.push(Network {
                         edges: group,
                         optional: planar || convex,

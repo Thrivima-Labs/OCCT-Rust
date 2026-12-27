@@ -152,6 +152,19 @@ fn follow(run: &Run) -> Result<Vec<Station>> {
     Ok(done)
 }
 
+/// Whether an edge of the blend runs back against the other one: past the curvature of the rim it would cross
+/// itself, however little.
+fn turns_back(s: &Station) -> bool {
+    // The change of the place itself, without the weight.
+    let speed = |k: usize| {
+        let (p, d) = (&s.at[k], &s.by[k]);
+        [0, 1, 2].map(|i| (d[i] - p[i] / p[3] * d[3]) / p[3])
+    };
+    let (a, b) = (speed(0), speed(s.at.len() - 1));
+    let dot = |p: &[f64; 3], q: &[f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    dot(&a, &b) < -1e-7 * dot(&a, &a).max(dot(&b, &b))
+}
+
 /// The length of the edge between two parameters.
 fn length(run: &Run, a: f64, b: f64) -> Result<f64> {
     const X: [f64; 5] = [0., 0.538_469_310_105_683, -0.538_469_310_105_683, 0.906_179_845_938_664, -0.906_179_845_938_664];
@@ -168,6 +181,9 @@ pub(crate) fn closed_skin(runs: &[Run], across: usize, rational: bool) -> Result
     let mut all: Vec<Vec<Station>> = vec![];
     for run in runs {
         let mut found = follow(run)?;
+        if found.iter().any(turns_back) {
+            return Err(Error::RadiusTooBig("the blend is wider than its rim is round"));
+        }
         starts.push(knots[knots.len() - 1]);
         for w in found.windows(2) {
             let step = length(run, w[0].t, w[1].t)?;

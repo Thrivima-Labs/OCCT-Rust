@@ -4754,7 +4754,11 @@ pub(crate) fn apply_closed_rolling_ball_direct(
     let skin = closed_skin_of(chain, |at| {
         sample_rolling_ball_sections_ext(chain, true, is_convex, r1, r1, 3, [None, None], false, Some(at)).map(|(s, _)| s)
     }, false);
-    apply_closed_sections_direct(current, chain, &sections, skin.ok())
+    let skin = match skin {
+        Err(e @ Error::RadiusTooBig(_)) => return Err(e),
+        skin => skin.ok(),
+    };
+    apply_closed_sections_direct(current, chain, &sections, skin)
 }
 
 /// The surface of a blend round the closed `chain` whose sections `sample` gives at parameters on each edge.
@@ -6435,7 +6439,11 @@ pub(crate) fn apply_closed_chamfer_direct(
     let k_pts = 4usize;
     let sections = sample_chamfer_sections(chain, is_convex, d1, d2, k_pts)?;
     let skin = closed_skin_of(chain, |at| sample_chamfer_sections_ext(chain, true, is_convex, d1, d2, k_pts, Some(at)), true);
-    apply_closed_sections_direct(current, chain, &sections, skin.ok())
+    let skin = match skin {
+        Err(e @ Error::RadiusTooBig(_)) => return Err(e),
+        skin => skin.ok(),
+    };
+    apply_closed_sections_direct(current, chain, &sections, skin)
 }
 
 /// Direct topological B-Rep reconstruction for a variable-radius fillet (`r1 != r2`) around a
@@ -8424,13 +8432,16 @@ fn apply_closed_sections_direct(
         if blend_full.is_u_periodic() {
             let per = u1 - u0;
             let find_shared_edge_at = |fa: &Face, fb: &Face, p_junc: &Pnt| -> Option<Edge> {
-                if fa.as_shape().is_same(fb.as_shape()) {
-                    return None;
-                }
+                // Two edges of the rim on one face may part at that face's own seam.
+                let one = fa.as_shape().is_same(fb.as_shape());
                 let mut ex = Explorer::find(fa.as_shape(), ShapeEnum::Edge);
                 while ex.more() {
                     if let Ok(ea) = to_edge(ex.current()) {
                         let (va, vb) = top_exp::vertices(&ea, false);
+                        if one && !brep_tool::is_closed_on_face(&ea, fa) {
+                            ex.next();
+                            continue;
+                        }
                         if brep_tool::pnt(&va).distance(p_junc) < 1e-3
                             || brep_tool::pnt(&vb).distance(p_junc) < 1e-3
                         {
