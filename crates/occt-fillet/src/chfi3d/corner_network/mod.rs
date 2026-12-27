@@ -196,10 +196,12 @@ pub(crate) fn networks(
         group.sort_unstable();
         let r = wanted[first].1;
         let rounds: Vec<usize> = group.iter().map(|&j| idx[j].expect("filtered")).collect();
-        let plain = group.iter().all(|&j| (wanted[j].1 - r).abs() <= 1e-12 * r)
-            && rounds.iter().all(|&e| {
-                body.edges[e].faces.len() == 2 && body.turn(e).is_some_and(|t| t < -1e-3)
-            })
+        let alike = group.iter().all(|&j| (wanted[j].1 - r).abs() <= 1e-12 * r);
+        let plain = rounds
+            .iter()
+            .all(|&e| body.edges[e].faces.len() == 2 && body.turn(e).is_some_and(|t| t < -1e-3))
+            // Rounds of several radii are for the other steps where they meet between planes.
+            && (alike || verts.iter().any(|&v| body.curved_corner(v, &rounds)))
             && !verts.iter().any(|v| taken.contains(v));
         let spots: Option<Vec<Spot>> = if plain {
             verts.iter().map(|&v| body.spot(v, &rounds)).collect()
