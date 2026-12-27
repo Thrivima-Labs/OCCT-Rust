@@ -1636,10 +1636,20 @@ impl<'a> StepContext<'a> {
                 if !precision::is_infinite(f) && !precision::is_infinite(l) {
                     if let (Ok(pf), Ok(pl)) = (curve.d0(f), curve.d0(l)) {
                         if pf.distance(&pl) <= 1e-5 {
-                            if p1_3d.distance(&pf) <= 1e-5 {
+                            // A short edge that starts or ends beside the seam has its other end
+                            // near the seam too. That end lies on the curve where it projects to,
+                            // much closer than it lies to the seam, and must not be moved there: the
+                            // edge would become the whole curve.
+                            let at_seam = |p: &Pnt, seam: &Pnt, u: f64| {
+                                let d = p.distance(seam);
+                                d <= precision::confusion()
+                                    || d <= 1e-5
+                                        && !curve.d0(u).is_ok_and(|q| q.distance(p) < 0.1 * d)
+                            };
+                            if at_seam(&p1_3d, &pf, u1) {
                                 u1 = f;
                             }
-                            if p2_3d.distance(&pl) <= 1e-5 {
+                            if at_seam(&p2_3d, &pl, u2) {
                                 u2 = l;
                             }
                         }
@@ -2616,7 +2626,9 @@ fn project_point_on_curve(p: &Pnt, curve: &HCurve) -> Result<f64> {
             if !precision::is_infinite(f) && !precision::is_infinite(l) {
                 let d_first = curve.d0(f)?.square_distance(p);
                 let d_last = curve.d0(l)?.square_distance(p);
-                let eps2 = 1e-10;
+                // Only a point at an end is that end's: one a little way along the curve, as where
+                // a short edge begins, projects to where it lies.
+                let eps2 = precision::confusion() * precision::confusion();
                 if d_first <= eps2 && d_first <= d_last {
                     return Ok(f);
                 }
