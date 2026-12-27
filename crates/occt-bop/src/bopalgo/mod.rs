@@ -10,6 +10,7 @@ pub mod builder_shape;
 pub mod builder_solid;
 pub mod cells_builder;
 pub mod feat_builder;
+pub(crate) mod grazing;
 pub mod operation;
 pub mod remove_features;
 pub mod section;

@@ -4,6 +4,7 @@
 use occt_bopds::{GlueEnum, PaveFiller};
 use occt_topo::Shape;
 
+use crate::bopalgo::grazing::grazing_boolean;
 use crate::bopalgo::{Bop, Operation};
 use crate::brepalgoapi::algo::{AlgoState, Built};
 use crate::error::{BopAlertKind, BopReport};
@@ -179,6 +180,18 @@ impl BooleanOperation {
         if self.operation == Operation::Unknown {
             self.algo.report.add_error(BopAlertKind::BopNotSet);
             return;
+        }
+
+        // Departure from OCCT: flat-faced solids that graze each other are decided by signs, not by tolerances.
+        if let ([a], [b]) = (self.arguments.as_slice(), self.tools.as_slice()) {
+            if self.glue == GlueEnum::Off && self.algo.fuzzy_value == 0.0 {
+                if let Some((shape, history)) = grazing_boolean(a, b, self.operation) {
+                    self.algo.is_done = true;
+                    self.algo.shape = shape;
+                    self.history = self.fill_history.then_some(history);
+                    return;
+                }
+            }
         }
 
         let mut args = self.arguments.clone();
