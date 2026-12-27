@@ -1752,6 +1752,18 @@ fn compute_grid_points(
     let calc_defl = nb_grid[0] < 30 && nb_grid[1] < 30;
     let mut grid_box = BndBox::new();
     let mut ext_box = BndBox::new();
+    let nu_g = nb_grid[0] as usize;
+    let nv_g = nb_grid[1] as usize;
+    let mut grid_pts: Vec<Pnt> = if calc_defl {
+        vec![Pnt::default(); nu_g * nv_g]
+    } else {
+        Vec::new()
+    };
+    let mut ext_pts: Vec<Pnt> = if calc_defl {
+        vec![Pnt::default(); nu_g * nv_g]
+    } else {
+        Vec::new()
+    };
     let mut du = 0.0;
     for i in 1..=nb_grid[0] {
         let pu = sdata.get_u_param(i);
@@ -1764,11 +1776,14 @@ fn compute_grid_points(
                 let d1 = surf.d1(pu, pv)?;
                 sdata.set_grid_point(i, j, d1.p);
                 grid_box.add_pnt(&d1.p);
+                let idx = (i as usize - 1) * nv_g + (j as usize - 1);
+                grid_pts[idx] = d1.p;
                 if i < nb_grid[0] && j < nb_grid[1] {
                     let dv = 0.5 * (sdata.get_v_param(j + 1) - pv);
                     let shift = Vec3::from_xyz(d1.d1u.xyz() * du + d1.d1v.xyz() * dv);
                     let p2 = d1.p.translated(&shift);
                     ext_box.add_pnt(&p2);
+                    ext_pts[idx] = p2;
                 }
             } else {
                 let p = surf.value(pu, pv)?;
@@ -1809,6 +1824,25 @@ fn compute_grid_points(
         if ext_cnt < 3 {
             def /= 2.0;
         }
+        // Rotation-invariant cell-local sagitta bound: when a curved surface is rotated,
+        // tangent extrapolations at interior hills can lie inside the global AABB of its
+        // corners so `ext_box` vs `grid_box` collapses to 0 and `build_box` prunes valid
+        // intersections. For each grid cell, `0.5 * |p2 - p_mid|` vanishes identically on
+        // planes and equals the exact parabolic sagitta on quadratics.
+        for i in 0..nu_g.saturating_sub(1) {
+            for j in 0..nv_g.saturating_sub(1) {
+                let p00 = grid_pts[i * nv_g + j];
+                let p10 = grid_pts[(i + 1) * nv_g + j];
+                let p01 = grid_pts[i * nv_g + j + 1];
+                let p11 = grid_pts[(i + 1) * nv_g + j + 1];
+                let p_mid = Pnt::from_xyz((p00.xyz() + p10.xyz() + p01.xyz() + p11.xyz()) * 0.25);
+                let p2 = ext_pts[i * nv_g + j];
+                let local_sag = 0.5 * p2.distance(&p_mid);
+                if local_sag > def {
+                    def = local_sag;
+                }
+            }
+        }
     }
     if tol > def {
         def = 2.0 * tol;
@@ -1846,7 +1880,23 @@ fn build_box(
         box_out.add_pnt(&surf.value(u1, p)?);
         box_out.add_pnt(&surf.value(u2, p)?);
     }
-    box_out.enlarge(sdata.get_grid_deflection());
+    let mut def = sdata.get_grid_deflection();
+    if nb_u == 0 && nb_v == 0 {
+        let nu = sdata.get_range_u_grid();
+        let nv = sdata.get_range_v_grid();
+        if nu >= 2 && nv >= 2 {
+            let h_u = (sdata.get_u_param(nu) - sdata.get_u_param(1)) / ((nu - 1) as f64);
+            let h_v = (sdata.get_v_param(nv) - sdata.get_v_param(1)) / ((nv - 1) as f64);
+            if h_u > precision::p_confusion() && h_v > precision::p_confusion() {
+                let r = ((u2 - u1) / h_u).max((v2 - v1) / h_v).min(1.0);
+                if r < 1.0 {
+                    box_out.add_pnt(&surf.value(0.5 * (u1 + u2), 0.5 * (v1 + v2))?);
+                    def *= r * r;
+                }
+            }
+        }
+    }
+    box_out.enlarge(def);
     Ok(())
 }
 

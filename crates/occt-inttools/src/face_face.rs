@@ -2342,6 +2342,35 @@ fn is_curve_valid(pc: &HCurve2d) -> Result<bool> {
     if pc.is_closed() || pc.is_periodic() {
         return Ok(true);
     }
+    // Reject B-spline pcurves whose endpoint tangent reversed (e.g. negative lambda in
+    // constrained least-squares fit), producing a hairpin hook past the endpoint or seam.
+    if let Curve2d::BSpline(bs) = pc.as_ref() {
+        let np = bs.nb_poles();
+        if np >= 4 {
+            let reversed_end = |i0: i32, i1: i32, i2: i32, i3: i32| -> bool {
+                let (Ok(p0), Ok(p1), Ok(p2), Ok(p3)) =
+                    (bs.pole(i0), bs.pole(i1), bs.pole(i2), bs.pole(i3))
+                else {
+                    return false;
+                };
+                let v1 = (p1.x() - p0.x(), p1.y() - p0.y());
+                let v2 = (p2.x() - p0.x(), p2.y() - p0.y());
+                let v3 = (p3.x() - p0.x(), p3.y() - p0.y());
+                let m1 = v1.0.hypot(v1.1);
+                let m2 = v2.0.hypot(v2.1);
+                let m3 = v3.0.hypot(v3.1);
+                if m1 <= tolint || m2 <= tolint || m3 <= tolint {
+                    return false;
+                }
+                let d12 = v1.0 * v2.0 + v1.1 * v2.1;
+                let d13 = v1.0 * v3.0 + v1.1 * v3.1;
+                d12 < -1.0e-6 * m1 * m2 && d13 < -1.0e-6 * m1 * m3
+            };
+            if reversed_end(1, 2, 3, 4) || reversed_end(np, np - 1, np - 2, np - 3) {
+                return Ok(false);
+            }
+        }
+    }
     let (mut pf, mut pl) = (pc.first_parameter(), pc.last_parameter());
     let (pntf, pntl) = (pc.d0(pf)?, pc.d0(pl)?);
     let pca = occt_geom::Geom2dAdaptorCurve::new(pc)?;

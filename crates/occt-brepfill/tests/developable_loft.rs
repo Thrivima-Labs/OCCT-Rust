@@ -960,3 +960,44 @@ fn refusals() {
     dl.add_vertex(&MakeVertex::new(&Pnt::new(0.0, 0.0, 5.0)));
     assert!(matches!(dl.build().unwrap_err(), Error::Construction(_)));
 }
+
+#[test]
+fn smooth_loft_through_circles_is_rigid_motion_invariant() {
+    use occt_brepfill::api::ThruSections;
+    use occt_geom::Circle;
+    use occt_gp::{Ax3, Trsf};
+
+    let build_in = |frame: &Ax3| -> Shape {
+        let mut tr = Trsf::new();
+        tr.set_displacement(&Ax3::default(), frame);
+        let section = |z: f64, r: f64| -> Wire {
+            let ax = Ax2::new(Pnt::new(0.0, 0.0, z), Dir::DZ, Dir::DX)
+                .unwrap()
+                .transformed(&tr);
+            let c: HCurve = Arc::new(Curve::Circle(Circle::new(ax, r).unwrap()));
+            let e = MakeEdge::curve(&c).unwrap().edge().unwrap().clone();
+            wire_of(&[e])
+        };
+        let mut ts = ThruSections::new(true, false, 1e-7);
+        ts.add_wire(&section(0.0, 4.0));
+        ts.add_wire(&section(4.0, 2.2));
+        ts.add_wire(&section(9.0, 5.1));
+        ts.build().unwrap();
+        assert!(ts.is_done());
+        ts.shape().clone()
+    };
+
+    let unmoved = build_in(&Ax3::default());
+    let moved_frame = Ax3::new(
+        Pnt::new(-27.4, 31.8, 19.2),
+        Dir::new(0.37, -0.61, 0.70).unwrap(),
+        Dir::new(0.84, 0.54, 0.03).unwrap(),
+    )
+    .unwrap();
+    let moved = build_in(&moved_frame);
+
+    let (vu, au) = vol_area(&unmoved);
+    let (vm, am) = vol_area(&moved);
+    assert!((vu - vm).abs() < 1e-7, "volume drift: {vu} vs {vm}");
+    assert!((au - am).abs() < 1e-7, "area drift: {au} vs {am}");
+}

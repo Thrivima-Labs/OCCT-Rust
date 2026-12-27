@@ -348,7 +348,63 @@ impl EdgeFace {
             return Ok(());
         }
 
+        let st = sa.get_type()?;
         for r in bfi.result() {
+            // When a Circle crosses a Plane just past tangency, BeanFaceIntersector may merge
+            // two distinct transverse crossings into one range where the distance stays below
+            // `my_criteria`. If the exact analytic crossings lie inside the range and are
+            // separated by more than `2 * my_criteria` in 3D, split them into two Vertex parts
+            // so downstream section curves attach to distinct seam vertices without UV gaps.
+            if ct == CurveType::Circle && st == SurfaceType::Plane && !is_coplanar(&ca, &sa)? {
+                if let (Ok(circ), Ok(pln)) = (ca.circle(), sa.plane()) {
+                    let center = *circ.location();
+                    let radius = circ.radius();
+                    let xd = occt_gp::Vec3::from_dir(circ.position().x_direction());
+                    let yd = occt_gp::Vec3::from_dir(circ.position().y_direction());
+                    let pn = occt_gp::Vec3::from_dir(pln.axis().direction());
+                    let d0 = occt_gp::Vec3::from_points(pln.location(), &center).dot(&pn);
+                    let a_coef = radius * xd.dot(&pn);
+                    let b_coef = radius * yd.dot(&pn);
+                    let m = a_coef.hypot(b_coef);
+                    if m > 1.0e-12 && d0.abs() < m {
+                        let phi = b_coef.atan2(a_coef);
+                        let alpha = (-d0 / m).clamp(-1.0, 1.0).acos();
+                        let tau = std::f64::consts::TAU;
+                        let wrap_into = |t: f64, lo: f64, hi: f64| -> Option<f64> {
+                            let k = ((lo - t) / tau).ceil();
+                            let w = t + k * tau;
+                            (w > lo && w < hi).then_some(w)
+                        };
+                        let r1 = wrap_into(phi - alpha, r.first(), r.last());
+                        let r2 = wrap_into(phi + alpha, r.first(), r.last());
+                        if let (Some(mut t1), Some(mut t2)) = (r1, r2) {
+                            if t1 > t2 {
+                                std::mem::swap(&mut t1, &mut t2);
+                            }
+                            if let (Ok(p1), Ok(p2)) = (ca.value(t1), ca.value(t2)) {
+                                if p1.distance(&p2) > 2.0 * self.my_criteria {
+                                    let dt = ca
+                                        .resolution(self.my_criteria)?
+                                        .min(0.25 * (t2 - t1));
+                                    for t_root in [t1, t2] {
+                                        if self.is_projectable(t_root, ctx)? {
+                                            let mut cp = cp_tmpl.clone();
+                                            cp.set_range1_bounds(
+                                                (t_root - dt).max(r.first()),
+                                                (t_root + dt).min(r.last()),
+                                            );
+                                            cp.set_type(ShapeEnum::Vertex);
+                                            cp.set_vertex_parameter1(t_root);
+                                            self.my_seq_of_common_prts.push(cp);
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if self.is_projectable(Tools::intermediate_point(r.first(), r.last()), ctx)? {
                 let mut cp = cp_tmpl.clone();
                 cp.set_range1_bounds(r.first(), r.last());
@@ -362,6 +418,9 @@ impl EdgeFace {
             let px1 = ca.value(tx1)?;
             let px2 = ca.value(tx2)?;
             self.my_seq_of_common_prts[i].set_bounding_points(px1, px2);
+            if self.my_seq_of_common_prts[i].shape_type() == ShapeEnum::Vertex {
+                continue;
+            }
             let mut cp = self.my_seq_of_common_prts[i].clone_full();
             self.make_type(&mut cp, ctx)?;
             self.my_seq_of_common_prts[i] = cp;
