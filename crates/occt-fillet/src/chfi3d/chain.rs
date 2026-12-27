@@ -26,6 +26,25 @@ pub(crate) const DEFAULT_CHAIN_ANGLE: f64 = PI / 36.0;
 /// Strict tangency limit for non-circular (conic / G2) blend sections.
 pub(crate) const STRICT_CHAIN_ANGLE: f64 = 1e-3;
 
+/// Without the edges that have one face on both sides, as the seam of a cylinder: there is nothing to round
+/// or bevel, and OCCT's `ChFi3d_Builder` makes no contour of them. If there are no others they are kept.
+pub(crate) fn without_seams<S>(shape: &Shape, specs: Vec<S>, edge: impl Fn(&S) -> &Edge) -> Vec<S> {
+    let mut faces = IndexedDataMapOfShapeListOfShape::new();
+    top_exp::map_shapes_and_ancestors(shape, ShapeEnum::Edge, ShapeEnum::Face, &mut faces);
+    let seam = |e: &Edge| match faces.find_index(e.as_shape()) {
+        0 => false,
+        i => {
+            let on = faces.find_from_index(i);
+            on.iter().all(|f| f.is_same(&on[0])) && to_face(&on[0]).is_ok_and(|f| brep_tool::is_closed_on_face(e, &f))
+        }
+    };
+    let seams: Vec<bool> = specs.iter().map(|s| seam(edge(s))).collect();
+    if seams.iter().all(|&s| s) {
+        return specs;
+    }
+    specs.into_iter().zip(seams).filter(|(_, s)| !s).map(|(s, _)| s).collect()
+}
+
 fn face_outward_normal_at_edge(face: &Face, edge: &Edge, t: f64) -> Option<Vec3> {
     let (Some(surf), loc) = brep_tool::surface(face) else {
         return None;

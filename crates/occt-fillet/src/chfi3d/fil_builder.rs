@@ -377,6 +377,7 @@ impl ChFi3dFilBuilder {
             return Err(Error::NotDone("no active contours with radius set"));
         }
 
+        let active_specs = crate::chfi3d::chain::without_seams(&self.base.my_shape, active_specs, |s| &s.edge);
         let expanded = match crate::chfi3d::chain::expand_fillet_chains(
             &self.base.my_shape,
             &active_specs,

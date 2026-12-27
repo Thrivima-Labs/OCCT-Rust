@@ -82,12 +82,12 @@ pub(super) enum Spot {
         sides: [usize; 2],
         wall: usize,
     },
-    /// One round ends in a point: its two supports and the face they end at are tangent there, as
-    /// where the rounds of two walls at a floor, meeting in a mitre, run out on the floor. `sides`
-    /// are that face's edges with them.
+    /// Rounds end in a point: their supports and the faces they end at are tangent there, as where
+    /// the rounds of two walls at a floor, meeting in a mitre, run out on the floor, or where the
+    /// creases of two crossing pipes of one radius meet. `sides` are the other edges that end there.
     Fade {
-        round: (usize, usize),
-        sides: [usize; 2],
+        rounds: Vec<(usize, usize)>,
+        sides: Vec<usize>,
     },
     /// Two rounds share the face `common`, and a convex edge runs off between their other faces
     /// (ChFi3d_Builder::PerformTwoCornerbyInter). `seam` is one of `common` that ends there.
@@ -247,17 +247,17 @@ impl Body {
         Some(dot(cross(n(f)?, n(g)?), tan))
     }
 
-    /// Whether the faces beside an edge and the one it ends at have one normal there.
-    fn fades(&self, beside: [usize; 2], wall: usize, e: &BodyEdge, end: usize) -> bool {
-        let p = from_pnt(&brep_tool::pnt(&e.vertex[end]));
+    /// Whether `faces` have one normal at the vertex.
+    fn fades(&self, faces: &[usize], v: &Vertex) -> bool {
+        let p = from_pnt(&brep_tool::pnt(v));
         let normal = |f: usize| {
             let (u, v) = self.supports[f].project(p)?;
             self.supports[f].normal(u, v)
         };
-        let [Some(a), Some(b), Some(c)] = [beside[0], beside[1], wall].map(normal) else {
+        let Some(all) = faces.iter().map(|&f| normal(f)).collect::<Option<Vec<_>>>() else {
             return false;
         };
-        dist(a, b).max(dist(a, c)) < 1e-4
+        all.iter().all(|&n| dist(n, all[0]) < 1e-4)
     }
 
     /// Whether two of the edges meet at the vertex at an angle and one of the faces of such edges is
@@ -309,6 +309,16 @@ impl Body {
             [(f, _)] => Some(f),
             _ => None,
         };
+        // Where several rounds end in one point it takes no more than that all faces there are tangent.
+        if let &[(k, end), _, ..] = &here[..] {
+            let faces: Vec<usize> = at.iter().flat_map(|&e| &self.edges[e].faces).map(|f| f.0).collect();
+            let creases = here.iter().all(|&(k, _)| edge(k).faces.len() == 2);
+            // Along an edge whose faces are tangent all the way there is no crease to end.
+            let plain = others.iter().all(|&e| self.edges[e].faces.len() == 2);
+            if creases && plain && self.fades(&faces, &edge(k).vertex[end]) {
+                return Some(Spot::Fade { rounds: here, sides: others });
+            }
+        }
         match (&here[..], others.len()) {
             (&[(k, end)], 2) => {
                 let e = edge(k);
@@ -326,8 +336,8 @@ impl Body {
                     && wall != f1;
                 let round = (k, end);
                 ok.then(|| {
-                    if self.fades([f0, f1], wall, e, end) {
-                        Spot::Fade { round, sides }
+                    if self.fades(&[f0, f1, wall], &e.vertex[end]) {
+                        Spot::Fade { rounds: vec![round], sides: sides.to_vec() }
                     } else {
                         Spot::End { round, sides, wall }
                     }

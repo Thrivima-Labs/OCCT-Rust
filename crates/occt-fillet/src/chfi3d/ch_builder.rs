@@ -271,6 +271,7 @@ impl ChFi3dChBuilder {
             return Err(Error::NotDone("no active contours with distance set"));
         }
 
+        let active_specs = crate::chfi3d::chain::without_seams(&self.base.my_shape, active_specs, |s| &s.edge);
         let expanded =
             crate::chfi3d::chain::expand_chamfer_chains(&self.base.my_shape, &active_specs);
 
