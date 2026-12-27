@@ -19,7 +19,7 @@ use occt_extrema::{ExtPC as ExtremaExtPC, POnCurv, POnSurf};
 use occt_geom::{Curve, GeomAdaptorCurve, GeomAdaptorSurface, GeomCurve, GeomSurface, HCurve, HSurface, Shape as Cont, Surface};
 use occt_gp::{precision, Pnt, Pnt2d};
 use occt_topo::brep::tool as bt;
-use occt_topo::{Edge, Face, IndexedMapOfShape, Shape, ShapeEnum, State, Vertex};
+use occt_topo::{Edge, Explorer, Face, IndexedMapOfShape, Shape, ShapeEnum, State, Vertex};
 use std::sync::Arc;
 
 use crate::curve::AdCurve;
@@ -1287,6 +1287,25 @@ impl Default for DistShapeShape {
     }
 }
 
+/// The solids whose inside counts: the shape itself, or every solid of a compound. A boolean hands over a
+/// compound, and what lies inside one of its solids is at distance 0 all the same. (OCCT looks at the type of
+/// the shape alone and measures to the skin of such a compound.)
+fn solids_of(s: &Shape) -> Vec<Shape> {
+    let mut out = vec![];
+    match s.shape_type() {
+        ShapeEnum::Solid | ShapeEnum::CompSolid => out.push(s.clone()),
+        ShapeEnum::Compound => {
+            let mut ex = Explorer::find(s, ShapeEnum::Solid);
+            while ex.more() {
+                out.push(ex.current().clone());
+                ex.next();
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn decomposition(s: &Shape, mv: &mut IndexedMapOfShape, me: &mut IndexedMapOfShape, mf: &mut IndexedMapOfShape) {
     mv.clear();
     me.clear();
@@ -1588,16 +1607,12 @@ impl DistShapeShape {
         if self.shape1.is_null() || self.shape2.is_null() {
             return Ok(false);
         }
-        let solid = |s: &Shape| matches!(s.shape_type(), ShapeEnum::Solid | ShapeEnum::CompSolid);
-        let is_solid1 = solid(&self.shape1);
-        let is_solid2 = solid(&self.shape2);
-        if is_solid1 {
-            let (s, m) = (self.shape1.clone(), self.map_v2.clone());
-            self.solid_treatment(&s, &m)?;
-        }
-        if is_solid2 && !self.inner_sol {
-            let (s, m) = (self.shape2.clone(), self.map_v1.clone());
-            self.solid_treatment(&s, &m)?;
+        for (shape, vmap) in [(self.shape1.clone(), self.map_v2.clone()), (self.shape2.clone(), self.map_v1.clone())] {
+            for s in solids_of(&shape) {
+                if !self.inner_sol {
+                    self.solid_treatment(&s, &vmap)?;
+                }
+            }
         }
         if !self.inner_sol {
             if !self.init_s1 {
