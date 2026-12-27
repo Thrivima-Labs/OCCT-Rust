@@ -103,3 +103,31 @@ Single-threaded, identical inputs, best of 5 runs (`oracle/fillet_bench.cpp` at 
   - Generalize `solid_builder.rs` for non-axis-aligned boxes/prisms, arbitrary multi-edge variable-radius chains, and cone/torus/sphere adjacent edges using `BRepBlend::Walking` + `AppSurface`.
   - Support `MakeFillet::SetRadius(Law_Function)` arbitrary radius laws and asymmetric box chamfers at 3-edge corners.
   - Note: in `crates/occt-fillet/tests/differential.rs`, goldens are loaded via `env!("CARGO_MANIFEST_DIR")` to remain immune to stale shared `target/` `occt-testkit` builds.
+
+## 12. Beyond OCCT: exact and followed blends
+
+These builders come in where the older steps have no exact answer, or refuse. Each is checked against a volume from a
+closed form or an independent quadrature, not against OCCT.
+
+| Module | What it builds | Test |
+|---|---|---|
+| `chfi3d/rim_loop.rs` | Rounds and chamfers on the rim of a flat face with upright walls of any curve, on all or some edges, mitred at sharp corners. No boolean | `tests/rim_of_curves.rs` |
+| `chfi3d/turned_edge.rs` | Rounds and chamfers along arcs between a plane and a sphere, or two spheres: surfaces of revolution about the arc's axis | `tests/turned_edges.rs` |
+| `chfi3d/sphere_grid.rs` | Gives a sphere's face a frame whose poles and seam lie far from the edges to blend, then tries again | `tests/turned_edges.rs` |
+| `chfi3d/closed_skin.rs` | The blend round a closed smooth rim through places and speeds of the ball, with more sections only where it is still off | `tests/round_on_a_slope.rs` |
+| `chfi3d/merged_walls.rs` | Joins the flush pieces of a flat wall that a blend ends at, then tries again | `tests/post_in_a_wall.rs` |
+| `chfi3d/corner_network` | Also: rounds of several radii at one corner, rounds that fade out together in one point, and two rounds in an inner (concave) corner | `tests/uneven_corners.rs`, `tests/hard_shapes.rs`, `tests/post_in_a_wall.rs` |
+
+- **Corner style.** Where three convex edges meet one sharp inside edge, `MakeFillet::set_corner_style` chooses between
+  the mitre (the default) and the corner rolled by the ball (`tests/corner_style.rs`).
+- **A blend wider than its rim is round** is refused, however little it is too wide: one of its edges would run back
+  over itself (`tests/closed_rims.rs`).
+- **Seams among the chosen edges** are passed over, as OCCT makes no contour of them.
+
+**Known gaps:**
+
+- A corner where convex and concave rounds mix, as at every edge of a stepped block, is refused.
+- A round is refused where a corner takes away a whole short piece of its edge, such as the bit between a cylinder's
+  seam and a wall close by.
+- `tests/wave2_fillets.rs`: `case2_drafted_cross` and `case2b_drafted_cross_bspline_ruled_walls` fail, as they did
+  before these builders.

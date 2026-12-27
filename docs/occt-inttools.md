@@ -65,6 +65,13 @@ Port of Open CASCADE Technology (OCCT) 8.0.2 `ModelingAlgorithms/TKBO/IntTools` 
   section is the parallels through the crossings of their meridians (a plane curve / curve intersection), exact
   circles with iso-line pcurves, where OCCT walks the pair. The walk loses a crossing where the meridians agree to
   high order. Tangent zones of the meridians still go to the walk. See docs/STATUS.md, "Deliberate departures".
+- `FaceFace` always refines a section's pcurve near a sphere's pole, until the longitude turns by no more than 0.35 per
+  stretch. A curve that passes a pole within a hundredth of the radius turns almost half round over a stretch too short
+  to see in space, and the 1e-5 check at a few places let a wrong meridian through
+  (`crates/occt-bop/tests/beside_a_pole.rs`).
+- An edge whose B-spline, Bezier or offset curve is moved by a location is boxed by the moved curve's own box. A box
+  around sampled points could be smaller than the edge, and crossings of edges were lost
+  (`crates/occt-bop/tests/moved_spline_walls.rs`).
 
 ## AddressSanitizer Findings
 
