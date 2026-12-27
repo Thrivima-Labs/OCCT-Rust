@@ -1410,6 +1410,7 @@ impl<'b> Build<'b> {
             arm(1),
             &body.supports[far[0]],
             &body.supports[far[1]],
+            body.turn(crease).is_some_and(|t| t < 0.0),
         )?;
         let (l, o) = if cut.swapped { (1, 0) } else { (0, 1) };
         let (kl, ko) = (at[l].0, at[o].0);

@@ -395,6 +395,7 @@ dependencies = [
  "occt-shapeanalysis",
  "occt-shapediff",
  "occt-shapefix",
+ "occt-shapeupgrade",
  "occt-testkit",
  "occt-topo",
  "serde_json",

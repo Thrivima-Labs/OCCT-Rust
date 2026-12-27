@@ -23,6 +23,7 @@ pub(crate) mod closed_skin;
 pub(crate) mod corner_network;
 pub mod fil_builder;
 pub(crate) mod general_builder;
+pub(crate) mod merged_walls;
 pub(crate) mod mitre_chamfer;
 pub(crate) mod polyhedron_fillet;
 pub(crate) mod rim_loop;

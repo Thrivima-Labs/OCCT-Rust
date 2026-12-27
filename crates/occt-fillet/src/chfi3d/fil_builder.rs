@@ -396,10 +396,12 @@ impl ChFi3dFilBuilder {
             })
         };
         let turned = crate::chfi3d::turned_edge::fillet_turned(&self.base.my_shape, &expanded);
-        let built = turned.or_else(|_| build(&self.base.my_shape, &expanded)).or_else(|e| {
-            crate::chfi3d::sphere_grid::with_turned_grids(&self.base.my_shape, &expanded, |s| s.edge.clone(), build)
-                .map_err(|_| e)
-        });
+        let shape = &self.base.my_shape;
+        let edge = |s: &FilletEdgeSpec| s.edge.clone();
+        let built = turned
+            .or_else(|_| build(shape, &expanded))
+            .or_else(|e| crate::chfi3d::merged_walls::with_merged_walls(shape, &expanded, edge, &build).map_err(|_| e))
+            .or_else(|e| crate::chfi3d::sphere_grid::with_turned_grids(shape, &expanded, edge, &build).map_err(|_| e));
         match built {
             Ok((shape, hist)) => {
                 self.base.my_r_shape = Some(shape);

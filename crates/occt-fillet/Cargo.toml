@@ -33,6 +33,7 @@ occt-check = { path = "../occt-check" }
 occt-prim = { path = "../occt-prim" }
 occt-sewing = { path = "../occt-sewing" }
 occt-shapeanalysis = { path = "../occt-shapeanalysis" }
+occt-shapeupgrade = { path = "../occt-shapeupgrade" }
 occt-shapefix = { path = "../occt-shapefix" }
 occt-inttools = { path = "../occt-inttools" }
 occt-bopds = { path = "../occt-bopds" }

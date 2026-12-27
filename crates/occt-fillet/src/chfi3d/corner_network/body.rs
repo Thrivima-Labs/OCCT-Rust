@@ -367,7 +367,7 @@ impl Body {
                         .faces
                         .iter()
                         .all(|&(f, _)| edge(a.0).has_face(f) || edge(b.0).has_face(f))
-                    && self.turn(crease_index)? > 1e-3;
+                    && self.turn(crease_index)?.abs() > 1e-3;
                 ok.then_some(Spot::Two {
                     rounds: [a, b],
                     common,

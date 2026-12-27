@@ -48,35 +48,42 @@ pub(crate) fn with_turned_grids<S: OnSubShapes>(
         };
         let specs = specs.iter().map(|s| s.on(&copy)).collect::<Result<Vec<_>>>()?;
         let (result, mut found) = build(&turned.shape, &specs)?;
-        let mut kept = IndexedMapOfShape::new();
-        top_exp::map_shapes_all(&result, &mut kept, false, true);
-        // Two old edges or faces can have become one.
-        let mut history = FilletHistory::default();
-        for (old, new) in &turned.pairs {
-            let (own, key) = (FilletHistory::key(old), FilletHistory::key(new));
-            if let Some(list) = found.generated.get(&key) {
-                history.generated.insert(own.clone(), list.clone());
-            }
-            if let Some(list) = found.modified.get(&key) {
-                history.modified.insert(own.clone(), list.clone());
-            } else if kept.contains(new) {
-                history.modified.insert(own.clone(), vec![new.clone()]);
-            }
-            if found.deleted.contains(&key) {
-                history.deleted.insert(own);
-            }
-        }
-        for (_, new) in &turned.pairs {
-            let key = FilletHistory::key(new);
-            found.generated.remove(&key);
-            found.modified.remove(&key);
-            found.deleted.remove(&key);
-        }
-        found.generated.extend(history.generated);
-        found.modified.extend(history.modified);
-        found.deleted.extend(history.deleted);
+        found = of_the_old(&turned.pairs, &result, found);
         Ok((result, found))
     })
+}
+
+/// The history of a blend on a shape in which the first of each pair was replaced by the second before,
+/// told of the shape as it was.
+pub(crate) fn of_the_old(pairs: &[(Shape, Shape)], result: &Shape, mut found: FilletHistory) -> FilletHistory {
+    let mut kept = IndexedMapOfShape::new();
+    top_exp::map_shapes_all(result, &mut kept, false, true);
+    // Two old edges or faces can have become one.
+    let mut history = FilletHistory::default();
+    for (old, new) in pairs {
+        let (own, key) = (FilletHistory::key(old), FilletHistory::key(new));
+        if let Some(list) = found.generated.get(&key) {
+            history.generated.insert(own.clone(), list.clone());
+        }
+        if let Some(list) = found.modified.get(&key) {
+            history.modified.insert(own.clone(), list.clone());
+        } else if kept.contains(new) {
+            history.modified.insert(own.clone(), vec![new.clone()]);
+        }
+        if found.deleted.contains(&key) {
+            history.deleted.insert(own);
+        }
+    }
+    for (_, new) in pairs {
+        let key = FilletHistory::key(new);
+        found.generated.remove(&key);
+        found.modified.remove(&key);
+        found.deleted.remove(&key);
+    }
+    found.generated.extend(history.generated);
+    found.modified.extend(history.modified);
+    found.deleted.extend(history.deleted);
+    found
 }
 
 struct Turned {
