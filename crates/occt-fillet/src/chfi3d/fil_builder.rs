@@ -10,7 +10,7 @@
 use occt_blend::chfids::{ChFiDSStripe, ErrorStatus};
 use occt_topo::{top_exp, Edge, Face, Shape, Vertex};
 
-use crate::chfi3d::blend_section::{BlendSection, SectionBlend, VariableSection};
+use crate::chfi3d::blend_section::{BlendSection, CornerStyle, SectionBlend, VariableSection};
 use crate::chfi3d::builder::{ChFi3dBuilder, FilletShape};
 use crate::chfi3d::solid_builder::{build_fillet, FilletEdgeSpec, RadiusLaw};
 use crate::error::{Error, Result};
@@ -22,6 +22,7 @@ pub struct ChFi3dFilBuilder {
     pub(crate) my_f_shape: FilletShape,
     pub(crate) specs: Vec<FilletEdgeSpec>,
     pub(crate) contour_set: Vec<bool>,
+    pub(crate) corner: CornerStyle,
 }
 
 impl ChFi3dFilBuilder {
@@ -31,6 +32,7 @@ impl ChFi3dFilBuilder {
             my_f_shape: f_shape,
             specs: Vec::new(),
             contour_set: Vec::new(),
+            corner: CornerStyle::default(),
         }
     }
 
@@ -51,6 +53,7 @@ impl ChFi3dFilBuilder {
             law: RadiusLaw::Constant,
             section: None,
             var_section: VariableSection::SpineNormal,
+            corner: self.corner,
         });
         self.contour_set.push(false);
         let st = ChFiDSStripe::new();
@@ -66,6 +69,7 @@ impl ChFi3dFilBuilder {
             law: RadiusLaw::Constant,
             section: None,
             var_section: VariableSection::SpineNormal,
+            corner: self.corner,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -85,6 +89,7 @@ impl ChFi3dFilBuilder {
             },
             section: None,
             var_section: VariableSection::SpineNormal,
+            corner: self.corner,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -104,6 +109,7 @@ impl ChFi3dFilBuilder {
             },
             section: None,
             var_section: VariableSection::SpineNormal,
+            corner: self.corner,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -119,6 +125,7 @@ impl ChFi3dFilBuilder {
                 law: RadiusLaw::Constant,
                 section: None,
                 var_section: VariableSection::SpineNormal,
+                corner: self.corner,
             });
             self.contour_set.push(true);
             self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -144,6 +151,7 @@ impl ChFi3dFilBuilder {
             law,
             section: None,
             var_section: VariableSection::SpineNormal,
+            corner: self.corner,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -171,6 +179,7 @@ impl ChFi3dFilBuilder {
             law: RadiusLaw::Constant,
             section: Some(SectionBlend { section, d1, d2, ref_face }),
             var_section: VariableSection::SpineNormal,
+            corner: self.corner,
         });
         self.contour_set.push(true);
         self.base.my_list_stripe.push(ChFiDSStripe::new());
@@ -186,6 +195,19 @@ impl ChFi3dFilBuilder {
         self.specs[ic - 1].var_section = vs;
         self.base.my_done = false;
         Ok(())
+    }
+
+    /// The corner where two rounds of one convexity meet across a sharp edge of the other.
+    pub fn set_corner_style(&mut self, corner: CornerStyle) {
+        for sp in &mut self.specs {
+            sp.corner = corner;
+        }
+        self.corner = corner;
+        self.base.my_done = false;
+    }
+
+    pub fn corner_style(&self) -> CornerStyle {
+        self.corner
     }
 
     pub fn find_contour_by_edge(&self, e: &Edge) -> usize {

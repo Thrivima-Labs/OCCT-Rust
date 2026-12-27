@@ -28,7 +28,7 @@ pub(crate) mod rolling_ball;
 pub mod solid_builder;
 pub(crate) mod spline_blends;
 
-pub use blend_section::{BlendSection, SectionBlend, VariableSection};
+pub use blend_section::{BlendSection, SectionBlend, CornerStyle, VariableSection};
 pub use builder::{search_sing, ChFi3dBuilder, FilletShape};
 pub use ch_builder::ChFi3dChBuilder;
 pub use fil_builder::ChFi3dFilBuilder;

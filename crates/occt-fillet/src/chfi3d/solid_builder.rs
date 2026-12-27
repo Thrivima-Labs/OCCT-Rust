@@ -34,7 +34,7 @@ use occt_topo::{
     Orientation, Shape, ShapeEnum, Shell, Solid, Vertex,
 };
 
-use crate::chfi3d::blend_section::{SectionBlend, VariableSection};
+use crate::chfi3d::blend_section::{SectionBlend, CornerStyle, VariableSection};
 use crate::error::{Error, Result};
 
 const TOL: f64 = 1e-7;
@@ -133,6 +133,8 @@ pub struct FilletEdgeSpec {
     pub section: Option<SectionBlend>,
     /// The surface a variable radius makes from its balls.
     pub var_section: VariableSection,
+    /// The corner where this round meets another across a sharp edge of the other convexity.
+    pub corner: CornerStyle,
 }
 
 /// Specification of a single chamfer edge request.

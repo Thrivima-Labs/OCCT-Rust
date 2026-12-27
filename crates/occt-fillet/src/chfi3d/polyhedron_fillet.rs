@@ -36,6 +36,7 @@ use occt_topo::{
     ShapeEnum,
 };
 
+use crate::chfi3d::blend_section::CornerStyle;
 use crate::chfi3d::solid_builder::{
     attach_exact_pcurve, attach_line_pcurve, faces_to_solid, make_planar_face_from_edges, rev_edge,
     FilletEdgeSpec, FilletHistory, MeshBRep,
@@ -2942,7 +2943,6 @@ enum InsetSeg {
     },
     /// CW concave arc of `Ω'` around reflex vertex `center` with radius `r` and outward normal `-r_hat`.
     /// Parameterized CCW from `u_lo` to `u_hi` (`u_hi > u_lo`) for ToroidalSurface, traversed CW (`u_hi -> u_lo`).
-    #[allow(dead_code)]
     ConcaveArc {
         center: (f64, f64),
         u_lo: f64,
@@ -4184,14 +4184,21 @@ pub(crate) fn try_build_minkowski_prism_fillet(
 
     // Build exact 2D inset polygon `Ω'`:
     // Shift every edge `k` inward by `-r * edge_n[k]` and intersect every adjacent pair `(k_prev, k)`
-    // — including reflex vertices, where the two top/bottom horizontal cylinders miter cleanly
-    // along their exact bisector quarter-ellipse (`corner_other = miter`, sharp concave vertical edge).
+    // At a reflex vertex the two top/bottom horizontal cylinders miter along their exact bisector
+    // quarter-ellipse (`CornerStyle::Miter`), or the ball rolls round the sharp vertical edge: a
+    // `ConcaveArc` of radius `r` about the vertex, between the two edges' feet square to it.
+    let ball = specs.iter().all(|s| s.corner == CornerStyle::Ball);
     let mut seg_starts = vec![(0.0, 0.0); n_p];
     let mut seg_ends = vec![(0.0, 0.0); n_p];
     for k in 0..n_p {
         let k_prev = (k + n_p - 1) % n_p;
         let p_a = (poly[k].0 - r * edge_n[k_prev].0, poly[k].1 - r * edge_n[k_prev].1);
         let p_b = (poly[k].0 - r * edge_n[k].0, poly[k].1 - r * edge_n[k].1);
+        if ball && is_reflex[k] {
+            seg_ends[k_prev] = p_a;
+            seg_starts[k] = p_b;
+            continue;
+        }
         let t_a = edge_t[k_prev];
         let t_b = edge_t[k];
         let denom = t_a.0 * t_b.1 - t_a.1 * t_b.0;
@@ -4207,6 +4214,19 @@ pub(crate) fn try_build_minkowski_prism_fillet(
     let mut segs: Vec<InsetSeg> = Vec::with_capacity(n_p);
     for k in 0..n_p {
         let k_next = (k + 1) % n_p;
+        if ball && is_reflex[k] {
+            // From the foot on the edge before, clockwise to the foot on this one.
+            let turned = |n: (f64, f64)| (-n.1).atan2(-n.0).rem_euclid(2.0 * PI);
+            let u_lo = turned(edge_n[k]);
+            let mut u_hi = turned(edge_n[(k + n_p - 1) % n_p]);
+            if u_hi <= u_lo {
+                u_hi += 2.0 * PI;
+            }
+            if u_hi - u_lo >= PI - 1e-5 {
+                return Ok(None);
+            }
+            segs.push(InsetSeg::ConcaveArc { center: poly[k], u_lo, u_hi });
+        }
         let a = seg_starts[k];
         let b = seg_ends[k];
         let dot_t = (b.0 - a.0) * edge_t[k].0 + (b.1 - a.1) * edge_t[k].1;
@@ -4217,8 +4237,8 @@ pub(crate) fn try_build_minkowski_prism_fillet(
             a,
             b,
             n_out: edge_n[k],
-            miter_start: if is_reflex[k] { Some(poly[k]) } else { None },
-            miter_end: if is_reflex[k_next] { Some(poly[k_next]) } else { None },
+            miter_start: if is_reflex[k] && !ball { Some(poly[k]) } else { None },
+            miter_end: if is_reflex[k_next] && !ball { Some(poly[k_next]) } else { None },
         });
     }
 

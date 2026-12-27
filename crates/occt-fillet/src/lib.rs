@@ -36,5 +36,5 @@ pub use brep_fillet_api::{LocalOperation, MakeChamfer, MakeFillet};
 pub use chfi3d::advanced_blends::{
     fillet_faces, fillet_g2, fillet_setback, fillet_setback_g2, full_round,
 };
-pub use chfi3d::{BlendSection, ChFi3dBuilder, ChFi3dChBuilder, ChFi3dFilBuilder, FilletShape, SectionBlend, VariableSection};
+pub use chfi3d::{BlendSection, ChFi3dBuilder, ChFi3dChBuilder, ChFi3dFilBuilder, CornerStyle, FilletShape, SectionBlend, VariableSection};
 pub use error::{Error, Result};
