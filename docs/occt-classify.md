@@ -107,6 +107,12 @@ The polyhedral path of IntCurveSurface is not ported. It is needed for solids wi
   - A tangent transition on a reversed face becomes `In`.
   - Its 2D classifier is shared by all the points of one Perform.
 
+## Different from OCCT
+
+- A line that passes a quad of the surface's net without hitting it is followed from the quad's point nearest to the
+  line, not from its middle: along the crest of a thread the cells are long and narrow, and a ray that enters at a
+  shallow angle was lost.
+
 ## OCCT undefined behaviour excluded from the goldens
 
 All five classify oracles were built with `-fsanitize=address,undefined` and run in full. The four golden oracles produce output identical to the plain build. One report came up, and was fixed before that comparison:
