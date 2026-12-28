@@ -83,8 +83,8 @@ fn an_upright_corner_after_the_floor_it_stands_on() {
 }
 
 /// A bar with a round back: its end rounded first, then its long edges with a wider ball that runs
-/// over that round and on down the end's upright edges. (Where the wide ball is less than about 1.3
-/// times the narrow one it is refused, in either order.)
+/// over that round and on down the end's upright edges. Where it is only just wider it all but turns on
+/// the spot as it comes to the end.
 #[test]
 fn long_edges_after_the_end_they_run_over() {
     let axis = Ax2::new(Pnt::new(-1., 0., 2.), Dir::DX, Dir::new(0., 0., -1.).unwrap()).unwrap();
@@ -94,11 +94,19 @@ fn long_edges_after_the_end_they_run_over() {
     let end = [[16., 0., 6.]];
     let long = [[8., -2., side], [8., 2., side]];
     let upright = [[16., -2., 3.], [16., 2., 3.]];
-    for (narrow, wide) in [(0.5, 0.8), (0.5, 1.2), (0.8, 1.6), (0.3, 1.5)] {
+    for (narrow, wide) in [(0.5, 0.8), (0.5, 1.2), (0.8, 1.6), (0.3, 1.5), (0.8, 0.9), (0.8, 0.805), (0.8, 0.80005), (0.8, 0.800001)] {
         let after = round(&round(&bar, narrow, &end), wide, &long);
         let before = round(&round(&bar, wide, &[long, upright].concat()), narrow, &end);
         same("bar", volume(&after), volume(&before));
     }
+    // What the narrow round takes goes over smoothly into what it takes at its own radius.
+    let taken = |wide: f64| {
+        let rounded = round(&bar, wide, &[long, upright].concat());
+        volume(&rounded) - volume(&round(&rounded, 0.8, &end))
+    };
+    let [a, b, c, d] = [0.803, 0.802, 0.801, 0.800001].map(taken);
+    let want = a + 0.002999 / 0.001 * (b - a) + 0.002999 * 0.001999 / 2e-6 * (a - 2. * b + c);
+    assert!((d - want).abs() < 1e-7, "{d}, not {want}");
 }
 
 /// The rims of a box whose upright edges have rounds of the same radius: at the corners the ball turns

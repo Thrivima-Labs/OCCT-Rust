@@ -384,20 +384,21 @@ fn volume_between(before: &Shape, after: &Shape) -> Result<f64> {
         m
     };
     let (old, new) = (faces(before), faces(after));
-    let of = |a: &IndexedMapOfShape, b: &IndexedMapOfShape| -> Result<f64> {
-        let bb = BRepBuilder;
-        let all = bb.make_compound();
+    // The new faces and the old ones turned round close the space between: its volume does not depend on
+    // the point it is measured from, as those of the two open sets would.
+    let bb = BRepBuilder;
+    let all = bb.make_compound();
+    for (a, b, turned) in [(&new, &old, false), (&old, &new, true)] {
         for i in 1..=a.extent() {
-            if !b.contains(a.find_key(i)) {
-                bb.add(all.as_shape(), a.find_key(i))?;
+            let f = a.find_key(i);
+            if !b.contains(f) {
+                bb.add(all.as_shape(), &if turned { f.reversed() } else { f.clone() })?;
             }
         }
-        // (from the same origin for both: neither compound is located)
-        occt_gprop::brep_gprop::volume_properties_full(all.as_shape(), 1e-9, false)
-            .map(|v| v.0.mass())
-            .map_err(|_| Error::NotDone("a solid's volume could not be measured"))
-    };
-    Ok(of(&new, &old)? - of(&old, &new)?)
+    }
+    occt_gprop::brep_gprop::volume_properties_full(all.as_shape(), 1e-9, false)
+        .map(|v| v.0.mass())
+        .map_err(|_| Error::NotDone("a solid's volume could not be measured"))
 }
 
 /// Unwrap a single-solid Compound returned by `occt_bop` into its Solid.

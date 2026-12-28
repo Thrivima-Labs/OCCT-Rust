@@ -544,7 +544,9 @@ fn crossing(
     mut t: f64,
     mut a: f64,
 ) -> Result<(f64, f64)> {
-    let h = 1e-4 * path.r;
+    // Where the path bends more sharply than the ball its contact runs far on a short way.
+    let scale = path.r.min(path.sharpest_bend());
+    let h = 1e-4 * scale;
     for _ in 0..60 {
         path.extend(a - 2.0 * h, a + 2.0 * h);
         let (lo, hi) = path.range();
@@ -562,7 +564,7 @@ fn crossing(
         }
         let da = (dot(e, dp) * cc - dot(e, ct) * pc) / det;
         let dt = (dot(e, dp) * pc - dot(e, ct) * pp) / det;
-        a += da.clamp(-path.r, path.r);
+        a += da.clamp(-scale, scale);
         t += dt;
         if da.abs() + dt.abs() * cc.sqrt() < 1e-11 * (1.0 + norm(p)) {
             let off = dist(path.at(a)?.p[side], from_pnt(&over.curve.d0(t)?));
@@ -653,7 +655,11 @@ fn go_over(
     let ball = paths[ka].at(a)?;
     paths[ka].reach(a)?;
     paths[ka].at_vertex[ea] = a;
-    if hits.len() < 2 || way * (hits[1].0 - hits[0].0) < 10.0 * TOL {
+    let at_once = match hits[..] {
+        [p, q, ..] => way * (q.0 - p.0) <= 0.0 || paths[ka].apart(p.0, q.0)? < 10.0 * TOL,
+        _ => true,
+    };
+    if at_once {
         let b = arrive(paths, &ball)?;
         return Ok(vec![Passage {
             from: (ka, ea, a),
@@ -679,7 +685,7 @@ fn go_over(
     let end = o.end_at(v).ok_or_else(uneven)?;
     let far = way * (hits[1].0 - hits[0].0);
     let len = crossing(&mut path, behind, o, o.range[end], far)?.0;
-    if len < 10.0 * TOL {
+    if len <= 0.0 || path.apart(0.0, len)? < 10.0 * TOL {
         return Err(uneven());
     }
     path.cut_to(len)?;
@@ -1005,10 +1011,10 @@ fn go_aside(
             from.map_or(a0 - zero, |_| 0.0),
             to.map_or(a1 - zero, |t| t.0),
         ];
-        if ends[1] - ends[0] < 10.0 * TOL {
+        path.extend(ends[0], ends[1]);
+        if ends[1] <= ends[0] || path.apart(ends[0], ends[1])? < 10.0 * TOL {
             return Err(uneven());
         }
-        path.extend(ends[0], ends[1]);
         path.keep((ends[0], ends[1]), ends)?;
         let i = parts.len();
         if let Some((len, u)) = to {
@@ -1921,7 +1927,8 @@ impl<'b> Build<'b> {
     ) -> Result<Edge> {
         let (q, path, surf) = (&self.rounds[k], &self.paths[k], &self.surfs[k]);
         let a = [from.0, to.0];
-        if a[1] - a[0] < 10.0 * TOL {
+        // Round a sharp bend the contact runs far on a short way of the ball.
+        if a[1] <= a[0] || a[1] - a[0] < 10.0 * TOL && path.apart(a[0], a[1])? < 10.0 * TOL {
             return Err(Error::RadiusTooBig(
                 "the rounds of neighbouring corners run into each other",
             ));
