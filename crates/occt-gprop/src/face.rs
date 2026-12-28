@@ -347,6 +347,10 @@ impl GFace {
         true
     }
 
+    pub(crate) fn is_exchanged(&self) -> bool {
+        self.exchanged
+    }
+
     /// Whether the boundary curve is none of the elementary ones.
     pub(crate) fn is_curve_a_spline(&self) -> bool {
         use CurveType::{BSplineCurve, BezierCurve, OffsetCurve, OtherCurve};

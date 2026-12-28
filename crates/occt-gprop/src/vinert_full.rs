@@ -278,6 +278,9 @@ fn integrands(kind: Kind, surf: &GFace, p0: Pnt, u: f64, v: f64) -> Result<V> {
     let r = p.xyz() - p0.xyz();
     let f = match kind {
         Kind::Volume => r.dot(n.xyz()),
+        // The boundary of a face with U and V exchanged runs the other way round; the normal makes up
+        // for it above, its length cannot.
+        Kind::Surface if surf.is_exchanged() => -n.magnitude(),
         Kind::Surface => n.magnitude(),
     };
     let (x, y, z) = (r.x, r.y, r.z);

@@ -220,7 +220,8 @@ fn a_face_of_many_spans_is_measured_across_them() {
     let mut wide = long.clone();
     wide.exchange_uv();
     let bb = Builder;
-    let mut seen = Vec::new();
+    let mut long_face = None;
+    let (mut seen, mut areas) = (Vec::new(), Vec::new());
     for (surf, at, dir) in [(&long, (20.0, 0.5), (1.0, 0.012)), (&wide, (0.5, 20.0), (0.012, 1.0))] {
         let surf: HSurface = HSurface::new(Surface::BSpline(surf.clone()));
         let axes = Ax22d::from_pnt_dir(Pnt2d::new(at.0, at.1), Dir2d::new(dir.0, dir.1).unwrap(), true);
@@ -234,8 +235,11 @@ fn a_face_of_many_spans_is_measured_across_them() {
         bb.add(face.as_shape(), wire.as_shape()).unwrap();
         for way in [Orientation::Forward, Orientation::Reversed] {
             let f = face.as_shape().oriented(way);
+            long_face.get_or_insert(f.clone());
             let (full, _) = volume_properties_full(&f, 1e-10, false).unwrap();
             let a = full.mass();
+            let (skin, _) = surface_properties_full(&f, 1e-10, false).unwrap();
+            areas.push((skin.mass(), skin.centre_of_mass()));
             // (The reference stops too early where the many spans lie along V.)
             if seen.is_empty() {
                 let (by_eps, _) = volume_properties_eps(&f, 1e-12, false, false).unwrap();
@@ -249,5 +253,10 @@ fn a_face_of_many_spans_is_measured_across_them() {
     // Exchanging U and V turns the face over.
     for (got, sign) in seen.iter().zip([1.0, -1.0, -1.0, 1.0]) {
         assert!((got - sign * seen[0]).abs() < 1e-11 * seen[0].abs(), "{seen:?}");
+    }
+    let (skin, _) = surface_properties_eps(&long_face.unwrap(), 1e-9, false).unwrap();
+    for (area, centre) in areas {
+        assert!((area - skin.mass()).abs() < 1e-7 * skin.mass(), "area {area} against {}", skin.mass());
+        assert!(centre.distance(&skin.centre_of_mass()) < 1e-6, "{centre:?}");
     }
 }
