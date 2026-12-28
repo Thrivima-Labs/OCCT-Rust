@@ -282,6 +282,18 @@ pub struct SurfaceRangeLocalizeData {
     my_v_ind_min: i32,
     my_v_ind_max: i32,
     my_deflection: f64,
+    my_bending: Option<Bending>,
+}
+
+/// How much a spline surface bends, for the boxes of its parts.
+#[derive(Debug, Clone, Copy)]
+pub struct Bending {
+    /// The largest second derivatives along u and v.
+    pub uu: f64,
+    pub vv: f64,
+    /// The widest steps of the grid of points the boxes are made of.
+    pub step_u: f64,
+    pub step_v: f64,
 }
 
 impl Default for SurfaceRangeLocalizeData {
@@ -307,6 +319,7 @@ impl SurfaceRangeLocalizeData {
             my_v_ind_min: 0,
             my_v_ind_max: 0,
             my_deflection: 0.0,
+            my_bending: None,
         }
     }
 
@@ -362,6 +375,14 @@ impl SurfaceRangeLocalizeData {
 
     pub fn remove_range_out_all(&mut self) {
         self.my_map_range_out.clear();
+    }
+
+    pub(crate) fn set_bending(&mut self, bending: Bending) {
+        self.my_bending = Some(bending);
+    }
+
+    pub(crate) fn bending(&self) -> Option<Bending> {
+        self.my_bending
     }
 
     #[inline]

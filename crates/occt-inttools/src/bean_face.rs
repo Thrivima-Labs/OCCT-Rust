@@ -24,6 +24,7 @@ use crate::helpers::{cmax, cmin};
 use crate::marked_range_set::MarkedRangeSet;
 use crate::range::Range;
 use crate::range_sample::{
+    Bending,
     CurveRangeLocalizeData, CurveRangeSample, SurfaceRangeLocalizeData, SurfaceRangeSample,
 };
 use crate::tools::Tools;
@@ -1243,10 +1244,12 @@ impl BeanFaceIntersector {
             }
             let ge = gen_ext.as_mut().unwrap();
             ge.perform_range(&adc, 10, arg1, arg2, tol)?;
+            let mut touched = false;
             if ge.is_done() && ge.nb_ext()? > 0 {
                 let nb_ext = ge.nb_ext()?;
                 for j in 1..=nb_ext {
                     if ge.square_distance(j)? < self.my_criteria * self.my_criteria {
+                        touched = true;
                         let p1 = ge.point_on_curve(j)?;
                         let p2 = ge.point_on_surface(j)?;
                         let mut t = p1.parameter();
@@ -1272,6 +1275,26 @@ impl BeanFaceIntersector {
                 }
             } else {
                 self.my_range_manager.insert_range(arg1, arg2, 0);
+            }
+            if !touched {
+                // The search for the nearest points can miss a crossing that lies by the cell's or the face's
+                // border, and which ones it misses changes as the part is turned. Newton's method, from the
+                // middle of the cell, does not.
+                let seed = [0.5 * (arg1 + arg2), 0.5 * (par_uf + par_ul), 0.5 * (par_vf + par_vl)];
+                let inside = |x: f64, lo: f64, hi: f64| x >= lo - tol && x <= hi + tol;
+                if let Some([t, u, v]) = cross_near(&ca, &sa, seed).filter(|x| {
+                    inside(x[0], arg1, arg2) && inside(x[1], par_uf, par_ul) && inside(x[2], par_vf, par_vl)
+                }) {
+                    let t = t.clamp(self.my_first_parameter, self.my_last_parameter);
+                    let u = u.clamp(self.my_u_min, self.my_u_max);
+                    let v = v.clamp(self.my_v_min, self.my_v_max);
+                    let nb_ranges = self.my_range_manager.length();
+                    self.compute_range_from_start_point(false, t, u, v, ctx)?;
+                    self.compute_range_from_start_point(true, t, u, v, ctx)?;
+                    if nb_ranges == self.my_range_manager.length() {
+                        set_empty_result_range(t, &mut self.my_range_manager);
+                    }
+                }
             }
             prev_s = Some(*rs);
         }
@@ -1612,6 +1635,31 @@ impl BeanFaceIntersector {
     }
 }
 
+/// The crossing of a curve with a surface near the parameters `[t, u, v]`, by Newton's method.
+fn cross_near(ca: &CurveAdaptor, sa: &SurfaceAdaptor, mut x: [f64; 3]) -> Option<[f64; 3]> {
+    for _ in 0..15 {
+        let c = ca.d1(x[0]).ok()?;
+        let s = sa.d1(x[1], x[2]).ok()?;
+        let r = Vec3::from_points(&c.p, &s.p);
+        let n = s.d1u.crossed(&s.d1v);
+        let det = c.d1.dot(&n);
+        if det.abs() <= 1.0e-6 * c.d1.magnitude() * n.magnitude() {
+            return None;
+        }
+        // c + dt * c' = s + du * su + dv * sv
+        let dt = r.dot(&n) / det;
+        let q = c.d1.multiplied(dt) - r;
+        let nn = n.dot(&n);
+        let du = q.crossed(&s.d1v).dot(&n) / nn;
+        let dv = s.d1u.crossed(&q).dot(&n) / nn;
+        x = [x[0] + dt, x[1] + du, x[2] + dv];
+        if c.d1.multiplied(dt).magnitude() < 1.0e-11 * (1.0 + c.p.xyz().modulus()) && q.magnitude() < 1.0e-9 {
+            return Some(x);
+        }
+    }
+    None
+}
+
 fn set_empty_result_range(par: f64, mr: &mut MarkedRangeSet) -> bool {
     let inds: Vec<i32> = mr.get_indices(par).to_vec();
     let mut add = !inds.is_empty();
@@ -1749,71 +1797,40 @@ fn compute_grid_points(
         }
     }
 
-    let calc_defl = nb_grid[0] < 30 && nb_grid[1] < 30;
-    let mut grid_box = BndBox::new();
-    let mut ext_box = BndBox::new();
-    let mut du = 0.0;
     for i in 1..=nb_grid[0] {
         let pu = sdata.get_u_param(i);
-        if calc_defl && i < nb_grid[0] {
-            du = 0.5 * (sdata.get_u_param(i + 1) - pu);
-        }
         for j in 1..=nb_grid[1] {
-            let pv = sdata.get_v_param(j);
-            if calc_defl {
-                let d1 = surf.d1(pu, pv)?;
-                sdata.set_grid_point(i, j, d1.p);
-                grid_box.add_pnt(&d1.p);
-                if i < nb_grid[0] && j < nb_grid[1] {
-                    let dv = 0.5 * (sdata.get_v_param(j + 1) - pv);
-                    let shift = Vec3::from_xyz(d1.d1u.xyz() * du + d1.d1v.xyz() * dv);
-                    let p2 = d1.p.translated(&shift);
-                    ext_box.add_pnt(&p2);
-                }
-            } else {
-                let p = surf.value(pu, pv)?;
-                sdata.set_grid_point(i, j, p);
-            }
+            let p = surf.value(pu, sdata.get_v_param(j))?;
+            sdata.set_grid_point(i, j, p);
         }
     }
 
-    let mut def = 0.0;
-    if calc_defl {
-        let (xmin, ymin, zmin, xmax, ymax, zmax) = grid_box.get().map_err(|_| crate::error::Error::Domain("void grid_box"))?;
-        let (xmin1, ymin1, zmin1, xmax1, ymax1, zmax1) = ext_box.get().map_err(|_| crate::error::Error::Domain("void ext_box"))?;
-        let mut ext_cnt = 0;
-        if xmin1 < xmin {
-            def = cmax(xmin - xmin1, def);
-            ext_cnt += 1;
+    // How far the surface goes beyond the box of its grid points. OCCT guesses it once for all boxes, from the box of
+    // the whole surface along the axes: it then changes as the part is turned, comes out too small for a wavy surface
+    // (and is left out on a large net), and crossings are missed where a box ends short of the surface. Between points
+    // `h` apart a surface leaves their chord by no more than `h²/8` times its second derivative.
+    if sdata.bending().is_none() {
+        let mut b = Bending { uu: 0.0, vv: 0.0, step_u: 0.0, step_v: 0.0 };
+        for i in 1..nb_grid[0] {
+            let (pu, du) = (sdata.get_u_param(i), sdata.get_u_param(i + 1) - sdata.get_u_param(i));
+            b.step_u = b.step_u.max(du);
+            for j in 1..nb_grid[1] {
+                let (pv, dv) = (sdata.get_v_param(j), sdata.get_v_param(j + 1) - sdata.get_v_param(j));
+                b.step_v = b.step_v.max(dv);
+                // Near two corners, as the second derivatives may jump from one cell to the next.
+                for s in [0.02, 0.98] {
+                    let d = surf.d2(pu + s * du, pv + s * dv)?;
+                    b.uu = b.uu.max(d.d2u.magnitude());
+                    b.vv = b.vv.max(d.d2v.magnitude());
+                }
+            }
         }
-        if ymin1 < ymin {
-            def = cmax(ymin - ymin1, def);
-            ext_cnt += 1;
-        }
-        if zmin1 < zmin {
-            def = cmax(zmin - zmin1, def);
-            ext_cnt += 1;
-        }
-        if xmax1 > xmax {
-            def = cmax(xmax1 - xmax, def);
-            ext_cnt += 1;
-        }
-        if ymax1 > ymax {
-            def = cmax(ymax1 - ymax, def);
-            ext_cnt += 1;
-        }
-        if zmax1 > zmax {
-            def = cmax(zmax1 - zmax, def);
-            ext_cnt += 1;
-        }
-        if ext_cnt < 3 {
-            def /= 2.0;
-        }
+        // They are met at samples only.
+        b.uu *= 1.3;
+        b.vv *= 1.3;
+        sdata.set_bending(b);
     }
-    if tol > def {
-        def = 2.0 * tol;
-    }
-    sdata.set_grid_deflection(def);
+    sdata.set_grid_deflection(2.0 * tol);
     Ok(())
 }
 
@@ -1846,7 +1863,11 @@ fn build_box(
         box_out.add_pnt(&surf.value(u1, p)?);
         box_out.add_pnt(&surf.value(u2, p)?);
     }
-    box_out.enlarge(sdata.get_grid_deflection());
+    let beyond = sdata.bending().map_or(0.0, |b| {
+        let (hu, hv) = (b.step_u.min(u2 - u1), b.step_v.min(v2 - v1));
+        0.125 * (b.uu * hu * hu + b.vv * hv * hv)
+    });
+    box_out.enlarge(sdata.get_grid_deflection() + beyond);
     Ok(())
 }
 

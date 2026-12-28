@@ -30,10 +30,14 @@ use crate::parallel_extrusion;
 use crate::context::Context;
 use crate::curve::Curve3d;
 use crate::error::{Error, Result};
+use crate::exact_section::{self, Refined};
 use crate::helpers::{cmax, cmin};
 use crate::pnt_on_face::{PntOn2Faces, PntOnFace};
 use crate::tools::Tools;
 use crate::wline_tool::WLineTool;
+
+/// How far off the surfaces a section may lie, as a length and as a part of its own length.
+const FAR_OFF: f64 = 1e-2;
 
 /// Intersects the underlying surfaces of two faces (`IntTools_FaceFace`).
 pub struct FaceFace {
@@ -519,6 +523,7 @@ impl FaceFace {
                 self.make_curve(line, &hs1, &hs2, &mut dom1, &mut dom2, tol_arc, ctx)?;
             }
             self.compute_tol_reached3d(&hs1, &hs2, ctx)?;
+            self.lay_on_both_surfaces(&hs1, &hs2, ctx)?;
 
             if b_reverse {
                 for ic in &mut self.my_seq_of_curve {
@@ -562,6 +567,39 @@ impl FaceFace {
                 self.my_hs2 = Some(GeomAdaptorSurface::with_bounds(&s2_orig, u2f, u2l, v2f, v2l, 0.0, 0.0)?);
             }
         }
+        Ok(())
+    }
+
+    /// Lays every section curve that is not where its surfaces cross again, exactly.
+    fn lay_on_both_surfaces(
+        &mut self,
+        hs1: &GeomAdaptorSurface,
+        hs2: &GeomAdaptorSurface,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        let smooth = exact_section::both_smooth(hs1, hs2);
+        let better: Vec<Refined> =
+            self.my_seq_of_curve.iter().map(|ic| exact_section::refined(ic, hs1, hs2, smooth)).collect();
+        // Between smooth surfaces a curve only strays beside a place where they touch. The sections meet
+        // there, and would no longer if one of them moved alone.
+        let alone = smooth && better.iter().any(|b| matches!(b, Refined::Lost));
+        let mut changed = false;
+        for (ic, better) in self.my_seq_of_curve.iter_mut().zip(better) {
+            if let (Refined::Laid(better), false) = (better, alone) {
+                *ic = better;
+                changed = true;
+            }
+        }
+        if changed {
+            self.compute_tol_reached3d(hs1, hs2, ctx)?;
+        }
+        // Where the surfaces only touch, the walk can run off along nothing. What is left then is a
+        // curve on neither, and as an edge its tolerance would swallow the vertices around it.
+        self.my_seq_of_curve.retain(|ic| {
+            let tol = ic.tolerance();
+            let length = || ic.curve().and_then(|c| chords(c).ok());
+            tol <= FAR_OFF || length().is_none_or(|length| tol <= FAR_OFF * length)
+        });
         Ok(())
     }
 
@@ -1530,6 +1568,19 @@ impl FaceFace {
         self.my_seq_of_curve = new_cvs;
         Ok(())
     }
+}
+
+/// The length of a curve, measured along a few chords.
+fn chords(c: &Curve) -> Result<f64> {
+    let (first, last) = (c.first_parameter(), c.last_parameter());
+    let mut length = 0.0;
+    let mut before = c.d0(first)?;
+    for i in 1..=16 {
+        let p = c.d0(first + (last - first) * f64::from(i) / 16.0)?;
+        length += p.distance(&before);
+        before = p;
+    }
+    Ok(length)
 }
 
 fn mbspc_curve2d(

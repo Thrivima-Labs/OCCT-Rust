@@ -72,6 +72,16 @@ Port of Open CASCADE Technology (OCCT) 8.0.2 `ModelingAlgorithms/TKBO/IntTools` 
 - An edge whose B-spline, Bezier or offset curve is moved by a location is boxed by the moved curve's own box. A box
   around sampled points could be smaller than the edge, and crossings of edges were lost
   (`crates/occt-bop/tests/moved_spline_walls.rs`).
+- `FaceFace` lays a section curve again where it misses its surfaces by more than 5e-7, through points solved on both,
+  with a knot where it crosses a knot line of a surface that is only once or twice differentiable
+  (`src/exact_section.rs`). One smooth curve fitted through such a section runs past the knot by some 1e-5. Between
+  smooth surfaces a section is only laid again where it strays beside a place at which they nearly touch, and then all
+  sections of the pair or none, so that they still meet (`crates/occt-bop/tests/sections_across_knots.rs`,
+  `pipe_flange.rs`, `tangent_tori.rs`).
+- `FaceFace` drops a section that ends up on neither surface (by more than 0.01 and a hundredth of its length).
+- `BeanFaceIntersector` boxes the parts of a spline surface by its second derivatives. OCCT guesses one margin for all
+  parts from a box along the axes, so what it finds changes as the part is turned. Where the search for nearest points
+  finds none in a cell, Newton's method is tried from the cell's middle.
 
 ## AddressSanitizer Findings
 
