@@ -159,6 +159,26 @@ impl Support {
         })
     }
 
+    /// The foot of `q`, about `r` off the surface, near the parameters `guess`: exact, where a search over
+    /// the whole surface stops as soon as the distance hardly changes any more.
+    fn foot(&self, q: V3, r: f64, guess: [f64; 2]) -> Option<[f64; 2]> {
+        let mut x = [guess[0], guess[1], 0.0];
+        for _ in 0..20 {
+            let o = self.offset(x[0], x[1], r)?;
+            // From the foot it is `r` and x[2] more along the normal to `q`.
+            let off = sub(q, add(o.c, mul(o.n, x[2])));
+            let (a, b) = (add(o.cu, mul(o.nu, x[2])), add(o.cv, mul(o.nv, x[2])));
+            let step = solve([0, 1, 2].map(|i| [a[i], b[i], o.n[i]]), off)?;
+            for (x, s) in x.iter_mut().zip(step) {
+                *x += s;
+            }
+            if norm(add(mul(a, step[0]), mul(b, step[1]))) < 1e-13 * (1.0 + norm(q)) {
+                return Some([x[0], x[1]]);
+            }
+        }
+        None
+    }
+
     pub(super) fn project(&self, q: V3) -> Option<(f64, f64)> {
         let (u, v) = project_pnt_on_surface(self.surf.as_ref(), None, None, None, &pnt(q))?;
         self.inside(u, v).then_some((u, v))
@@ -389,9 +409,11 @@ impl Path {
         };
         let c = mix([y * y * (1.0 + 2.0 * x), y * y * x, -x * x * y, x * x * (1.0 + 2.0 * y)]);
         let t = unit(mix([-6.0 * x * y, y * (1.0 - 3.0 * x), x * (3.0 * x - 2.0), 6.0 * x * y]))?;
-        let ((u, v), (w, z)) = (self.sup[0].project(c)?, self.sup[1].project(c)?);
+        let g: [f64; 4] = std::array::from_fn(|i| y * near.x[i] + x * end.x[i]);
+        let [u, v] = self.sup[0].foot(c, self.r, [g[0], g[1]])?;
+        let [w, z] = self.sup[1].foot(c, self.r, [g[2], g[3]])?;
         let (p, q) = (self.sup[0].d1(u, v)?.0, self.sup[1].d1(w, z)?.0);
-        Some(Station { a, x: self.same_turn([u, v, w, z], &near.x), c, t, p: [p, q] })
+        Some(Station { a, x: [u, v, w, z], c, t, p: [p, q] })
     }
 
     /// Finds the last sound ball before the end `side` of the path, at which the round fades out.
