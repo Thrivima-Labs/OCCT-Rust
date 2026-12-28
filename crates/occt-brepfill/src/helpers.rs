@@ -23,7 +23,7 @@ use occt_geom::{
     Surface, TrimmedCurve,
 };
 use occt_gp::precision::{confusion, p_confusion};
-use occt_gp::{Pnt, Trsf, Vec3, XYZ};
+use occt_gp::{Ax3, Pnt, Trsf, Vec3, XYZ};
 use occt_topo::brep::tool;
 use occt_topo::top_abs::{Orientation, ShapeEnum};
 use occt_topo::top_exp;
@@ -514,6 +514,23 @@ pub(crate) fn edge_to_bspline(edge: &Edge) -> Result<BSplineCurve> {
     } else {
         let (c_opt, loc, first, last) = tool::curve(edge);
         let c = c_opt.ok_or(Error::NullObject("EdgeToBSpline: null 3D curve"))?;
+        // How far the approximation cuts its degree depends on the axes it is made along. A conic is
+        // approximated in its own frame, so that a turned part gets the same curve, turned.
+        let frame = match c.as_ref() {
+            Curve::Circle(c) => Some(Ax3::from_ax2(c.position())),
+            Curve::Ellipse(c) => Some(Ax3::from_ax2(c.position())),
+            _ => None,
+        };
+        let mut back = Trsf::default();
+        let c = match &frame {
+            Some(frame) => {
+                let mut there = Trsf::default();
+                there.set_transformation_to(frame);
+                back = there.inverted()?;
+                Arc::new(c.transformed(&there)?)
+            }
+            None => c,
+        };
         let trim_c: HCurve = Arc::new(Curve::Trimmed(TrimmedCurve::new(
             c, first, last, true, false,
         )?));
@@ -529,6 +546,9 @@ pub(crate) fn edge_to_bspline(edge: &Edge) -> Result<BSplineCurve> {
             )?);
         }
         let mut b = res.unwrap();
+        if frame.is_some() {
+            b.transform(&back)?;
+        }
         if !loc.is_identity() {
             b.transform(loc.transformation())?;
         }
