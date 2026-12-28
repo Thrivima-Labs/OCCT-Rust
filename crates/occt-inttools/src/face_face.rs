@@ -4727,12 +4727,35 @@ fn carry_on_over_seams(
                 }
             }
             if walk.is_done() {
-                // (A walk along the edge of a surface's range may turn back over a line that is there already.)
+                // (A walk along the edge of a surface's range may turn back over a line that is there already, or
+                // follow one from end to end and on. And a line there may run on across the seam, over what other
+                // lines have: then the pieces that keep to the range stay.)
                 for new in walk.lines() {
-                    let again = matches!(new, PatchLine::W(new) if lines.iter().any(|l| {
-                        matches!(l, PatchLine::W(old) if lies_along(new, old, close) || lies_along(old, new, close))
-                    }));
-                    if !again {
+                    let PatchLine::W(it) = new else {
+                        lines.push(new.clone());
+                        continue;
+                    };
+                    let walked = |a: &PatchLine| match a {
+                        PatchLine::W(old) => Some(old.clone()),
+                        _ => None,
+                    };
+                    let on = |a: &PatchLine| matches!(a, PatchLine::W(old) if lies_along(it, &[old], close));
+                    let part = |a: &PatchLine| matches!(a, PatchLine::W(old) if lies_along(old, &[it], close));
+                    if let Some(at) = lines.iter().position(on) {
+                        let Some(old) = walked(&lines[at]) else { continue };
+                        let crosses = (1..=old.nb_pnts()).any(|i| {
+                            let uv = uv4(old.point(i));
+                            seams.iter().any(|&(k, lo, hi)| uv[k] < lo - tol_par || uv[k] > hi + tol_par)
+                        });
+                        let rest = lines.iter().enumerate().filter(|(i, _)| *i != at);
+                        let rest: Vec<_> = rest.filter_map(|(_, l)| walked(l)).collect();
+                        let rest: Vec<_> = rest.iter().chain([it]).collect();
+                        if crosses && lies_along(&old, &rest, close) {
+                            lines[at] = new.clone();
+                        }
+                    } else if let Some(at) = lines.iter().position(part) {
+                        lines[at] = new.clone();
+                    } else {
                         lines.push(new.clone());
                     }
                 }
@@ -4743,27 +4766,24 @@ fn carry_on_over_seams(
     Ok(())
 }
 
-/// Whether the whole of `a` lies on `b`, by points spread over it, but for the bend of `b` between two points.
+/// Whether the whole of `a` lies on `lines`, by points spread over it, but for the bend of a line between two points.
 fn lies_along(
     a: &occt_intss::intpatch::wline::WLine,
-    b: &occt_intss::intpatch::wline::WLine,
+    lines: &[&occt_intss::intpatch::wline::WLine],
     close: f64,
 ) -> bool {
     const SAMPLES: i32 = 16;
-    let (n, m) = (a.nb_pnts(), b.nb_pnts());
-    if n < 2 || m < 2 {
-        return false;
-    }
-    let bend = |i: i32| {
-        if i <= 1 || i >= m {
-            return 0.0;
-        }
-        let to = |j: i32| occt_gp::Vec3::from_points(b.point(i).value(), b.point(j).value());
-        let (p, q) = (to(i - 1), to(i + 1));
-        occt_gp::Vec3::new(p.x() + q.x(), p.y() + q.y(), p.z() + q.z()).magnitude()
-    };
-    (0..=SAMPLES).all(|k| {
-        let at = a.point(1 + (n - 1) * k / SAMPLES).value();
+    let n = a.nb_pnts();
+    let on = |at: &Pnt, b: &occt_intss::intpatch::wline::WLine| {
+        let m = b.nb_pnts();
+        let bend = |i: i32| {
+            if i <= 1 || i >= m {
+                return 0.0;
+            }
+            let to = |j: i32| occt_gp::Vec3::from_points(b.point(i).value(), b.point(j).value());
+            let (p, q) = (to(i - 1), to(i + 1));
+            occt_gp::Vec3::new(p.x() + q.x(), p.y() + q.y(), p.z() + q.z()).magnitude()
+        };
         (1..m).any(|i| {
             let (from, to) = (b.point(i).value(), b.point(i + 1).value());
             let (along, off) = (occt_gp::Vec3::from_points(from, to), occt_gp::Vec3::from_points(from, at));
@@ -4772,6 +4792,10 @@ fn lies_along(
             let foot = Pnt::new(from.x() + t * along.x(), from.y() + t * along.y(), from.z() + t * along.z());
             foot.distance(at) <= close + 0.25 * cmax(bend(i), bend(i + 1))
         })
+    };
+    n >= 2 && (0..=SAMPLES).all(|k| {
+        let at = a.point(1 + (n - 1) * k / SAMPLES).value();
+        lines.iter().any(|b| on(at, b))
     })
 }
 
