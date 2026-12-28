@@ -84,6 +84,15 @@ faces, up to 569 × 277 knots) the volume took 53 s and takes 1.2 s at 1e-9 (0.5
 0.5 s, is 9e-6 off there. `surface_properties_full` is the same integration for a shell's area, centre and
 inertia: 1.4 s on that body, where `surface_properties_eps` (OCCT's per-value loop) took 35 s.
 
+## Different from OCCT
+
+- `VolumeMemo` integrates a face with a spline between its knots, to 1e-9 of its share. The fixed Gauss orders of
+  `BRepGProp::VolumeProperties` were off by up to 2e-3 on a wall that is only once differentiable, more than a small
+  round takes away (`crates/occt-bop/tests/sections_across_knots.rs`). It costs up to a few seconds on densely knotted
+  faces.
+- `volume_properties_full` closes the gaps between the pcurves of a face's boundary at its vertices. Green's theorem
+  holds for a closed boundary only, and a gap within the vertex's tolerance counts with the face's whole width.
+
 ## Benchmarks
 
 `examples/bench.rs` and `oracle/gprop_bench.cpp` time the same shapes (the golden's, read from their `.brep`

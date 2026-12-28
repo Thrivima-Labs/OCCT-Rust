@@ -2,7 +2,8 @@
 //! solid step by step measures it (not a port: OCCT integrates every face again each time).
 //!
 //! Each face's share is integrated as `BRepGProp::VolumeProperties` integrates it (the fixed
-//! Gauss orders along the boundary, or the natural bounds), but about one fixed point instead of
+//! Gauss orders along the boundary, or the natural bounds; between the knots where the face has a
+//! spline), but about one fixed point instead of
 //! the solid's rough barycentre, so that it does not depend on the rest of the solid. A share is
 //! kept while its face is the same (TShape, location and orientation) and has not been changed in
 //! place since (`Shape::changed_since`); the shares are summed in the faces' order. The volume
@@ -20,8 +21,13 @@ use occt_topo::topods::{changes, Face, Shape};
 
 use crate::domain::Domain;
 use crate::face::GFace;
+use crate::adaptor::SurfaceType;
 use crate::inert::Vinert;
+use crate::vinert_full::{face_estimate, face_props, Kind};
 use crate::Result;
+
+/// How well a face with a spline is integrated, against its own share.
+const EPS: f64 = 1e-9;
 
 struct Share {
     face: Face,
@@ -106,18 +112,50 @@ impl VolumeMemo {
     }
 }
 
-/// One face's share of a volume about `about`, integrated as volumePropertiesFaces does with no
-/// error control.
+/// One face's share of a volume about `about`: integrated as volumePropertiesFaces does with no
+/// error control where the face is made of elementary surfaces and curves. Across the knots of a
+/// spline that rule is off (by 2e-3 of the volume on a slab whose top is once differentiable), more
+/// than a small round takes away, so there the face is integrated between them.
 fn face_share(f: &Face, about: Pnt) -> Result<f64> {
-    let mut g = Vinert::new(about);
     let mut bf = GFace::new(false);
     bf.load_face(f)?;
-    if f.nb_children() == 0 {
+    let natural = f.nb_children() == 0;
+    let mut bd = Domain::default();
+    if !natural {
+        bd.init_face(f);
+    }
+    if has_a_spline(&mut bf, &mut bd) {
+        let mut bf = GFace::new(true);
+        bf.load_face(f)?;
+        let mut dom = || (!natural).then(|| Domain::new(f));
+        let (unsigned, _, mut budget) = face_estimate(Kind::Volume, &mut bf, dom().as_mut(), about)?;
+        // A face in line with the point has a share of nothing, and no error is small against that.
+        // It is measured against a cone over the face about as high as the face is wide.
+        let (area, _, _) = face_estimate(Kind::Surface, &mut bf, dom().as_mut(), about)?;
+        budget.floor = EPS * unsigned.max(area * area.sqrt() / 3.0);
+        // (a length this large leaves the moments, which nobody asks for, out of the errors)
+        return Ok(face_props(Kind::Volume, &mut bf, dom().as_mut(), about, EPS, 1e12, &budget)?.dim);
+    }
+    let mut g = Vinert::new(about);
+    if natural {
         g.perform_natural(&bf, None)?;
     } else {
-        let mut bd = Domain::default();
-        bd.init_face(f);
+        bd.init();
         g.perform_domain(&mut bf, &mut bd, None)?;
     }
     Ok(g.props.mass())
+}
+
+fn has_a_spline(f: &mut GFace, edges: &mut Domain) -> bool {
+    use SurfaceType::{Cone, Cylinder, Plane, Sphere, Torus};
+    if !matches!(f.surface().get_type(), Plane | Cylinder | Cone | Sphere | Torus) {
+        return true;
+    }
+    while edges.more() {
+        if f.load_edge(&edges.value()) && f.is_curve_a_spline() {
+            return true;
+        }
+        edges.next();
+    }
+    false
 }

@@ -301,6 +301,13 @@ impl GFace {
         true
     }
 
+    /// Whether the boundary curve is none of the elementary ones.
+    pub(crate) fn is_curve_a_spline(&self) -> bool {
+        use CurveType::{BSplineCurve, BezierCurve, OffsetCurve, OtherCurve};
+        let kind = self.curve.as_ref().map(Curve2dAdaptor::get_type);
+        matches!(kind, Some(BSplineCurve | BezierCurve | OffsetCurve | OtherCurve))
+    }
+
     /// Load(IsFirstParam, IsoType): an iso line of the parameter domain as the boundary curve.
     pub fn load_iso(&mut self, is_first_param: bool, iso: IsoType) {
         let (u1, u2, v1, v2) = self.bounds();
