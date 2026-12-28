@@ -7,6 +7,7 @@ use occt_topo::Shape;
 use crate::bopalgo::{Bop, Operation};
 use crate::brepalgoapi::algo::{AlgoState, Built};
 use crate::error::{BopAlertKind, BopReport};
+use crate::flat_solids;
 use crate::history::History;
 
 /// Base Boolean operation API wrapper (`BRepAlgoAPI_BooleanOperation`).
@@ -179,6 +180,15 @@ impl BooleanOperation {
         if self.operation == Operation::Unknown {
             self.algo.report.add_error(BopAlertKind::BopNotSet);
             return;
+        }
+
+        if self.algo.fuzzy_value == 0.0 && self.glue == GlueEnum::Off {
+            if let Some((shape, history)) = flat_solids::solve(&self.arguments, &self.tools, self.operation) {
+                self.algo.is_done = true;
+                self.algo.shape = shape;
+                self.history = self.fill_history.then_some(history);
+                return;
+            }
         }
 
         let mut args = self.arguments.clone();

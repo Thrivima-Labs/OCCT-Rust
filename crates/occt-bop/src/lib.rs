@@ -20,6 +20,7 @@ pub mod bopalgo;
 pub mod brepalgoapi;
 pub mod correct_tolerances;
 pub mod error;
+mod flat_solids;
 pub mod history;
 pub mod interference;
 pub mod shape_ext;
