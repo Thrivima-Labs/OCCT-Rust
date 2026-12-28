@@ -4668,27 +4668,41 @@ fn carry_on_over_seams(
             _ => Vec::new(),
         };
         for (end, before) in ends {
-            let mut at = uv4(&end);
-            let mut on_seam = false;
+            let (mut at, from) = (uv4(&end), uv4(&before));
+            // For each seam: which way the section goes on from it, if the line ends on it.
+            let mut beyond = [0.0; 4];
             for &(k, lo, hi) in &seams {
-                if (at[k] - lo).abs() <= tol_par {
-                    at[k] = hi;
-                    on_seam = true;
-                } else if (at[k] - hi).abs() <= tol_par {
-                    at[k] = lo;
-                    on_seam = true;
+                // (A walk may note its line whole turns away from the surface's own range.)
+                if at[k] < lo - tol_par || at[k] > hi + tol_par {
+                    at[k] -= ((at[k] - lo) / (hi - lo)).floor() * (hi - lo);
+                }
+                let onward = uv4(&end)[k] - from[k];
+                if (at[k] - lo).abs() <= tol_par || (at[k] - hi).abs() <= tol_par {
+                    let up = if onward == 0.0 { (at[k] - hi).abs() <= tol_par } else { onward > 0.0 };
+                    (at[k], beyond[k]) = if up { (lo, 1.0) } else { (hi, -1.0) };
                 }
             }
+            let on_seam = beyond.iter().any(|&b| b != 0.0);
             if !on_seam {
                 continue;
             }
             let p = *end.value();
+            // Whether a line passes here and leaves to the seams' other sides.
             let goes_on = |l: &PatchLine| match l {
                 PatchLine::W(wl) => (1..=wl.nb_pnts()).any(|i| {
-                    let q = wl.point(i);
-                    let uv = uv4(q);
-                    q.value().distance(&p) <= close
-                        && seams.iter().all(|&(k, lo, hi)| (uv[k] - at[k]).abs() < 0.25 * (hi - lo))
+                    let uv = uv4(wl.point(i));
+                    wl.point(i).value().distance(&p) <= close
+                        && [i - 1, i + 1].iter().any(|&j| {
+                            j >= 1 && j <= wl.nb_pnts() && {
+                                let next = uv4(wl.point(j));
+                                seams.iter().all(|&(k, lo, hi)| {
+                                    let turn = hi - lo;
+                                    let off = (uv[k] - at[k]) / turn;
+                                    (off - off.round()).abs() < 0.25
+                                        && (beyond[k] == 0.0 || (next[k] - uv[k]) * beyond[k] > 0.0)
+                                })
+                            }
+                        })
                 }),
                 _ => false,
             };
@@ -4713,12 +4727,52 @@ fn carry_on_over_seams(
                 }
             }
             if walk.is_done() {
-                lines.extend(walk.lines().iter().cloned());
+                // (A walk along the edge of a surface's range may turn back over a line that is there already.)
+                for new in walk.lines() {
+                    let again = matches!(new, PatchLine::W(new) if lines.iter().any(|l| {
+                        matches!(l, PatchLine::W(old) if lies_along(new, old, close) || lies_along(old, new, close))
+                    }));
+                    if !again {
+                        lines.push(new.clone());
+                    }
+                }
             }
         }
         li += 1;
     }
     Ok(())
+}
+
+/// Whether the whole of `a` lies on `b`, by points spread over it, but for the bend of `b` between two points.
+fn lies_along(
+    a: &occt_intss::intpatch::wline::WLine,
+    b: &occt_intss::intpatch::wline::WLine,
+    close: f64,
+) -> bool {
+    const SAMPLES: i32 = 16;
+    let (n, m) = (a.nb_pnts(), b.nb_pnts());
+    if n < 2 || m < 2 {
+        return false;
+    }
+    let bend = |i: i32| {
+        if i <= 1 || i >= m {
+            return 0.0;
+        }
+        let to = |j: i32| occt_gp::Vec3::from_points(b.point(i).value(), b.point(j).value());
+        let (p, q) = (to(i - 1), to(i + 1));
+        occt_gp::Vec3::new(p.x() + q.x(), p.y() + q.y(), p.z() + q.z()).magnitude()
+    };
+    (0..=SAMPLES).all(|k| {
+        let at = a.point(1 + (n - 1) * k / SAMPLES).value();
+        (1..m).any(|i| {
+            let (from, to) = (b.point(i).value(), b.point(i + 1).value());
+            let (along, off) = (occt_gp::Vec3::from_points(from, to), occt_gp::Vec3::from_points(from, at));
+            let length = along.dot(&along);
+            let t = if length > 0.0 { (off.dot(&along) / length).clamp(0.0, 1.0) } else { 0.0 };
+            let foot = Pnt::new(from.x() + t * along.x(), from.y() + t * along.y(), from.z() + t * along.z());
+            foot.distance(at) <= close + 0.25 * cmax(bend(i), bend(i + 1))
+        })
+    })
 }
 
 /// Where the rims of the two faces cross near a walked line in a tangent zone, the line passes that point.
