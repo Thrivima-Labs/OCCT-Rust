@@ -170,11 +170,12 @@ fn unwrap_basis_curve(mut c: &Curve) -> &Curve {
     c
 }
 
+/// Never below OCCT's order for a swept surface: `Gauss::compute_vinert_domain` takes the order along V for U too,
+/// so a short profile's own order would leave eight points for the whole turn of a surface of revolution.
 fn basis_curve_int_order(c: &Curve) -> i32 {
     match unwrap_basis_curve(c) {
-        Curve::Line(_) => 4,
-        Curve::Bezier(b) => 4.max(b.degree() + 1),
-        Curve::BSpline(b) => 4.max((b.degree() + 1) * (b.nb_knots() - 1)),
+        Curve::Bezier(b) => 9.max(b.degree() + 1),
+        Curve::BSpline(b) => 9.max((b.degree() + 1) * (b.nb_knots() - 1)),
         _ => 9,
     }
 }
