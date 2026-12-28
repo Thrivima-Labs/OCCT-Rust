@@ -34,8 +34,6 @@ pub struct ExtCC<'a, C1: Curve3 + ?Sized, C2: Curve3 + ?Sized> {
     p1l: Pnt,
     p2f: Pnt,
     p2l: Pnt,
-    /// See [`GenExtCC::extra_tol_searches`].
-    pub extra_tol_searches: u32,
 }
 
 impl<'a, C1: Curve3 + ?Sized, C2: Curve3 + ?Sized> ExtCC<'a, C1, C2> {
@@ -57,7 +55,6 @@ impl<'a, C1: Curve3 + ?Sized, C2: Curve3 + ?Sized> ExtCC<'a, C1, C2> {
             p1l: Pnt::default(),
             p2f: Pnt::default(),
             p2l: Pnt::default(),
-            extra_tol_searches: 0,
         }
     }
     /// Extrema_ExtCC(C1, C2, U1, U2, V1, V2, TolC1, TolC2)
@@ -134,12 +131,10 @@ impl<'a, C1: Curve3 + ?Sized, C2: Curve3 + ?Sized> ExtCC<'a, C1, C2> {
                 self.prepare_results_elc(&alg, false, u11, u12, u21, u22)?;
             } else {
                 ecc.perform()?;
-                self.extra_tol_searches = ecc.extra_tol_searches;
                 self.prepare_results_ecc(&ecc, u11, u12, u21, u22)?;
             }
         } else {
             ecc.perform()?;
-            self.extra_tol_searches = ecc.extra_tol_searches;
             self.prepare_results_ecc(&ecc, u11, u12, u21, u22)?;
         }
         Ok(())

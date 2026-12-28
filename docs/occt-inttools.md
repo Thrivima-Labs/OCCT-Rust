@@ -77,7 +77,10 @@ Port of Open CASCADE Technology (OCCT) 8.0.2 `ModelingAlgorithms/TKBO/IntTools` 
   (`src/exact_section.rs`). One smooth curve fitted through such a section runs past the knot by some 1e-5. Between
   smooth surfaces a section is only laid again where it strays beside a place at which they nearly touch, and then all
   sections of the pair or none, so that they still meet (`crates/occt-bop/tests/sections_across_knots.rs`,
-  `pipe_flange.rs`, `tangent_tori.rs`).
+  `pipe_flange.rs`, `tangent_tori.rs`). A section that ends where its surfaces touch gets its direction there from the
+  difference of their second fundamental forms.
+- `FaceFace` carries a walked section on over the seam of a closed surface where the search found no start for the piece
+  behind it, and ends sections where the boundaries of the two faces cross. See docs/STATUS.md, "Deliberate departures".
 - `FaceFace` drops a section that ends up on neither surface (by more than 0.01 and a hundredth of its length).
 - `BeanFaceIntersector` boxes the parts of a spline surface by its second derivatives. OCCT guesses one margin for all
   parts from a box along the axes, so what it finds changes as the part is turned. Where the search for nearest points

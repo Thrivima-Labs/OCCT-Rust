@@ -41,10 +41,6 @@ pub trait CcCurve {
     /// An Extrema_ExtPC(2d) initialised on [lo, hi] with TolF 1e-10; each call projects a point and returns
     /// Extrema_GGenExtCC_ProjPOnC's smallest square distance.
     fn cc_projector<'s>(&'s self, lo: f64, hi: f64) -> Result<Projector<'s>>;
-    /// 1 when building the projector runs occt-extrema's extra SearchOfTolerance (see GenExtCC::extra_tol_searches).
-    fn cc_extra_tol_search(&self) -> u32 {
-        0
-    }
 }
 
 #[inline]
@@ -96,12 +92,6 @@ impl<T: Curve3 + ?Sized> CcCurve for T {
     fn cc_projector<'s>(&'s self, lo: f64, hi: f64) -> Result<Projector<'s>> {
         let mut e = ExtPC::initialized(self, lo, hi, 1.0e-10)?;
         Ok(Box::new(move |p: &[f64; 3]| proj_p_on_c(&Pnt::new(p[0], p[1], p[2]), &mut e)))
-    }
-    fn cc_extra_tol_search(&self) -> u32 {
-        matches!(
-            self.get_type(),
-            CurveType::BezierCurve | CurveType::BSplineCurve | CurveType::OffsetCurve | CurveType::OtherCurve
-        ) as u32
     }
 }
 
@@ -357,9 +347,6 @@ pub struct GenExtCC<'a, C1: CcCurve + ?Sized, C2: CcCurve + ?Sized> {
     points1: Vec<f64>,
     points2: Vec<f64>,
     done: bool,
-    /// Number of occt-extrema ExtPC objects built on a free-form curve by the parallel check. Each one runs
-    /// FuncExtPC::SearchOfTolerance once more than OCCT (11 extra D1 evaluations; results are unchanged).
-    pub extra_tol_searches: u32,
 }
 
 impl<'a, C1: CcCurve + ?Sized, C2: CcCurve + ?Sized> GenExtCC<'a, C1, C2> {
@@ -376,7 +363,6 @@ impl<'a, C1: CcCurve + ?Sized, C2: CcCurve + ?Sized> GenExtCC<'a, C1, C2> {
             points1: Vec::new(),
             points2: Vec::new(),
             done: false,
-            extra_tol_searches: 0,
         }
     }
     pub fn set_tolerance(&mut self, tol: f64) {
@@ -619,7 +605,6 @@ impl<'a, C1: CcCurve + ?Sized, C2: CcCurve + ?Sized> GenExtCC<'a, C1, C2> {
         if is_parallel {
             let at1 = [self.low[0], self.upp[0]];
             let at2 = if dirs_coinside { [self.low[1], self.upp[1]] } else { [self.upp[1], self.low[1]] };
-            self.extra_tol_searches += c1.cc_extra_tol_search() + c2.cc_extra_tol_search();
             let mut e1 = c1.cc_projector(self.low[0], self.upp[0])?;
             let mut e2 = c2.cc_projector(self.low[1], self.upp[1])?;
             let mut it = 0;

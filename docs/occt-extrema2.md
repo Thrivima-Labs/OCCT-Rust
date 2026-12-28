@@ -204,8 +204,6 @@ oracle does not ask for points of a parallel result.
 - `int_cs::all_roots`: private copy of `occt-int2d`'s `math_FunctionAllRoots`; belongs in `occt-math`.
 - `int_cs::quadric`: private copy of `occt-intss`'s `IntSurf_Quadric`; `occt-intss` depends on this crate.
 - `int_cs::intf::BoundSortBox`: `Bnd_BoundSortBox` belongs in `occt-bnd`.
-- `occt-extrema`: `ExtPC::initialized` builds its `GenExtPC` with `with_curve`, running `SearchOfTolerance` (11 D1
-  evaluations on a free-form curve) once more than OCCT's default-constructed member.
 
 ## Tests and agreement
 
@@ -276,4 +274,4 @@ against `cargo run --release -p occt-extrema2 --example bench`:
   `DistShapeShape` benchmark checksum).
 - Layering cleanup: move the private helpers listed above (`extrema2d`/`ext_pc2d`, `pso`, `gcpnts`/`gcpnts_td`,
   `bnd_surface`/`brep_bnd`, `glob_opt_min`, `all_roots`, `BoundSortBox`, `dir_nc`, `CurveTool` extras) to their
-  proper lower crates; fix `occt-extrema`'s extra `SearchOfTolerance` call and `occt-brepbuilder2`'s PSO division.
+  proper lower crates; fix `occt-brepbuilder2`'s PSO division.
