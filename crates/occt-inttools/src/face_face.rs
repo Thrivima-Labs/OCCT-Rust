@@ -338,6 +338,44 @@ impl FaceFace {
         self.my_hs1 = Some(hs1.clone());
         self.my_hs2 = Some(hs2.clone());
 
+        // Coincident analytic quadric/plane/torus vs B-spline/Bézier surface (e.g. a swept
+        // thread crest lying identically on a coaxial cylinder): IntPatch_ImpPrmIntersection
+        // contouring F(S(u,v)) = 0 on an identically-zero residual produces noisy wandering
+        // WLines that inflate vertex tolerances. Detect exact coincidence directly and report
+        // tangent/coincident faces so PaveFiller uses the exact boundary curves instead.
+        if !f1.as_shape().is_same(f2.as_shape()) {
+            let b1_uv = ctx.uv_bounds(&face1)?;
+            let b2_uv = ctx.uv_bounds(&face2)?;
+            let tol_coinc = self.my_tol.max(1.0e-6) * 5.0;
+            let is_coinc = match (
+                is_f1_quad || type1 == SurfaceType::Plane || type1 == SurfaceType::Sphere,
+                is_f2_quad || type2 == SurfaceType::Plane || type2 == SurfaceType::Sphere,
+                matches!(type1, SurfaceType::BSplineSurface | SurfaceType::BezierSurface),
+                matches!(type2, SurfaceType::BSplineSurface | SurfaceType::BezierSurface),
+            ) {
+                (true, _, false, true) => {
+                    bspline_lies_on_analytic_surface(&s1, &s2, b2_uv, tol_coinc)
+                }
+                (_, true, true, false) => {
+                    bspline_lies_on_analytic_surface(&s2, &s1, b1_uv, tol_coinc)
+                }
+                _ => false,
+            };
+            if is_coinc {
+                self.my_is_done = true;
+                self.my_tangent_faces = true;
+                if far_shift.is_some() {
+                    self.my_hs1 = Some(GeomAdaptorSurface::with_bounds(
+                        &s1_orig, u1f, u1l, v1f, v1l, 0.0, 0.0,
+                    )?);
+                    self.my_hs2 = Some(GeomAdaptorSurface::with_bounds(
+                        &s2_orig, u2f, u2l, v2f, v2l, 0.0, 0.0,
+                    )?);
+                }
+                return Ok(());
+            }
+        }
+
         // Coaxial surfaces of revolution: the section is the parallels through the meridians' crossings.
         if coaxial::applies(type1, type2) && !f1.as_shape().is_same(f2.as_shape()) {
             let b1 = ctx.uv_bounds(&face1)?;
@@ -1306,6 +1344,21 @@ impl FaceFace {
                                         a_curve.set_second_curve2d(Some(h));
                                     }
                                     a_curve.set_tolerance(tol_c);
+                                    if typs2 == SurfaceType::BSplineSurface {
+                                        if let Some(refined) = maybe_refine_plane_bspline_curve(
+                                            &a_curve,
+                                            &wl,
+                                            ifprm,
+                                            ilprm,
+                                            hs1,
+                                            hs2,
+                                            self.my_approx1,
+                                            self.my_approx2,
+                                            self.my_tol_approx,
+                                        ) {
+                                            a_curve = refined;
+                                        }
+                                    }
                                     self.my_seq_of_curve.push(a_curve);
                                 } else if typs2 == SurfaceType::Plane {
                                     let p2d = mbspc_curve2d(
@@ -1374,6 +1427,21 @@ impl FaceFace {
                                             self.my_seq_of_curve.push(a_curve);
                                         }
                                     } else {
+                                        if typs1 == SurfaceType::BSplineSurface {
+                                            if let Some(refined) = maybe_refine_plane_bspline_curve(
+                                                &a_curve,
+                                                &wl,
+                                                ifprm,
+                                                ilprm,
+                                                hs1,
+                                                hs2,
+                                                self.my_approx1,
+                                                self.my_approx2,
+                                                self.my_tol_approx,
+                                            ) {
+                                                a_curve = refined;
+                                            }
+                                        }
                                         self.my_seq_of_curve.push(a_curve);
                                     }
                                 } else {
@@ -2394,6 +2462,35 @@ fn is_curve_valid(pc: &HCurve2d) -> Result<bool> {
     if pc.is_closed() || pc.is_periodic() {
         return Ok(true);
     }
+    // Reject B-spline pcurves whose endpoint tangent reversed (e.g. negative lambda in
+    // constrained least-squares fit), producing a hairpin hook past the endpoint or seam.
+    if let Curve2d::BSpline(bs) = pc.as_ref() {
+        let np = bs.nb_poles();
+        if np >= 4 {
+            let reversed_end = |i0: i32, i1: i32, i2: i32, i3: i32| -> bool {
+                let (Ok(p0), Ok(p1), Ok(p2), Ok(p3)) =
+                    (bs.pole(i0), bs.pole(i1), bs.pole(i2), bs.pole(i3))
+                else {
+                    return false;
+                };
+                let v1 = (p1.x() - p0.x(), p1.y() - p0.y());
+                let v2 = (p2.x() - p0.x(), p2.y() - p0.y());
+                let v3 = (p3.x() - p0.x(), p3.y() - p0.y());
+                let m1 = v1.0.hypot(v1.1);
+                let m2 = v2.0.hypot(v2.1);
+                let m3 = v3.0.hypot(v3.1);
+                if m1 <= tolint || m2 <= tolint || m3 <= tolint {
+                    return false;
+                }
+                let d12 = v1.0 * v2.0 + v1.1 * v2.1;
+                let d13 = v1.0 * v3.0 + v1.1 * v3.1;
+                d12 < -1.0e-6 * m1 * m2 && d13 < -1.0e-6 * m1 * m3
+            };
+            if reversed_end(1, 2, 3, 4) || reversed_end(np, np - 1, np - 2, np - 3) {
+                return Ok(false);
+            }
+        }
+    }
     let (mut pf, mut pl) = (pc.first_parameter(), pc.last_parameter());
     let (pntf, pntl) = (pc.d0(pf)?, pc.d0(pl)?);
     let pca = occt_geom::Geom2dAdaptorCurve::new(pc)?;
@@ -3181,6 +3278,368 @@ fn rebuild_wline_curve_from_points(
     };
 
     Some(Curve3d::new(Some(c3d), c2d1, c2d2, tol_c, 0.0))
+}
+
+/// When `WLApprox` on a `Plane`–`BSplineSurface` walking line leaves a residual larger than
+/// `5 * tol_approx` (typically when the walking line steps across a repeated C¹ knot of the
+/// B-spline surface without placing a point on the knot line), rebuild the curve with exact
+/// knot-line crossings and adaptive midpoint refinement using exact `N1 × N2` cubic Hermite
+/// spans so the 3D curve and both 2D pcurves match the true intersection within `tol_approx`.
+#[allow(clippy::too_many_arguments)]
+fn maybe_refine_plane_bspline_curve(
+    a_curve: &Curve3d,
+    wl: &occt_intss::intpatch::wline::WLine,
+    ifprm: i32,
+    ilprm: i32,
+    hs1: &GeomAdaptorSurface,
+    hs2: &GeomAdaptorSurface,
+    approx1: bool,
+    approx2: bool,
+    tol_approx: f64,
+) -> Option<Curve3d> {
+    let c3d_old = a_curve.curve()?;
+    let (s1_arc, s2_arc) = (hs1.surface()?, hs2.surface()?);
+    let plane_is_1 = matches!(s1_arc.as_ref(), Surface::Plane(_));
+    let (pln, bs) = if plane_is_1 {
+        let Surface::Plane(p) = s1_arc.as_ref() else { return None };
+        let Surface::BSpline(b) = s2_arc.as_ref() else { return None };
+        (p, b)
+    } else {
+        let Surface::Plane(p) = s2_arc.as_ref() else { return None };
+        let Surface::BSpline(b) = s1_arc.as_ref() else { return None };
+        (p, b)
+    };
+    let c2d_bs = if plane_is_1 { a_curve.second_curve2d()? } else { a_curve.first_curve2d()? };
+    let s_bs = if plane_is_1 { s2_arc } else { s1_arc };
+    let (first, last) = (c3d_old.first_parameter(), c3d_old.last_parameter());
+    let (cur_dev, _) = Tools::compute_tolerance(c3d_old, c2d_bs, s_bs, first, last, precision::p_confusion()).ok()??;
+    let trigger = (5.0 * tol_approx).max(5.0e-7);
+    if cur_dev <= trigger {
+        return None;
+    }
+
+    let n_raw = (ilprm - ifprm + 1) as usize;
+    if n_raw < 2 {
+        return None;
+    }
+    let pos = pln.position();
+    let pln_o = *pos.location();
+    let pln_n = occt_gp::Vec3::from_dir(pos.direction());
+    let plane_dist = |p: &Pnt| occt_gp::Vec3::from_points(&pln_o, p).dot(&pln_n);
+    let (u_lo, u_hi, v_lo, v_hi) = s_bs.bounds();
+
+    // Extract `(p3, uv_bs)` from the walking line.
+    let mut pts_bs: Vec<(Pnt, Pnt2d)> = Vec::with_capacity(n_raw);
+    for idx in ifprm..=ilprm {
+        let pt = wl.point(idx);
+        let (u1, v1, u2, v2) = pt.parameters();
+        let uv_b = if plane_is_1 { Pnt2d::new(u2, v2) } else { Pnt2d::new(u1, v1) };
+        let p = *pt.value();
+        if let Some(&(prev_p, _)) = pts_bs.last() {
+            if p.distance(&prev_p) < 1e-12 && idx < ilprm {
+                continue;
+            }
+        }
+        pts_bs.push((p, uv_b));
+    }
+    if pts_bs.len() < 2 {
+        return None;
+    }
+
+    // Solve `plane_dist(bs(u, v)) == 0` with one coordinate fixed at a knot line.
+    let solve_at_u = |u_k: f64, v_init: f64| -> Option<(Pnt, Pnt2d)> {
+        let mut v = v_init.clamp(v_lo, v_hi);
+        for _ in 0..16 {
+            let d1 = bs.d1(u_k, v).ok()?;
+            let f = plane_dist(&d1.p);
+            if f.abs() < 1e-13 {
+                return Some((d1.p, Pnt2d::new(u_k, v)));
+            }
+            let df = d1.d1v.dot(&pln_n);
+            if df.abs() < 1e-14 {
+                return None;
+            }
+            v = (v - f / df).clamp(v_lo, v_hi);
+        }
+        let p = bs.d0(u_k, v).ok()?;
+        (plane_dist(&p).abs() < 1e-10).then_some((p, Pnt2d::new(u_k, v)))
+    };
+    let solve_at_v = |v_k: f64, u_init: f64| -> Option<(Pnt, Pnt2d)> {
+        let mut u = u_init.clamp(u_lo, u_hi);
+        for _ in 0..16 {
+            let d1 = bs.d1(u, v_k).ok()?;
+            let f = plane_dist(&d1.p);
+            if f.abs() < 1e-13 {
+                return Some((d1.p, Pnt2d::new(u, v_k)));
+            }
+            let df = d1.d1u.dot(&pln_n);
+            if df.abs() < 1e-14 {
+                return None;
+            }
+            u = (u - f / df).clamp(u_lo, u_hi);
+        }
+        let p = bs.d0(u, v_k).ok()?;
+        (plane_dist(&p).abs() < 1e-10).then_some((p, Pnt2d::new(u, v_k)))
+    };
+
+    // 1. Insert exact crossings of every interior U- and V-knot of the B-spline surface, and
+    //    thin redundant intermediate WLine points so piecewise-polynomial spans stay compact
+    //    (adaptive Hermite refinement below splits wherever curvature requires more spans).
+    let u_knots: Vec<f64> = bs
+        .u_knots()
+        .iter()
+        .copied()
+        .filter(|&k| k > u_lo + 1e-12 && k < u_hi - 1e-12)
+        .collect();
+    let v_knots: Vec<f64> = bs
+        .v_knots()
+        .iter()
+        .copied()
+        .filter(|&k| k > v_lo + 1e-12 && k < v_hi - 1e-12)
+        .collect();
+    let mut with_knots: Vec<(Pnt, Pnt2d)> = Vec::with_capacity(16 + u_knots.len() + v_knots.len());
+    let total_chord: f64 = pts_bs.windows(2).map(|w| w[0].0.distance(&w[1].0)).sum();
+    let stride = (total_chord / 12.0).max(1e-6);
+    let mut since_kept = 0.0_f64;
+    with_knots.push(pts_bs[0]);
+    for i in 0..pts_bs.len() - 1 {
+        let (pa, uva) = pts_bs[i];
+        let (pb, uvb) = pts_bs[i + 1];
+        let mut mids: Vec<(f64, Pnt, Pnt2d)> = Vec::new();
+        let du = uvb.x() - uva.x();
+        if du.abs() > 1e-12 {
+            for &uk in &u_knots {
+                let frac = (uk - uva.x()) / du;
+                if frac > 1e-9 && frac < 1.0 - 1e-9 {
+                    let v_est = uva.y() + frac * (uvb.y() - uva.y());
+                    if let Some((pk, uvk)) = solve_at_u(uk, v_est) {
+                        mids.push((frac, pk, uvk));
+                    }
+                }
+            }
+        }
+        let dv = uvb.y() - uva.y();
+        if dv.abs() > 1e-12 {
+            for &vk in &v_knots {
+                let frac = (vk - uva.y()) / dv;
+                if frac > 1e-9 && frac < 1.0 - 1e-9 {
+                    let u_est = uva.x() + frac * (uvb.x() - uva.x());
+                    if let Some((pk, uvk)) = solve_at_v(vk, u_est) {
+                        mids.push((frac, pk, uvk));
+                    }
+                }
+            }
+        }
+        mids.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, pk, uvk) in mids {
+            if with_knots.last().is_none_or(|(prev, _)| prev.distance(&pk) > 1e-11)
+                && pk.distance(&pb) > 1e-11
+            {
+                with_knots.push((pk, uvk));
+                since_kept = 0.0;
+            }
+        }
+        since_kept += pa.distance(&pb);
+        if i + 1 == pts_bs.len() - 1 || since_kept >= stride {
+            if with_knots.last().is_none_or(|(prev, _)| prev.distance(&pb) > 1e-11) {
+                with_knots.push((pb, uvb));
+                since_kept = 0.0;
+            }
+        }
+    }
+    if with_knots.last().is_none_or(|(prev, _)| prev.distance(&pts_bs.last().unwrap().0) > 1e-11) {
+        with_knots.push(*pts_bs.last().unwrap());
+    }
+
+    // Exact 2x2 Newton midpoint on `Plane ∩ BSpline` orthogonal to chord `(pa -> pb)`.
+    let newton_mid_plane_bs = |pa: Pnt, pb: Pnt, uva: Pnt2d, uvb: Pnt2d| -> Option<(Pnt, Pnt2d)> {
+        let chord = occt_gp::Vec3::from_points(&pa, &pb);
+        let len = chord.magnitude();
+        if len < 1e-12 {
+            return None;
+        }
+        let dir = chord.divided(len);
+        let pmid = Pnt::new(0.5 * (pa.x() + pb.x()), 0.5 * (pa.y() + pb.y()), 0.5 * (pa.z() + pb.z()));
+        let mut u = 0.5 * (uva.x() + uvb.x());
+        let mut v = 0.5 * (uva.y() + uvb.y());
+        for _ in 0..16 {
+            let d1 = bs.d1(u, v).ok()?;
+            let f0 = plane_dist(&d1.p);
+            let f1 = occt_gp::Vec3::from_points(&pmid, &d1.p).dot(&dir);
+            if f0.abs().max(f1.abs()) < 1e-13 {
+                return Some((d1.p, Pnt2d::new(u, v)));
+            }
+            let a00 = d1.d1u.dot(&pln_n);
+            let a01 = d1.d1v.dot(&pln_n);
+            let a10 = d1.d1u.dot(&dir);
+            let a11 = d1.d1v.dot(&dir);
+            let det = a00 * a11 - a01 * a10;
+            if det.abs() < 1e-15 {
+                return None;
+            }
+            u = (u - (a11 * f0 - a01 * f1) / det).clamp(u_lo, u_hi);
+            v = (v - (-a10 * f0 + a00 * f1) / det).clamp(v_lo, v_hi);
+        }
+        let p = bs.d0(u, v).ok()?;
+        (plane_dist(&p).abs() < 1e-10).then_some((p, Pnt2d::new(u, v)))
+    };
+
+    // Exact unit 3D tangent `T = ±(N_bs × N_pln)` and corresponding UV derivative `(du/ds, dv/ds)`.
+    let exact_tangent = |uv: Pnt2d, hint_dir: occt_gp::Vec3| -> Option<(occt_gp::Vec3, (f64, f64))> {
+        let d1 = bs.d1(uv.x(), uv.y()).ok()?;
+        let n_bs = d1.d1u.crossed(&d1.d1v);
+        let mut t = n_bs.crossed(&pln_n);
+        let tm = t.magnitude();
+        if tm < 1e-14 {
+            return None;
+        }
+        t = t.divided(tm);
+        if t.dot(&hint_dir) < 0.0 {
+            t = t.reversed();
+        }
+        // Solve `d1u * du + d1v * dv = t` via 2x2 Gram matrix.
+        let g00 = d1.d1u.dot(&d1.d1u);
+        let g01 = d1.d1u.dot(&d1.d1v);
+        let g11 = d1.d1v.dot(&d1.d1v);
+        let det = g00 * g11 - g01 * g01;
+        if det.abs() < 1e-18 {
+            return None;
+        }
+        let b0 = d1.d1u.dot(&t);
+        let b1 = d1.d1v.dot(&t);
+        let du = (g11 * b0 - g01 * b1) / det;
+        let dv = (-g01 * b0 + g00 * b1) / det;
+        Some((t, (du, dv)))
+    };
+
+    // 2. Adaptively subdivide any span where the cubic Hermite midpoint strays by > `0.25 * tol_approx`.
+    let fit_tol = (0.25 * tol_approx).max(2.5e-8);
+    let mut seq = with_knots;
+    for _ in 0..8 {
+        if seq.len() >= 4096 {
+            break;
+        }
+        let mut next = Vec::with_capacity(seq.len() + 32);
+        let mut inserted = 0usize;
+        for i in 0..seq.len() - 1 {
+            let (pa, uva) = seq[i];
+            let (pb, uvb) = seq[i + 1];
+            next.push((pa, uva));
+            let chord = occt_gp::Vec3::from_points(&pa, &pb);
+            let h = chord.magnitude();
+            if h < 1e-8 {
+                continue;
+            }
+            let need_split = match (exact_tangent(uva, chord), exact_tangent(uvb, chord)) {
+                (Some((ta, duva)), Some((tb, duvb))) => {
+                    let pm = Pnt::new(
+                        0.5 * (pa.x() + pb.x()) + (h / 8.0) * (ta.x() - tb.x()),
+                        0.5 * (pa.y() + pb.y()) + (h / 8.0) * (ta.y() - tb.y()),
+                        0.5 * (pa.z() + pb.z()) + (h / 8.0) * (ta.z() - tb.z()),
+                    );
+                    let um = 0.5 * (uva.x() + uvb.x()) + (h / 8.0) * (duva.0 - duvb.0);
+                    let vm = 0.5 * (uva.y() + uvb.y()) + (h / 8.0) * (duva.1 - duvb.1);
+                    let qm = bs.d0(um.clamp(u_lo, u_hi), vm.clamp(v_lo, v_hi)).ok();
+                    qm.map_or(true, |q| q.distance(&pm) > fit_tol || plane_dist(&q).abs() > fit_tol)
+                }
+                _ => true,
+            };
+            if need_split {
+                if let Some((qm, uvm)) = newton_mid_plane_bs(pa, pb, uva, uvb) {
+                    next.push((qm, uvm));
+                    inserted += 1;
+                }
+            }
+        }
+        next.push(*seq.last().unwrap());
+        seq = next;
+        if inserted == 0 {
+            break;
+        }
+    }
+
+    // 3. Build chord-length parameters and piecewise cubic Hermite 3D & 2D B-splines (mults [4, 3, ..., 3, 4]).
+    let n = seq.len();
+    if n < 2 {
+        return None;
+    }
+    let mut ts = Vec::with_capacity(n);
+    let mut acc = 0.0_f64;
+    ts.push(0.0);
+    for i in 1..n {
+        acc += seq[i].0.distance(&seq[i - 1].0).max(1e-12);
+        ts.push(acc);
+    }
+    if acc <= 1e-12 {
+        return None;
+    }
+    for t in &mut ts {
+        *t /= acc;
+    }
+    *ts.last_mut().unwrap() = 1.0;
+
+    let m = n - 1;
+    let mut mults = vec![3i32; n];
+    mults[0] = 4;
+    mults[n - 1] = 4;
+
+    let mut p3_poles = Vec::with_capacity(3 * m + 1);
+    let mut p_pln_poles = Vec::with_capacity(3 * m + 1);
+    let mut p_bs_poles = Vec::with_capacity(3 * m + 1);
+
+    let proj_pln = |p: &Pnt| -> Pnt2d {
+        let (u, v) = elslib::plane_parameters(pos, p);
+        Pnt2d::new(u, v)
+    };
+
+    for i in 0..m {
+        let (pa, uva) = seq[i];
+        let (pb, uvb) = seq[i + 1];
+        let chord = occt_gp::Vec3::from_points(&pa, &pb);
+        let h_len = chord.magnitude();
+        let (ta, duva) = exact_tangent(uva, chord)?;
+        let (tb, duvb) = exact_tangent(uvb, chord)?;
+        let s = h_len / 3.0;
+        let q1 = Pnt::new(pa.x() + s * ta.x(), pa.y() + s * ta.y(), pa.z() + s * ta.z());
+        let q2 = Pnt::new(pb.x() - s * tb.x(), pb.y() - s * tb.y(), pb.z() - s * tb.z());
+        p3_poles.push(pa);
+        p3_poles.push(q1);
+        p3_poles.push(q2);
+
+        p_pln_poles.push(proj_pln(&pa));
+        p_pln_poles.push(proj_pln(&q1));
+        p_pln_poles.push(proj_pln(&q2));
+
+        p_bs_poles.push(uva);
+        p_bs_poles.push(Pnt2d::new(uva.x() + s * duva.0, uva.y() + s * duva.1));
+        p_bs_poles.push(Pnt2d::new(uvb.x() - s * duvb.0, uvb.y() - s * duvb.1));
+    }
+    let (plast, uvlast) = seq[m];
+    p3_poles.push(plast);
+    p_pln_poles.push(proj_pln(&plast));
+    p_bs_poles.push(uvlast);
+
+    let c3d: HCurve = Arc::new(Curve::BSpline(
+        BSplineCurve::new(p3_poles, ts.clone(), mults.clone(), 3, false).ok()?,
+    ));
+    let c2d_pln: HCurve2d = Arc::new(Curve2d::BSpline(
+        BSplineCurve2d::new(p_pln_poles, ts.clone(), mults.clone(), 3, false).ok()?,
+    ));
+    let c2d_bs_new: HCurve2d = Arc::new(Curve2d::BSpline(
+        BSplineCurve2d::new(p_bs_poles, ts, mults, 3, false).ok()?,
+    ));
+
+    let (new_dev, _) = Tools::compute_tolerance(&c3d, &c2d_bs_new, s_bs, 0.0, 1.0, precision::p_confusion()).ok()??;
+    if new_dev >= cur_dev {
+        return None;
+    }
+
+    let (c2d1, c2d2) = if plane_is_1 {
+        (approx1.then_some(c2d_pln), approx2.then_some(c2d_bs_new))
+    } else {
+        (approx1.then_some(c2d_bs_new), approx2.then_some(c2d_pln))
+    };
+    Some(Curve3d::new(Some(c3d), c2d1, c2d2, new_dev.max(tol_approx), 0.0))
 }
 
 /// Verifies that a trimmed walking intersection line part `[ifprm..=ilprm]` actually lies on
@@ -4566,6 +5025,133 @@ fn intersect_shared_apex_obtuse_cones(
     } else {
         Ok(Some(curves))
     }
+}
+
+/// Checks whether a B-spline/Bézier surface patch (`uv_bounds = (u0, u1, v0, v1)`) lies
+/// identically on an analytic quadric/plane/torus surface within `tol_dist` (both in position and
+/// unit normal alignment). Uses a 5-point fast reject so non-coincident pairs pay negligible cost.
+fn bspline_lies_on_analytic_surface(
+    ana: &Surface,
+    bsp: &Surface,
+    uv_bounds: (f64, f64, f64, f64),
+    tol_dist: f64,
+) -> bool {
+    use occt_gp::Vec3;
+    let (u0, u1, v0, v1) = uv_bounds;
+    if !u0.is_finite() || !u1.is_finite() || !v0.is_finite() || !v1.is_finite() || u1 <= u0 || v1 <= v0 {
+        return false;
+    }
+
+    let dist_and_normal = |p: &Pnt| -> Option<(f64, Vec3)> {
+        match ana {
+            Surface::Plane(pl) => {
+                let n = Vec3::from_dir(pl.axis().direction());
+                let d = Vec3::from_points(pl.location(), p).dot(&n).abs();
+                Some((d, n))
+            }
+            Surface::Cylinder(cy) => {
+                let ax = Vec3::from_dir(cy.axis().direction());
+                let v = Vec3::from_points(cy.location(), p);
+                let vr = v.subtracted(&ax.scaled(v.dot(&ax)));
+                let rho = vr.magnitude();
+                let d = (rho - cy.radius()).abs();
+                if rho <= 1.0e-12 {
+                    return None;
+                }
+                Some((d, vr.scaled(1.0 / rho)))
+            }
+            Surface::Cone(co) => {
+                let ax = Vec3::from_dir(co.axis().direction());
+                let sa = co.semi_angle();
+                let (s_sa, c_sa) = sa.sin_cos();
+                let v = Vec3::from_points(co.location(), p);
+                let z = v.dot(&ax);
+                let vr = v.subtracted(&ax.scaled(z));
+                let rho = vr.magnitude();
+                let d = ((rho - co.ref_radius()) * c_sa - z * s_sa).abs();
+                if rho <= 1.0e-12 {
+                    return None;
+                }
+                let n = vr.scaled(c_sa / rho).subtracted(&ax.scaled(s_sa));
+                Some((d, n))
+            }
+            Surface::Sphere(sp) => {
+                let v = Vec3::from_points(sp.location(), p);
+                let rho = v.magnitude();
+                let d = (rho - sp.radius()).abs();
+                if rho <= 1.0e-12 {
+                    return None;
+                }
+                Some((d, v.scaled(1.0 / rho)))
+            }
+            Surface::Torus(to) => {
+                let ax = Vec3::from_dir(to.axis().direction());
+                let v = Vec3::from_points(to.location(), p);
+                let z = v.dot(&ax);
+                let vr = v.subtracted(&ax.scaled(z));
+                let rho = vr.magnitude();
+                if rho <= 1.0e-12 {
+                    return None;
+                }
+                let dr = rho - to.major_radius();
+                let dt = dr.hypot(z);
+                if dt <= 1.0e-12 {
+                    return None;
+                }
+                let d = (dt - to.minor_radius()).abs();
+                let n = vr.scaled(dr / (rho * dt)).added(&ax.scaled(z / dt));
+                Some((d, n))
+            }
+            _ => None,
+        }
+    };
+
+    let check_uv = |u: f64, v: f64| -> bool {
+        let Ok(r) = bsp.d1(u, v) else { return false };
+        let Some((d, n_ana)) = dist_and_normal(&r.p) else { return false };
+        if d > tol_dist {
+            return false;
+        }
+        let n_bsp = r.d1u.crossed(&r.d1v);
+        let nm = n_bsp.magnitude();
+        if nm > 1.0e-12 {
+            let cos_ang = n_bsp.dot(&n_ana).abs() / nm;
+            if cos_ang < 1.0 - 1.0e-3 {
+                return false;
+            }
+        }
+        true
+    };
+
+    // Fast reject: 4 corners + center.
+    let um = 0.5 * (u0 + u1);
+    let vm = 0.5 * (v0 + v1);
+    for (u, v) in [(um, vm), (u0, v0), (u1, v0), (u0, v1), (u1, v1)] {
+        if !check_uv(u, v) {
+            return false;
+        }
+    }
+
+    // Dense verification across every knot span of the B-spline/Bézier patch.
+    let (nu_spans, nv_spans) = match bsp {
+        Surface::BSpline(bs) => (
+            (bs.nb_u_knots().saturating_sub(1)).max(1) as usize,
+            (bs.nb_v_knots().saturating_sub(1)).max(1) as usize,
+        ),
+        _ => (4, 4),
+    };
+    let nu = (nu_spans * 2).clamp(4, 128);
+    let nv = (nv_spans * 2).clamp(4, 256);
+    for iu in 0..=nu {
+        let u = u0 + (u1 - u0) * (iu as f64 / nu as f64);
+        for iv in 0..=nv {
+            let v = v0 + (v1 - v0) * (iv as f64 / nv as f64);
+            if !check_uv(u, v) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]

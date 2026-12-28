@@ -281,19 +281,8 @@ pub struct SurfaceRangeLocalizeData {
     my_u_ind_max: i32,
     my_v_ind_min: i32,
     my_v_ind_max: i32,
-    my_deflection: f64,
-    my_bending: Option<Bending>,
-}
-
-/// How much a spline surface bends, for the boxes of its parts.
-#[derive(Debug, Clone, Copy)]
-pub struct Bending {
-    /// The largest second derivatives along u and v.
-    pub uu: f64,
-    pub vv: f64,
-    /// The widest steps of the grid of points the boxes are made of.
-    pub step_u: f64,
-    pub step_v: f64,
+    /// How far the surface bends away from chords one parameter long along u and v.
+    my_bend: [f64; 2],
 }
 
 impl Default for SurfaceRangeLocalizeData {
@@ -318,8 +307,7 @@ impl SurfaceRangeLocalizeData {
             my_u_ind_max: 0,
             my_v_ind_min: 0,
             my_v_ind_max: 0,
-            my_deflection: 0.0,
-            my_bending: None,
+            my_bend: [0.0; 2],
         }
     }
 
@@ -377,22 +365,14 @@ impl SurfaceRangeLocalizeData {
         self.my_map_range_out.clear();
     }
 
-    pub(crate) fn set_bending(&mut self, bending: Bending) {
-        self.my_bending = Some(bending);
-    }
-
-    pub(crate) fn bending(&self) -> Option<Bending> {
-        self.my_bending
+    #[inline]
+    pub fn set_grid_bend(&mut self, bend: [f64; 2]) {
+        self.my_bend = bend;
     }
 
     #[inline]
-    pub fn set_grid_deflection(&mut self, deflection: f64) {
-        self.my_deflection = deflection;
-    }
-
-    #[inline]
-    pub fn get_grid_deflection(&self) -> f64 {
-        self.my_deflection
+    pub fn get_grid_bend(&self) -> [f64; 2] {
+        self.my_bend
     }
 
     pub fn set_range_u_grid(&mut self, nb_u_grid: i32) {
@@ -549,7 +529,7 @@ impl SurfaceRangeLocalizeData {
     }
 
     pub fn clear_grid(&mut self) {
-        self.my_deflection = 0.0;
+        self.my_bend = [0.0; 2];
         self.my_u_ind_min = 0;
         self.my_u_ind_max = 0;
         self.my_v_ind_min = 0;

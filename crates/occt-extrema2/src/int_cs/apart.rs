@@ -34,7 +34,7 @@ pub(super) fn apart<C: Curve + ?Sized>(
     tries: usize,
 ) -> Result<bool> {
     let Some(curve) = CurveBend::new(c, w)? else { return Ok(false) };
-    let Some(patch) = PatchBend::new(s, u, v)? else { return Ok(false) };
+    let Some(patch) = PatchBend::new(s, u, v, false)? else { return Ok(false) };
     let gap = GAP + curve.rounding + patch.rounding;
     let on_curve = |w: f64| -> Result<XYZ> { Ok(c.value(w)?.xyz()) };
     let on_patch = |u: f64, v: f64| -> Result<XYZ> { Ok(s.value(u, v)?.xyz()) };
@@ -247,15 +247,16 @@ impl Stretches {
     fn of_poles(flat: &[f64], degree: usize, r: Range) -> Self {
         Self::new(&flat[..flat.len() - degree - 1], &flat[degree + 1..], r)
     }
-    /// `None` when the spline has a corner within `r` or does not reach that far: there is no bound then.
-    fn of_second(flat: &[f64], degree: usize, r: Range) -> Option<Self> {
+    /// `None` when the spline does not reach as far as `r`, or has a corner within it where there are to be no `corners`:
+    /// there is no bound then for a piece across it.
+    fn of_second(flat: &[f64], degree: usize, r: Range, corners: bool) -> Option<Self> {
         let n = flat.len() - degree - 1;
         if degree == 0 || r[0] < flat[degree] || r[1] > flat[n] {
             return None;
         }
         let count = n.max(2) - 2;
         let me = Self::new(&flat[2..2 + count], &flat[degree + 1..degree + 1 + count], r);
-        let corner = me.from.iter().zip(&me.to).any(|(f, t)| f == t && *f > r[0] && *f < r[1]);
+        let corner = !corners && me.from.iter().zip(&me.to).any(|(f, t)| f == t && *f > r[0] && *f < r[1]);
         (!corner).then_some(me)
     }
     fn len(&self) -> usize {
@@ -316,7 +317,7 @@ impl CurveBend {
                     return Ok(None);
                 }
                 let (flat, degree, poles) = (b.knot_sequence(), b.degree() as usize, b.poles());
-                let Some(at) = Stretches::of_second(flat, degree, w) else { return Ok(None) };
+                let Some(at) = Stretches::of_second(flat, degree, w, false) else { return Ok(None) };
                 let second = at.poles().map(|i| second(flat, degree, |i| poles[i], i)).collect();
                 let size = poles[Stretches::of_poles(flat, degree, w).poles()].iter().map(|p| largest(p.xyz())).fold(0.0, f64::max);
                 Ok(Some(CurveBend { at, second, rounding: rounding(degree, size) }))
@@ -341,8 +342,9 @@ struct PatchBend {
 }
 
 impl PatchBend {
-    /// For the patch `u` x `v`, `None` when the surface is not covered.
-    fn new(s: &SurfaceAdaptor, u: Range, v: Range) -> Result<Option<Self>> {
+    /// For the patch `u` x `v`, `None` when the surface is not covered. With `corners` it may be creased along a knot, and
+    /// no piece that is asked for may reach across.
+    fn new(s: &SurfaceAdaptor, u: Range, v: Range, corners: bool) -> Result<Option<Self>> {
         if s.get_type()? != SurfaceType::BSplineSurface {
             return Ok(None);
         }
@@ -352,7 +354,7 @@ impl PatchBend {
         }
         let (ku, kv) = (b.u_knot_sequence(), b.v_knot_sequence());
         let (du, dv) = (b.u_degree() as usize, b.v_degree() as usize);
-        let (Some(second_at_u), Some(second_at_v)) = (Stretches::of_second(ku, du, u), Stretches::of_second(kv, dv, v)) else {
+        let (Some(second_at_u), Some(second_at_v)) = (Stretches::of_second(ku, du, u, corners), Stretches::of_second(kv, dv, v, corners)) else {
             return Ok(None);
         };
         let (at_u, at_v) = (Stretches::of_poles(ku, du, u), Stretches::of_poles(kv, dv, v));
@@ -388,6 +390,28 @@ impl PatchBend {
     fn bulge_v(&self, u: Range, v: Range) -> Bulge {
         let across = self.at_second[1].len();
         Self::most(&self.second_v, across, self.at[0].within(u), self.at_second[1].within(v)).times(square(v))
+    }
+}
+
+/// How far a B-spline surface may reach beyond points taken on it.
+pub struct PatchBulge(PatchBend);
+
+impl PatchBulge {
+    /// For the patch `u` x `v`; `None` for surfaces that are not covered: rational or periodic ones, and other kinds.
+    pub fn new(s: &SurfaceAdaptor, u: [f64; 2], v: [f64; 2]) -> Result<Option<Self>> {
+        Ok(PatchBend::new(s, u, v, true)?.map(PatchBulge))
+    }
+
+    /// The patch `u` x `v` lies within the box of its points on a grid, once that is let out downwards by the first and
+    /// upwards by the second vector. `steps` are the widest steps of the grid along u and v; the grid has to have the
+    /// borders of the patch, and the knots within it.
+    pub fn beyond(&self, u: [f64; 2], v: [f64; 2], steps: [f64; 2]) -> [XYZ; 2] {
+        let b = &self.0;
+        let along_u = PatchBend::most(&b.second_u, b.at[1].len(), b.at_second[0].within(u), b.at[1].within(v));
+        let along_v = PatchBend::most(&b.second_v, b.at_second[1].len(), b.at[0].within(u), b.at_second[1].within(v));
+        let (along_u, along_v) = (along_u.times(steps[0] * steps[0]), along_v.times(steps[1] * steps[1]));
+        let more = XYZ::new(b.rounding, b.rounding, b.rounding);
+        [more - along_u.low - along_v.low, more + along_u.high + along_v.high]
     }
 }
 
@@ -497,7 +521,7 @@ mod tests {
             let ([_, u1], [_, v1]) = whole_patch(&s);
             let u = [dice.roll(0.0, 0.4) * u1, dice.roll(0.5, 1.0) * u1];
             let v = [dice.roll(0.0, 0.4) * v1, dice.roll(0.5, 1.0) * v1];
-            let bend = PatchBend::new(&s, [0.0, u1], [0.0, v1]).unwrap().unwrap();
+            let bend = PatchBend::new(&s, [0.0, u1], [0.0, v1], false).unwrap().unwrap();
             let (bu, bv) = (bend.bulge_u(u, v), bend.bulge_v(u, v));
             let at = |a: f64, b: f64| s.value(u[0] + a * (u[1] - u[0]), v[0] + b * (v[1] - v[0])).unwrap().xyz();
             for i in 0..=10 {
@@ -510,6 +534,46 @@ mod tests {
                     let axis = dice.axis();
                     let ([a, b], [c, d], off) = (bu.along(axis), bv.along(axis), off.dot(axis));
                     assert!(-a - c - 1e-12 <= off && off <= b + d + 1e-12, "{off} not in -{}..{}", a + c, b + d);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_patch_lies_in_the_box_of_its_points_let_out() {
+        let mut dice = Dice(11);
+        for _ in 0..200 {
+            // Degree 1 too: creased along every knot.
+            let degree = [dice.count(1, 5), dice.count(1, 5)];
+            let count = degree.map(|d| dice.count(d + 1, d + 6));
+            let s = patch((0..count[0] * count[1]).map(|_| dice.point(10.0)).collect(), count[1], degree[0], degree[1]);
+            let (u, v) = whole_patch(&s);
+            let bulge = PatchBulge::new(&s, u, v).unwrap().unwrap();
+            // A grid with the borders of the piece and the knots, all of them whole numbers.
+            let [(on_u, u), (on_v, v)] = [u, v].map(|[_, end]| {
+                let r = [dice.roll(0.0, 0.5) * end, dice.roll(0.5, 1.0) * end];
+                let step = dice.roll(0.1, 1.0);
+                let mut on = vec![r[0]];
+                while on[on.len() - 1] < r[1] {
+                    let last = on[on.len() - 1];
+                    on.push((last + step).min(last.floor() + 1.0).min(r[1]));
+                }
+                (on, r)
+            });
+            let step = |on: &[f64]| on.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+            let [down, up] = bulge.beyond(u, v, [step(&on_u), step(&on_v)]);
+            let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for p in on_u.iter().flat_map(|&u| on_v.iter().map(move |&v| (u, v))) {
+                let p = s.value(p.0, p.1).unwrap();
+                for (k, x) in [p.x(), p.y(), p.z()].into_iter().enumerate() {
+                    (low[k], high[k]) = (low[k].min(x), high[k].max(x));
+                }
+            }
+            for _ in 0..200 {
+                let p = s.value(dice.roll(u[0], u[1]), dice.roll(v[0], v[1])).unwrap();
+                let (x, down, up) = ([p.x(), p.y(), p.z()], [down.x(), down.y(), down.z()], [up.x(), up.y(), up.z()]);
+                for k in 0..3 {
+                    assert!(low[k] - down[k] <= x[k] && x[k] <= high[k] + up[k], "{x:?} beyond {low:?} {high:?} by more than {down:?} {up:?}");
                 }
             }
         }
@@ -575,7 +639,7 @@ mod tests {
                     let (u, v) = (within(&mut dice, ru), within(&mut dice, rv));
                     let across: Vec<XYZ> = rows.iter().map(|row| averaged(kv, dv, row, v)).collect();
                     let off = (s.value(u, v).unwrap().xyz() - averaged(ku, du, &across, u)).modulus();
-                    patches = patches.max(off / PatchBend::new(&s, ru, rv).unwrap().unwrap().rounding);
+                    patches = patches.max(off / PatchBend::new(&s, ru, rv, false).unwrap().unwrap().rounding);
                 }
             }
         }
@@ -591,11 +655,11 @@ mod tests {
         let across = 60;
         let s = patch((0..60 * across).map(|_| dice.point(10.0)).collect(), across, 3, 2);
         let ([_, u1], [_, v1]) = whole_patch(&s);
-        let whole = PatchBend::new(&s, [0.0, u1], [0.0, v1]).unwrap().unwrap();
+        let whole = PatchBend::new(&s, [0.0, u1], [0.0, v1], false).unwrap().unwrap();
         for _ in 0..200 {
             let (u0, v0) = (dice.roll(0.0, u1 - 2.0), dice.roll(0.0, v1 - 2.0));
             let (u, v) = ([u0, u0 + dice.roll(0.0, 2.0)], [v0, v0 + dice.roll(0.0, 2.0)]);
-            let few = PatchBend::new(&s, u, v).unwrap().unwrap();
+            let few = PatchBend::new(&s, u, v, false).unwrap().unwrap();
             assert!(few.second_u.len() + few.second_v.len() <= 60, "{} poles", few.second_u.len() + few.second_v.len());
             let (a, b) = (dice.roll(u[0], u[1]), dice.roll(v[0], v[1]));
             for (u, v) in [(u, v), ([u[0], a], [b, v[1]]), ([a, u[1]], [v[0], b])] {

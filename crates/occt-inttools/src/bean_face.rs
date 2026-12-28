@@ -10,21 +10,20 @@ use occt_extrema2::curve::AdCurve;
 use occt_extrema2::ext_cs::ExtCS;
 use occt_extrema2::gen_ext_cs::GenExtCS;
 use occt_extrema2::gen_locate_ext_ps::GenLocateExtPS;
-use occt_extrema2::int_cs::HInter;
+use occt_extrema2::int_cs::{HInter, PatchBulge};
 use occt_geom::{CurveType, GeomAdaptorCurve, GeomCurve, GeomSurface, HSurface, Surface, SurfaceType};
 use occt_geomint::geom_int::adjust_periodic;
-use occt_gp::{elclib, elslib, precision, Ax1, Lin, Pnt, Vec3};
+use occt_gp::{elclib, elslib, precision, Ax1, Lin, Pnt, Vec3, XYZ};
 use occt_topo::brep::tool as bt;
 use occt_topo::{Edge, Face};
 
 use crate::bnd_curve_helper::add_curve_adaptor_range;
 use crate::context::Context;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::helpers::{cmax, cmin};
 use crate::marked_range_set::MarkedRangeSet;
 use crate::range::Range;
 use crate::range_sample::{
-    Bending,
     CurveRangeLocalizeData, CurveRangeSample, SurfaceRangeLocalizeData, SurfaceRangeSample,
 };
 use crate::tools::Tools;
@@ -35,6 +34,8 @@ pub struct BeanFaceIntersector {
     my_curve: Option<BRepAdaptorCurve>,
     my_surface: Option<BRepAdaptorSurface>,
     my_trsf_surface: Option<HSurface>,
+    /// How far the surface may reach beyond points on it, where that is known.
+    my_bulge: Option<PatchBulge>,
     my_first_parameter: f64,
     my_last_parameter: f64,
     my_u_min: f64,
@@ -63,6 +64,7 @@ impl BeanFaceIntersector {
             my_curve: None,
             my_surface: None,
             my_trsf_surface: None,
+            my_bulge: None,
             my_first_parameter: 0.0,
             my_last_parameter: 0.0,
             my_u_min: 0.0,
@@ -1077,6 +1079,7 @@ impl BeanFaceIntersector {
             }
             if let Some(ref ts) = self.my_trsf_surface {
                 if let Surface::BSpline(ref bs) = ts.as_ref() {
+                    self.my_bulge = PatchBulge::new(&sa, [self.my_u_min, self.my_u_max], [self.my_v_min, self.my_v_max])?;
                     compute_grid_points(
                         &sa,
                         bs.u_knots(),
@@ -1086,6 +1089,7 @@ impl BeanFaceIntersector {
                         self.my_v_min,
                         self.my_v_max,
                         self.my_face_tolerance,
+                        self.my_bulge.is_some(),
                         &mut surf_data,
                     )?;
                 }
@@ -1097,6 +1101,7 @@ impl BeanFaceIntersector {
                     self.my_u_max,
                     self.my_v_min,
                     self.my_v_max,
+                    self.my_bulge.as_ref(),
                     &mut surf_data,
                 )?;
                 surf_data.add_box(surf_range, f_box);
@@ -1244,12 +1249,10 @@ impl BeanFaceIntersector {
             }
             let ge = gen_ext.as_mut().unwrap();
             ge.perform_range(&adc, 10, arg1, arg2, tol)?;
-            let mut touched = false;
             if ge.is_done() && ge.nb_ext()? > 0 {
                 let nb_ext = ge.nb_ext()?;
                 for j in 1..=nb_ext {
                     if ge.square_distance(j)? < self.my_criteria * self.my_criteria {
-                        touched = true;
                         let p1 = ge.point_on_curve(j)?;
                         let p2 = ge.point_on_surface(j)?;
                         let mut t = p1.parameter();
@@ -1275,26 +1278,6 @@ impl BeanFaceIntersector {
                 }
             } else {
                 self.my_range_manager.insert_range(arg1, arg2, 0);
-            }
-            if !touched {
-                // The search for the nearest points can miss a crossing that lies by the cell's or the face's
-                // border, and which ones it misses changes as the part is turned. Newton's method, from the
-                // middle of the cell, does not.
-                let seed = [0.5 * (arg1 + arg2), 0.5 * (par_uf + par_ul), 0.5 * (par_vf + par_vl)];
-                let inside = |x: f64, lo: f64, hi: f64| x >= lo - tol && x <= hi + tol;
-                if let Some([t, u, v]) = cross_near(&ca, &sa, seed).filter(|x| {
-                    inside(x[0], arg1, arg2) && inside(x[1], par_uf, par_ul) && inside(x[2], par_vf, par_vl)
-                }) {
-                    let t = t.clamp(self.my_first_parameter, self.my_last_parameter);
-                    let u = u.clamp(self.my_u_min, self.my_u_max);
-                    let v = v.clamp(self.my_v_min, self.my_v_max);
-                    let nb_ranges = self.my_range_manager.length();
-                    self.compute_range_from_start_point(false, t, u, v, ctx)?;
-                    self.compute_range_from_start_point(true, t, u, v, ctx)?;
-                    if nb_ranges == self.my_range_manager.length() {
-                        set_empty_result_range(t, &mut self.my_range_manager);
-                    }
-                }
             }
             prev_s = Some(*rs);
         }
@@ -1434,6 +1417,7 @@ impl BeanFaceIntersector {
                             cur_par_u,
                             prev_par_v,
                             cur_par_v,
+                            self.my_bulge.as_ref(),
                             surf_data,
                         )?;
                     } else {
@@ -1635,31 +1619,6 @@ impl BeanFaceIntersector {
     }
 }
 
-/// The crossing of a curve with a surface near the parameters `[t, u, v]`, by Newton's method.
-fn cross_near(ca: &CurveAdaptor, sa: &SurfaceAdaptor, mut x: [f64; 3]) -> Option<[f64; 3]> {
-    for _ in 0..15 {
-        let c = ca.d1(x[0]).ok()?;
-        let s = sa.d1(x[1], x[2]).ok()?;
-        let r = Vec3::from_points(&c.p, &s.p);
-        let n = s.d1u.crossed(&s.d1v);
-        let det = c.d1.dot(&n);
-        if det.abs() <= 1.0e-6 * c.d1.magnitude() * n.magnitude() {
-            return None;
-        }
-        // c + dt * c' = s + du * su + dv * sv
-        let dt = r.dot(&n) / det;
-        let q = c.d1.multiplied(dt) - r;
-        let nn = n.dot(&n);
-        let du = q.crossed(&s.d1v).dot(&n) / nn;
-        let dv = s.d1u.crossed(&q).dot(&n) / nn;
-        x = [x[0] + dt, x[1] + du, x[2] + dv];
-        if c.d1.multiplied(dt).magnitude() < 1.0e-11 * (1.0 + c.p.xyz().modulus()) && q.magnitude() < 1.0e-9 {
-            return Some(x);
-        }
-    }
-    None
-}
-
 fn set_empty_result_range(par: f64, mr: &mut MarkedRangeSet) -> bool {
     let inds: Vec<i32> = mr.get_indices(par).to_vec();
     let mut add = !inds.is_empty();
@@ -1681,10 +1640,11 @@ fn get_surface_box(
     u2: f64,
     v1: f64,
     v2: f64,
+    bulge: Option<&PatchBulge>,
     sdata: &mut SurfaceRangeLocalizeData,
 ) -> Result<BndBox> {
     let mut total = BndBox::new();
-    build_box(surf, u1, u2, v1, v2, sdata, &mut total)?;
+    build_box(surf, u1, u2, v1, v2, bulge, sdata, &mut total)?;
     Ok(total)
 }
 
@@ -1698,6 +1658,7 @@ fn compute_grid_points(
     v1: f64,
     v2: f64,
     tol: f64,
+    bulge_known: bool,
     sdata: &mut SurfaceRangeLocalizeData,
 ) -> Result<()> {
     let nb_samples = [surf.u_degree()?, surf.v_degree()?];
@@ -1805,32 +1766,31 @@ fn compute_grid_points(
         }
     }
 
-    // How far the surface goes beyond the box of its grid points. OCCT guesses it once for all boxes, from the box of
-    // the whole surface along the axes: it then changes as the part is turned, comes out too small for a wavy surface
-    // (and is left out on a large net), and crossings are missed where a box ends short of the surface. Between points
-    // `h` apart a surface leaves their chord by no more than `h²/8` times its second derivative.
-    if sdata.bending().is_none() {
-        let mut b = Bending { uu: 0.0, vv: 0.0, step_u: 0.0, step_v: 0.0 };
-        for i in 1..nb_grid[0] {
-            let (pu, du) = (sdata.get_u_param(i), sdata.get_u_param(i + 1) - sdata.get_u_param(i));
-            b.step_u = b.step_u.max(du);
-            for j in 1..nb_grid[1] {
-                let (pv, dv) = (sdata.get_v_param(j), sdata.get_v_param(j + 1) - sdata.get_v_param(j));
-                b.step_v = b.step_v.max(dv);
-                // Near two corners, as the second derivatives may jump from one cell to the next.
-                for s in [0.02, 0.98] {
-                    let d = surf.d2(pu + s * du, pv + s * dv)?;
-                    b.uu = b.uu.max(d.d2u.magnitude());
-                    b.vv = b.vv.max(d.d2v.magnitude());
+    // How far the surface bends away from its chords along u and along v, for a chord one parameter long. OCCT takes how
+    // far the whole surface reaches beyond its points along x, y and z, and nothing at all from 30 points a side: see
+    // `build_box`. Twice what is measured in the middle of the chords, to be on the safe side.
+    let mut bend = [0.0f64; 2];
+    if !bulge_known {
+        for i in 1..=nb_grid[0] {
+            for j in 1..=nb_grid[1] {
+                let (u, v, p) = (sdata.get_u_param(i), sdata.get_v_param(j), sdata.get_grid_point(i, j).xyz());
+                let mut measure = |k: usize, length: f64, next: XYZ, middle: XYZ| {
+                    if length > 0.0 {
+                        bend[k] = bend[k].max(2.0 * (middle - (p + next) * 0.5).modulus() / (length * length));
+                    }
+                };
+                if i < nb_grid[0] {
+                    let to = sdata.get_u_param(i + 1);
+                    measure(0, to - u, sdata.get_grid_point(i + 1, j).xyz(), surf.value(0.5 * (u + to), v)?.xyz());
+                }
+                if j < nb_grid[1] {
+                    let to = sdata.get_v_param(j + 1);
+                    measure(1, to - v, sdata.get_grid_point(i, j + 1).xyz(), surf.value(u, 0.5 * (v + to))?.xyz());
                 }
             }
         }
-        // They are met at samples only.
-        b.uu *= 1.3;
-        b.vv *= 1.3;
-        sdata.set_bending(b);
     }
-    sdata.set_grid_deflection(2.0 * tol);
+    sdata.set_grid_bend(bend);
     Ok(())
 }
 
@@ -1840,6 +1800,7 @@ fn build_box(
     u2: f64,
     v1: f64,
     v2: f64,
+    bulge: Option<&PatchBulge>,
     sdata: &mut SurfaceRangeLocalizeData,
     box_out: &mut BndBox,
 ) -> Result<()> {
@@ -1863,11 +1824,32 @@ fn build_box(
         box_out.add_pnt(&surf.value(u1, p)?);
         box_out.add_pnt(&surf.value(u2, p)?);
     }
-    let beyond = sdata.bending().map_or(0.0, |b| {
-        let (hu, hv) = (b.step_u.min(u2 - u1), b.step_v.min(v2 - v1));
-        0.125 * (b.uu * hu * hu + b.vv * hv * hv)
-    });
-    box_out.enlarge(sdata.get_grid_deflection() + beyond);
+    // Departure from OCCT, which lets out every box by one estimate for the whole surface, made from how far that
+    // reaches beyond its points along x, y and z. For a surface that lies askew it is too small, and a patch that the
+    // curve crosses is passed over; for small patches it is much too large.
+    let widest = |from: f64, to: f64, within: &mut dyn Iterator<Item = f64>| {
+        let mut last = from;
+        let mut most: f64 = 0.0;
+        for p in within.chain([to]) {
+            most = most.max(p - last);
+            last = p;
+        }
+        most
+    };
+    let steps = [
+        widest(u1, u2, &mut (1..=nb_u).map(|i| sdata.get_u_param_in_frame(i))),
+        widest(v1, v2, &mut (1..=nb_v).map(|j| sdata.get_v_param_in_frame(j))),
+    ];
+    let Some(bulge) = bulge else {
+        let [along_u, along_v] = sdata.get_grid_bend();
+        box_out.enlarge(along_u * steps[0] * steps[0] + along_v * steps[1] * steps[1]);
+        return Ok(());
+    };
+    let [down, up] = bulge.beyond([u1, u2], [v1, v2], steps);
+    let void = |_| Error::Domain("a surface patch without points");
+    let (low, high) = (box_out.corner_min().map_err(void)?, box_out.corner_max().map_err(void)?);
+    box_out.add_pnt(&Pnt::from_xyz(low.xyz() - down));
+    box_out.add_pnt(&Pnt::from_xyz(high.xyz() + up));
     Ok(())
 }
 

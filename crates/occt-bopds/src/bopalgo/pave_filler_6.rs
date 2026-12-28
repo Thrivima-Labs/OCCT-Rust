@@ -1118,6 +1118,33 @@ impl PaveFiller {
                     dist_to_sp = d;
                 }
             }
+            if iflag1 != 0 && iflag2 != 0 && !ic_is_line {
+                // Verify coincidence along the full curved arc, not just at the single
+                // intermediate point `tm`: two B-splines sharing endpoints can pinch within
+                // `real_tol` at `tm` while bulging past `real_tol` elsewhere, causing
+                // `update_existing_pave_blocks` to reject the under-toleranced edge and
+                // silently lose the section edge.
+                let mut all_on = true;
+                for k in 1..8 {
+                    let ts = t1 + (t2 - t1) * (k as f64 / 8.0);
+                    if let Ok(ps) = c3d_ref.d0(ts) {
+                        match self.context.compute_pe(&ps, real_tol, &sp) {
+                            Ok((0, _, d)) => {
+                                if dist_to_sp < d {
+                                    dist_to_sp = d;
+                                }
+                            }
+                            _ => {
+                                all_on = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !all_on {
+                    continue;
+                }
+            }
             if iflag1 != 0 && iflag2 != 0 && dist_to_sp < tol_new {
                 tol_new = coeff * dist_to_sp;
                 if coeff > 1.0 {

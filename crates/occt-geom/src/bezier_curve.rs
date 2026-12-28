@@ -60,6 +60,100 @@ impl BezierCurve {
         }
     }
 
+    /// Exact rational Bézier curve for Hartmann's order-`order` G^n corner blend section with
+    /// thumbweight `w < 1` between the legs `apex -> a` and `apex -> b` (E. Hartmann, "Parametric
+    /// G^n blending of curves and surfaces", The Visual Computer 17, 2001):
+    ///
+    /// `P(t) = apex + α(t)(a − apex) + β(t)(b − apex)`
+    /// with `α = f·(1 − p₁)`, `β = (1 − f)·p₂`, `f = (1−t)^(n+1)/((1−t)^(n+1) + t^(n+1))`,
+    /// `p₁ = t/(1 − w + wt)`, `p₂ = t(1 − w)/(1 − wt)`.
+    ///
+    /// Clearing denominators produces a rational curve of degree `order + 3`; for `order >= 3`,
+    /// the homogeneous control polygon is degree-elevated `order - 2` times so every weight is
+    /// strictly positive while remaining mathematically exact.
+    pub fn hartmann_gn(a: Pnt, apex: Pnt, b: Pnt, order: u32, w: f64) -> Result<BezierCurve> {
+        if !w.is_finite() || w >= 1.0 - gp::resolution() {
+            return Err(Error::Construction("Geom_BezierCurve::hartmann_gn"));
+        }
+        let c = 1.0 - w;
+        let m = (order as usize)
+            .checked_add(1)
+            .ok_or(Error::Construction("Geom_BezierCurve::hartmann_gn"))?;
+        let d = m + 2;
+        let final_deg = if order >= 2 { 2 * order as usize + 1 } else { d };
+        if final_deg > MAX_DEGREE {
+            return Err(Error::Construction("Geom_BezierCurve::hartmann_gn"));
+        }
+
+        // Polynomial coefficients in the basis (1-t)^(d-i) * t^i.
+        let mut w_poly = vec![0.0_f64; d + 1];
+        w_poly[0] += c;
+        w_poly[1] += 1.0 + c * c;
+        w_poly[2] += c;
+        w_poly[m] += c;
+        w_poly[m + 1] += 1.0 + c * c;
+        w_poly[m + 2] += c;
+
+        let mut na_poly = vec![0.0_f64; d + 1];
+        na_poly[0] = c;
+        na_poly[1] = c * c;
+
+        let mut nb_poly = vec![0.0_f64; d + 1];
+        nb_poly[m + 1] = c * c;
+        nb_poly[m + 2] = c;
+
+        // Convert to Bernstein homogeneous control points Q_i = (W_i * P_i, W_i).
+        let mut binom = vec![1.0_f64; d + 1];
+        for i in 1..=d {
+            binom[i] = binom[i - 1] * (d - i + 1) as f64 / i as f64;
+        }
+        let mut q: Vec<[f64; 4]> = (0..=d)
+            .map(|i| {
+                let na = na_poly[i];
+                let nb = nb_poly[i];
+                let napex = w_poly[i] - na - nb;
+                let inv = 1.0 / binom[i];
+                [
+                    (na * a.x() + napex * apex.x() + nb * b.x()) * inv,
+                    (na * a.y() + napex * apex.y() + nb * b.y()) * inv,
+                    (na * a.z() + napex * apex.z() + nb * b.z()) * inv,
+                    w_poly[i] * inv,
+                ]
+            })
+            .collect();
+
+        // Exact homogeneous degree elevation until all Bernstein weights are strictly positive.
+        let mut cur_deg = d;
+        while q.iter().any(|p| p[3] <= gp::resolution()) {
+            if cur_deg >= MAX_DEGREE {
+                return Err(Error::Construction("Geom_BezierCurve::hartmann_gn"));
+            }
+            let next_deg = cur_deg + 1;
+            let mut next_q = vec![[0.0; 4]; next_deg + 1];
+            next_q[0] = q[0];
+            next_q[next_deg] = q[cur_deg];
+            for i in 1..next_deg {
+                let alpha = i as f64 / next_deg as f64;
+                let beta = 1.0 - alpha;
+                for k in 0..4 {
+                    next_q[i][k] = alpha * q[i - 1][k] + beta * q[i][k];
+                }
+            }
+            q = next_q;
+            cur_deg = next_deg;
+        }
+
+        let w0 = q[0][3];
+        let mut poles = Vec::with_capacity(q.len());
+        let mut weights = Vec::with_capacity(q.len());
+        for p in &q {
+            let wi = p[3];
+            poles.push(Pnt::new(p[0] / wi, p[1] / wi, p[2] / wi));
+            weights.push(wi / w0);
+        }
+        Self::new_rational(poles, weights)
+    }
+
     /// `init`: closedness, poles, weights (dropped when they turn out equal).
     fn init(poles: Vec<Pnt>, weights: Option<Vec<f64>>) -> BezierCurve {
         let closed = poles[0].distance(&poles[poles.len() - 1]) <= precision::confusion();
@@ -300,5 +394,69 @@ impl GeomCurve for BezierCurve {
         }
         self.max_deriv_inv = OnceLock::new();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hartmann_eval_exact(a: Pnt, apex: Pnt, b: Pnt, order: u32, w: f64, t: f64) -> Pnt {
+        let m = order as i32 + 1;
+        let s = 1.0 - t;
+        let sm = s.powi(m);
+        let tm = t.powi(m);
+        let f = sm / (sm + tm);
+        let p1 = t / (1.0 - w + w * t);
+        let p2 = t * (1.0 - w) / (1.0 - w * t);
+        let alpha = f * (1.0 - p1);
+        let beta = (1.0 - f) * p2;
+        Pnt::new(
+            apex.x() + alpha * (a.x() - apex.x()) + beta * (b.x() - apex.x()),
+            apex.y() + alpha * (a.y() - apex.y()) + beta * (b.y() - apex.y()),
+            apex.z() + alpha * (a.z() - apex.z()) + beta * (b.z() - apex.z()),
+        )
+    }
+
+    #[test]
+    fn hartmann_gn_matches_exact_formula() {
+        let a = Pnt::new(0.0, -14.0, 0.0);
+        let apex = Pnt::new(8.192051968129526, 0.0, 0.0);
+        let b = Pnt::new(0.0, 14.0, 0.0);
+        for &(order, w) in &[
+            (1u32, 0.25),
+            (2, -0.24085078201981652),
+            (2, 0.4),
+            (3, -0.3065041064038968),
+            (3, 0.5),
+            (4, -0.5),
+            (5, 0.1),
+        ] {
+            let curve = BezierCurve::hartmann_gn(a, apex, b, order, w).unwrap();
+            assert!(curve.weights().iter().all(|&wi| wi > 0.0));
+            for k in 0..=40 {
+                let t = k as f64 / 40.0;
+                let got = curve.d0(t).unwrap();
+                let want = hartmann_eval_exact(a, apex, b, order, w, t);
+                assert!(
+                    got.distance(&want) < 1e-12,
+                    "order={order} w={w} t={t}: got={got:?} want={want:?} dist={}",
+                    got.distance(&want)
+                );
+            }
+            // Endpoint tangents lie along apex->a and apex->b; curvature vanishes at endpoints for order >= 2.
+            let d2_0 = curve.d2(0.0).unwrap();
+            let d2_1 = curve.d2(1.0).unwrap();
+            let leg_a = Vec3::from_points(&a, &apex).normalized().unwrap();
+            let leg_b = Vec3::from_points(&apex, &b).normalized().unwrap();
+            assert!(d2_0.d1.normalized().unwrap().crossed(&leg_a).magnitude() < 1e-12);
+            assert!(d2_1.d1.normalized().unwrap().crossed(&leg_b).magnitude() < 1e-12);
+            if order >= 2 {
+                assert!(d2_0.d1.crossed(&d2_0.d2).magnitude() < 1e-10);
+                assert!(d2_1.d1.crossed(&d2_1.d2).magnitude() < 1e-10);
+            }
+        }
+        assert!(BezierCurve::hartmann_gn(a, apex, b, 2, 1.0).is_err());
+        assert!(BezierCurve::hartmann_gn(a, apex, b, 2, 1.5).is_err());
     }
 }

@@ -19,11 +19,11 @@ use occt_convert::conic::ParameterisationType;
 use occt_convert::geom_convert::curve_to_bspline_curve;
 use occt_geom::geom2d::{Curve2d, HCurve2d, TrimmedCurve2d};
 use occt_geom::{
-    BSplineCurve, Curve, CurveType, GeomAdaptorCurve, GeomCurve, HCurve, Shape as GeomShape,
-    Surface, TrimmedCurve,
+    BSplineCurve, Circle, Curve, CurveType, Ellipse, GeomAdaptorCurve, GeomCurve, HCurve,
+    Shape as GeomShape, Surface, TrimmedCurve,
 };
 use occt_gp::precision::{confusion, p_confusion};
-use occt_gp::{Ax3, Pnt, Trsf, Vec3, XYZ};
+use occt_gp::{Ax2, Ax3, Pnt, Trsf, Vec3, XYZ};
 use occt_topo::brep::tool;
 use occt_topo::top_abs::{Orientation, ShapeEnum};
 use occt_topo::top_exp;
@@ -514,25 +514,40 @@ pub(crate) fn edge_to_bspline(edge: &Edge) -> Result<BSplineCurve> {
     } else {
         let (c_opt, loc, first, last) = tool::curve(edge);
         let c = c_opt.ok_or(Error::NullObject("EdgeToBSpline: null 3D curve"))?;
-        // How far the approximation cuts its degree depends on the axes it is made along. A conic is
-        // approximated in its own frame, so that a turned part gets the same curve, turned.
-        let frame = match c.as_ref() {
-            Curve::Circle(c) => Some(Ax3::from_ax2(c.position())),
-            Curve::Ellipse(c) => Some(Ax3::from_ax2(c.position())),
-            _ => None,
+        // Approximate conics in their canonical local frame (XY plane at the origin) and transform
+        // the resulting B-spline back to world space. `PLib_JacobiPolynomial::reduce_degree`
+        // accumulates per-axis error bounds before taking the Euclidean norm, which can otherwise
+        // flip the chosen polynomial degree (e.g. 13 vs 14) under a rigid rotation and break
+        // rigid-motion invariance of smooth lofts.
+        let base_c = match c.as_ref() {
+            Curve::Trimmed(tc) => tc.basis_curve(),
+            _ => &c,
         };
-        let mut back = Trsf::default();
-        let c = match &frame {
-            Some(frame) => {
-                let mut there = Trsf::default();
-                there.set_transformation_to(frame);
-                back = there.inverted()?;
-                Arc::new(c.transformed(&there)?)
+        let (approx_basis, local_to_world): (HCurve, Option<Trsf>) = match base_c.as_ref() {
+            Curve::Circle(circ) => {
+                let mut tr = Trsf::default();
+                tr.set_displacement(&Ax3::default(), &Ax3::from_ax2(circ.position()));
+                let canon = Arc::new(Curve::Circle(Circle::new(Ax2::default(), circ.radius())?));
+                (canon, Some(tr))
             }
-            None => c,
+            Curve::Ellipse(ell) => {
+                let mut tr = Trsf::default();
+                tr.set_displacement(&Ax3::default(), &Ax3::from_ax2(ell.position()));
+                let canon = Arc::new(Curve::Ellipse(Ellipse::new(
+                    Ax2::default(),
+                    ell.major_radius(),
+                    ell.minor_radius(),
+                )?));
+                (canon, Some(tr))
+            }
+            _ => (c, None),
         };
         let trim_c: HCurve = Arc::new(Curve::Trimmed(TrimmedCurve::new(
-            c, first, last, true, false,
+            approx_basis,
+            first,
+            last,
+            true,
+            false,
         )?));
         let appr = GeomConvertApproxCurve::new(&trim_c, confusion(), GeomShape::C1, 16, 14);
         let mut res = match appr {
@@ -546,8 +561,8 @@ pub(crate) fn edge_to_bspline(edge: &Edge) -> Result<BSplineCurve> {
             )?);
         }
         let mut b = res.unwrap();
-        if frame.is_some() {
-            b.transform(&back)?;
+        if let Some(tr) = local_to_world {
+            b.transform(&tr)?;
         }
         if !loc.is_identity() {
             b.transform(loc.transformation())?;

@@ -594,6 +594,34 @@ refused. The fillet and chamfer builders work on such a copy when their input is
 
 ## Deliberate departures from OCCT 8.0.2 (results differ from OCCT on purpose)
 
+- inttools (`BeanFaceIntersector`, the crossings of an edge and a B-spline face): the boxes of the pieces of the face
+  hold their pieces. OCCT takes the points of a grid and lets every box out by one estimate for the whole face, made from
+  how far the face reaches beyond its points along x, y and z, and by nothing from 30 points a side. For a face that lies
+  askew that is too small: a piece the edge goes through is dropped, and a Boolean loses a corner of the body with no
+  error. For small pieces it is far too large, and the search drags along thousands of them. Here a box is let out by the
+  bound the poles give for the second derivatives (`int_cs::PatchBulge`), times the square of the grid's step within the
+  piece; for rational and periodic faces by twice the bend measured on the grid, scaled the same way.
+  Measured on 4,500 steep edges through random faces turned at random, a third each with few knots, with weights and with
+  many knots: no crossing lost, in 16 s; before, 17 lost, in 101 s (`occt-inttools/tests/askew_spline_faces.rs`, which
+  takes fewer with weights).
+  Left, as in OCCT: from a piece of the edge that goes through a piece of the face twice, one crossing is found.
+- bop (`bopalgo::grazing`): two flat-faced, straight-edged solids of which an edge of one runs by a face of the other
+  under a tiny angle (sine below 2e-3, within 100 tolerances) are not given to the pave filler. At 1e-6 rad and a
+  tolerance of 1e-7 the faces are within tolerance of each other for 0.2 mm beside the line they cross in; the pave
+  filler's tests contradict each other there, a vertex grows by millimetres or a face is lost, and the volumes are
+  wrong with no error (a 10 mm box and its copy turned by 1e-6 rad: up to the whole volume off; the section at 1e-7:
+  0). Here the topology follows from signs alone, each worked out once: the side of a plane a vertex is on, the order
+  of two crossings along the line two planes share, the way that line runs. Planes that are one within tolerance are
+  told apart by moving the second solid's by an infinitesimal. Two crossings that come out the wrong way round by no
+  more than rounding over the sine of the angle are put where the better known one is. Then points within tolerance
+  are joined and strips too narrow for a face collapsed; faces that come to meet at an edge that way stay paired as
+  they were. The outcome must have volumes that add up, be closed and pass `BRepCheck`, or the pave filler has it as
+  before. Only for one argument, one tool, no fuzzy value and no gluing.
+  Measured on blocks (plain, L-shaped, with a hole, with 3 to 8 sides) and copies turned by 1e-9 to 3e-3 rad, about
+  axes askew and along the edges, against the closed form (`occt-bop/tests/grazing.rs`): 6 of 12,373 have a result off
+  or a vertex wider than 1e-6; before, 3,129 of 4,582 at 5e-8 to 1e-4 rad.
+  Left: a block with a hole, or a prism, hinged on one of its own edges at 1e-7 to 5e-7 rad. There rounding puts a
+  crossing just outside the face it belongs to, and it goes to the pave filler.
 - bopds (PaveFiller, `PutBoundPaveOnCurve`): the end of a section curve that runs out on the edge of a face gets its
   vertex. OCCT places the end in each face's parameter plane; where the faces are near tangent to each other the curve
   comes to the edge at a shallow angle, and its end lies on the edge to within the edge's tolerance and still beside

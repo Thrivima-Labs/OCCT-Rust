@@ -115,12 +115,16 @@ fn stations(run: &Run, ts: &[f64]) -> Result<Vec<Station>> {
 
 /// The stations of one edge, close enough for cubics between them.
 fn follow(run: &Run) -> Result<Vec<Station>> {
+    follow_with_init(run, None)
+}
+
+fn follow_with_init(run: &Run, min_per_span: Option<usize>) -> Result<Vec<Station>> {
     let whole = run.to - run.from;
     let mut ts = vec![run.from];
     let ends = run.knots.iter().copied().filter(|k| ((k - run.from) / whole).clamp(1e-6, 1. - 1e-6) == (k - run.from) / whole);
     for end in ends.chain([run.to]).collect::<Vec<_>>() {
         let start = ts[ts.len() - 1];
-        let n = ((16. * (end - start) / whole).ceil() as usize).max(2);
+        let n = min_per_span.unwrap_or_else(|| ((16. * (end - start) / whole).ceil() as usize).max(2));
         ts.extend((1..=n).map(|i| if i == n { end } else { start + (end - start) * i as f64 / n as f64 }));
     }
     let mut done = stations(run, &ts)?;
@@ -262,6 +266,170 @@ pub(crate) fn skin(runs: &[Run], across: usize, rational: bool, closed: bool) ->
         BSplineSurface::new_rational(&poles, &weights, across + 1, &knots, &[0., 1.], &mults, &ends, 3, across as i32, closed, false)?
     } else {
         BSplineSurface::new(&poles, across + 1, &knots, &[0., 1.], &mults, &ends, 3, across as i32, closed, false)?
+    };
+    Ok(Skin { surface, starts })
+}
+
+/// The open clamped counterpart of [`closed_skin`]: splits each run at its interior knots so
+/// tiny knot spans get proportional finite-difference steps and repeated C¹ knots keep exact
+/// one-sided left/right speeds (`mult = 3`) while smooth C² knots stay C¹ (`mult = 2`).
+pub(crate) fn open_skin(runs: &[Run], across: usize, rational: bool) -> Result<Skin> {
+    let mut knots = vec![0.];
+    let mut starts = vec![];
+    let mut pieces: Vec<Vec<Station>> = vec![];
+    for run in runs {
+        starts.push(*knots.last().unwrap());
+        let whole = run.to - run.from;
+        let mut span_ends = vec![run.from];
+        for &k in &run.knots {
+            let frac = (k - run.from) / whole;
+            if frac > 1e-9 && frac < 1. - 1e-9 {
+                if span_ends.last().is_none_or(|&prev| (k - prev).abs() > 1e-12 * whole.abs()) {
+                    span_ends.push(k);
+                }
+            }
+        }
+        span_ends.push(run.to);
+        for w in span_ends.windows(2) {
+            let sub = Run {
+                from: w[0],
+                to: w[1],
+                knots: vec![],
+                speed: run.speed,
+                sections: run.sections,
+            };
+            let n_init = ((16. * (w[1] - w[0]) / whole).ceil() as usize).max(2);
+            let mut found = follow_with_init(&sub, Some(n_init))?;
+            if found.iter().any(turns_back) {
+                return Err(Error::RadiusTooBig("the blend is wider than its rim is round"));
+            }
+            for sw in found.windows(2) {
+                let step = length(&sub, sw[0].t, sw[1].t)?;
+                if step > 1e-12 {
+                    knots.push(*knots.last().unwrap() + step);
+                } else {
+                    return Err(Error::NotDone("an edge span of zero length"));
+                }
+            }
+            let dir_sign = (sub.to - sub.from).signum();
+            for s in &mut found {
+                let speed = (sub.speed)(s.t)? * dir_sign;
+                if speed.abs() < 1e-9 {
+                    return Err(Error::NotDone("an edge that stands still"));
+                }
+                s.by = mix(&[(1. / speed, &s.by)]);
+            }
+            pieces.push(found);
+        }
+    }
+    if pieces.is_empty() {
+        return Err(Error::Construction("open_skin: no runs"));
+    }
+    // Check continuity across consecutive pieces.
+    for w in pieces.windows(2) {
+        let end = &w[0][w[0].len() - 1];
+        let start = &w[1][0];
+        if apart(&end.at, &start.at) > 1e-6 {
+            return Err(Error::NotDone("open blend pieces do not meet"));
+        }
+    }
+
+    // Flatten into knots + left/right tangents at each station.
+    // Total stations = knots.len().
+    let mut st_at: Vec<Section> = Vec::with_capacity(knots.len());
+    let mut st_left: Vec<Section> = Vec::with_capacity(knots.len());
+    let mut st_right: Vec<Section> = Vec::with_capacity(knots.len());
+    for (pi, piece) in pieces.iter().enumerate() {
+        for (si, s) in piece.iter().enumerate() {
+            if pi > 0 && si == 0 {
+                // Junction with previous piece's end: keep left derivative from previous piece
+                // and right derivative from current piece!
+                *st_right.last_mut().unwrap() = s.by.clone();
+                continue;
+            }
+            st_at.push(s.at.clone());
+            st_left.push(s.by.clone());
+            st_right.push(s.by.clone());
+        }
+    }
+    let m = st_at.len();
+    if m != knots.len() || m < 2 {
+        return Err(Error::Construction("open_skin: station/knot count mismatch"));
+    }
+
+    let mut rows: Vec<Section> = Vec::new();
+    let mut mults: Vec<i32> = Vec::with_capacity(m);
+
+    // Start station (clamped, mult = 4): P_0 and P_0 + (h_0 / 3) * D_0^+.
+    let h0 = knots[1] - knots[0];
+    rows.push(st_at[0].clone());
+    rows.push(mix(&[(1., &st_at[0]), (h0 / 3., &st_right[0])]));
+    mults.push(4);
+
+    // Interior stations: mult = 2 when left and right derivatives agree, else mult = 3.
+    for i in 1..m - 1 {
+        let h_prev = knots[i] - knots[i - 1];
+        let h_next = knots[i + 1] - knots[i];
+        let jump = mix(&[(1., &st_left[i]), (-1., &st_right[i])])
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |mx, x| mx.max(x.abs()));
+        if jump < 1e-6 {
+            let by = mix(&[(0.5, &st_left[i]), (0.5, &st_right[i])]);
+            rows.push(mix(&[(1., &st_at[i]), (-h_prev / 3., &by)]));
+            rows.push(mix(&[(1., &st_at[i]), (h_next / 3., &by)]));
+            mults.push(2);
+        } else {
+            rows.push(mix(&[(1., &st_at[i]), (-h_prev / 3., &st_left[i])]));
+            rows.push(st_at[i].clone());
+            rows.push(mix(&[(1., &st_at[i]), (h_next / 3., &st_right[i])]));
+            mults.push(3);
+        }
+    }
+
+    // End station (clamped, mult = 4): P_last - (h_last / 3) * D_last^- and P_last.
+    let h_last = knots[m - 1] - knots[m - 2];
+    rows.push(mix(&[(1., &st_at[m - 1]), (-h_last / 3., &st_left[m - 1])]));
+    rows.push(st_at[m - 1].clone());
+    mults.push(4);
+
+    if rows.iter().flatten().any(|p| p[3] < 1e-4) {
+        return Err(Error::Construction("a blend that turns too far for one arc"));
+    }
+    let poles: Vec<Pnt> = rows
+        .iter()
+        .flatten()
+        .map(|p| Pnt::new(p[0] / p[3], p[1] / p[3], p[2] / p[3]))
+        .collect();
+    let ends = [across as i32 + 1; 2];
+    let surface = if rational {
+        let weights: Vec<f64> = rows.iter().flatten().map(|p| p[3]).collect();
+        BSplineSurface::new_rational(
+            &poles,
+            &weights,
+            across + 1,
+            &knots,
+            &[0., 1.],
+            &mults,
+            &ends,
+            3,
+            across as i32,
+            false,
+            false,
+        )?
+    } else {
+        BSplineSurface::new(
+            &poles,
+            across + 1,
+            &knots,
+            &[0., 1.],
+            &mults,
+            &ends,
+            3,
+            across as i32,
+            false,
+            false,
+        )?
     };
     Ok(Skin { surface, starts })
 }

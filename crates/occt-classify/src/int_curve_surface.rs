@@ -442,14 +442,14 @@ impl SurfacePolyhedron {
             }
             SurfaceType::SurfaceOfExtrusion => build_axis_grid(u1, u2, surf.u_intervals(Cont::C2).ok(), 3, 20),
             SurfaceType::BSplineSurface | SurfaceType::BezierSurface => {
-                build_axis_grid(u1, u2, surf.u_intervals(Cont::C2).ok(), u_deg, 16)
+                build_axis_grid(u1, u2, surf.u_intervals(Cont::CN).ok(), u_deg, 16)
             }
             _ => build_axis_grid(u1, u2, surf.u_intervals(Cont::C2).ok(), 3, 18),
         };
         let mut vs = match st {
             SurfaceType::SurfaceOfExtrusion => uniform_grid(v1, v2, 4),
             SurfaceType::BSplineSurface | SurfaceType::BezierSurface => {
-                build_axis_grid(v1, v2, surf.v_intervals(Cont::C2).ok(), v_deg, 16)
+                build_axis_grid(v1, v2, surf.v_intervals(Cont::CN).ok(), v_deg, 16)
             }
             _ => build_axis_grid(v1, v2, surf.v_intervals(Cont::C2).ok(), 3, 16),
         };
@@ -478,10 +478,10 @@ impl SurfacePolyhedron {
 
         // Adaptively refine U or V if consecutive chord turning angles exceed ~18° (e.g. heavily
         // twisted swept B-spline surfaces with many revolutions along V).
-        const MAX_ADAPT_AXIS: usize = 512;
-        const MAX_GRID_PTS: usize = 20_000;
+        const MAX_ADAPT_AXIS: usize = 1024;
+        const MAX_GRID_PTS: usize = 40_000;
         const COS_TURN_LIMIT: f64 = 0.95; // ~18.2 degrees
-        for _ in 0..4 {
+        for _ in 0..5 {
             let nu = us.len();
             let nv = vs.len();
             let mut min_cos_u = 1.0f64;

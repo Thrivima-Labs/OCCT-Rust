@@ -242,3 +242,58 @@ fn inttools_ctx_ef_differential() {
     }
     ag.assert_within("inttools_ctx_ef", 0);
 }
+
+#[test]
+fn edge_face_circle_plane_splits_near_tangent_crossings() {
+    // Torus seam circle of radius 2 centered at (6, 0, 0) in XZ plane, cut by plane x = 4 + 1e-9:
+    // the two transverse crossings near v = pi are separated by ~1.26e-4 mm >> 2 * tol and must
+    // remain two distinct Vertex common parts.
+    let circ = Circ::new(
+        Ax2::new(
+            Pnt::new(6.0, 0.0, 0.0),
+            Dir::new(0.0, -1.0, 0.0).unwrap(),
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+        2.0,
+    )
+    .unwrap();
+    let edge = MakeEdge::curve(&MakeEdge::circle(&circ))
+        .unwrap()
+        .edge()
+        .unwrap()
+        .clone();
+    let pln: HSurface = Arc::new(Surface::Plane(occt_geom::Plane::new(
+        Ax3::new(
+            Pnt::new(4.0 + 1e-9, 0.0, 0.0),
+            Dir::new(1.0, 0.0, 0.0).unwrap(),
+            Dir::new(0.0, 1.0, 0.0).unwrap(),
+        )
+        .unwrap(),
+    )));
+    let face = MakeFace::surface_bounds(&pln, -10.0, 10.0, -10.0, 10.0, 1e-7)
+        .unwrap()
+        .face_result()
+        .unwrap()
+        .clone();
+    let mut ctx = Context::new();
+    let bac = BRepAdaptorCurve::new(&edge).unwrap();
+    let mut ef = EdgeFace::new();
+    ef.set_edge(edge);
+    ef.set_face(face);
+    ef.set_range_bounds(bac.first_parameter(), bac.last_parameter());
+    ef.perform(&mut ctx).unwrap();
+    assert!(ef.is_done());
+    assert_eq!(
+        ef.common_parts().len(),
+        2,
+        "expected 2 split crossings, got {:?}",
+        ef.common_parts().len()
+    );
+    for cp in ef.common_parts() {
+        assert_eq!(cp.shape_type(), occt_topo::ShapeEnum::Vertex);
+    }
+    let t0 = occt_inttools::tools::Tools::vertex_parameter(&ef.common_parts()[0]);
+    let t1 = occt_inttools::tools::Tools::vertex_parameter(&ef.common_parts()[1]);
+    assert!((t1 - t0).abs() > 5e-5, "crossings collapsed: t0={t0} t1={t1}");
+}
