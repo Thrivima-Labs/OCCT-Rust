@@ -15,10 +15,10 @@ use occt_convert::geom_convert::{curve_to_bspline_curve, CompCurveToBSplineCurve
 use occt_convert::ParameterisationType;
 use occt_geom::geom2d::{BSplineCurve2d, Curve2d, GeomCurve2d, HCurve2d, Line2d, TrimmedCurve2d};
 use occt_geom::{Curve, GeomCurve, GeomSurface, HCurve, HSurface, Line, TrimmedCurve};
-use occt_gp::{precision, Ax1, Dir, Dir2d, Pnt, Pnt2d, Vec3};
+use occt_gp::{precision, Ax1, Ax2d, Dir, Dir2d, Pnt, Pnt2d, Vec2d, Vec3};
 use occt_gprop::brep_gprop;
 use occt_shapefix::ShapeFixEdge;
-use occt_topo::brep::tool;
+use occt_topo::brep::{tool, CurveRepresentation};
 use occt_topo::{top_exp, Builder, Edge, Face, Orientation, Shape, ShapeEnum};
 
 const TAU: f64 = std::f64::consts::TAU;
@@ -302,7 +302,7 @@ fn projected(face: &Face, curve: &HCurve, t0: f64, t1: f64, near: Pnt2d) -> Opti
     let (up, vp) = (periodic(&surf, true), periodic(&surf, false));
     let (du, dv) = (turns(at.x(), near.x(), up), turns(at.y(), near.y(), vp));
     if du != 0.0 || dv != 0.0 {
-        c.translate(&occt_gp::Vec2d::new(du, dv)).ok()?;
+        c.translate(&Vec2d::new(du, dv)).ok()?;
     }
     Some(Arc::new(c))
 }
@@ -336,11 +336,47 @@ pub(crate) fn give_pcurve(edge: &Edge, face: &Face) -> bool {
     q = Pnt2d::new(onto(q.x(), m.x(), up), onto(q.y(), m.y(), vp));
     let tol = tool::tolerance_edge(edge).max(precision::confusion());
     let fits = |c: HCurve2d| lies_on(&c, face, &curve, f, l, 2, tol).then_some(c);
-    let Some(c) = straight(p, q, f, l).and_then(fits).or_else(|| projected(face, &curve, f, l, p).and_then(fits)) else {
+    let made = straight(p, q, f, l)
+        .and_then(fits)
+        .or_else(|| carried_over(edge, p, f).into_iter().find_map(fits))
+        .or_else(|| projected(face, &curve, f, l, p).and_then(fits));
+    let Some(c) = made else {
         return false;
     };
     let bb = Builder;
     bb.update_edge_pcurve_face(edge, Some(c), face, tol).is_ok() && bb.range_face(edge, face, f, l).is_ok()
+}
+
+/// The curves the edge has on other surfaces, put with their start (at `f`) to `p`, as they are and mirrored: on two
+/// cylinders, cones or spheres that are the same one but for where their parameters start and which way they run,
+/// one of these is exactly the edge's curve on the other. (A curve projected anew is only as close as its points
+/// make it, which can be just more than the edge's tolerance.) To be checked by the caller.
+fn carried_over(edge: &Edge, p: Pnt2d, f: f64) -> Vec<HCurve2d> {
+    let own: Vec<HCurve2d> = edge.as_shape().tshape().and_then(|t| {
+        let data = t.edge_data()?;
+        let on = data.curves.iter().filter_map(|c| match c {
+            CurveRepresentation::CurveOnSurface { pcurve, .. } => Some(pcurve.clone()),
+            _ => None,
+        });
+        Some(on.collect())
+    }).unwrap_or_default();
+    let mut out = Vec::new();
+    for c in own {
+        for (across_u, across_v) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut c = (*c).clone();
+            let mirrored = |c: &mut Curve2d, yes: bool, axis: Dir2d| {
+                !yes || c.mirror_ax2d(&Ax2d::new(Pnt2d::new(0.0, 0.0), axis)).is_ok()
+            };
+            if !mirrored(&mut c, across_u, Dir2d::DY) || !mirrored(&mut c, across_v, Dir2d::DX) {
+                continue;
+            }
+            let Ok(at) = c.d0(f) else { continue };
+            if c.translate(&Vec2d::new(p.x() - at.x(), p.y() - at.y())).is_ok() {
+                out.push(Arc::new(c));
+            }
+        }
+    }
+    out
 }
 
 /// The curves of `wires` on `face`, each brought by whole periods onto the turn where the one before it ended, and
@@ -394,7 +430,7 @@ pub(crate) fn onto_one_turn(wires: &[Shape], face: &Face) -> Option<Vec<(Edge, H
             if by != [0.0, 0.0] {
                 any = true;
                 let mut moved = (*c).clone();
-                moved.translate(&occt_gp::Vec2d::new(by[0], by[1])).ok()?;
+                moved.translate(&Vec2d::new(by[0], by[1])).ok()?;
                 c = Arc::new(moved);
             }
             out.push((e, c, f, l));
