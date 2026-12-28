@@ -192,3 +192,62 @@ fn many_knots_cost_what_the_shape_costs() {
         "{t_knotted:?} against {t_plain:?}"
     );
 }
+
+/// A spline of forty spans one way and one the other, trimmed by an ellipse that lies askew: measured in
+/// the direction that costs less it must come to what the independent integration finds, turned over or not.
+#[test]
+fn a_face_of_many_spans_is_measured_across_them() {
+    use occt_geom::geom2d::{Curve2d, Ellipse2d, HCurve2d};
+    use occt_geom::{BSplineSurface, HSurface, Surface};
+    use occt_gp::{Ax22d, Dir2d, Pnt, Pnt2d};
+    use occt_topo::Builder;
+    use occt_topo::top_abs::Orientation;
+    use occt_topo::top_loc::Location;
+
+    const SPANS: usize = 40;
+    let (rows, cols) = (SPANS + 3, 3);
+    let mut poles = Vec::new();
+    for i in 0..rows {
+        for j in 0..cols {
+            let (x, y) = (i as f64, 6.0 * j as f64);
+            poles.push(Pnt::new(x, y + 0.3 * (0.7 * x).cos(), 9.0 + (0.9 * x).sin() - 0.1 * y * (y - 11.0)));
+        }
+    }
+    let knots: Vec<f64> = (0..=SPANS).map(|k| k as f64).collect();
+    let mut mults = vec![1; SPANS + 1];
+    (mults[0], mults[SPANS]) = (4, 4);
+    let long = BSplineSurface::new(&poles, cols, &knots, &[0.0, 1.0], &mults, &[3, 3], 3, 2, false, false).unwrap();
+    let mut wide = long.clone();
+    wide.exchange_uv();
+    let bb = Builder;
+    let mut seen = Vec::new();
+    for (surf, at, dir) in [(&long, (20.0, 0.5), (1.0, 0.012)), (&wide, (0.5, 20.0), (0.012, 1.0))] {
+        let surf: HSurface = HSurface::new(Surface::BSpline(surf.clone()));
+        let axes = Ax22d::from_pnt_dir(Pnt2d::new(at.0, at.1), Dir2d::new(dir.0, dir.1).unwrap(), true);
+        let round: HCurve2d = HCurve2d::new(Curve2d::Ellipse(Ellipse2d::from_ax22d(axes, 17.3, 0.2).unwrap()));
+        let face = bb.make_face(Some(surf.clone()), 1e-7);
+        let edge = bb.make_edge(None, 1e-7);
+        bb.update_edge_pcurve(&edge, Some(round), Some(&surf), &Location::default(), 1e-7).unwrap();
+        bb.range(&edge, 0.0, 2.0 * std::f64::consts::PI, false).unwrap();
+        let wire = bb.make_wire();
+        bb.add(wire.as_shape(), edge.as_shape()).unwrap();
+        bb.add(face.as_shape(), wire.as_shape()).unwrap();
+        for way in [Orientation::Forward, Orientation::Reversed] {
+            let f = face.as_shape().oriented(way);
+            let (full, _) = volume_properties_full(&f, 1e-10, false).unwrap();
+            let a = full.mass();
+            // (The reference stops too early where the many spans lie along V.)
+            if seen.is_empty() {
+                let (by_eps, _) = volume_properties_eps(&f, 1e-12, false, false).unwrap();
+                let (b, c, d) = (by_eps.mass(), full.centre_of_mass(), by_eps.centre_of_mass());
+                assert!(a.abs() > 10.0 && (a - b).abs() < 1e-10 * b.abs(), "{a} against {b}");
+                assert!(c.distance(&d) < 1e-8, "{c:?} against {d:?}");
+            }
+            seen.push(a);
+        }
+    }
+    // Exchanging U and V turns the face over.
+    for (got, sign) in seen.iter().zip([1.0, -1.0, -1.0, 1.0]) {
+        assert!((got - sign * seen[0]).abs() < 1e-11 * seen[0].abs(), "{seen:?}");
+    }
+}

@@ -126,8 +126,8 @@ fn face_share(f: &Face, about: Pnt) -> Result<f64> {
     }
     if has_a_spline(&mut bf, &mut bd) {
         let mut bf = GFace::new(true);
-        bf.load_face(f)?;
-        let mut dom = || (!natural).then(|| Domain::new(f));
+        bf.load_face_across(f)?;
+        let dom = || (!natural).then(|| Domain::new(f));
         let (unsigned, _, mut budget) = face_estimate(Kind::Volume, &mut bf, dom().as_mut(), about)?;
         // A face in line with the point has a share of nothing, and no error is small against that.
         // It is measured against a cone over the face about as high as the face is wide.

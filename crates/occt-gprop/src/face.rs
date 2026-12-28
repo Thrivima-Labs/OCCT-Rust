@@ -5,7 +5,7 @@
 
 use occt_geom::geom2d::{Curve2d, GeomCurve2d, HCurve2d, Line2d};
 use occt_geom::{Curve, GeomAdaptorCurve, GeomCurve, GeomSurface, HSurface, Surface};
-use occt_gp::{Ax2d, Dir2d, Pnt, Pnt2d, Vec2d, Vec3, XY};
+use occt_gp::{Ax2d, Dir2d, Pnt, Pnt2d, Trsf2d, Vec2d, Vec3, XY};
 use occt_math::integration::gauss_points_max;
 use occt_math::poly::epsilon;
 use occt_topo::brep::tool as bt;
@@ -35,6 +35,8 @@ pub struct GFace {
     is_face_context_ready: bool,
     s_reverse: bool,
     is_use_span: bool,
+    /// U and V are exchanged, see [`load_face_across`](GFace::load_face_across).
+    exchanged: bool,
     curve: Option<Curve2dAdaptor>,
 }
 
@@ -225,6 +227,7 @@ impl GFace {
             is_face_context_ready: false,
             s_reverse: false,
             is_use_span,
+            exchanged: false,
             curve: None,
         }
     }
@@ -280,6 +283,42 @@ impl GFace {
         self.face_location = l;
         self.is_face_context_ready = self.face_surface.is_some();
         self.s_reverse = f.orientation() == Orientation::Reversed;
+        self.exchanged = false;
+        Ok(())
+    }
+
+    /// [`load_face`](Self::load_face), with U and V exchanged where that makes for less work (not in OCCT;
+    /// `vinert_full`). The integrals go across the face along U, at every node along its boundary. A
+    /// round is a spline of hundreds of spans along its edge and one across: over all of those spans
+    /// for every node of its two ends it took 3 s, the other way 0.03 s. The surface is turned over with
+    /// its boundary, so that the normal and the way round the boundary both change their sign, and
+    /// the integrals keep theirs.
+    pub(crate) fn load_face_across(&mut self, f: &Face) -> Result<()> {
+        self.load_face(f)?;
+        // (The natural bounds are gone along as one line, not round.)
+        if f.nb_children() == 0 {
+            return Ok(());
+        }
+        let Some(s) = &self.surface else { return Ok(()) };
+        let Surface::BSpline(b) = &**s.surface() else { return Ok(()) };
+        let (u1, u2, v1, v2) = self.bounds();
+        let count = |knots: &[f64], low: Option<Vec<f64>>, a: f64, b: f64| {
+            low.as_deref().unwrap_or(knots).iter().filter(|&&k| k > a && k < b).count() + 1
+        };
+        let low = low_continuity(b.u_knots(), b.u_multiplicities(), b.u_degree(), b.is_u_periodic());
+        let nu = count(b.u_knots(), low, u1, u2);
+        let low = low_continuity(b.v_knots(), b.v_multiplicities(), b.v_degree(), b.is_v_periodic());
+        let nv = count(b.v_knots(), low, v1, v2);
+        // Pieces along the boundary, of four sides at least, times pieces across.
+        if nu < 16 || 2 * (4 + nu) * nv >= (4 + nv) * nu {
+            return Ok(());
+        }
+        let mut turned = b.clone();
+        turned.exchange_uv();
+        let at = *self.face_location.transformation();
+        let turned = HSurface::new(Surface::BSpline(turned));
+        self.surface = Some(SurfaceAdaptor::new(&turned, v1, v2, u1, u2, at)?);
+        self.exchanged = true;
         Ok(())
     }
 
@@ -296,6 +335,12 @@ impl GFace {
             a = c.reversed_parameter(b);
             b = c.reversed_parameter(x);
             c = HCurve2d::new(c.reversed());
+        }
+        if self.exchanged {
+            let mut over = Trsf2d::default();
+            over.set_mirror_ax2d(&Ax2d::new(Pnt2d::new(0., 0.), Dir2d::new(1., 1.).expect("a direction")));
+            let Ok(turned) = c.transformed(&over) else { return false };
+            c = HCurve2d::new(turned);
         }
         self.curve = Some(Curve2dAdaptor::new(&c, a, b));
         true
