@@ -18,6 +18,7 @@ use occt_topo::{
 
 use super::canal::Support;
 use super::fit::*;
+use super::pivot::Pivot;
 use crate::chfi3d::rolling_ball::project_pnt_on_surface;
 use crate::error::Result;
 
@@ -106,6 +107,12 @@ pub(super) enum Spot {
     Joint {
         rounds: [(usize, usize); 2],
         others: Vec<usize>,
+    },
+    /// Two rounds on both sides of an edge at which their ball turns on the spot: the rounds at the
+    /// edge's start and end.
+    Pivot {
+        rounds: [(usize, usize); 2],
+        pivot: Pivot,
     },
 }
 
@@ -205,6 +212,11 @@ impl Body {
 
     pub(super) fn face_of(&self, f: &Shape) -> Option<usize> {
         self.faces.iter().position(|g| g.as_shape().is_same(f))
+    }
+
+    /// The edges at a vertex.
+    pub(super) fn edges_at(&self, v: usize) -> &[usize] {
+        self.at_vertex.get(&v).map_or(&[][..], Vec::as_slice)
     }
 
     /// The faces around a vertex.

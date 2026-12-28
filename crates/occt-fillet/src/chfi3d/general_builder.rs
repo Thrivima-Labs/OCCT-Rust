@@ -53,6 +53,7 @@ use occt_topo::{
 };
 
 use crate::chfi3d::corner_network;
+use crate::chfi3d::turned_end::{earlier_radius, pin};
 use crate::chfi3d::rolling_ball::{
     apply_closed_chamfer_direct, apply_closed_rolling_ball_direct,
     apply_concave_crease_into_rounds_direct, apply_open_chamfer_direct,
@@ -366,7 +367,7 @@ impl Drop for VolumesInScope {
 
 /// The signed volume of a closed shape, its faces integrated about the origin (`VolumeMemo`):
 /// the same number with or without a memo in scope.
-fn shape_volume(s: &Shape) -> f64 {
+pub(crate) fn shape_volume(s: &Shape) -> f64 {
     VOLUMES
         .with(|m| match m.borrow_mut().as_mut() {
             Some(memo) => memo.volume(s),
@@ -10590,6 +10591,7 @@ fn try_apply_crease_terminal_sphere_fillets(
             Vec3,
             f64,
             bool,
+            Option<f64>,
         )> = None;
 
         'search: for i_up in 0..prepared.len() {
@@ -10752,12 +10754,14 @@ fn try_apply_crease_terminal_sphere_fillets(
                     continue;
                 };
 
-                found_pair = Some((i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, is_convex));
+                let c_sign = if is_convex { -1.0 } else { 1.0 };
+                let earlier = earlier_radius(&cyl_info, (&p_far, [&n1, &n2]), (&u_up, &n_cap), c_sign, rr);
+                found_pair = Some((i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, is_convex, earlier));
                 break 'search;
             }
         }
 
-        let Some((i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, is_convex)) = found_pair
+        let Some((i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, is_convex, earlier)) = found_pair
         else {
             break;
         };
@@ -10892,42 +10896,56 @@ fn try_apply_crease_terminal_sphere_fillets(
             col = col.reversed();
         }
 
-        // Upright cylinder ending cleanly at `p_ball` (with seam aimed away from the active arc)
-        // and sphere centered at `p_ball` (with poles aimed away from the corner octant).
-        let cyl_h = t_p + ext_far + 0.5;
-        let cyl_base = p_ball.translated(&u_up.scaled(-cyl_h));
-        let cyl_xref = b_out.scaled(-s_m);
-        let cyl_ax2 = Ax2::new(cyl_base, Dir::from_vec(u_up)?, Dir::from_vec(cyl_xref)?)?;
-        let mut cyl_s = occt_prim::api::MakeOneAxis::cylinder_axes(cyl_ax2, rr, cyl_h)
-            .solid()
-            .map_err(|e| Error::Message(e.to_string()))?
-            .clone()
-            .into_shape();
-        if shape_volume(&cyl_s) < 0.0 {
-            cyl_s = cyl_s.reversed();
-        }
+        // Under earlier rounds of one smaller radius the round goes up to the top and they go around it.
+        let cut = if let Some(small) = earlier {
+            let mut rod = pin(&p_ball, &u_up, &b_out.scaled(-s_m), t_p + ext_far + 0.5, rr, small)?;
+            if shape_volume(&rod) < 0.0 {
+                rod = rod.reversed();
+            }
+            let cut = Cut::new(col, rod);
+            if !cut.is_done() || cut.has_errors() || cut.shape().is_null() {
+                break;
+            }
+            cut
+        } else {
+            // Upright cylinder ending cleanly at `p_ball` (with seam aimed away from the active arc)
+            // and sphere centered at `p_ball` (with poles aimed away from the corner octant).
+            let cyl_h = t_p + ext_far + 0.5;
+            let cyl_base = p_ball.translated(&u_up.scaled(-cyl_h));
+            let cyl_xref = b_out.scaled(-s_m);
+            let cyl_ax2 = Ax2::new(cyl_base, Dir::from_vec(u_up)?, Dir::from_vec(cyl_xref)?)?;
+            let mut cyl_s = occt_prim::api::MakeOneAxis::cylinder_axes(cyl_ax2, rr, cyl_h)
+                .solid()
+                .map_err(|e| Error::Message(e.to_string()))?
+                .clone()
+                .into_shape();
+            if shape_volume(&cyl_s) < 0.0 {
+                cyl_s = cyl_s.reversed();
+            }
 
-        let pole_v = n1.subtracted(&n2).normalized()?;
-        let xref_v = n1.added(&n2).normalized()?;
-        let sph_ax2 = Ax2::new(p_ball, Dir::from_vec(pole_v)?, Dir::from_vec(xref_v)?)?;
-        let mut sph_s = occt_prim::api::MakeOneAxis::sphere_axes(sph_ax2, rr)
-            .solid()
-            .map_err(|e| Error::Message(e.to_string()))?
-            .clone()
-            .into_shape();
-        if shape_volume(&sph_s) < 0.0 {
-            sph_s = sph_s.reversed();
-        }
+            let pole_v = n1.subtracted(&n2).normalized()?;
+            let xref_v = n1.added(&n2).normalized()?;
+            let sph_ax2 = Ax2::new(p_ball, Dir::from_vec(pole_v)?, Dir::from_vec(xref_v)?)?;
+            let mut sph_s = occt_prim::api::MakeOneAxis::sphere_axes(sph_ax2, rr)
+                .solid()
+                .map_err(|e| Error::Message(e.to_string()))?
+                .clone()
+                .into_shape();
+            if shape_volume(&sph_s) < 0.0 {
+                sph_s = sph_s.reversed();
+            }
 
-        let cut1 = Cut::new(col, cyl_s);
-        if !cut1.is_done() || cut1.has_errors() || cut1.shape().is_null() {
-            break;
-        }
-        let cut2 = Cut::new(cut1.shape().clone(), sph_s);
-        if !cut2.is_done() || cut2.has_errors() || cut2.shape().is_null() {
-            break;
-        }
-        let Ok(mut tool) = unwrap_single_solid(cut2.shape().clone()) else {
+            let cut1 = Cut::new(col, cyl_s);
+            if !cut1.is_done() || cut1.has_errors() || cut1.shape().is_null() {
+                break;
+            }
+            let cut2 = Cut::new(cut1.shape().clone(), sph_s);
+            if !cut2.is_done() || cut2.has_errors() || cut2.shape().is_null() {
+                break;
+            }
+            cut2
+        };
+        let Ok(mut tool) = unwrap_single_solid(cut.shape().clone()) else {
             break;
         };
         if shape_volume(&tool) < 0.0 {
@@ -11006,7 +11024,7 @@ fn try_apply_crease_terminal_sphere_fillets(
             ex_nf.next();
             if let Ok(ff) = to_face(&f_sh) {
                 if let (Some(hs), _) = brep_tool::surface(&ff) {
-                    if matches!(hs.as_ref(), Surface::Sphere(_) | Surface::Cylinder(_)) {
+                    if matches!(hs.as_ref(), Surface::Sphere(_) | Surface::Cylinder(_) | Surface::Torus(_)) {
                         new_blends.push(f_sh);
                     }
                 }

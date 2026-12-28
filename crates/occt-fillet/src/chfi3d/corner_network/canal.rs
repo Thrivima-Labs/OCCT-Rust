@@ -287,7 +287,7 @@ impl Path {
             (Some(i), None) => &self.st[i],
             (None, None) => return Err(lost()),
         };
-        let mut w = a - near.a;
+        let w = a - near.a;
         if w == 0.0 {
             return Ok(*near);
         }
@@ -298,15 +298,39 @@ impl Path {
         }) {
             return Ok(*s);
         }
-        let mut s = self.walk(near, w).ok_or_else(lost)?;
-        for _ in 0..8 {
-            let e = s.a - a;
-            if e.abs() <= 1e-13 * (1.0 + a.abs() + self.r) {
-                break;
+        let near_enough = |e: f64| e.abs() <= 1e-13 * (1.0 + a.abs() + self.r);
+        let straight = || -> Option<Station> {
+            let mut w = w;
+            let mut s = self.walk(near, w)?;
+            for _ in 0..8 {
+                let e = s.a - a;
+                if near_enough(e) {
+                    break;
+                }
+                w -= e * dot(s.t, near.t);
+                s = self.walk(near, w)?;
             }
-            w -= e * dot(s.t, near.t);
-            s = self.walk(near, w).ok_or_else(lost)?;
-        }
+            Some(s)
+        };
+        // Round a bend sharper than the ball's stations stand apart it takes several steps.
+        let in_steps = || -> Option<Station> {
+            let mut s = *near;
+            for _ in 0..200 {
+                let mut h = a - s.a;
+                if near_enough(h) {
+                    return Some(s);
+                }
+                s = loop {
+                    match self.walk(&s, h) {
+                        Some(next) => break next,
+                        None if h.abs() > 1e-15 => h *= 0.5,
+                        None => return None,
+                    }
+                };
+            }
+            None
+        };
+        let mut s = straight().or_else(in_steps).ok_or_else(lost)?;
         s.a = a;
         Ok(s)
     }
@@ -405,6 +429,119 @@ impl Path {
         })
     }
 
+    /// The ball in the plane square to the edge at its point `e`, where the edge goes along `te`: the
+    /// path starts there and goes the edge's way.
+    fn placed(&mut self, r: f64, e: V3, te: V3) -> Option<Station> {
+        // Grow the ball into the corner of the two faces if it does not find its place at once.
+        let mut start = None;
+        for steps in [1usize, 4, 16] {
+            let mut g: Option<[f64; 4]> = None;
+            for k in 1..=steps {
+                self.r = r * k as f64 / steps as f64;
+                g = self
+                    .first_guess(e, te, g)
+                    .and_then(|g| self.station(g, e, te, 0.0))
+                    .map(|s| s.x);
+                if g.is_none() {
+                    break;
+                }
+            }
+            if g.is_some() {
+                start = g;
+                break;
+            }
+        }
+        self.r = r;
+        self.dir = 1.0;
+        let first = self.station(start?, e, te, 0.0)?;
+        if dot(first.t, te) < 0.0 {
+            self.dir = -1.0;
+        }
+        self.station(first.x, e, te, 0.0)
+    }
+
+    /// A ball that rests on both supports somewhere near the edge's point `e`, wherever it settles
+    /// first from its place in the corner of their tangent planes there.
+    fn settled(&mut self, e: V3, te: V3) -> Option<Station> {
+        let mut x = self.first_guess(e, te, None)?;
+        for _ in 0..60 {
+            let a = self.sup[0].offset(x[0], x[1], self.r)?;
+            let b = self.sup[1].offset(x[2], x[3], self.r)?;
+            let gap = sub(b.c, a.c);
+            // The four ways to move the two centres, each by the length its contact moves.
+            let ways = [a.cu, a.cv, mul(b.cu, -1.0), mul(b.cv, -1.0)];
+            let (au, av) = (add(a.cu, mul(a.nu, -self.r)), add(a.cv, mul(a.nv, -self.r)));
+            let (bu, bv) = (add(b.cu, mul(b.nu, -self.r)), add(b.cv, mul(b.nv, -self.r)));
+            let len = [au, av, bu, bv].map(norm);
+            if len.contains(&0.0) {
+                return None;
+            }
+            let mut j = [[0.0; 3]; 3];
+            for (w, l) in ways.iter().zip(len) {
+                let w = mul(*w, 1.0 / l);
+                for (k, row) in j.iter_mut().enumerate() {
+                    for (m, cell) in row.iter_mut().enumerate() {
+                        *cell += w[k] * w[m];
+                    }
+                }
+            }
+            // The shortest step that closes the gap.
+            let y = solve(j, gap)?;
+            let step: [f64; 4] = std::array::from_fn(|i| dot(ways[i], y) / (len[i] * len[i]));
+            let far = (0..4).map(|i| (step[i] * len[i]).abs()).fold(0.0, f64::max);
+            let part = (0.5 * self.r / far).min(1.0);
+            for i in 0..4 {
+                x[i] += part * step[i];
+            }
+            if far < 1e-9 * self.r {
+                self.dir = 1.0;
+                let c = self.sup[0].offset(x[0], x[1], self.r)?;
+                let d = self.sup[1].offset(x[2], x[3], self.r)?;
+                if dot(cross(c.n, d.n), te) < 0.0 {
+                    self.dir = -1.0;
+                }
+                let t = mul(unit(cross(c.n, d.n))?, self.dir);
+                return self.station(x, c.c, t, 0.0);
+            }
+        }
+        None
+    }
+
+    /// The ball whose plane square to its path passes the edge at `um`, rolled there from a place
+    /// nearer to one of the edge's ends where it is found.
+    fn rolled_to(&mut self, um: f64, r: f64, curve: &HCurve, (u0, u1): (f64, f64)) -> Option<Station> {
+        let to = from_pnt(&curve.d0(um).ok()?);
+        for part in [0.5, 0.25, 0.75, 0.0, 1.0] {
+            let d = curve.d1(u0 + (u1 - u0) * part).ok()?;
+            let te = unit(from_vec(&d.d1))?;
+            let e = from_pnt(&d.p);
+            let Some(mut ball) = self.placed(r, e, te).or_else(|| self.settled(e, te)) else {
+                continue;
+            };
+            if dot(ball.t, te) < 0.2 {
+                continue;
+            }
+            // How far the ball still is from the middle, by its own plane.
+            for _ in 0..200 {
+                let left = dot(sub(to, ball.c), ball.t);
+                // The middle is only where the lengths count from.
+                if left.abs() < 1e-7 * self.pace {
+                    return Some(Station { a: 0.0, ..ball });
+                }
+                let mut step = left.clamp(-0.25 * self.pace, 0.25 * self.pace);
+                ball = loop {
+                    // Past the middle the way back is shorter.
+                    match self.walk(&ball, step) {
+                        Some(next) if dot(sub(to, next.c), next.t).abs() < left.abs() => break next,
+                        _ if step.abs() > 1e-15 => step *= 0.5,
+                        _ => return None,
+                    }
+                };
+            }
+        }
+        None
+    }
+
     /// Follow the ball along the whole of an edge (its curve on `[u0, u1]`). At the ends where it
     /// `fades` the round ends in a point.
     pub(super) fn along_edge(
@@ -434,33 +571,12 @@ impl Path {
             st: Vec::new(),
             at_vertex: [0.0; 2],
         };
-        // Grow the ball into the corner of the two faces if it does not find its place at once.
-        let mut start = None;
-        for steps in [1usize, 4, 16] {
-            let mut g: Option<[f64; 4]> = None;
-            for k in 1..=steps {
-                path.r = r * k as f64 / steps as f64;
-                g = path
-                    .first_guess(e, te, g)
-                    .and_then(|g| path.station(g, e, te, 0.0))
-                    .map(|s| s.x);
-                if g.is_none() {
-                    break;
-                }
-            }
-            if g.is_some() {
-                start = g;
-                break;
-            }
-        }
-        path.r = r;
-        let first = start
-            .and_then(|g| path.station(g, e, te, 0.0))
-            .ok_or_else(lost)?;
-        if dot(first.t, te) < 0.0 {
-            path.dir = -1.0;
-        }
-        let first = path.station(first.x, e, te, 0.0).ok_or_else(lost)?;
+        // Across a strongly bent edge there may be no ball in the plane square to it: then the ball is
+        // found somewhere else on the edge and rolled to the middle.
+        let first = match path.placed(r, e, te) {
+            Some(first) => first,
+            None => path.rolled_to(um, r, curve, (u0, u1)).ok_or_else(lost)?,
+        };
         if dot(first.t, te) < 0.2 {
             return Err(lost());
         }
@@ -486,6 +602,10 @@ impl Path {
             for _ in 0..max_steps {
                 if let Some(end) = &end {
                     let left = sgn * dot(sub(end.c, cur.c), cur.t);
+                    if left <= 0.0 {
+                        // The round has faded out before the ball's place in the edge's middle.
+                        return Err(lost());
+                    }
                     if left < 1.5 * step {
                         if let Some(end) = path.walk_to(&cur, end) {
                             both[side].push(end);
@@ -543,15 +663,17 @@ impl Path {
             path.st.sort_by(|p, q| p.a.total_cmp(&q.a));
             // Where the path bends about as sharply as the ball is large, its plane goes past the
             // vertex faster than the ball moves on.
-            let mut slope = 1.0;
+            let past = |s: &Station| dot(sub(v, s.c), s.t);
+            let little = -sgn * 1e-4 * h;
+            let mut slope = path.walk(&s, little).map_or(1.0, |q| ((past(&s) - past(&q)) / little).max(1.0));
             for _ in 0..60 {
-                let e = dot(sub(v, s.c), s.t);
+                let e = past(&s);
                 if e.abs() < 1e-12 * (1.0 + norm(v)) {
                     break;
                 }
                 let da = e / slope;
                 let next = path.at(a + da)?;
-                slope = ((e - dot(sub(v, next.c), next.t)) / da).clamp(0.5 * slope, 4.0 * slope);
+                slope = ((e - past(&next)) / da).clamp(0.5 * slope, 4.0 * slope);
                 a += da;
                 s = next;
             }
@@ -609,6 +731,9 @@ impl Path {
 
     /// Leave of the path what is between `lo` and `hi`, its edge's vertices at `ends`.
     pub(super) fn keep(&mut self, (lo, hi): (f64, f64), ends: [f64; 2]) -> Result<()> {
+        if lo >= hi {
+            return Err(Error::NotDone("the corners at both ends of a round leave nothing of it"));
+        }
         let (first, last) = (self.at(lo)?, self.at(hi)?);
         self.st.retain(|s| s.a > lo + 1e-9 && s.a < hi - 1e-9);
         self.st.insert(0, first);

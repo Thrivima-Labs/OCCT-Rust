@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
 
-//! The surface of a blend round a closed chain of edges, through as many sections as it needs.
+//! The surface of a blend along a chain of edges, through as many sections as it needs.
 //!
 //! A cubic through sections at even steps, twice differentiable everywhere, cannot follow a blend beside a
 //! knot of the edge: the ball's track bends there from one curve into another. So the sections are joined by
@@ -173,8 +173,9 @@ fn length(run: &Run, a: f64, b: f64) -> Result<f64> {
     X.iter().zip(W).map(|(x, w)| Ok(w * h.abs() * (run.speed)(m + h * x)?)).sum()
 }
 
-/// `across`: the degree of the sections, whose poles are those of one span.
-pub(crate) fn closed_skin(runs: &[Run], across: usize, rational: bool) -> Result<Skin> {
+/// `across`: the degree of the sections, whose poles are those of one span. `closed`: the last run ends where the
+/// first begins.
+pub(crate) fn skin(runs: &[Run], across: usize, rational: bool, closed: bool) -> Result<Skin> {
     // Each edge's stations with the changes by its length.
     let mut knots = vec![0.];
     let mut starts = vec![];
@@ -199,7 +200,7 @@ pub(crate) fn closed_skin(runs: &[Run], across: usize, rational: bool) -> Result
         all.push(found);
     }
     let n = all.len();
-    for k in 0..n {
+    for k in usize::from(!closed)..n {
         let (end, start) = (&all[(k + n - 1) % n], &all[k]);
         if apart(&end[end.len() - 1].at, &start[0].at) > 1e-7 {
             return Err(Error::NotDone("the blend does not close"));
@@ -219,6 +220,12 @@ pub(crate) fn closed_skin(runs: &[Run], across: usize, rational: bool) -> Result
             let h = knots[at + 1] - knots[at];
             let h0 = if at == 0 { knots[knots.len() - 1] - knots[knots.len() - 2] } else { knots[at] - knots[at - 1] };
             let s = &mine[i];
+            if at == 0 && !closed {
+                rows.extend([s.at.clone(), mix(&[(1., &s.at), (h / 3., &s.by)])]);
+                mults.push(4);
+                at += 1;
+                continue;
+            }
             let left = if i == 0 { &before.by } else { &s.by };
             let jump = mix(&[(1., left), (-1., &s.by)]).iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
             let by = mix(&[(0.5, left), (0.5, &s.by)]);
@@ -236,8 +243,13 @@ pub(crate) fn closed_skin(runs: &[Run], across: usize, rational: bool) -> Result
         }
     }
     mults.push(mults[0]);
+    if !closed {
+        let end = &all[n - 1][all[n - 1].len() - 1];
+        let h = knots[knots.len() - 1] - knots[knots.len() - 2];
+        rows.extend([mix(&[(1., &end.at), (-h / 3., &end.by)]), end.at.clone()]);
+    }
     // The poles of a periodic spline begin with the third last that its first span needs.
-    if mults[0] == 3 {
+    if closed && mults[0] == 3 {
         rows.rotate_left(1);
     }
     if rows.iter().flatten().any(|p| p[3] < 1e-4) {
@@ -247,9 +259,9 @@ pub(crate) fn closed_skin(runs: &[Run], across: usize, rational: bool) -> Result
     let ends = [across as i32 + 1; 2];
     let surface = if rational {
         let weights: Vec<f64> = rows.iter().flatten().map(|p| p[3]).collect();
-        BSplineSurface::new_rational(&poles, &weights, across + 1, &knots, &[0., 1.], &mults, &ends, 3, across as i32, true, false)?
+        BSplineSurface::new_rational(&poles, &weights, across + 1, &knots, &[0., 1.], &mults, &ends, 3, across as i32, closed, false)?
     } else {
-        BSplineSurface::new(&poles, across + 1, &knots, &[0., 1.], &mults, &ends, 3, across as i32, true, false)?
+        BSplineSurface::new(&poles, across + 1, &knots, &[0., 1.], &mults, &ends, 3, across as i32, closed, false)?
     };
     Ok(Skin { surface, starts })
 }

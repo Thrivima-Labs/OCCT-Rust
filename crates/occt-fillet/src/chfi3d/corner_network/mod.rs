@@ -47,12 +47,14 @@ mod body;
 mod canal;
 mod cuts;
 mod fit;
+mod pivot;
 mod swallow;
 
 use self::body::{Body, BodyEdge, Spot};
 use self::canal::{natural, Path, RoundSurface, Station, Support};
 use self::cuts::{rest_on, two_cut, wall_cut, Arm};
 use self::fit::*;
+use self::pivot::{Pivot, Turned};
 use self::swallow::Ring;
 use crate::error::{Error, Result};
 
@@ -322,10 +324,33 @@ fn round_concave(solid: &Shape, wanted: &[(Shape, f64)]) -> Result<Rounded> {
         }
         rounds.push(Round::along(&body, e, *r));
     }
+    let asked: Vec<usize> = rounds.iter().map(|q| q.beside[0]).collect();
+    // Edges at which the ball stays where it is have no path.
+    let all: Vec<(usize, f64)> = rounds.iter().map(|q| (q.beside[0], q.r)).collect();
+    let pivots: Vec<Pivot> = all.iter().filter_map(|&(e, r)| Pivot::of(&body, e, &all, r)).collect();
+    rounds.retain(|q| !pivots.iter().any(|p| p.edge == q.beside[0]));
     let idx: Vec<usize> = rounds.iter().map(|q| q.beside[0]).collect();
     let mut spots: Vec<(Vertex, Spot)> = Vec::new();
+    for p in &pivots {
+        let ends = &body.edges[p.edge].vertex;
+        let round = |i: usize| -> Option<(usize, usize)> {
+            let k = idx.iter().position(|&e| e == p.beside[i].0)?;
+            Some((k, body.edges[idx[k]].end_at(ends[i].as_shape().tshape_addr())?))
+        };
+        let (Some(a), Some(b)) = (round(0), round(1)) else {
+            return Err(uneven());
+        };
+        spots.push((ends[0].clone(), Spot::Pivot { rounds: [a, b], pivot: *p }));
+    }
+    let turns = |v: &Vertex| {
+        let mut ends = pivots.iter().flat_map(|p| &body.edges[p.edge].vertex);
+        ends.any(|w| w.as_shape().is_same(v.as_shape()))
+    };
     for q in &rounds {
         for v in &body.edges[q.beside[0]].vertex {
+            if turns(v) {
+                continue;
+            }
             if !spots
                 .iter()
                 .any(|(w, _)| w.as_shape().is_same(v.as_shape()))
@@ -368,7 +393,7 @@ fn round_concave(solid: &Shape, wanted: &[(Shape, f64)]) -> Result<Rounded> {
     }
     let mut last = None;
     for k in CARRY_ON {
-        match Build::new(solid, &body, &rounds, &spots, &paths, k).and_then(Build::run) {
+        match Build::new(solid, &body, &rounds, asked.clone(), &spots, &paths, k).and_then(Build::run) {
             Ok(out) => return Ok(out),
             Err(e) => last = Some(e),
         }
@@ -453,6 +478,8 @@ struct Build<'b> {
     /// the fourth and so on there is no edge left.
     splits: HashMap<usize, Vec<(f64, Vertex)>>,
     patches: Vec<(Shape, Face)>,
+    /// The edges at which a ball has turned on the spot.
+    turned: Vec<Turned>,
     /// The rounded edges, in the order asked for.
     asked: Vec<usize>,
     /// The face the rounds have swallowed and its edges.
@@ -1045,11 +1072,11 @@ impl<'b> Build<'b> {
         solid: &'b Shape,
         body: &'b Body,
         rounds: &'b [Round],
+        asked: Vec<usize>,
         spots: &'b [(Vertex, Spot)],
         paths: &[Path],
         carry: f64,
     ) -> Result<Build<'b>> {
-        let asked = rounds.iter().filter_map(|q| q.e).collect();
         let mut on = vec![[false; 2]; rounds.len()];
         for (_, s) in spots {
             if s.carries_on() {
@@ -1090,6 +1117,10 @@ impl<'b> Build<'b> {
                     *p = go_over(body, &mut rounds, &mut paths, v, at.map(part), others)?;
                     continue;
                 }
+                Spot::Pivot { rounds: at, pivot } => {
+                    *p = vec![pivot.reach(body, &rounds, &mut paths, at.map(part))?];
+                    continue;
+                }
                 Spot::End { round, .. } => std::slice::from_ref(round),
                 Spot::Fade { rounds, .. } => rounds,
                 Spot::Two { rounds, .. } => rounds,
@@ -1127,6 +1158,7 @@ impl<'b> Build<'b> {
             trims: HashMap::new(),
             splits: HashMap::new(),
             patches: Vec::new(),
+            turned: Vec::new(),
             asked,
             gone: None,
         })
@@ -1264,6 +1296,7 @@ impl<'b> Build<'b> {
             trims: HashMap::new(),
             splits: HashMap::new(),
             patches: Vec::new(),
+            turned: Vec::new(),
             asked,
             gone: Some(gone),
         })
@@ -1302,6 +1335,11 @@ impl<'b> Build<'b> {
                     self.three(v, rounds)?;
                     if let Some(s) = *seam {
                         self.meet_seam(v, s, &rounds)?;
+                    }
+                }
+                Spot::Pivot { pivot, .. } => {
+                    for p in std::mem::take(&mut self.passages[i]) {
+                        self.turn_on_the_spot(pivot, &p)?;
                     }
                 }
                 Spot::Joint { .. } => {
@@ -2221,6 +2259,13 @@ impl<'b> Build<'b> {
                     if gone.contains(&ei) {
                         continue;
                     }
+                    if let Some(t) = self.turned.iter().find(|t| t.pivot.edge == ei) {
+                        // Nothing is left of it on the floor.
+                        if fi == t.pivot.corner {
+                            bb.add(w.as_shape(), &t.arc.as_shape().oriented(e.orientation()))?;
+                        }
+                        continue;
+                    }
                     // A rounded edge's contacts here, part by part.
                     let parts = self.rounds.iter().zip(&contacts);
                     let parts = parts.filter(|(q, _)| q.e == Some(ei));
@@ -2313,7 +2358,7 @@ impl<'b> Build<'b> {
                 "a corner's edge has no place in the faces around it",
             ));
         }
-        for f in blends.iter().chain(self.patches.iter().map(|p| &p.1)) {
+        for f in blends.iter().chain(self.patches.iter().map(|p| &p.1)).chain(self.turned.iter().map(|t| &t.face)) {
             check_loops(
                 &f.oriented(Orientation::Forward),
                 &f.oriented(Orientation::Forward),
@@ -2338,7 +2383,7 @@ impl<'b> Build<'b> {
 
         // The solid again, shell by shell, the new faces in the shell of the faces they join.
         let new_solid = bb.make_solid();
-        let mut placed = vec![false; blends.len() + self.patches.len()];
+        let mut placed = vec![false; blends.len() + self.patches.len() + self.turned.len()];
         let mut shells = TIterator::new(self.solid, false, true);
         while shells.more() {
             let sh = shells.value().clone();
@@ -2369,10 +2414,15 @@ impl<'b> Build<'b> {
             for (i, f) in blends
                 .iter()
                 .chain(self.patches.iter().map(|p| &p.1))
+                .chain(self.turned.iter().map(|t| &t.face))
                 .enumerate()
             {
                 let by = match i.checked_sub(blends.len()) {
                     None => i,
+                    Some(p) if p >= self.patches.len() => {
+                        let next = self.turned[p - self.patches.len()].pivot.beside[0].0;
+                        self.rounds.iter().position(|q| q.e == Some(next)).expect("rounds beside it")
+                    }
                     Some(p) => {
                         let v = &self.patches[p].0;
                         let at = |q: &Round| q.at.contains(&v.tshape_addr());
@@ -2419,7 +2469,8 @@ impl<'b> Build<'b> {
                         .iter()
                         .zip(&blends)
                         .filter(|(q, _)| q.e == Some(*own));
-                    parts.map(|(_, f)| f.as_shape().clone()).collect()
+                    let turned = self.turned.iter().filter(|t| t.pivot.edge == *own).map(|t| &t.face);
+                    parts.map(|(_, f)| f).chain(turned).map(|f| f.as_shape().clone()).collect()
                 })
                 .collect(),
             modified: modified
@@ -2581,6 +2632,11 @@ impl<'b> Build<'b> {
         for (v, f) in &self.patches {
             let v = v.tshape_addr();
             new.push((f, boxed(f)?, body.faces_at(v).collect(), vec![v]));
+        }
+        for t in &self.turned {
+            let ends = body.edges[t.pivot.edge].vertex.each_ref().map(|v| v.as_shape().tshape_addr());
+            let own = ends.iter().flat_map(|&v| body.faces_at(v)).collect();
+            new.push((&t.face, boxed(&t.face)?, own, ends.to_vec()));
         }
         let meets = |f: &Face, others: &[&Face]| -> Result<bool> {
             let all = self.bb.make_compound();

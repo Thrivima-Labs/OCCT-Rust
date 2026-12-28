@@ -44,7 +44,7 @@ use occt_topo::{
     IndexedMapOfShape, Orientation, Shape, ShapeEnum, Vertex,
 };
 
-use crate::chfi3d::closed_skin::{closed_skin, Run, Section, Skin};
+use crate::chfi3d::closed_skin::{skin, Run, Section, Skin};
 use crate::chfi3d::solid_builder::{eval_radius_law, RadiusLaw};
 use crate::error::{Error, Result};
 
@@ -4747,7 +4747,7 @@ pub(crate) fn apply_closed_rolling_ball_direct(
     if chain.len() == 1 && sections.first().is_some_and(|s| s.p1.distance(&s.p2) < 1e-4) {
         let mut open_secs = sections.clone();
         open_secs.push(sections[0].clone());
-        if let Ok(Some(res)) = apply_open_same_pair_sections_direct(current, &chain[..1], &open_secs) {
+        if let Ok(Some(res)) = apply_open_same_pair_sections_direct(current, &chain[..1], &open_secs, None) {
             return Ok(res);
         }
     }
@@ -4811,7 +4811,111 @@ fn closed_skin_of(
             Run { from, to, knots, speed: &speeds[k], sections: &sections[k] }
         })
         .collect();
-    closed_skin(&runs, if is_chamfer { 1 } else { 2 }, !is_chamfer)
+    skin(&runs, if is_chamfer { 1 } else { 2 }, !is_chamfer, true)
+}
+
+/// The surface of a round of radius `r` along one open edge, and nothing beyond its ends: `None` where the first
+/// or last section does not lie on the face that ends the edge there, so that the round has to be cut.
+///
+/// The ball bends into another track wherever it touches a wall on a knot line, which is not where the edge crosses
+/// that line. Between two such places the round is smooth.
+fn open_round_skin(seg: &RollingBallSegment, is_convex: bool, r: f64) -> Result<Option<BSplineSurface>> {
+    let (Some(curve), _, a, b) = brep_tool::curve(&seg.edge) else {
+        return Err(Error::Construction("missing 3D curve on rolling-ball edge"));
+    };
+    let (from, to) = if seg.reversed { (b, a) } else { (a, b) };
+    let chain = std::slice::from_ref(seg);
+    let sections = |ts: &[f64]| -> Result<Vec<Section>> {
+        // Called closed, it adds nothing past the ends.
+        sample_rolling_ball_sections_ext(chain, true, is_convex, r, r, 3, [None, None], false, Some(&[ts.to_vec()]))?
+            .0
+            .iter()
+            .map(|s| {
+                let on = |p: &Pnt| [p.x(), p.y(), p.z(), 1.];
+                let (m, w) = arc_apex(s)?;
+                Ok(vec![on(&s.p2), [m.x() * w, m.y() * w, m.z() * w, w], on(&s.p1)])
+            })
+            .collect()
+    };
+    let pnt = |p: &[f64; 4]| Pnt::new(p[0] / p[3], p[1] / p[3], p[2] / p[3]);
+    // At each end the section stays in one plane with the edge's end, square to nothing in particular; it is the
+    // face there that has to hold it.
+    let holds = |t: f64, section: &Section| -> Result<bool> {
+        let p = curve.d0(t)?;
+        let mut found = false;
+        for face in [&seg.f1, &seg.f2] {
+            let mut ex = Explorer::find(face.as_shape(), ShapeEnum::Edge);
+            while ex.more() {
+                let e = to_edge(ex.current())?;
+                ex.next();
+                let (v0, v1) = top_exp::vertices(&e, false);
+                if e.as_shape().is_same(seg.edge.as_shape()) || ![v0, v1].iter().any(|v| brep_tool::pnt(v).distance(&p) < 1e-6) {
+                    continue;
+                }
+                let (Some(c), _, c0, c1) = brep_tool::curve(&e) else { return Ok(false) };
+                let rail = pnt(&section[if face.as_shape().is_same(seg.f1.as_shape()) { 2 } else { 0 }]);
+                if project_pnt_on_curve_range(c.as_ref(), c0, c1, &rail).is_none_or(|(_, d)| d > 1e-9) {
+                    return Ok(false);
+                }
+                found = true;
+            }
+        }
+        Ok(found)
+    };
+    const LOOKS: usize = 64;
+    let at = |i: usize| from + (to - from) * i as f64 / LOOKS as f64;
+    let looks = sections(&(0..=LOOKS).map(at).collect::<Vec<_>>())?;
+    if looks.len() != LOOKS + 1 || !holds(from, &looks[0])? || !holds(to, &looks[LOOKS])? {
+        return Ok(None);
+    }
+    let whole = (to - from).abs();
+    let mut knots: Vec<f64> = match curve.as_ref() {
+        Curve::BSpline(s) => s.knots().to_vec(),
+        _ => vec![],
+    };
+    for (face, rail) in [(&seg.f2, 0), (&seg.f1, 2)] {
+        let (Some(wall), _) = brep_tool::surface(face) else { continue };
+        let Surface::BSpline(spline) = wall.as_ref() else { continue };
+        let place = |s: &Section| -> Option<[f64; 2]> {
+            project_pnt_on_surface(&wall, None, None, None, &pnt(&s[rail])).map(|(u, v)| [u, v])
+        };
+        let Some(uv) = looks.iter().map(place).collect::<Option<Vec<_>>>() else { continue };
+        for (k, lines) in [spline.u_knots(), spline.v_knots()].into_iter().enumerate() {
+            let near = 1e-7 * (lines[lines.len() - 1] - lines[0]);
+            for &line in &lines[1..lines.len() - 1] {
+                for i in 0..LOOKS {
+                    let (f, g) = (uv[i][k] - line, uv[i + 1][k] - line);
+                    if f * g > 0. || f.abs().max(g.abs()) < near {
+                        continue;
+                    }
+                    let (mut lo, mut hi) = (at(i), at(i + 1));
+                    while (hi - lo).abs() > 1e-12 * whole {
+                        let mid = 0.5 * (lo + hi);
+                        let Some(m) = sections(&[mid])?.first().and_then(place) else { break };
+                        if (m[k] > line) == (f > 0.) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                        if mid == lo && mid == hi {
+                            break;
+                        }
+                    }
+                    knots.push(0.5 * (lo + hi));
+                }
+            }
+        }
+    }
+    knots.retain(|t| (t - from).abs() > 1e-7 * whole && (t - to).abs() > 1e-7 * whole && (t - from) * (to - t) > 0.);
+    knots.sort_by(|x, y| (x - from).abs().total_cmp(&(y - from).abs()));
+    knots.dedup_by(|x, y| (*x - *y).abs() < 1e-7 * whole);
+    let ends: Vec<f64> = [from].into_iter().chain(knots).chain([to]).collect();
+    let speed = |t: f64| Ok(curve.d1(t)?.d1.magnitude());
+    let runs: Vec<Run> = ends
+        .windows(2)
+        .map(|w| Run { from: w[0], to: w[1], knots: vec![], speed: &speed, sections: &sections })
+        .collect();
+    skin(&runs, 2, true, false).map(|s| Some(s.surface))
 }
 
 /// Direct topological B-Rep reconstruction for a closed tangent-continuous chain of vertical
@@ -7504,7 +7608,7 @@ fn build_clamped_blend_surface(sections: &[CrossSection]) -> Result<BSplineSurfa
 }
 
 /// Project `q` onto 3D curve `c` in `[t0, t1]` via coarse sampling + Gauss-Newton refinement.
-fn project_pnt_on_curve_range(c: &Curve, t0: f64, t1: f64, q: &Pnt) -> Option<(f64, f64)> {
+pub(crate) fn project_pnt_on_curve_range(c: &Curve, t0: f64, t1: f64, q: &Pnt) -> Option<(f64, f64)> {
     let lo = t0.min(t1);
     let hi = t0.max(t1);
     let n = 64usize;
@@ -7601,7 +7705,8 @@ pub(crate) fn apply_open_rolling_ball_direct(
         return Ok(None);
     }
     let sections = sample_rolling_ball_sections_for_direct(segments, is_convex, r1, r2, 9)?;
-    apply_open_same_pair_sections_direct(current, segments, &sections)
+    let skin = if segments.len() == 1 && r1 == r2 { open_round_skin(&segments[0], is_convex, r1) } else { Ok(None) };
+    apply_open_same_pair_sections_direct(current, segments, &sections, skin.ok().flatten())
 }
 
 /// Direct topological B-Rep reconstruction for an open single-edge free-form chamfer
@@ -7617,13 +7722,14 @@ pub(crate) fn apply_open_chamfer_direct(
         return Ok(None);
     }
     let sections = sample_chamfer_sections_ext(segments, false, is_convex, d1, d2, 4, None)?;
-    apply_open_same_pair_sections_direct(current, segments, &sections)
+    apply_open_same_pair_sections_direct(current, segments, &sections, None)
 }
 
 fn apply_open_same_pair_sections_direct(
     current: &Shape,
     segments: &[RollingBallSegment],
     sections: &[CrossSection],
+    skin: Option<BSplineSurface>,
 ) -> Result<Option<(Shape, Vec<Shape>, Vec<(Shape, Shape)>)>> {
     let seg_first = &segments[0];
     let seg_last = segments.last().unwrap();
@@ -7761,7 +7867,8 @@ fn apply_open_same_pair_sections_direct(
     }
 
     // 1. Skin exact extended cross-sections into a clamped rational (3, 2) B-spline surface.
-    let b_ext = build_clamped_blend_surface(sections)?;
+    let ready = skin.is_some();
+    let b_ext = skin.map_or_else(|| build_clamped_blend_surface(sections), Ok)?;
     let (s_lo, s_hi, _, _) = b_ext.bounds();
 
     let signed_dist_to_surf = |s_end: &Surface, f_end: &Face, p: &Pnt| -> Option<f64> {
@@ -7830,7 +7937,7 @@ fn apply_open_same_pair_sections_direct(
     // 2. Build the trimmed blend surface. When both ends are pinched (or both s_starts and s_ends
     //    are constant across v!), keep `b_ext`'s EXACT rational (3, 2) cross-sections for 1e-12 G1
     //    normal continuity! Otherwise reparametrize with exact end-surface crossings.
-    let blend_surf = if start_info.is_none() && end_info.is_none() {
+    let blend_surf = if ready || (start_info.is_none() && end_info.is_none()) {
         b_ext
     } else {
         let n_u = 48usize;
