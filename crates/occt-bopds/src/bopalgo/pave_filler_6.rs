@@ -1120,6 +1120,20 @@ impl PaveFiller {
             }
             if iflag1 != 0 && iflag2 != 0 && dist_to_sp < tol_new {
                 tol_new = coeff * dist_to_sp;
+                if coeff > 1.0 {
+                    // Two curves a hair apart need not be farthest apart in the middle. OCCT measures only there, and
+                    // an edge given too small a tolerance is then not found on the other face, which stays uncut.
+                    let ce = bt::curve_transformed(&sp).ok()?.0?;
+                    for k in 1..24 {
+                        let q = c3d_ref.d0(t1 + (t2 - t1) * f64::from(k) / 24.0).ok()?;
+                        if let Ok(Some(te)) = self.context.project_point_on_edge(&q, &sp) {
+                            let d = ce.d0(te).ok()?.distance(&q);
+                            if d <= 5.0 * real_tol {
+                                tol_new = tol_new.max(1.05 * d);
+                            }
+                        }
+                    }
+                }
                 found = Some((cand.clone(), tol_new));
             }
         }

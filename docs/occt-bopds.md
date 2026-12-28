@@ -83,6 +83,9 @@ inclusion-exclusion). With the whole function the pave filler's interferences, c
 pieces are identical to OCCT's, including OCCT's own failure at scale 1 (a tangent corner where section curves end
 1e-4 from the shared vertex; the fuse acquires a self-intersection and loses its material in both kernels).
 
+The tolerance such an edge gets is measured at 23 places along it; OCCT measures in the middle only, and an edge given
+too small a tolerance is not found on the other face, which then stays uncut.
+
 ## OCCT undefined behaviour excluded from the goldens
 
 ASan (`-fsanitize=address -g -O1 -ffp-contract=off -fno-fast-math`, `ASAN_OPTIONS=detect_leaks=0`) ran cleanly on both `oracle/bopds_core.cpp` and `oracle/bopds_filler.cpp` with zero memory or UB findings. Calling `BOPDS_IteratorSI::Prepare` on a 2-argument `BOPDS_DS` triggers `Standard_ConstructionError: Bnd_Box is void` in OCCT 8.0.2 because solid boxes are not computed for multi-argument inputs; `bopds_core` tests `BOPDS_IteratorSI` on a single-solid `DS` as intended.
