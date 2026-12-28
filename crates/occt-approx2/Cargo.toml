@@ -17,6 +17,7 @@ occt-brepadaptor = { path = "../occt-brepadaptor" }
 occt-approx = { path = "../occt-approx" }
 
 [dev-dependencies]
+occt-libm = { path = "../occt-libm" }
 occt-testkit = { path = "../occt-testkit" }
 occt-topo = { path = "../occt-topo" }
 occt-shapediff = { path = "../occt-shapediff" }

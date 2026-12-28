@@ -70,6 +70,13 @@ Fallible geometry/topology calls return `Result` (`src/error.rs`). Algorithm-lev
 - **`BOPAlgo_CellsBuilder::PerformInternal1`:** `SetToFillHistory(isHistory)` is restored *after* `RemoveAllFromResult()`. When `AddToResult(..., material=1, update=true)` produces a single-solid common whose internal-boundary removal returns `false`, `PrepareHistory` is skipped, yielding `(0,0,0)` history for `box_box_cells_common`.
 - **`BOPAlgo_Builder_1.cxx:93-94`:** Non-degenerate small edges with no pave blocks intentionally receive an empty image list so they are omitted from the result; unsplit *degenerated* edges are preserved.
 
+## Different from OCCT
+
+- Two solids with flat faces that lie a hair apart (turned or moved against each other by about a millionth) are
+  combined without tolerances: points are named by their three planes and every question about them is answered exactly
+  (`src/flat_solids`, `tests/flat_solids.rs`). OCCT loses faces or a whole solid there. It is only used for solids whose
+  corners all have three planes, with no fuzzy value and no gluing; everything else goes the usual way.
+
 ## OCCT undefined behaviour excluded from the goldens
 
 ASan (`-fsanitize=address -g -O1 -ffp-contract=off -fno-fast-math`, `ASAN_OPTIONS=detect_leaks=0`) ran cleanly on `oracle/bop_bool.cpp` with zero memory or UB findings.

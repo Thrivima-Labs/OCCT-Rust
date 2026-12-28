@@ -298,7 +298,12 @@ impl SweepKind for Translation {
             let c2 = tool::curve_on_surface(&an_e, &gf).0;
             b.update_edge_pcurves_face(&as_edge(new_e), c1, c2, &as_face(new_f), PCONFUSION)?;
         } else {
-            let c = tool::curve_on_surface(&ge, &gf).0;
+            let (mut c, _, _, stored) = tool::curve_on_surface(&ge, &gf);
+            if !stored {
+                // Projected on the plane: OCCT makes a new curve at each call, here the edge keeps one for all of
+                // them. Every face gets its own, or the shape would be written with fewer curves than OCCT's.
+                c = c.map(|c| Arc::new(c.as_ref().clone()));
+            }
             b.update_edge_pcurve_face(&as_edge(new_e), c, &as_face(new_f), PCONFUSION)?;
         }
         Ok(())

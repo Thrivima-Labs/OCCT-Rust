@@ -152,7 +152,10 @@ impl Prim {
                 radius,
                 a0,
                 ..
-            } => Pt::new(center.x + radius * a0.cos(), center.y + radius * a0.sin()),
+            } => {
+                let (s, c) = occt_libm::sin_cos(a0);
+                Pt::new(center.x + radius * c, center.y + radius * s)
+            }
         }
     }
 
@@ -166,7 +169,8 @@ impl Prim {
                 sweep,
             } => {
                 let a1 = a0 + sweep;
-                Pt::new(center.x + radius * a1.cos(), center.y + radius * a1.sin())
+                let (sin_a1, cos_a1) = occt_libm::sin_cos(a1);
+                Pt::new(center.x + radius * cos_a1, center.y + radius * sin_a1)
             }
         }
     }
@@ -185,7 +189,8 @@ impl Prim {
                 sweep,
             } => {
                 let a = a0 + sweep * t;
-                Pt::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+                let (sin_a, cos_a) = occt_libm::sin_cos(a);
+                Pt::new(center.x + radius * cos_a, center.y + radius * sin_a)
             }
         }
     }
@@ -202,7 +207,8 @@ impl Prim {
             Prim::Seg { dir, .. } => dir,
             Prim::Arc { a0, sweep, .. } => {
                 let s = if sweep >= 0.0 { 1.0 } else { -1.0 };
-                Pt::new(-s * a0.sin(), s * a0.cos())
+                let (sin_a0, cos_a0) = occt_libm::sin_cos(a0);
+                Pt::new(-s * sin_a0, s * cos_a0)
             }
         }
     }
@@ -213,7 +219,8 @@ impl Prim {
             Prim::Arc { a0, sweep, .. } => {
                 let a1 = a0 + sweep;
                 let s = if sweep >= 0.0 { 1.0 } else { -1.0 };
-                Pt::new(-s * a1.sin(), s * a1.cos())
+                let (sin_a1, cos_a1) = occt_libm::sin_cos(a1);
+                Pt::new(-s * sin_a1, s * cos_a1)
             }
         }
     }
@@ -293,7 +300,7 @@ impl Prim {
                 let p0 = self.start();
                 let p1 = self.end();
                 let chord = 0.5 * p0.cross(p1);
-                let seg = 0.5 * radius * radius * (sweep - sweep.sin());
+                let seg = 0.5 * radius * radius * (sweep - occt_libm::sin(sweep));
                 chord + seg
             }
         }

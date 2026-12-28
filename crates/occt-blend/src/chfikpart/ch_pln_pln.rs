@@ -67,7 +67,7 @@ pub fn make_chamfer_pln_pln(
 
     let (mut dis1, mut dis2) = (the_dis1, the_dis2);
     let alpha = vec_transl1.angle(&vec_transl2);
-    let cos_half_alpha = (alpha / 2.0).cos();
+    let cos_half_alpha = occt_libm::cos(alpha / 2.0);
     if mode == ChamfMode::ConstThroatChamfer {
         dis1 = the_dis1 / cos_half_alpha;
         dis2 = dis1;
@@ -76,8 +76,7 @@ pub fn make_chamfer_pln_pln(
         let a_dis2 = the_dis1.max(the_dis2);
         let dis1dis1 = a_dis1 * a_dis1;
         let dis2dis2 = a_dis2 * a_dis2;
-        let sin_alpha = alpha.sin();
-        let cos_alpha = alpha.cos();
+        let (sin_alpha, cos_alpha) = occt_libm::sin_cos(alpha);
         let cotan_alpha = cos_alpha / sin_alpha;
         dis1 = (dis2dis2 - dis1dis1).sqrt() - a_dis1 * cotan_alpha;
         let cos_beta = (1.0 - dis1dis1 / dis2dis2).sqrt() * cos_alpha + a_dis1 / a_dis2 * sin_alpha;

@@ -328,7 +328,7 @@ fn meridian(
             // A cone face may lie past the apex, where its radius R + v·sin(ang) is negative: its points
             // are then |R + v·sin(ang)| from the axis on the far side, and the meridian in (rho, h) is
             // the mirror image. A face across the apex has no one-sided meridian: walk it.
-            let (r1, r2) = (c.ref_radius() + v1 * ang.sin(), c.ref_radius() + v2 * ang.sin());
+            let (r1, r2) = (c.ref_radius() + v1 * occt_libm::sin(ang), c.ref_radius() + v2 * occt_libm::sin(ang));
             let m = if r1 >= -tol && r2 >= -tol {
                 1.0
             } else if r1 <= tol && r2 <= tol {
@@ -338,7 +338,7 @@ fn meridian(
             };
             let l = Line2d::from_pnt_dir(
                 Pnt2d::new(m * c.ref_radius(), h0),
-                Dir2d::new(m * ang.sin(), sg * ang.cos())?,
+                Dir2d::new(m * occt_libm::sin(ang), sg * occt_libm::cos(ang))?,
             );
             trimmed(Curve2d::Line(l), v1, v2)
         }

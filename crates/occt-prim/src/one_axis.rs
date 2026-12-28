@@ -194,7 +194,7 @@ impl OneAxis {
         if (PI / 2. - angle) * height < CONFUSION {
             return Err(Error::Domain("cone with angle > PI/2"));
         }
-        o.vmax = height / std::hint::black_box(angle).cos();
+        o.vmax = height / occt_libm::cos(angle);
         o.vmin = 0.;
         o.set_meridian_cone();
         Ok(o)

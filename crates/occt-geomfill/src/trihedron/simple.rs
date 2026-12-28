@@ -338,7 +338,7 @@ impl DraftTrihedron {
 
     pub fn set_angle(&mut self, angle: f64) {
         self.my_angle = std::f64::consts::FRAC_PI_2 + angle;
-        self.my_cos = self.my_angle.cos();
+        self.my_cos = occt_libm::cos(self.my_angle);
     }
 
     fn mapped_shape(s: Shape) -> Result<Shape> {

@@ -234,7 +234,7 @@ impl ShapeFixWire {
     }
 
     pub fn set_max_tail_angle(&mut self, angle: f64) {
-        let s = angle.sin();
+        let s = occt_libm::sin(angle);
         self.max_tail_angle_sine = if s >= 0.0 { s } else { 0.0 };
     }
 

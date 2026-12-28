@@ -142,10 +142,10 @@ fn cubic_three_real(beta: f64, gamma: f64, del: f64, p: f64, q: f64, discr: f64,
         let sb = if beta >= 0.0 { 1.0 } else { -1.0 };
         let omega = (0.5 * q / (-discr).sqrt()).atan();
         let sp3 = (-p / 3.0).sqrt();
-        let y1 = -2.0 * sb * sp3 * (std::f64::consts::PI / 6.0 - sb * omega / 3.0).cos();
+        let y1 = -2.0 * sb * sp3 * occt_libm::cos(std::f64::consts::PI / 6.0 - sb * omega / 3.0);
         r[0] = -beta / 3.0 + y1;
         if beta * q <= 0.0 {
-            r[1] = -beta / 3.0 + 2.0 * sp3 * (omega / 3.0).sin();
+            r[1] = -beta / 3.0 + 2.0 * sp3 * occt_libm::sin(omega / 3.0);
         } else {
             let dbg = del - beta * gamma;
             let sdbg = if dbg >= 0.0 { 1.0 } else { -1.0 };

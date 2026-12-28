@@ -72,7 +72,10 @@ fn the_sheet_comes_out_through_the_end() {
                 continue;
             }
             crossed += 1;
-            assert!((long[0].2 - 4.687).abs() < 0.01, "{edges:?}");
+            // where it is handed over to the torus face's own edge is free, as they run within tolerance there: the way
+            // from saddle to saddle is not
+            let all: f64 = edges.iter().map(|e| e.2).sum();
+            assert!((all - 4.7208).abs() < 5e-4, "{edges:?}");
             // and what is left of the way there, along the torus face's own edge: a chain without a gap
             for s in &saddles {
                 assert!(edges.iter().any(|(p, q, _)| p.distance(s) < 1e-5 || q.distance(s) < 1e-5), "{edges:?}");

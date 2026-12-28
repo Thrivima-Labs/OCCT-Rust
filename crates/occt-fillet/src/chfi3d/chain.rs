@@ -260,7 +260,7 @@ impl ChainTopology {
         let Some(conv0) = edge_convexity(seed, &faces) else {
             return (vec![seed.clone()], false);
         };
-        let cos_limit = max_angle.cos() - 1e-12;
+        let cos_limit = occt_libm::cos(max_angle) - 1e-12;
 
         let (fwd, closed) =
             self.walk_direction(v_end.clone(), t_end, &v_start, conv0, cos_limit, blocked);

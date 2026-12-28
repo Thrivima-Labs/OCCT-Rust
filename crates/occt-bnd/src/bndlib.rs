@@ -20,7 +20,7 @@ const YMULT: [f64; 8] = [0., COS_PI4, 1., COS_PI4, 0., -COS_PI4, -1., -COS_PI4];
 
 #[inline]
 fn cos_alone(x: f64) -> f64 {
-    std::hint::black_box(x).cos()
+    occt_libm::cos(x)
 }
 
 /// A point type of the `Compute` template (gp_Pnt or gp_Pnt2d) and its box.

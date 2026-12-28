@@ -19,42 +19,15 @@ const PIPI: f64 = PI + PI;
 const NEGATIVE_RESOLUTION: f64 = -precision::REAL_EPSILON;
 const RESOLUTION: f64 = precision::REAL_SMALL;
 
-extern "C" {
-    fn sincos(x: f64, sin: *mut f64, cos: *mut f64);
-}
-
-/// glibc `sincos(x)` -> (sin x, cos x).
+/// `sincos(x)` -> (sin x, cos x).
 ///
 /// GCC merges `sin(x)` and `cos(x)` of the same argument into one `sincos` call (at -O2, glibc targets), and glibc's
 /// `sincos` differs from its `sin`/`cos` by 1 ulp for about 0.13% of arguments (measured on glibc 2.35: 6,949 sin and
-/// 6,847 cos differences in 10^7 uniform draws on [-100, 100]). Rust has no `sincos`, so wherever the OCCT 8.0.2
-/// binary calls `sincos` (checked function by function in the disassembly of libTKMath) the port calls it too.
-///
-/// No benchmark motivates this `unsafe`: it is the only way to call the same C function OCCT's binary calls, which
-/// is what bit-identical results need. Sound: `sincos` is a pure libm function that writes exactly two f64 through
-/// the two pointers, which point to live, aligned, exclusively borrowed locals.
-#[inline]
-pub fn sin_cos(x: f64) -> (f64, f64) {
-    let mut s = 0.0;
-    let mut c = 0.0;
-    // SAFETY: see above.
-    unsafe { sincos(x, &mut s, &mut c) };
-    (s, c)
-}
-
-/// `sin(x)` as a lone libm `sin` call, where OCCT's binary calls `sin` (not `sincos`). LLVM merges `sin(x)` and
-/// `cos(x)` of one argument into `sincos` when both land in one function after inlining (seen in the test binary),
-/// which would change the result for ~0.13% of arguments; `black_box` makes the two arguments distinct values.
-#[inline]
-pub(crate) fn sin_alone(x: f64) -> f64 {
-    std::hint::black_box(x).sin()
-}
-
-/// `cos(x)` as a lone libm `cos` call (see [`sin_alone`]).
-#[inline]
-pub(crate) fn cos_alone(x: f64) -> f64 {
-    std::hint::black_box(x).cos()
-}
+/// 6,847 cos differences in 10^7 uniform draws on [-100, 100]). So wherever the OCCT 8.0.2 binary calls `sincos`
+/// (checked function by function in the disassembly of libTKMath) the port does too.
+pub use occt_libm::sin_cos;
+/// `sin(x)` and `cos(x)` where OCCT's binary calls them alone (not `sincos`).
+pub(crate) use occt_libm::{cos as cos_alone, sin as sin_alone};
 
 /// ElCLib.cxx / ElSLib.cxx `normalizeAngle`: into [0, 2PI] (with OCCT's tolerances at both ends).
 #[inline]
@@ -223,7 +196,7 @@ pub fn ellipse_value(u: f64, pos: &Ax2, major_radius: f64, minor_radius: f64) ->
 /// ElCLib::HyperbolaValue
 #[inline]
 pub fn hyperbola_value(u: f64, pos: &Ax2, major_radius: f64, minor_radius: f64) -> Pnt {
-    conic_point(major_radius * u.cosh(), minor_radius * u.sinh(), pos)
+    conic_point(major_radius * occt_libm::cosh(u), minor_radius * occt_libm::sinh(u), pos)
 }
 
 /// ElCLib::ParabolaValue (a null focal gives the line along X).
@@ -286,8 +259,8 @@ pub fn ellipse_d1(u: f64, pos: &Ax2, major_radius: f64, minor_radius: f64) -> (P
 /// ElCLib::HyperbolaD1 -> (P, V1)
 #[inline]
 pub fn hyperbola_d1(u: f64, pos: &Ax2, major_radius: f64, minor_radius: f64) -> (Pnt, Vec3) {
-    let xc = u.cosh();
-    let yc = u.sinh();
+    let xc = occt_libm::cosh(u);
+    let yc = occt_libm::sinh(u);
     let c1 = pos.x_direction().xyz();
     let c2 = pos.y_direction().xyz();
     (
@@ -363,8 +336,8 @@ pub fn ellipse_d2(u: f64, pos: &Ax2, major_radius: f64, minor_radius: f64) -> (P
 /// ElCLib::HyperbolaD2 -> (P, V1, V2)
 #[inline]
 pub fn hyperbola_d2(u: f64, pos: &Ax2, major_radius: f64, minor_radius: f64) -> (Pnt, Vec3, Vec3) {
-    let xc = u.cosh();
-    let yc = u.sinh();
+    let xc = occt_libm::cosh(u);
+    let yc = occt_libm::sinh(u);
     let c1 = pos.x_direction().xyz();
     let c2 = pos.y_direction().xyz();
     let mut c0 = lf2(xc * major_radius, c1, yc * minor_radius, c2);
@@ -490,9 +463,9 @@ fn trig_dn(u: f64, n: i32, rx: f64, ry: f64) -> (f64, f64) {
 fn hyp_dn(u: f64, n: i32, rx: f64, ry: f64) -> (f64, f64) {
     // OCCT's IsOdd is `n % 2 == 1`: a negative odd N is neither odd nor even and gives the zero vector.
     if n % 2 == 1 {
-        (rx * u.sinh(), ry * u.cosh())
+        (rx * occt_libm::sinh(u), ry * occt_libm::cosh(u))
     } else if n % 2 == 0 {
-        (rx * u.cosh(), ry * u.sinh())
+        (rx * occt_libm::cosh(u), ry * occt_libm::sinh(u))
     } else {
         (0., 0.)
     }
@@ -814,7 +787,7 @@ pub fn ellipse_value_2d(u: f64, pos: &Ax22d, major_radius: f64, minor_radius: f6
 /// ElCLib::HyperbolaValue(U, gp_Ax22d, Maj, Min)
 #[inline]
 pub fn hyperbola_value_2d(u: f64, pos: &Ax22d, major_radius: f64, minor_radius: f64) -> Pnt2d {
-    conic_point_2d(major_radius * u.cosh(), minor_radius * u.sinh(), pos)
+    conic_point_2d(major_radius * occt_libm::cosh(u), minor_radius * occt_libm::sinh(u), pos)
 }
 /// ElCLib::ParabolaValue(U, gp_Ax22d, Focal)
 pub fn parabola_value_2d(u: f64, pos: &Ax22d, focal: f64) -> Pnt2d {
@@ -861,7 +834,7 @@ pub fn hyperbola_d1_2d(
     major_radius: f64,
     minor_radius: f64,
 ) -> (Pnt2d, Vec2d) {
-    let (xc, yc) = (u.cosh(), u.sinh());
+    let (xc, yc) = (occt_libm::cosh(u), occt_libm::sinh(u));
     let (x, y, p) = frame_2d(pos);
     (
         Pnt2d(lf2p_2d(xc * major_radius, x, yc * minor_radius, y, p)),
@@ -921,7 +894,7 @@ pub fn hyperbola_d2_2d(
     minor_radius: f64,
 ) -> (Pnt2d, Vec2d, Vec2d) {
     let (x, y, p) = frame_2d(pos);
-    let (xc, yc) = (u.cosh(), u.sinh());
+    let (xc, yc) = (occt_libm::cosh(u), occt_libm::sinh(u));
     let mut vxy = lf2_2d(xc * major_radius, x, yc * minor_radius, y);
     let v2 = Vec2d(vxy);
     vxy += p;

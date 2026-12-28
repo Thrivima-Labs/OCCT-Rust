@@ -519,14 +519,14 @@ impl QuaternionSLerp {
             cos_omega = 0.9999;
         }
         let omega = cos_omega.acos();
-        let inv = 1.0 / omega.sin();
+        let inv = 1.0 / occt_libm::sin(omega);
         s.scale(inv);
         e.scale(inv);
         QuaternionSLerp { q_start: s, q_end: e, omega }
     }
     /// gp_QuaternionSLerp::Interpolate(T)
     pub fn interpolate(&self, t: f64) -> Quaternion {
-        self.q_start * ((1.0 - t) * self.omega).sin() + self.q_end * (t * self.omega).sin()
+        self.q_start * occt_libm::sin((1.0 - t) * self.omega) + self.q_end * occt_libm::sin(t * self.omega)
     }
 }
 

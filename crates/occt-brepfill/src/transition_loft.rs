@@ -303,11 +303,11 @@ impl Frame {
         }
     }
     fn radial(&self, phi: f64) -> V3 {
-        add(mul(self.x, phi.cos()), mul(self.y, phi.sin()))
+        add(mul(self.x, occt_libm::cos(phi)), mul(self.y, occt_libm::sin(phi)))
     }
     /// The counter-clockwise tangent at angle `phi`.
     fn tangent(&self, phi: f64) -> V3 {
-        add(mul(self.x, -phi.sin()), mul(self.y, phi.cos()))
+        add(mul(self.x, -occt_libm::sin(phi)), mul(self.y, occt_libm::cos(phi)))
     }
     fn angle(&self, v: V3) -> f64 {
         dot(v, self.y).atan2(dot(v, self.x))
@@ -758,7 +758,7 @@ fn arc_ratio_max(a: &ArcGeom, fr: &Frame, p: V3, m: V3, nt: V3) -> (f64, f64) {
     let (a0c, au, av) = (dot(cp, m), dot(fr.x, m), dot(fr.y, m));
     let (b0, bu, bv) = (dot(cp, nt), dot(fr.x, nt), dot(fr.y, nt));
     let f = |t: f64| {
-        let (s, c) = t.sin_cos();
+        let (s, c) = occt_libm::sin_cos(t);
         (a0c + a.r * (au * c + av * s)) / (b0 + a.r * (bu * c + bv * s))
     };
     let mut best = (a.a0, f(a.a0));
@@ -944,7 +944,7 @@ struct ArcBs {
 fn arc_bspline(fr: &Frame, r: f64, phi0: f64, sweep: f64, knot0: f64, ps: V3, pe: V3) -> ArcBs {
     let n = ((sweep / FRAC_PI_2) - 1e-9).ceil().max(1.0) as usize;
     let d = sweep / n as f64;
-    let w = (0.5 * d).cos();
+    let w = occt_libm::cos(0.5 * d);
     let mut poles = Vec::with_capacity(2 * n + 1);
     let mut weights = Vec::with_capacity(2 * n + 1);
     for j in 0..n {

@@ -30,10 +30,14 @@ use crate::parallel_extrusion;
 use crate::context::Context;
 use crate::curve::Curve3d;
 use crate::error::{Error, Result};
+use crate::exact_section::{self, Refined};
 use crate::helpers::{cmax, cmin};
 use crate::pnt_on_face::{PntOn2Faces, PntOnFace};
 use crate::tools::Tools;
 use crate::wline_tool::WLineTool;
+
+/// How far off the surfaces a section may lie, as a length and as a part of its own length.
+const FAR_OFF: f64 = 1e-2;
 
 /// Intersects the underlying surfaces of two faces (`IntTools_FaceFace`).
 pub struct FaceFace {
@@ -551,12 +555,14 @@ impl FaceFace {
             for i in 1..=nb_lin {
                 lines.push(self.my_intersector.line(i)?.clone());
             }
+            carry_on_over_seams(&mut lines, (&sa1, &mut dom1), (&sa2, &mut dom2), (&hs1, &hs2), [tol_tang, tol_arc, deflection, uv_max_step])?;
             snap_tangent_wline_endpoints(&mut lines, &hs1, &hs2, &face1, &face2, tol_arc, far_shift, ctx)?;
-            clean_tangent_zones(&mut lines, &hs1, &hs2, &face1, &face2, tol_arc, ctx)?;
+            clean_tangent_zones(&mut lines, &hs1, &hs2, &face1, &face2, tol_arc, far_shift, ctx)?;
             for line in &lines {
                 self.make_curve(line, &hs1, &hs2, &mut dom1, &mut dom2, tol_arc, ctx)?;
             }
             self.compute_tol_reached3d(&hs1, &hs2, ctx)?;
+            self.lay_on_both_surfaces(&hs1, &hs2, ctx)?;
 
             if b_reverse {
                 for ic in &mut self.my_seq_of_curve {
@@ -600,6 +606,39 @@ impl FaceFace {
                 self.my_hs2 = Some(GeomAdaptorSurface::with_bounds(&s2_orig, u2f, u2l, v2f, v2l, 0.0, 0.0)?);
             }
         }
+        Ok(())
+    }
+
+    /// Lays every section curve that is not where its surfaces cross again, exactly.
+    fn lay_on_both_surfaces(
+        &mut self,
+        hs1: &GeomAdaptorSurface,
+        hs2: &GeomAdaptorSurface,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        let smooth = exact_section::both_smooth(hs1, hs2);
+        let better: Vec<Refined> =
+            self.my_seq_of_curve.iter().map(|ic| exact_section::refined(ic, hs1, hs2, smooth)).collect();
+        // Between smooth surfaces a curve only strays beside a place where they touch. The sections meet
+        // there, and would no longer if one of them moved alone.
+        let alone = smooth && better.iter().any(|b| matches!(b, Refined::Lost));
+        let mut changed = false;
+        for (ic, better) in self.my_seq_of_curve.iter_mut().zip(better) {
+            if let (Refined::Laid(better), false) = (better, alone) {
+                *ic = better;
+                changed = true;
+            }
+        }
+        if changed {
+            self.compute_tol_reached3d(hs1, hs2, ctx)?;
+        }
+        // Where the surfaces only touch, the walk can run off along nothing. What is left then is a
+        // curve on neither, and as an edge its tolerance would swallow the vertices around it.
+        self.my_seq_of_curve.retain(|ic| {
+            let tol = ic.tolerance();
+            let length = || ic.curve().and_then(|c| chords(c).ok());
+            tol <= FAR_OFF || length().is_none_or(|length| tol <= FAR_OFF * length)
+        });
         Ok(())
     }
 
@@ -1598,6 +1637,19 @@ impl FaceFace {
         self.my_seq_of_curve = new_cvs;
         Ok(())
     }
+}
+
+/// The length of a curve, measured along a few chords.
+fn chords(c: &Curve) -> Result<f64> {
+    let (first, last) = (c.first_parameter(), c.last_parameter());
+    let mut length = 0.0;
+    let mut before = c.d0(first)?;
+    for i in 1..=16 {
+        let p = c.d0(first + (last - first) * f64::from(i) / 16.0)?;
+        length += p.distance(&before);
+        before = p;
+    }
+    Ok(length)
 }
 
 fn mbspc_curve2d(
@@ -3663,7 +3715,22 @@ struct SnapGeom<'a> {
     surf_tol: f64,
 }
 
-impl SnapGeom<'_> {
+impl<'a> SnapGeom<'a> {
+    fn new(hs1: &'a GeomAdaptorSurface, hs2: &'a GeomAdaptorSurface, tol_arc: f64) -> Self {
+        let period = |closed: bool, p: std::result::Result<f64, occt_geom::Error>| if closed { p.unwrap_or(0.0) } else { 0.0 };
+        SnapGeom {
+            hs1,
+            hs2,
+            periods: [
+                period(hs1.is_u_periodic(), hs1.u_period()),
+                period(hs1.is_v_periodic(), hs1.v_period()),
+                period(hs2.is_u_periodic(), hs2.u_period()),
+                period(hs2.is_v_periodic(), hs2.v_period()),
+            ],
+            surf_tol: cmax(10.0 * tol_arc, 1.0e-5),
+        }
+    }
+
     /// Brings each parameter of `uv` within half a period of `near`.
     fn unwrap(&self, uv: &mut [f64; 4], near: [f64; 4]) {
         for k in 0..4 {
@@ -3924,9 +3991,20 @@ fn snap_tangent_wline_endpoints(
         }
         let p_first = wl.point(1);
         let p_last = wl.point(n);
-        let chord = p_first.value().distance(p_last.value());
+        let mut chord = p_first.value().distance(p_last.value());
         if chord <= 1.0e-4 {
             continue;
+        }
+        // A piece that goes on from another over a seam is as long as the section it belongs to.
+        for (lj, other) in lines.iter().enumerate() {
+            let PatchLine::W(o) = other else { continue };
+            if lj == li || o.nb_pnts() < 3 || !is_walked(o) {
+                continue;
+            }
+            let (a, b) = (*o.point(1).value(), *o.point(o.nb_pnts()).value());
+            if [p_first.value(), p_last.value()].iter().any(|p| p.distance(&a).min(p.distance(&b)) <= 1.0e-5) {
+                chord = cmax(chord, a.distance(&b));
+            }
         }
         for &(is_start, p2s) in &[(true, p_first), (false, p_last)] {
             let (u1, v1, u2, v2) = p2s.parameters();
@@ -3960,26 +4038,7 @@ fn snap_tangent_wline_endpoints(
     if cands.is_empty() {
         return Ok(());
     }
-    let surf_periods = |hs: &GeomAdaptorSurface| -> [f64; 2] {
-        let u = if hs.is_u_periodic() {
-            hs.u_period().unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let v = if hs.is_v_periodic() {
-            hs.v_period().unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        [u, v]
-    };
-    let (per1, per2) = (surf_periods(hs1), surf_periods(hs2));
-    let geom = SnapGeom {
-        hs1,
-        hs2,
-        periods: [per1[0], per1[1], per2[0], per2[1]],
-        surf_tol: cmax(10.0 * tol_arc, 1.0e-5),
-    };
+    let geom = SnapGeom::new(hs1, hs2, tol_arc);
 
     // Connected components of nearby interior tangent endpoints.
     let max_gap = cmax(1.0e-2, 100.0 * tol_arc);
@@ -4164,6 +4223,16 @@ fn snap_tangent_wline_endpoints(
             }
         }
         let surf_tol = cmax(10.0 * tol_arc, 1.0e-5);
+        // Where an edge of one face crosses one of the other the section ends as at a vertex.
+        for (ci, cand) in cands.iter().enumerate() {
+            if !snapped[ci] {
+                for p in edge_crossings_near(face1, face2, &cand.pt, 0.05 * cand.chord, surf_tol, far_shift)? {
+                    if !face_verts.iter().any(|q| q.distance(&p) <= 1.0e-9) {
+                        face_verts.push(p);
+                    }
+                }
+            }
+        }
         for (ci, cand) in cands.iter().enumerate() {
             if snapped[ci] {
                 continue;
@@ -4246,6 +4315,96 @@ fn snap_tangent_wline_endpoints(
     }
 
     Ok(())
+}
+
+/// The points within `reach` of `at` where an edge of `face1` crosses an edge of `face2`, less than `gap`
+/// apart (both moved back by `far_shift`).
+fn edge_crossings_near(
+    face1: &Face,
+    face2: &Face,
+    at: &Pnt,
+    reach: f64,
+    gap: f64,
+    far_shift: Option<occt_gp::Vec3>,
+) -> Result<Vec<Pnt>> {
+    let shift = far_shift.unwrap_or_else(|| occt_gp::Vec3::new(0.0, 0.0, 0.0));
+    let at = Pnt::new(at.x() + shift.x(), at.y() + shift.y(), at.z() + shift.z());
+    // The face's edges that pass within reach, each with its parameter nearest to the point.
+    let near = |f: &Face| -> Result<Vec<(HCurve, f64, f64, f64)>> {
+        let mut out = Vec::new();
+        let mut ex = occt_topo::Explorer::find(f.as_shape(), occt_topo::ShapeEnum::Edge);
+        while ex.more() {
+            let e = occt_topo::Edge::from_shape_unchecked(ex.current().clone());
+            ex.next();
+            let (Some(c), t0, t1) = bt::curve_transformed(&e)? else {
+                continue;
+            };
+            if !(t1 - t0 < 1.0e50) {
+                continue;
+            }
+            const N: i32 = 32;
+            let mut best = (f64::MAX, t0);
+            for i in 0..=N {
+                let t = t0 + (t1 - t0) * f64::from(i) / f64::from(N);
+                let d = c.d0(t)?.distance(&at);
+                if d < best.0 {
+                    best = (d, t);
+                }
+            }
+            let mut t = best.1;
+            for _ in 0..20 {
+                let d = c.d1(t)?;
+                let g = d.d1.dot(&d.d1);
+                if g <= 0.0 {
+                    break;
+                }
+                let step = d.d1.dot(&occt_gp::Vec3::from_points(&d.p, &at)) / g;
+                t = (t + step).clamp(t0, t1);
+                if step.abs() <= 1.0e-10 * (t1 - t0) {
+                    break;
+                }
+            }
+            if c.d0(t)?.distance(&at) <= reach {
+                out.push((c, t0, t1, t));
+            }
+        }
+        Ok(out)
+    };
+    let (near1, near2) = (near(face1)?, near(face2)?);
+    let mut found = Vec::new();
+    for (c1, a0, a1, a) in &near1 {
+        for (c2, b0, b1, b) in &near2 {
+            let (mut t, mut s) = (*a, *b);
+            let mut crossing = None;
+            for _ in 0..30 {
+                let (p, q) = (c1.d1(t)?, c2.d1(s)?);
+                let e = occt_gp::Vec3::from_points(&p.p, &q.p);
+                let (pp, pq, qq) = (p.d1.dot(&p.d1), p.d1.dot(&q.d1), q.d1.dot(&q.d1));
+                let det = pp * qq - pq * pq;
+                // (Edges that run along each other cross nowhere.)
+                if det <= 1.0e-10 * pp * qq {
+                    break;
+                }
+                let dt = (e.dot(&p.d1) * qq - e.dot(&q.d1) * pq) / det;
+                let ds = (e.dot(&p.d1) * pq - e.dot(&q.d1) * pp) / det;
+                t = (t + dt).clamp(*a0, *a1);
+                s = (s + ds).clamp(*b0, *b1);
+                if dt.abs() * pp.sqrt() + ds.abs() * qq.sqrt() <= 1.0e-10 {
+                    crossing = Some((c1.d0(t)?, c2.d0(s)?));
+                    break;
+                }
+            }
+            let Some((p, q)) = crossing else { continue };
+            if p.distance(&q) <= gap && p.distance(&at) <= reach {
+                found.push(Pnt::new(
+                    0.5 * (p.x() + q.x()) - shift.x(),
+                    0.5 * (p.y() + q.y()) - shift.y(),
+                    0.5 * (p.z() + q.z()) - shift.z(),
+                ));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Where two surfaces are tangent along a stretch of a section (two tori sharing a tube circle,
@@ -4465,6 +4624,237 @@ impl TangentZone<'_> {
     }
 }
 
+/// Carries walked lines on over the seams of closed surfaces.
+///
+/// A walk ends where a surface's parameters end, on a seam too, and the piece beyond needs a start point
+/// of its own. Where that piece is short, as next to a point in which the surfaces touch, the search for
+/// start points misses it: the section then stops short on the seam, and the faces are not split. So a line
+/// that ends on a seam where no other goes on is walked on from the same point on the seam's other side.
+fn carry_on_over_seams(
+    lines: &mut Vec<PatchLine>,
+    (s1, d1): (&SurfaceAdaptor, &mut BaseTopolTool<'_>),
+    (s2, d2): (&SurfaceAdaptor, &mut BaseTopolTool<'_>),
+    (hs1, hs2): (&GeomAdaptorSurface, &GeomAdaptorSurface),
+    [tol_tang, tol_arc, deflection, max_step]: [f64; 4],
+) -> Result<()> {
+    let bounds = [
+        (s1.first_u_parameter(), s1.last_u_parameter()),
+        (s1.first_v_parameter(), s1.last_v_parameter()),
+        (s2.first_u_parameter(), s2.last_u_parameter()),
+        (s2.first_v_parameter(), s2.last_v_parameter()),
+    ];
+    let mut seams: Vec<(usize, f64, f64)> = Vec::new();
+    for (k, s) in [(0, s1), (2, s2)] {
+        if s.is_u_closed()? {
+            seams.push((k, s.first_u_parameter(), s.last_u_parameter()));
+        }
+        if s.is_v_closed()? {
+            seams.push((k + 1, s.first_v_parameter(), s.last_v_parameter()));
+        }
+    }
+    if seams.is_empty() {
+        return Ok(());
+    }
+    let tol_par = occt_gp::precision::p_confusion();
+    let close = cmax(10.0 * tol_arc, 1.0e-5);
+    let mut li = 0;
+    // (Each new line may end on a seam as well; no section crosses seams without end.)
+    while li < lines.len() && lines.len() < 1000 {
+        let ends = match &lines[li] {
+            PatchLine::W(wl) if is_walked(wl) && wl.nb_pnts() > 2 => {
+                let n = wl.nb_pnts();
+                vec![(*wl.point(1), *wl.point(2)), (*wl.point(n), *wl.point(n - 1))]
+            }
+            _ => Vec::new(),
+        };
+        for (end, before) in ends {
+            let (mut at, from) = (uv4(&end), uv4(&before));
+            // For each seam: which way the section goes on from it, if the line ends on it.
+            let mut beyond = [0.0; 4];
+            for &(k, lo, hi) in &seams {
+                // (A walk may note its line whole turns away from the surface's own range.)
+                if at[k] < lo - tol_par || at[k] > hi + tol_par {
+                    at[k] -= ((at[k] - lo) / (hi - lo)).floor() * (hi - lo);
+                }
+                let onward = uv4(&end)[k] - from[k];
+                if (at[k] - lo).abs() <= tol_par || (at[k] - hi).abs() <= tol_par {
+                    let up = if onward == 0.0 { (at[k] - hi).abs() <= tol_par } else { onward > 0.0 };
+                    (at[k], beyond[k]) = if up { (lo, 1.0) } else { (hi, -1.0) };
+                }
+            }
+            let on_seam = beyond.iter().any(|&b| b != 0.0);
+            if !on_seam {
+                continue;
+            }
+            let p = *end.value();
+            // Whether a line passes here and leaves to the seams' other sides.
+            let goes_on = |l: &PatchLine| match l {
+                PatchLine::W(wl) => (1..=wl.nb_pnts()).any(|i| {
+                    let uv = uv4(wl.point(i));
+                    wl.point(i).value().distance(&p) <= close
+                        && [i - 1, i + 1].iter().any(|&j| {
+                            j >= 1 && j <= wl.nb_pnts() && {
+                                let next = uv4(wl.point(j));
+                                seams.iter().all(|&(k, lo, hi)| {
+                                    let turn = hi - lo;
+                                    let off = (uv[k] - at[k]) / turn;
+                                    (off - off.round()).abs() < 0.25
+                                        && (beyond[k] == 0.0 || (next[k] - uv[k]) * beyond[k] > 0.0)
+                                })
+                            }
+                        })
+                }),
+                _ => false,
+            };
+            if lines.iter().any(goes_on) {
+                continue;
+            }
+            let mut walk = occt_intss::intpatch::prmprm::PrmPrmIntersection::new();
+            let [u1, v1, u2, v2] = at;
+            // A walk that cannot be started is no worse than none.
+            let _ = walk.perform_start(s1, d1, s2, d2, u1, v1, u2, v2, tol_tang, tol_arc, deflection, max_step);
+            if walk.lines().is_empty() {
+                // The surfaces all but touch there.
+                let toward = occt_gp::Vec3::from_points(before.value(), &p);
+                if let Some(points) = crate::exact_section::trace(hs1, hs2, at, &toward, &bounds) {
+                    let mut line = occt_intss::intsurf::line_on_2s::LineOn2S::new();
+                    for (q, [u1, v1, u2, v2], _) in &points {
+                        line.add(&PntOn2S { pt: *q, u1: *u1, v1: *v1, u2: *u2, v2: *v2 });
+                    }
+                    let middle = points.len() / 2;
+                    let tangent = (points[middle].2, middle as i32 + 1);
+                    let _ = walk.perform_points(&line, tangent, s1, d1, s2, d2, tol_tang);
+                }
+            }
+            if walk.is_done() {
+                // (A walk along the edge of a surface's range may turn back over a line that is there already, or
+                // follow one from end to end and on. And a line there may run on across the seam, over what other
+                // lines have: then the pieces that keep to the range stay.)
+                for new in walk.lines() {
+                    let PatchLine::W(it) = new else {
+                        lines.push(new.clone());
+                        continue;
+                    };
+                    let walked = |a: &PatchLine| match a {
+                        PatchLine::W(old) => Some(old.clone()),
+                        _ => None,
+                    };
+                    let on = |a: &PatchLine| matches!(a, PatchLine::W(old) if lies_along(it, &[old], close));
+                    let part = |a: &PatchLine| matches!(a, PatchLine::W(old) if lies_along(old, &[it], close));
+                    if let Some(at) = lines.iter().position(on) {
+                        let Some(old) = walked(&lines[at]) else { continue };
+                        let crosses = (1..=old.nb_pnts()).any(|i| {
+                            let uv = uv4(old.point(i));
+                            seams.iter().any(|&(k, lo, hi)| uv[k] < lo - tol_par || uv[k] > hi + tol_par)
+                        });
+                        let rest = lines.iter().enumerate().filter(|(i, _)| *i != at);
+                        let rest: Vec<_> = rest.filter_map(|(_, l)| walked(l)).collect();
+                        let rest: Vec<_> = rest.iter().chain([it]).collect();
+                        if crosses && lies_along(&old, &rest, close) {
+                            lines[at] = new.clone();
+                        }
+                    } else if let Some(at) = lines.iter().position(part) {
+                        lines[at] = new.clone();
+                    } else {
+                        lines.push(new.clone());
+                    }
+                }
+            }
+        }
+        li += 1;
+    }
+    Ok(())
+}
+
+/// Whether the whole of `a` lies on `lines`, by points spread over it, but for the bend of a line between two points.
+fn lies_along(
+    a: &occt_intss::intpatch::wline::WLine,
+    lines: &[&occt_intss::intpatch::wline::WLine],
+    close: f64,
+) -> bool {
+    const SAMPLES: i32 = 16;
+    let n = a.nb_pnts();
+    let on = |at: &Pnt, b: &occt_intss::intpatch::wline::WLine| {
+        let m = b.nb_pnts();
+        let bend = |i: i32| {
+            if i <= 1 || i >= m {
+                return 0.0;
+            }
+            let to = |j: i32| occt_gp::Vec3::from_points(b.point(i).value(), b.point(j).value());
+            let (p, q) = (to(i - 1), to(i + 1));
+            occt_gp::Vec3::new(p.x() + q.x(), p.y() + q.y(), p.z() + q.z()).magnitude()
+        };
+        (1..m).any(|i| {
+            let (from, to) = (b.point(i).value(), b.point(i + 1).value());
+            let (along, off) = (occt_gp::Vec3::from_points(from, to), occt_gp::Vec3::from_points(from, at));
+            let length = along.dot(&along);
+            let t = if length > 0.0 { (off.dot(&along) / length).clamp(0.0, 1.0) } else { 0.0 };
+            let foot = Pnt::new(from.x() + t * along.x(), from.y() + t * along.y(), from.z() + t * along.z());
+            foot.distance(at) <= close + 0.25 * cmax(bend(i), bend(i + 1))
+        })
+    };
+    n >= 2 && (0..=SAMPLES).all(|k| {
+        let at = a.point(1 + (n - 1) * k / SAMPLES).value();
+        lines.iter().any(|b| on(at, b))
+    })
+}
+
+/// Where the rims of the two faces cross near a walked line in a tangent zone, the line passes that point.
+/// The walk notes its crossing with each rim by itself, up to the band's width apart: both are put where the
+/// rims cross.
+fn gather_at_crossings(
+    wl: &mut occt_intss::intpatch::wline::WLine,
+    zone: &TangentZone<'_>,
+    geom: &SnapGeom<'_>,
+    far_shift: Option<occt_gp::Vec3>,
+) -> Result<()> {
+    for vi in 1..=wl.nb_vertex() {
+        let n = wl.nb_pnts();
+        let index = |k: i32, wl: &occt_intss::intpatch::wline::WLine| {
+            (wl.vertex(k).parameter_on_line().round() as i32).clamp(1, n)
+        };
+        let at = *wl.point(index(vi, wl));
+        let Some(sine) = zone.sin_at(&at) else { continue };
+        if sine >= 0.05 {
+            continue;
+        }
+        let band = cmin(zone.tol_arc / sine.max(1.0e-12), zone.max_band);
+        let near = edge_crossings_near(zone.face1, zone.face2, at.value(), band, geom.surf_tol, far_shift)?;
+        let nearest = near.into_iter().min_by(|p, q| p.distance(at.value()).total_cmp(&q.distance(at.value())));
+        let Some(x) = nearest else { continue };
+        let here: Vec<i32> = (1..=wl.nb_vertex())
+            .filter(|&k| wl.point(index(k, wl)).value().distance(&x) <= band)
+            .collect();
+        let at_x = |k: &i32| wl.point(index(*k, wl)).value().distance(&x) <= 1.0e-9;
+        let (lo, hi) = (here.iter().map(|&k| index(k, wl)).min(), here.iter().map(|&k| index(k, wl)).max());
+        let (Some(lo), Some(hi)) = (lo, hi) else { continue };
+        if (lo == hi && here.iter().all(at_x))
+            || n - (hi - lo) < 3
+            || (lo..=hi).any(|i| wl.point(i).value().distance(&x) > band)
+        {
+            continue;
+        }
+        let Some(p) = geom.on_both(&x, uv4(&at))? else { continue };
+        let mut line = occt_intss::intsurf::line_on_2s::LineOn2S::new();
+        for i in (1..lo).chain(hi..=n) {
+            line.add(if i == hi { &p } else { wl.point(i) });
+        }
+        wl.set_curve(line);
+        for k in 1..=wl.nb_vertex() {
+            let v = wl.vertex_mut(k);
+            let w = v.parameter_on_line();
+            if here.contains(&k) {
+                v.set_parameter(f64::from(lo));
+                v.set_value(p.value());
+                v.set_parameters(p.u1, p.v1, p.u2, p.v2);
+            } else if w > f64::from(hi) {
+                v.set_parameter(w - f64::from(hi - lo));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The tangent-zone clean-up of every walked line, before `LineConstructor` splits them.
 fn clean_tangent_zones(
     lines: &mut [PatchLine],
@@ -4473,8 +4863,10 @@ fn clean_tangent_zones(
     face1: &Face,
     face2: &Face,
     tol_arc: f64,
+    far_shift: Option<occt_gp::Vec3>,
     ctx: &mut Context,
 ) -> Result<()> {
+    let geom = &SnapGeom::new(hs1, hs2, tol_arc);
     let zone = TangentZone {
         hs1,
         hs2,
@@ -4490,6 +4882,7 @@ fn clean_tangent_zones(
         if !is_walked(wl) {
             continue;
         }
+        gather_at_crossings(wl, &zone, geom, far_shift)?;
         zone.drop_crossings(wl, ctx)?;
         for is_start in [true, false] {
             zone.even_end_step(wl, is_start);
@@ -4579,8 +4972,8 @@ fn intersect_shared_apex_obtuse_cones(
 
     let sa1 = c1.semi_angle();
     let sa2 = c2.semi_angle();
-    let (sin1, cos1) = sa1.sin_cos();
-    let (sin2, cos2) = sa2.sin_cos();
+    let (sin1, cos1) = occt_libm::sin_cos(sa1);
+    let (sin2, cos2) = occt_libm::sin_cos(sa2);
     if sin1.abs() <= 1.0e-12 || sin2.abs() <= 1.0e-12 {
         return Ok(None);
     }

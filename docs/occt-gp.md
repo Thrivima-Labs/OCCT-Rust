@@ -36,7 +36,7 @@ Naming: OCCT method names in snake_case; a mutating method keeps the OCCT name (
 `set_rotation_quat`). The shared moves (Mirror/Rotate/Scale/Transform/Translate on the curves and surfaces) come from
 one macro, `impl_moves!`, that follows each class's own order (position first, then `|length * s|`).
 
-Types are `Copy`, hot methods `#[inline]`; the only `unsafe` is the glibc `sincos` call (below). `cargo clippy
+Types are `Copy`, hot methods `#[inline]`; no `unsafe`. `cargo clippy
 --all-targets` reports 0 warnings.
 
 ## Exceptions and the release build
@@ -55,18 +55,19 @@ conditions as a checked OCCT build, in every case:
   null axis (tested: the test maps the `Err` to OCCT's NaN result) and `gp_Pln(A, B, C, D)` with A = B = C = 0
   (not in the goldens).
 
-## glibc `sincos`
+## `sincos`
 
 GCC compiles `sin(x)` and `cos(x)` of one argument to a single glibc `sincos` call, and glibc's `sincos` differs from
 its `sin`/`cos` by 1 ulp on about 0.13% of arguments. The OCCT binary does this in `gp_Mat::SetRotation` (so every
 rotation: Trsf, Rotate/Rotated on all classes), `gp_Quaternion::SetVectorAndAngle`, `SetEulerAngles` (3 calls), the
 inline `gp_Mat2d::SetRotation` (in callers' code) and almost every ElCLib/ElSLib function (checked in the
-disassembly). LLVM may or may not merge Rust's `sin`/`cos` the same way after inlining. So `elclib::sin_cos` calls
-glibc `sincos` through FFI wherever OCCT does (the crate's only `unsafe`, documented), and `sin_alone`/`cos_alone`
-keep lone calls lone. `gp_common.hxx` now feeds angles on which the two differ (and their doubles, for half-angle
+disassembly). LLVM may or may not merge Rust's `sin`/`cos` the same way after inlining. So the port calls `occt_libm::sin_cos`
+wherever OCCT calls `sincos`, and `occt_libm::sin`/`cos` where it calls them alone. `gp_common.hxx` now feeds angles on which the two differ (and their doubles, for half-angle
 code): with plain `sin`/`cos` in `set_rotation_normalized` the gp goldens fail by up to 2046 ulps (ax1_rotated), and
-in `set_euler_angles` the quaternion goldens by 32 ulps. This ties bit-identity to glibc's libm (2.35 here), which
-both sides share; on another libm the same approach applies but the goldens must be regenerated.
+in `set_euler_angles` the quaternion goldens by 32 ulps. glibc itself picks its code by processor and version: on
+glibc 2.43 with an FMA processor these values came out differently and 98 tests failed. `occt-libm` therefore computes
+them in Rust, with the bits the goldens have: `sin` and `cos` as glibc's FMA variants, `sincos`, `sinh`, `cosh` and
+`tanh` as its variants without FMA (`crates/occt-libm/tests/bits.rs`).
 
 ## Faithful quirks
 
@@ -153,6 +154,5 @@ Rust cone rows looked 2x faster, which would not be a fair comparison.
   (quaternion null axis yes, `gp_Pln(A,B,C,D)` all-zero no).
 - `Trsf::multiply` is 15% slower than OCCT's; the dispatch could become a match on (form, form).
 - The goldens are generated with one seed per oracle; a randomised soak (many seeds) was not run.
-- The `sincos` helper should move to a shared crate: occt-bspl and occt-math likely meet the same GCC merge.
 - 2D: `Lin2d::from_coefficients` (A²+B² ≈ 0), `Trsf2d::invert` (zero scale) and `Trsf2d::set_values` (null
   determinant) return `Err` where release OCCT gives inf/NaN; those inputs are not in the goldens.

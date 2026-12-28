@@ -126,9 +126,10 @@ impl ContAna {
             self.dir2 = d.crossed(yax.direction()).unwrap();
         }
         let alpha = if s.direct() { angle } else { -angle };
-        let xyz = s.location().xyz().subtracted(d.xyz().multiplied(s.radius() * alpha.sin()));
+        let (sin_alpha, cos_alpha) = occt_libm::sin_cos(alpha);
+        let xyz = s.location().xyz().subtracted(d.xyz().multiplied(s.radius() * sin_alpha));
         self.pt1 = Pnt::from_xyz(xyz);
-        self.prm = s.radius() * alpha.cos();
+        self.prm = s.radius() * cos_alpha;
         self.nb_sol = 1;
         self.done = true;
     }
@@ -183,7 +184,7 @@ impl ContAna {
         self.done = false;
         let mut coefcos = d.dot(c.position().x_direction());
         let mut coefsin = d.dot(c.position().y_direction());
-        let coefcst = (PI * 0.5 + angle).cos();
+        let coefcst = occt_libm::cos(PI * 0.5 + angle);
         let norm1 = coefcos * coefcos + coefsin * coefsin;
         let norm2 = norm1.sqrt();
         if coefcst.abs() < norm2 {
@@ -272,11 +273,10 @@ impl ContAna {
         self.done = false;
         self.nb_sol = 0;
         let ang = c.semi_angle();
-        let cosa = ang.cos();
-        let sina = ang.sin();
+        let (sina, cosa) = occt_libm::sin_cos(ang);
         let coefcos = d.dot(c.position().x_direction());
         let coefsin = d.dot(c.position().y_direction());
-        let coefcst1 = (PI * 0.5 + angle).cos();
+        let coefcst1 = occt_libm::cos(PI * 0.5 + angle);
         let norm1 = coefcos * coefcos + coefsin * coefsin;
         let norm2 = norm1.sqrt();
         let coefnz = d.dot(c.axis().direction()) * sina;

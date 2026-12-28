@@ -204,7 +204,7 @@ fn miter_pcurve(v0: f64, amp: f64) -> Result<HCurve2d> {
     for i in 0..N {
         let s = (i as f64) / ((N - 1) as f64);
         let alpha = a0 + PI * s;
-        pts.push([PI * s, v0 + amp * alpha.cos()]);
+        pts.push([PI * s, v0 + amp * occt_libm::cos(alpha)]);
         params.push(s);
     }
     let mut it = Interpolator::<2>::with_parameters(&pts, &params, false, 1e-14)
@@ -243,7 +243,7 @@ fn half_circle_edge(c: V3, axis_n: V3, x_dir: V3, r: f64) -> Result<Edge> {
 /// Build an exact concave miter half-ellipse edge from `+R v_hat` (`α = 3π/2`) through
 /// `+(R / cos δ) w_mid` (`α = 2π`) to `-R v_hat` (`α = 5π/2`).
 fn miter_ellipse_edge(c: V3, t_mid: V3, w_mid: V3, r: f64, delta: f64) -> Result<Edge> {
-    let major = r / delta.cos();
+    let major = r / occt_libm::cos(delta);
     let minor = r;
     // Ax2 with Z = -t_mid, X = w_mid => Y = (-t_mid) × w_mid = -v_hat:
     // E(3π/2) = c + R v_hat, E(2π) = c + major * w_mid, E(5π/2) = c - R v_hat.
@@ -549,8 +549,8 @@ pub(crate) fn try_sweep_within(
             right_trims[k - 1] = trim;
             left_trims[k] = trim;
             let theta_mid = 0.5 * (thetas[k - 1] + thetas[k]);
-            let t_mid = add(mul(u_hat, theta_mid.cos()), mul(axis, theta_mid.sin()));
-            let w_mid = sub(mul(u_hat, theta_mid.sin()), mul(axis, theta_mid.cos()));
+            let t_mid = add(mul(u_hat, occt_libm::cos(theta_mid)), mul(axis, occt_libm::sin(theta_mid)));
+            let w_mid = sub(mul(u_hat, occt_libm::sin(theta_mid)), mul(axis, occt_libm::cos(theta_mid)));
             miters[k] = Some((t_mid, w_mid, delta));
         }
     }

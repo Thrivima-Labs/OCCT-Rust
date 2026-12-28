@@ -135,7 +135,7 @@ impl PlaneFrame {
     /// Rotate about local x axis by `rot_x_deg`, then offset along the turned normal
     /// (`gc-features` `plane_rule >= 2`).
     pub fn offset_angled(&self, d: f64, rot_x_deg: f64) -> Self {
-        let (s, c) = rot_x_deg.to_radians().sin_cos();
+        let (s, c) = occt_libm::sin_cos(rot_x_deg.to_radians());
         let y = add3(scale3(self.y, c), scale3(self.n, s));
         let n = sub3(scale3(self.n, c), scale3(self.y, s));
         let origin = add3(self.origin, scale3(n, d));
@@ -2551,7 +2551,8 @@ pub fn offset_planar_wire(
             Seg2::Arc { c, r, a0, a1, .. } => {
                 for k in 0..8 {
                     let th = a0 + (a1 - a0) * (k as f64 / 8.0);
-                    sample_pts.push([c[0] + r * th.cos(), c[1] + r * th.sin()]);
+                    let (sin_th, cos_th) = occt_libm::sin_cos(th);
+                    sample_pts.push([c[0] + r * cos_th, c[1] + r * sin_th]);
                 }
             }
         }
@@ -2833,7 +2834,7 @@ pub(crate) fn norm3(v: [f64; 3]) -> [f64; 3] {
 
 pub(crate) fn rotate_vec3(v: [f64; 3], axis: [f64; 3], deg: f64) -> [f64; 3] {
     let k = norm3(axis);
-    let (s, c) = deg.to_radians().sin_cos();
+    let (s, c) = occt_libm::sin_cos(deg.to_radians());
     add3(
         add3(scale3(v, c), scale3(cross3(k, v), s)),
         scale3(k, dot3(k, v) * (1.0 - c)),

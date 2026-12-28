@@ -97,7 +97,7 @@ impl<'a> SurfFunction<'a> {
     pub fn set_dir_angle(&mut self, d: &Vec3, angle: f64) {
         self.my_dir = Dir::from_xyz(d.xyz()).unwrap_or_else(|_| Dir::from_xyz_unchecked(occt_gp::XYZ::new(0.0, 0.0, 1.0)));
         self.my_ang = angle;
-        self.my_cos_ang = (PI * 0.5 + angle).cos();
+        self.my_cos_ang = occt_libm::cos(PI * 0.5 + angle);
         self.my_type = TFunction::DraftStd;
         self.computed = false;
         self.derived = false;

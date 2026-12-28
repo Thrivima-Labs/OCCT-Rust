@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Port of OCCT 8.0.2 gp (geometric primitives), Precision and ElCLib/ElSLib"
 
 [dependencies]
+occt-libm = { path = "../occt-libm" }
 
 [dev-dependencies]
 occt-testkit = { path = "../occt-testkit" }

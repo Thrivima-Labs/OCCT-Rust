@@ -35,9 +35,10 @@ pub fn normale(s: &Surface, u: f64, v: f64) -> Result<(Pnt, Vec3)> {
             let p = elslib::cylinder_value(u, v, cy.position(), cy.radius());
             let xax = cy.x_axis();
             let yax = cy.y_axis();
+            let (sin_u, cos_u) = occt_libm::sin_cos(u);
             let mut norm = Vec3::from_dir(xax.direction())
-                .multiplied(u.cos())
-                .added(&Vec3::from_dir(yax.direction()).multiplied(u.sin()));
+                .multiplied(cos_u)
+                .added(&Vec3::from_dir(yax.direction()).multiplied(sin_u));
             if !cy.direct() {
                 norm.reverse();
             }
@@ -47,8 +48,7 @@ pub fn normale(s: &Surface, u: f64, v: f64) -> Result<(Pnt, Vec3)> {
             let co = s.cone()?;
             let p = elslib::cone_value(u, v, co.position(), co.ref_radius(), co.semi_angle());
             let angle = co.semi_angle();
-            let sina = angle.sin();
-            let cosa = angle.cos();
+            let (sina, cosa) = occt_libm::sin_cos(angle);
             let rad = co.ref_radius();
             if (v * sina + rad).abs() <= 1e-12 {
                 return Ok((p, Vec3::new(0.0, 0.0, 0.0)));
@@ -56,10 +56,11 @@ pub fn normale(s: &Surface, u: f64, v: f64) -> Result<(Pnt, Vec3)> {
             let zcoef = if rad + v * sina < 0.0 { sina } else { -sina };
             let xax = co.x_axis();
             let yax = co.y_axis();
+            let (sin_u, cos_u) = occt_libm::sin_cos(u);
             let mut norm = Vec3::from_dir(co.axis().direction())
                 .multiplied(zcoef)
-                .added(&Vec3::from_dir(xax.direction()).multiplied(cosa * u.cos()))
-                .added(&Vec3::from_dir(yax.direction()).multiplied(cosa * u.sin()));
+                .added(&Vec3::from_dir(xax.direction()).multiplied(cosa * cos_u))
+                .added(&Vec3::from_dir(yax.direction()).multiplied(cosa * sin_u));
             if !co.direct() {
                 norm.reverse();
             }
@@ -100,9 +101,10 @@ pub fn deriv_and_norm(s: &Surface, u: f64, v: f64) -> Result<(Pnt, Vec3, Vec3, V
             let (p, d1u, d1v) = elslib::cylinder_d1(u, v, cy.position(), cy.radius());
             let xax = cy.x_axis();
             let yax = cy.y_axis();
+            let (sin_u, cos_u) = occt_libm::sin_cos(u);
             let mut norm = Vec3::from_dir(xax.direction())
-                .multiplied(u.cos())
-                .added(&Vec3::from_dir(yax.direction()).multiplied(u.sin()));
+                .multiplied(cos_u)
+                .added(&Vec3::from_dir(yax.direction()).multiplied(sin_u));
             if !cy.direct() {
                 norm.reverse();
             }
@@ -112,8 +114,7 @@ pub fn deriv_and_norm(s: &Surface, u: f64, v: f64) -> Result<(Pnt, Vec3, Vec3, V
             let co = s.cone()?;
             let (p, d1u, d1v) = elslib::cone_d1(u, v, co.position(), co.ref_radius(), co.semi_angle());
             let angle = co.semi_angle();
-            let sina = angle.sin();
-            let cosa = angle.cos();
+            let (sina, cosa) = occt_libm::sin_cos(angle);
             let rad = co.ref_radius();
             let mut vcalc = v;
             if (v * sina + rad).abs() <= REAL_EPSILON {
@@ -123,10 +124,11 @@ pub fn deriv_and_norm(s: &Surface, u: f64, v: f64) -> Result<(Pnt, Vec3, Vec3, V
             let zcoef = if rad + vcalc * sina < 0.0 { sina } else { -sina };
             let xax = co.x_axis();
             let yax = co.y_axis();
+            let (sin_u, cos_u) = occt_libm::sin_cos(u);
             let mut norm = Vec3::from_dir(co.axis().direction())
                 .multiplied(zcoef)
-                .added(&Vec3::from_dir(xax.direction()).multiplied(cosa * u.cos()))
-                .added(&Vec3::from_dir(yax.direction()).multiplied(cosa * u.sin()));
+                .added(&Vec3::from_dir(xax.direction()).multiplied(cosa * cos_u))
+                .added(&Vec3::from_dir(yax.direction()).multiplied(cosa * sin_u));
             if !co.direct() {
                 norm.reverse();
             }
@@ -169,8 +171,9 @@ pub fn norm_and_dn(s: &Surface, u: f64, v: f64) -> Result<(Pnt, Vec3, Vec3, Vec3
             let yax = cy.y_axis();
             let xdir = Vec3::from_dir(xax.direction());
             let ydir = Vec3::from_dir(yax.direction());
-            let mut norm = xdir.multiplied(u.cos()).added(&ydir.multiplied(u.sin()));
-            let mut dnu = xdir.multiplied(-u.sin()).added(&ydir.multiplied(u.cos()));
+            let (sin_u, cos_u) = occt_libm::sin_cos(u);
+            let mut norm = xdir.multiplied(cos_u).added(&ydir.multiplied(sin_u));
+            let mut dnu = xdir.multiplied(-sin_u).added(&ydir.multiplied(cos_u));
             if !cy.direct() {
                 norm.reverse();
                 dnu.reverse();
@@ -181,8 +184,7 @@ pub fn norm_and_dn(s: &Surface, u: f64, v: f64) -> Result<(Pnt, Vec3, Vec3, Vec3
             let co = s.cone()?;
             let p = elslib::cone_value(u, v, co.position(), co.ref_radius(), co.semi_angle());
             let angle = co.semi_angle();
-            let sina = angle.sin();
-            let cosa = angle.cos();
+            let (sina, cosa) = occt_libm::sin_cos(angle);
             let rad = co.ref_radius();
             let mut vcalc = v;
             if (v * sina + rad).abs() <= REAL_EPSILON {
@@ -194,11 +196,12 @@ pub fn norm_and_dn(s: &Surface, u: f64, v: f64) -> Result<(Pnt, Vec3, Vec3, Vec3
             let yax = co.y_axis();
             let xdir = Vec3::from_dir(xax.direction());
             let ydir = Vec3::from_dir(yax.direction());
+            let (sin_u, cos_u) = occt_libm::sin_cos(u);
             let mut norm = Vec3::from_dir(co.axis().direction())
                 .multiplied(zcoef)
-                .added(&xdir.multiplied(cosa * u.cos()))
-                .added(&ydir.multiplied(cosa * u.sin()));
-            let mut dnu = xdir.multiplied(-cosa * u.sin()).added(&ydir.multiplied(cosa * u.cos()));
+                .added(&xdir.multiplied(cosa * cos_u))
+                .added(&ydir.multiplied(cosa * sin_u));
+            let mut dnu = xdir.multiplied(-cosa * sin_u).added(&ydir.multiplied(cosa * cos_u));
             if !co.direct() {
                 norm.reverse();
                 dnu.reverse();

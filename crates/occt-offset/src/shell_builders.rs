@@ -1699,8 +1699,9 @@ pub(crate) fn detect_revolved(shape: &Shape, tol: f64) -> Option<RevolvedInfo> {
                 let sign = if c_dir.dot(&ax_dir) >= 0.0 { 1.0 } else { -1.0 };
                 let z_ref = Vec3::from_points(&ax_loc, cone.location()).dot(&ax_dir);
                 let r_at = |z: f64| -> f64 {
-                    let v = (z - z_ref) * sign / cone.semi_angle().cos();
-                    (cone.ref_radius() + v * cone.semi_angle().sin()).abs()
+                    let (sin_a, cos_a) = occt_libm::sin_cos(cone.semi_angle());
+                    let v = (z - z_ref) * sign / cos_a;
+                    (cone.ref_radius() + v * sin_a).abs()
                 };
                 let p0 = Pt::new(r_at(z_min), z_min);
                 let p1 = Pt::new(r_at(z_max), z_max);
@@ -3006,7 +3007,8 @@ pub(crate) fn offset_convex_polyhedron_arc(
         let mut best_max_dot = f64::INFINITY;
         for step in 0..72 {
             let ang = (step as f64) * PI / 72.0;
-            let cand = fx.multiplied(ang.cos()).added(&fy.multiplied(ang.sin()));
+            let (s, c) = occt_libm::sin_cos(ang);
+            let cand = fx.multiplied(c).added(&fy.multiplied(s));
             let md = ordered
                 .iter()
                 .map(|&fi| polys[fi].0.dot(&cand).abs())
@@ -3247,10 +3249,11 @@ fn make_enlarged_offset_face(
         Surface::Cone(cone) => {
             let ax = cone.position();
             let v = Vec3::from_points(ax.location(), &center);
-            let vc = v.dot(&Vec3::from_dir(ax.direction())) / cone.semi_angle().cos();
-            let v_apex = -cone.ref_radius() / cone.semi_angle().sin();
+            let (sin_a, cos_a) = occt_libm::sin_cos(cone.semi_angle());
+            let vc = v.dot(&Vec3::from_dir(ax.direction())) / cos_a;
+            let v_apex = -cone.ref_radius() / sin_a;
             let (mut v0, mut v1) = (vc - span, vc + span);
-            if cone.semi_angle().sin().abs() > 1e-9 {
+            if sin_a.abs() > 1e-9 {
                 if v_apex > v0 && v_apex < v1 {
                     if vc >= v_apex {
                         v0 = v_apex + tol * 10.0;
@@ -3307,7 +3310,8 @@ fn signed_dist_analytic_face(p: Pnt, orig_face: &Face) -> Option<f64> {
             let z = v.dot(&ax);
             let r = v.subtracted(&ax.multiplied(z)).magnitude();
             let a = cone.semi_angle();
-            (r - cone.ref_radius()) * a.cos() - z * a.sin()
+            let (sin_a, cos_a) = occt_libm::sin_cos(a);
+            (r - cone.ref_radius()) * cos_a - z * sin_a
         }
         Surface::Torus(tor) => {
             let v = Vec3::from_points(tor.location(), &p);

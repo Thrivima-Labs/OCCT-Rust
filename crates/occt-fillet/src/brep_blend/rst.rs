@@ -161,7 +161,7 @@ impl RstRstConstRad {
     }
 
     pub fn get_minimal_norm(&self) -> f64 {
-        self.ray.abs() * self.minang.sin().abs()
+        self.ray.abs() * occt_libm::sin(self.minang).abs()
     }
 }
 

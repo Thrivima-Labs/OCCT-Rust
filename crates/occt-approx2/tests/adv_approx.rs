@@ -25,9 +25,9 @@ impl Fn {
             1 => {
                 let x = b * t + c;
                 match order {
-                    0 => a * x.sin(),
-                    1 => a * b * x.cos(),
-                    _ => -a * b * b * x.sin(),
+                    0 => a * occt_libm::sin(x),
+                    1 => a * b * occt_libm::cos(x),
+                    _ => -a * b * b * occt_libm::sin(x),
                 }
             }
             2 => {
@@ -77,7 +77,7 @@ impl Fn {
                 }
             }
             _ => {
-                let th = (b * (t - c)).tanh();
+                let th = occt_libm::tanh(b * (t - c));
                 match order {
                     0 => a * th + e * t,
                     1 => a * b * (1.0 - th * th) + e,

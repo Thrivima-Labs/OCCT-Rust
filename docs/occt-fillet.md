@@ -117,7 +117,13 @@ closed form or an independent quadrature, not against OCCT.
 | `chfi3d/closed_skin.rs` | The blend round a closed smooth rim through places and speeds of the ball, with more sections only where it is still off | `tests/round_on_a_slope.rs` |
 | `chfi3d/merged_walls.rs` | Joins the flush pieces of a flat wall that a blend ends at, then tries again | `tests/post_in_a_wall.rs` |
 | `chfi3d/corner_network` | Also: rounds of several radii at one corner, rounds that fade out together in one point, and two rounds in an inner (concave) corner | `tests/uneven_corners.rs`, `tests/hard_shapes.rs`, `tests/post_in_a_wall.rs` |
+| `chfi3d/corner_network/pivot.rs` | Edges at whose rounded corner the ball fits exactly and turns on the spot: the round there is a triangle of the ball itself | `tests/rounds_in_any_order.rs` |
+| `chfi3d/turned_end.rs` | A wider round under a flat top whose edges were rounded before: the earlier rounds go around it as a quarter torus, as in the other order | `tests/rounds_in_any_order.rs` |
+| `chfi3d/earlier_rounds.rs` | Wide rounds that run over an earlier narrower one: takes that one back, makes the wide ones, and makes it again | `tests/rounds_in_any_order.rs` |
+| `chfi3d/closed_skin.rs`, `rolling_ball.rs` (`open_round_skin`) | A round along one open edge between curved walls, with its knots where the ball crosses the walls' knot lines | none of its own yet |
 
+- **An earlier round** is only taken back if rounding the sharp solid again gives the part as it came (the volumes agree
+  to 1e-9). A cylinder of the design that is no round stays.
 - **Corner style.** Where three convex edges meet one sharp inside edge, `MakeFillet::set_corner_style` chooses between
   the mitre (the default) and the corner rolled by the ball (`tests/corner_style.rs`).
 - **A blend wider than its rim is round** is refused, however little it is too wide: one of its edges would run back
@@ -126,8 +132,7 @@ closed form or an independent quadrature, not against OCCT.
 
 **Known gaps:**
 
+- A round along a cylinder's end is refused where the cylinder's seam crosses the middle of that edge.
 - A corner where convex and concave rounds mix, as at every edge of a stepped block, is refused.
 - A round is refused where a corner takes away a whole short piece of its edge, such as the bit between a cylinder's
   seam and a wall close by.
-- `tests/wave2_fillets.rs`: `case2_drafted_cross` and `case2b_drafted_cross_bspline_ruled_walls` fail, as they did
-  before these builders.

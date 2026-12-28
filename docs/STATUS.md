@@ -407,7 +407,7 @@ fills under a slide, turn or screw, data-driven: `sweep_solid(tool, &Motion, t0,
 
 - occt-check: not ported: BRepAlgoAPI_Check (needs booleans), ValidateEdge exact method (needs GeomLib_CheckCurveOnSurface), parallel mode. 13 statuses unreached by goldens. Private helpers to move: LocateExtPC (occt-extrema), ValidateEdge/PrecCurve (BRepLib), checked CurveOnSurface (occt-topo's swallows CurveOnPlane errors), dir_nc (occt-gp).
 
-- occt-extrema: ExtPC::initialized runs SearchOfTolerance once more than OCCT (11 extra D1 evaluations per free-form curve, results unchanged).
+- occt-extrema: ExtPC runs SearchOfTolerance once per free-form curve, OCCT before every projection (11 D1 evaluations each, results unchanged).
 - occt-extrema2 private copies to move: math_GlobOptMin (occt-math), dir_nc (occt-gp), CurveTool accessors (occt-extrema), GCPnts Length (merge with occt-brepbuilder2's).
 
 - occt-approx2: not ported: Approx_CurvlinFunc/CurvilinearParameter (GCPnts lives in occt-brepbuilder2, which depends on this crate: move GCPnts lower first), AppDef_Variational + smoothing forms, rest of GeomLib (Check*, CheckCurveOnSurface, Extend*, IsClosed, NormEstim, Inertia, IsPlanarSurface, Tool, Interpolate, ...), Geom(2d)Convert_ApproxCurve (layering: AdvApprox sits above occt-convert). ResolConstraint is ready to wire into occt-approx's interior constraints. 133 GeomLib SameRange records on offset 2D curves skipped.
@@ -1025,12 +1025,15 @@ refused. The fillet and chamfer builders work on such a copy when their input is
   (`face_face.rs`) also moves an end that stopped on an edge to that vertex, and fills the gap with points on
   both surfaces spaced like the walk's last step, each checked within the snap tolerance (no snap if one is
   not); it keeps the surfaces' own periods across a seam. Common and Cut come out valid and summing to the
-  block (`occt-bop/tests/tangent_tori.rs`). Not yet: the same touch off both faces' seams with the plunge at
-  exactly 180° gives a Common right in volume but with a self-intersecting wire (OCCT passes the check only by
-  raising the vertex tolerance to 2e-3); and now that BRepCheck_Wire analyses free-form pcurves instead of
-  refusing them, the touch where both seams meet does too (the section runs within tolerance along the floor's
-  edge for some 0.05 and the pcurves cross there three times). OCCT gives a self-intersecting wire there as
-  well, with a Common 3e-6 short; ours is 1e-7 off.
+  block (`occt-bop/tests/tangent_tori.rs`). Around such a touch three more things are done: a walk that ends on
+  a closed surface's seam where no other goes on is carried on from the seam's other side
+  (`carry_on_over_seams`; the piece past it can be shorter than the search's mesh); an end is also moved to
+  where the two faces' boundaries cross, found exactly, and a walk that notes both boundaries separately there
+  gets the one point (`gather_at_crossings`); and `exact_section.rs` lays the section up to and into the touch,
+  where its direction comes from the difference of the two second fundamental forms. Where both seams meet, the
+  wire is no longer self-intersecting (OCCT's is, with a Common 3e-6 short). Not yet: where the touch lies
+  within about 0.01 rad beside, not on, the seams of the groove and the blank, and the tori are less than some
+  1e-2 into each other, the Common can still come out empty.
 - inttools (bench/a3): `clean_tangent_zones` (`face_face.rs`), after the walk and before `LineConstructor`. On a
   stretch where the two surfaces are tangent the section runs inside a crescent between the faces' boundary arcs
   that is narrower than the walk's accuracy (about `tol / sin θ` across the curve), so the walk records a

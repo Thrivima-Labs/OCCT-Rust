@@ -315,7 +315,7 @@ pub fn project_cone(cone: &Cone, c: &Elementary) -> Result<Projector> {
             if u < 0.0 {
                 u += 2.0 * PI;
             }
-            let v = z / cone.semi_angle().cos();
+            let v = z / occt_libm::cos(cone.semi_angle());
             let d2d = if zcone.dot(&zcir) > 0.0 { Dir2d::new(1.0, 0.0)? } else { Dir2d::new(-1.0, 0.0)? };
             r.lin = Lin2d::new(Pnt2d::new(u, v), d2d);
             r.done = true;

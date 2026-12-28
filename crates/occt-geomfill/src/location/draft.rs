@@ -84,7 +84,7 @@ impl<'a> FunctionDraft<'a> {
         f: &mut Vector,
     ) -> bool {
         let Ok(c1) = c.d1(param) else { return false };
-        let st = teta.sin();
+        let st = occt_libm::sin(teta);
         f[1] = c1.d1.x() + w * dn.x() * st;
         f[2] = c1.d1.y() + w * dn.y() * st;
         f[3] = c1.d1.z() + w * dn.z() * st;
@@ -101,7 +101,7 @@ impl<'a> FunctionDraft<'a> {
         f: &mut Vector,
     ) -> bool {
         let Ok(c2) = c.d2(param) else { return false };
-        let st = teta.sin();
+        let st = occt_libm::sin(teta);
         f[1] = c2.d2.x() + w * d2n.x() * st;
         f[2] = c2.d2.y() + w * d2n.y() * st;
         f[3] = c2.d2.z() + w * d2n.z() * st;
@@ -109,7 +109,7 @@ impl<'a> FunctionDraft<'a> {
     }
 
     pub fn deriv_tx(&self, dn: &Vec3, teta: f64, d: &mut Matrix) -> bool {
-        let st = teta.sin();
+        let st = occt_libm::sin(teta);
         d[(1, 1)] = dn.x() * st;
         d[(1, 2)] = 0.0;
         d[(1, 3)] = 0.0;
@@ -259,7 +259,8 @@ impl LocationDraft {
                 self.intersec = false;
                 continue;
             };
-            let d = t0.binormal.multiplied(self.my_angle.cos()).added(&t0.normal.multiplied(self.my_angle.sin()));
+            let (s, c) = occt_libm::sin_cos(self.my_angle);
+            let d = t0.binormal.multiplied(c).added(&t0.normal.multiplied(s));
             let lin = Line::new(Ax1::new(p, Dir::from_vec(d)?));
             let ac = GeomAdaptorCurve::new(&Arc::new(Curve::Line(lin)))?;
             let adc = AdCurve::new(CurveAdaptor::Geom(ac))?;
@@ -363,7 +364,8 @@ impl LocationLaw for LocationDraft {
         }
         if self.intersec {
             let surf = self.my_surf.as_ref().unwrap();
-            let d = t0.binormal.multiplied(self.my_angle.cos()).added(&t0.normal.multiplied(self.my_angle.sin()));
+            let (s, c) = occt_libm::sin_cos(self.my_angle);
+            let d = t0.binormal.multiplied(c).added(&t0.normal.multiplied(s));
             let lin = Line::new(Ax1::new(p, Dir::from_vec(d)?));
             let g = GeomAdaptorCurve::new(&Arc::new(Curve::Line(lin)))?;
             let (w0, u0, v0) = self.seed_for_param(param);
@@ -407,7 +409,8 @@ impl LocationLaw for LocationDraft {
         }
         if self.intersec {
             let surf = self.my_surf.as_ref().unwrap();
-            let d = t1.binormal.multiplied(self.my_angle.cos()).added(&t1.normal.multiplied(self.my_angle.sin()));
+            let (s, c) = occt_libm::sin_cos(self.my_angle);
+            let d = t1.binormal.multiplied(c).added(&t1.normal.multiplied(s));
             let lin = Line::new(Ax1::new(c1.p, Dir::from_vec(d)?));
             let g = GeomAdaptorCurve::new(&Arc::new(Curve::Line(lin)))?;
             let (w0, u0, v0) = self.seed_for_param(param);
@@ -471,7 +474,8 @@ impl LocationLaw for LocationDraft {
         }
         if self.intersec {
             let surf = self.my_surf.as_ref().unwrap();
-            let d = t2.binormal.multiplied(self.my_angle.cos()).added(&t2.normal.multiplied(self.my_angle.sin()));
+            let (s, c) = occt_libm::sin_cos(self.my_angle);
+            let d = t2.binormal.multiplied(c).added(&t2.normal.multiplied(s));
             let lin = Line::new(Ax1::new(c2.p, Dir::from_vec(d)?));
             let g = GeomAdaptorCurve::new(&Arc::new(Curve::Line(lin)))?;
             let (w0, u0, v0) = self.seed_for_param(param);

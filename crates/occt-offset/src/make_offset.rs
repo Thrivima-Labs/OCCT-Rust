@@ -3073,7 +3073,7 @@ fn offset_bored_box(
         let m = depth.min(t);
         let e = t - m;
         let phi = (e / t).clamp(-1.0, 1.0).acos();
-        let rho_mouth = r + t * phi.sin();
+        let rho_mouth = r + t * occt_libm::sin(phi);
         let hole_center = info.bore_center.translated(&n_vec.multiplied(-t));
 
         add_rounded_box_faces_with_hole(
@@ -3392,10 +3392,11 @@ fn thick_solid_partial_torus(
     let x_vec = Vec3::from_dir(info.axis.x_direction());
     let y_vec = Vec3::from_dir(info.axis.y_direction());
     for (u, sign) in [(info.u0, -1.0), (info.u1, 1.0)] {
-        let r_hat = x_vec.multiplied(u.cos()).added(&y_vec.multiplied(u.sin()));
+        let (sin_u, cos_u) = occt_libm::sin_cos(u);
+        let r_hat = x_vec.multiplied(cos_u).added(&y_vec.multiplied(sin_u));
         let t_hat = x_vec
-            .multiplied(-u.sin() * sign)
-            .added(&y_vec.multiplied(u.cos() * sign));
+            .multiplied(-sin_u * sign)
+            .added(&y_vec.multiplied(cos_u * sign));
         let cap_center = loc.translated(&r_hat.multiplied(info.major));
         let cap_normal = Dir::from_vec(t_hat).map_err(|_| OffsetError::UnknownError)?;
         let cap_x = Dir::from_vec(r_hat).map_err(|_| OffsetError::UnknownError)?;
@@ -4755,8 +4756,9 @@ fn detect_countersunk_plate(shape: &Shape, tol: f64) -> Option<CountersunkPlateI
                 let sign = if d.dot(&axis_vec) >= 0.0 { 1.0 } else { -1.0 };
                 let z_ref = pt_to_rz(*cone.location()).1;
                 let r_at = |z: f64| -> f64 {
-                    let v = (z - z_ref) * sign / cone.semi_angle().cos();
-                    (cone.ref_radius() + v * cone.semi_angle().sin()).abs()
+                    let (sin_a, cos_a) = occt_libm::sin_cos(cone.semi_angle());
+                    let v = (z - z_ref) * sign / cos_a;
+                    (cone.ref_radius() + v * sin_a).abs()
                 };
                 segs.push((r_at(z0), z0, r_at(z1), z1));
             }

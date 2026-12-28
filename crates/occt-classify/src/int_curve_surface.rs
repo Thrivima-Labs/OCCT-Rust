@@ -745,20 +745,29 @@ impl SurfacePolyhedron {
                             hit_cell = true;
                         }
                     }
-                    // Speculative midpoint seed only if the ray passes near the quad (catches curved silhouettes).
+                    // The ray passes the quad without hitting it: the surface bulges out of the quad, so
+                    // it may still hit that, or touch it. It is looked for from the quad's point nearest to
+                    // the ray. From its middle the way is too far where a cell is long and narrow, such as
+                    // along the crest of a thread that a ray enters at a shallow angle.
                     if !hit_cell {
-                        let mid_p = Pnt::new(
-                            0.25 * (p00.x() + p10.x() + p01.x() + p11.x()),
-                            0.25 * (p00.y() + p10.y() + p01.y() + p11.y()),
-                            0.25 * (p00.z() + p10.z() + p01.z() + p11.z()),
-                        );
-                        let rel = Vec3::from_points(&o, &mid_p);
+                        let lerp = |a: &Pnt, b: &Pnt, x: f64| Pnt(a.xyz().multiplied(1.0 - x) + b.xyz().multiplied(x));
+                        let nearest = |a: &Pnt, b: &Pnt| -> f64 {
+                            let across = |v: Vec3| v - dv.multiplied(v.dot(&dv));
+                            let (e, r) = (across(Vec3::from_points(a, b)), across(Vec3::from_points(a, &o)));
+                            let l2 = e.square_magnitude();
+                            if l2 > 1e-24 { (r.dot(&e) / l2).clamp(0.0, 1.0) } else { 0.5 }
+                        };
+                        let mut x = nearest(&lerp(&p00, &p01, 0.5), &lerp(&p10, &p11, 0.5));
+                        let y = nearest(&lerp(&p00, &p10, x), &lerp(&p01, &p11, x));
+                        x = nearest(&lerp(&p00, &p01, y), &lerp(&p10, &p11, y));
+                        let near = lerp(&lerp(&p00, &p10, x), &lerp(&p01, &p11, x), y);
+                        let rel = Vec3::from_points(&o, &near);
                         let w0 = rel.dot(&dv);
                         if w0 >= t_lo && w0 <= t_hi {
                             let perp2 = (rel.square_magnitude() - w0 * w0).max(0.0);
                             let reach = 0.55 * cell_diag + cd;
                             if perp2 <= reach * reach {
-                                seeds.push((0.5 * (ua + ub), 0.5 * (va + vb), w0, cdu, cdv, cell_diag, false));
+                                seeds.push((ua + x * cdu, va + y * cdv, w0, cdu, cdv, cell_diag, false));
                             }
                         }
                     }

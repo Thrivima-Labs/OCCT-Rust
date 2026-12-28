@@ -1166,7 +1166,7 @@ impl DraftAngle {
                 let z_bot = 0.0;
                 let z_top = info.height;
                 let a = first_spec.angle;
-                let (ca, sa) = (a.cos(), a.sin());
+                let (ca, sa) = (occt_libm::cos(a), occt_libm::sin(a));
                 let zdir = info.frame.zdir;
                 let xdir = info.frame.xdir;
                 let ydir = info.frame.ydir;
@@ -1433,7 +1433,7 @@ fn outward_normal_at_point(face: &Face, p: Pnt) -> Option<Vec3> {
             let mut rad = v.subtracted(&ax.multiplied(v.dot(&ax)));
             rad.normalize().ok()?;
             let a = cone.semi_angle();
-            let mut cn = rad.multiplied(a.cos()).subtracted(&ax.multiplied(a.sin()));
+            let mut cn = rad.multiplied(occt_libm::cos(a)).subtracted(&ax.multiplied(occt_libm::sin(a)));
             if !cone.position().direct() {
                 cn.reverse();
             }
@@ -1485,13 +1485,13 @@ fn draft_plane(n_out: Vec3, p_face: Pnt, spec: &DraftSpec) -> Option<(Vec3, Pnt)
     let a = n_out.dot(&d);
     let b = w.dot(&d);
     let r = (a * a + b * b).sqrt();
-    let s_target = spec.angle.sin();
+    let s_target = occt_libm::sin(spec.angle);
     if r < 1e-9 || s_target.abs() > r + 1e-9 {
         return None;
     }
     let gamma = a.atan2(b);
     let phi = (s_target / r).clamp(-1.0, 1.0).asin() - gamma;
-    let mut n_new = n_out.multiplied(phi.cos()).added(&w.multiplied(phi.sin()));
+    let mut n_new = n_out.multiplied(occt_libm::cos(phi)).added(&w.multiplied(occt_libm::sin(phi)));
     n_new.normalize().ok()?;
     Some((n_new, p_line))
 }
@@ -1693,7 +1693,7 @@ fn build_drafted_frustum_solid(
                 } else {
                     let semi = ((rt - rb) / dz).atan();
                     let cone = ConicalSurface::new(ax3, semi, rb).ok()?;
-                    (Arc::new(Surface::Cone(cone)), 0.0, dz / semi.cos())
+                    (Arc::new(Surface::Cone(cone)), 0.0, dz / occt_libm::cos(semi))
                 };
                 let mf = MakeFace::surface_bounds(&surf, u_lo, u_hi, v0, v1, tol).ok()?;
                 let mut f = mf.face_result().ok()?.clone();
@@ -1846,10 +1846,10 @@ fn make_enlarged_surface_face(
         Surface::Cone(cone) => {
             let ax = cone.position();
             let v = Vec3::from_points(ax.location(), &center);
-            let vc = v.dot(&Vec3::from_dir(ax.direction())) / cone.semi_angle().cos();
-            let v_apex = -cone.ref_radius() / cone.semi_angle().sin();
+            let vc = v.dot(&Vec3::from_dir(ax.direction())) / occt_libm::cos(cone.semi_angle());
+            let v_apex = -cone.ref_radius() / occt_libm::sin(cone.semi_angle());
             let (mut v0, mut v1) = (vc - span, vc + span);
-            if cone.semi_angle().sin().abs() > 1e-9 && v_apex > v0 && v_apex < v1 {
+            if occt_libm::sin(cone.semi_angle()).abs() > 1e-9 && v_apex > v0 && v_apex < v1 {
                 if vc >= v_apex {
                     v0 = v_apex + tol * 10.0;
                 } else {
@@ -1901,7 +1901,7 @@ fn signed_dist_surface(p: Pnt, surf: &Arc<Surface>, ori: Orientation) -> Option<
             let z = v.dot(&ax);
             let r = v.subtracted(&ax.multiplied(z)).magnitude();
             let a = cone.semi_angle();
-            (r - cone.ref_radius()) * a.cos() - z * a.sin()
+            (r - cone.ref_radius()) * occt_libm::cos(a) - z * occt_libm::sin(a)
         }
         Surface::Sphere(sph) => p.distance(sph.location()) - sph.radius(),
         Surface::Torus(tor) => {

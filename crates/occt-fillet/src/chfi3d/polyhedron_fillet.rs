@@ -728,7 +728,7 @@ fn build_convex_polyhedron_from_planes(
         let mut best_max_lat = f64::INFINITY;
         for step in 0..16 {
             let ang = PI * (step as f64 / 16.0);
-            let cand = b1.scaled(ang.cos()).added(&b2.scaled(ang.sin()));
+            let cand = b1.scaled(occt_libm::cos(ang)).added(&b2.scaled(occt_libm::sin(ang)));
             let max_lat = ring_faces
                 .iter()
                 .map(|&fi| k_faces[fi].normal.dot(&cand).abs())
@@ -834,7 +834,7 @@ fn build_spherical_corner_patch(
     let mut best_max_lat = f64::INFINITY;
     for step in 0..16 {
         let ang = PI * (step as f64 / 16.0);
-        let cand = b1.scaled(ang.cos()).added(&b2.scaled(ang.sin()));
+        let cand = b1.scaled(occt_libm::cos(ang)).added(&b2.scaled(occt_libm::sin(ang)));
         let max_lat = normals
             .iter()
             .map(|n| n.dot(&cand).abs())
@@ -2955,10 +2955,10 @@ impl InsetSeg {
         match *self {
             Self::Line { a, .. } => a,
             Self::ConvexArc { center, rho, a0, .. } => {
-                (center.0 + rho * a0.cos(), center.1 + rho * a0.sin())
+                (center.0 + rho * occt_libm::cos(a0), center.1 + rho * occt_libm::sin(a0))
             }
             Self::ConcaveArc { center, u_hi, .. } => {
-                (center.0 + r * u_hi.cos(), center.1 + r * u_hi.sin())
+                (center.0 + r * occt_libm::cos(u_hi), center.1 + r * occt_libm::sin(u_hi))
             }
         }
     }
@@ -2967,10 +2967,10 @@ impl InsetSeg {
         match *self {
             Self::Line { b, .. } => b,
             Self::ConvexArc { center, rho, a1, .. } => {
-                (center.0 + rho * a1.cos(), center.1 + rho * a1.sin())
+                (center.0 + rho * occt_libm::cos(a1), center.1 + rho * occt_libm::sin(a1))
             }
             Self::ConcaveArc { center, u_lo, .. } => {
-                (center.0 + r * u_lo.cos(), center.1 + r * u_lo.sin())
+                (center.0 + r * occt_libm::cos(u_lo), center.1 + r * occt_libm::sin(u_lo))
             }
         }
     }
@@ -2978,16 +2978,16 @@ impl InsetSeg {
     fn start_normal(&self) -> (f64, f64) {
         match *self {
             Self::Line { n_out, .. } => n_out,
-            Self::ConvexArc { a0, .. } => (a0.cos(), a0.sin()),
-            Self::ConcaveArc { u_hi, .. } => (-u_hi.cos(), -u_hi.sin()),
+            Self::ConvexArc { a0, .. } => (occt_libm::cos(a0), occt_libm::sin(a0)),
+            Self::ConcaveArc { u_hi, .. } => (-occt_libm::cos(u_hi), -occt_libm::sin(u_hi)),
         }
     }
 
     fn end_normal(&self) -> (f64, f64) {
         match *self {
             Self::Line { n_out, .. } => n_out,
-            Self::ConvexArc { a1, .. } => (a1.cos(), a1.sin()),
-            Self::ConcaveArc { u_lo, .. } => (-u_lo.cos(), -u_lo.sin()),
+            Self::ConvexArc { a1, .. } => (occt_libm::cos(a1), occt_libm::sin(a1)),
+            Self::ConcaveArc { u_lo, .. } => (-occt_libm::cos(u_lo), -occt_libm::sin(u_lo)),
         }
     }
 }
@@ -3234,7 +3234,7 @@ fn build_minkowski_prism_brep(
                 let r_out = rho + r;
                 let a0_pos = a0.rem_euclid(2.0 * PI);
                 let a1_pos = a0_pos + (a1 - a0);
-                let p_xy = |rad: f64, ang: f64| (center.0 + rad * ang.cos(), center.1 + rad * ang.sin());
+                let p_xy = |rad: f64, ang: f64| (center.0 + rad * occt_libm::cos(ang), center.1 + rad * occt_libm::sin(ang));
 
                 let circ_z = |rad: f64, z: f64| -> Result<Arc<Curve>> {
                     let c = Circ::new(Ax2::new(pt3(center, z), z_dir, x_dir)?, rad)?;
@@ -3278,8 +3278,8 @@ fn build_minkowski_prism_brep(
                 bot_cap_edges.push(e_cap_bot.clone());
 
                 // Top torus patch (R_maj = rho, r_min = r, u ∈ [a0_pos, a1_pos], v ∈ [0, PI/2])
-                let (_, _, e_m0_t) = make_meridian_arc(&mut mb, p_xy(rho, a0_pos), (a0_pos.cos(), a0_pos.sin()), true)?;
-                let (_, _, e_m1_t) = make_meridian_arc(&mut mb, p_xy(rho, a1_pos), (a1_pos.cos(), a1_pos.sin()), true)?;
+                let (_, _, e_m0_t) = make_meridian_arc(&mut mb, p_xy(rho, a0_pos), (occt_libm::cos(a0_pos), occt_libm::sin(a0_pos)), true)?;
+                let (_, _, e_m1_t) = make_meridian_arc(&mut mb, p_xy(rho, a1_pos), (occt_libm::cos(a1_pos), occt_libm::sin(a1_pos)), true)?;
                 {
                     let ax3 = Ax3::new(pt3(center, z_top), z_dir, x_dir)?;
                     let hs = Arc::new(Surface::Torus(ToroidalSurface::new(ax3, rho, r)?));
@@ -3298,8 +3298,8 @@ fn build_minkowski_prism_brep(
                 }
 
                 // Bottom torus patch (u ∈ [a0_pos, a1_pos], v ∈ [-PI/2, 0])
-                let (_, _, e_m0_b) = make_meridian_arc(&mut mb, p_xy(rho, a0_pos), (a0_pos.cos(), a0_pos.sin()), false)?;
-                let (_, _, e_m1_b) = make_meridian_arc(&mut mb, p_xy(rho, a1_pos), (a1_pos.cos(), a1_pos.sin()), false)?;
+                let (_, _, e_m0_b) = make_meridian_arc(&mut mb, p_xy(rho, a0_pos), (occt_libm::cos(a0_pos), occt_libm::sin(a0_pos)), false)?;
+                let (_, _, e_m1_b) = make_meridian_arc(&mut mb, p_xy(rho, a1_pos), (occt_libm::cos(a1_pos), occt_libm::sin(a1_pos)), false)?;
                 {
                     let ax3 = Ax3::new(pt3(center, z_bot), z_dir, x_dir)?;
                     let hs = Arc::new(Surface::Torus(ToroidalSurface::new(ax3, rho, r)?));
@@ -3325,7 +3325,7 @@ fn build_minkowski_prism_brep(
                 // - Bottom horn torus: `u ∈ [u_lo, u_hi]`, `v ∈ [PI, 3*PI/2]` (degenerated edge at `v = PI` = `(center, z_bot)`!)
                 let u_a = u_lo.rem_euclid(2.0 * PI);
                 let u_b = u_a + (u_hi - u_lo);
-                let p_xy = |ang: f64| (center.0 + r * ang.cos(), center.1 + r * ang.sin());
+                let p_xy = |ang: f64| (center.0 + r * occt_libm::cos(ang), center.1 + r * occt_libm::sin(ang));
                 let circ_z = |z: f64| -> Result<Arc<Curve>> {
                     let c = Circ::new(Ax2::new(pt3(center, z), z_dir, x_dir)?, r)?;
                     Ok(Arc::new(Curve::Circle(Circle::from_circ(&c))))
@@ -3345,8 +3345,8 @@ fn build_minkowski_prism_brep(
                 // Top horn torus (`v ∈ [PI/2, PI]`):
                 // At `u = u_a`, `n_out = (-cos u_a, -sin u_a)`: `make_meridian_arc(p_xy(u_a), n_out, true)`
                 // goes from `(center, z_top)` (`v=PI`) up to `(p_xy(u_a), z1)` (`v=PI/2`)!
-                let (_, _, e_ma_t) = make_meridian_arc(&mut mb, p_xy(u_a), (-u_a.cos(), -u_a.sin()), true)?;
-                let (_, _, e_mb_t) = make_meridian_arc(&mut mb, p_xy(u_b), (-u_b.cos(), -u_b.sin()), true)?;
+                let (_, _, e_ma_t) = make_meridian_arc(&mut mb, p_xy(u_a), (-occt_libm::cos(u_a), -occt_libm::sin(u_a)), true)?;
+                let (_, _, e_mb_t) = make_meridian_arc(&mut mb, p_xy(u_b), (-occt_libm::cos(u_b), -occt_libm::sin(u_b)), true)?;
                 let i_apex_t = mb.vertex(pt3(center, z_top));
                 let e_deg_t = make_degen(&mb, i_apex_t)?;
                 {
@@ -3382,8 +3382,8 @@ fn build_minkowski_prism_brep(
                 // Bottom horn torus (`v ∈ [PI, 3*PI/2]`):
                 // `make_meridian_arc(p_xy(u_a), n_out, false)` runs from `(p_xy(u_a), z0)` (`v=3*PI/2`)
                 // up to `(center, z_bot)` (`v=PI`)!
-                let (_, _, e_ma_b) = make_meridian_arc(&mut mb, p_xy(u_a), (-u_a.cos(), -u_a.sin()), false)?;
-                let (_, _, e_mb_b) = make_meridian_arc(&mut mb, p_xy(u_b), (-u_b.cos(), -u_b.sin()), false)?;
+                let (_, _, e_ma_b) = make_meridian_arc(&mut mb, p_xy(u_a), (-occt_libm::cos(u_a), -occt_libm::sin(u_a)), false)?;
+                let (_, _, e_mb_b) = make_meridian_arc(&mut mb, p_xy(u_b), (-occt_libm::cos(u_b), -occt_libm::sin(u_b)), false)?;
                 let i_apex_b = mb.vertex(pt3(center, z_bot));
                 let e_deg_b = make_degen(&mb, i_apex_b)?;
                 {
@@ -3499,7 +3499,7 @@ fn build_minkowski_prism_brep(
             let mut best_lat = f64::INFINITY;
             for step in 0..16 {
                 let ang = PI * (step as f64 / 16.0);
-                let cand = b1.scaled(ang.cos()).added(&b2.scaled(ang.sin()));
+                let cand = b1.scaled(occt_libm::cos(ang)).added(&b2.scaled(occt_libm::sin(ang)));
                 let ml = n1.dot(&cand).abs().max(n2.dot(&cand).abs()).max(n_cap.dot(&cand).abs());
                 if ml < best_lat {
                     best_lat = ml;

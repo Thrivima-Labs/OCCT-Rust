@@ -1106,7 +1106,7 @@ fn fillet_faces_unplaced(solid: &Shape, face_a: &Face, face_b: &Face, radius: f6
 #[allow(dead_code)]
 pub(crate) fn hartmann_g2_center_radius(c: f64, alpha: f64, d: f64) -> f64 {
     let half = 0.5 * alpha;
-    let factor = d * half.sin().powi(2) / half.cos();
+    let factor = d * occt_libm::sin(half).powi(2) / occt_libm::cos(half);
     factor * c * (3.0 * c + 5.0).powi(2) / (8.0 * (c + 1.0) * (c + 2.0))
 }
 
@@ -1116,7 +1116,7 @@ pub(crate) fn solve_hartmann_g2_c(alpha: f64, d: f64, center: f64) -> Result<f64
         return Err(Error::Domain("fillet_g2 center radius must be positive"));
     }
     let half = 0.5 * alpha;
-    let factor = d * half.sin().powi(2) / half.cos();
+    let factor = d * occt_libm::sin(half).powi(2) / occt_libm::cos(half);
     if !factor.is_finite() || factor <= 1e-12 {
         return Err(Error::Domain("degenerate dihedral angle in fillet_g2"));
     }
@@ -2219,7 +2219,7 @@ fn build_orthogonal_setback_corner(
             [s, r * a, r * b]
         } else {
             let th = v * (0.5 * PI);
-            [s, r * (1.0 - th.cos()), r * (1.0 - th.sin())]
+            [s, r * (1.0 - occt_libm::cos(th)), r * (1.0 - occt_libm::sin(th))]
         };
         proj2(pt)
     };
@@ -2976,7 +2976,7 @@ fn try_fillet_g2_plane_sphere(
 
     // Extend angular sweep past both ends so end-plane cuts trim the revolved solid cleanly.
     let ext = (0.35_f64).min(0.45 * (TAU - ang_end));
-    let (s_ext, c_ext) = (-ext).sin_cos();
+    let (s_ext, c_ext) = occt_libm::sin_cos(-ext);
     let r0 = r_start.scaled(c_ext).added(&y_ref.scaled(s_ext));
     let sweep = ang_end + 2.0 * ext;
 

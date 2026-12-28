@@ -111,13 +111,14 @@ pub fn make_ch_asym_pln_con(
         }
     } else {
         let dis1;
-        move_dist = dis_arg * ang_con.cos();
+        let (sin_con, cos_con) = occt_libm::sin_cos(ang_con);
+        move_dist = dis_arg * cos_con;
         if ouvert {
             let mut sa = ang_con.abs() + angle;
             if (FRAC_PI_2 - sa) < precision::confusion() {
                 return Ok(false);
             }
-            dis1 = move_dist * sa.tan() - dis_arg * ang_con.sin().abs();
+            dis1 = move_dist * sa.tan() - dis_arg * sin_con.abs();
             if !dedans {
                 sa = -sa;
             }
@@ -126,9 +127,9 @@ pub fn make_ch_asym_pln_con(
             let mut sa = ang_con.abs() - angle;
             if sa.abs() < precision::confusion() {
                 iscylinder = true;
-                dis1 = dis_arg * ang_con.sin().abs();
+                dis1 = dis_arg * sin_con.abs();
             } else {
-                dis1 = dis_arg * ang_con.sin().abs() - move_dist * sa.tan();
+                dis1 = dis_arg * sin_con.abs() - move_dist * sa.tan();
             }
             if sa > precision::confusion() {
                 is_con_par = true;
@@ -152,9 +153,9 @@ pub fn make_ch_asym_pln_con(
         }
 
         dis = if ouvert {
-            dis1 + dis_arg * ang_con.sin().abs()
+            dis1 + dis_arg * sin_con.abs()
         } else {
-            dis1 - dis_arg * ang_con.sin().abs()
+            dis1 - dis_arg * sin_con.abs()
         };
     }
 

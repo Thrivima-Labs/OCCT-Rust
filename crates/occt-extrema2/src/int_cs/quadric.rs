@@ -125,7 +125,7 @@ impl Quadric {
         self.lin.set_position(*self.ax3.axis());
         self.prm1 = c.ref_radius();
         self.prm2 = c.semi_angle();
-        self.prm3 = self.prm2.cos();
+        self.prm3 = occt_libm::cos(self.prm2);
         self.prm4 = 0.0;
     }
     pub fn set_torus(&mut self, t: &Torus) {

@@ -24,6 +24,7 @@ pub mod curve;
 pub mod edge_edge;
 pub mod edge_face;
 pub mod error;
+pub(crate) mod exact_section;
 pub mod face_face;
 pub mod fclass2d;
 pub(crate) mod helpers;

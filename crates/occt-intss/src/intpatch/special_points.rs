@@ -501,7 +501,7 @@ pub fn get_tangent_to_int_line_for_cone(semi_angle: f64, pln_normal: &XYZ, resul
         }
         return 0;
     }
-    let mut discr = pln_normal.z() / semi_angle.sin();
+    let mut discr = pln_normal.z() / occt_libm::sin(semi_angle);
     discr = 1.0 - discr * discr;
     if discr.abs() < null_tol {
         result[0] = get_tangent(semi_angle, -b / a);
@@ -534,7 +534,7 @@ pub fn add_singular_pole(
         vquad = FRAC_PI_2.copysign(vquad);
     } else if qtype == SurfaceType::Cone {
         let co = q_surf.cone()?;
-        vquad = -co.ref_radius() / co.semi_angle().sin();
+        vquad = -co.ref_radius() / occt_libm::sin(co.semi_angle());
     } else {
         return Err(Error::TypeMismatch("IntPatch_SpecialPoints::AddSingularPole(), Unsupported quadric with Pole"));
     }

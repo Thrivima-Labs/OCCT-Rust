@@ -678,8 +678,8 @@ impl<'a> Sweep<'a> {
                         self.s_error = err_cone;
                         let axis = Ax3::new(centre0, Dir::from_vec(dir_vec)?, Dir::from_vec(n)?)?;
                         let cs = ConicalSurface::new(axis, angle, c_0.radius())?;
-                        v_first = self.first / angle.cos();
-                        v_last = self.last / angle.cos();
+                        v_first = self.first / occt_libm::cos(angle);
+                        v_last = self.last / occt_libm::cos(angle);
                         u_first = ac_0.first_parameter();
                         u_last = ac_0.last_parameter();
                         let s_tmp = Surface::Cone(cs);

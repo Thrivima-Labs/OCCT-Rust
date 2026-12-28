@@ -258,8 +258,7 @@ fn poly_section_d0(
     poles: &mut [Pnt],
 ) {
     let bh = poly_bh_matrix();
-    let cos_b = angle.cos();
-    let sin_b = angle.sin();
+    let (sin_b, cos_b) = occt_libm::sin_cos(angle);
     let v1 = Vec3::from_points(center, first_pnt);
     let v2 = dir.crossed(&v1);
     let beta = angle / 2.0;
@@ -310,8 +309,7 @@ fn poly_section_d1(
     d_poles: &mut [Vec3],
 ) {
     let bh = poly_bh_matrix();
-    let cos_b = angle.cos();
-    let sin_b = angle.sin();
+    let (sin_b, cos_b) = occt_libm::sin_cos(angle);
     let v1 = Vec3::from_points(center, first_pnt);
     let v2 = dir.crossed(&v1);
     let beta = angle / 2.0;
@@ -384,8 +382,7 @@ fn poly_section_d2(
     d2_poles: &mut [Vec3],
 ) {
     let bh = poly_bh_matrix();
-    let cos_b = angle.cos();
-    let sin_b = angle.sin();
+    let (sin_b, cos_b) = occt_libm::sin_cos(angle);
     let v1 = Vec3::from_points(center, first_pnt);
     let v2 = dir.crossed(&v1);
     let beta = angle / 2.0;
@@ -565,8 +562,7 @@ fn quasi_section_d1(
     let mut v1 = Vec3::from_points(center, first_pnt);
     let mut rot = Mat::default();
     let _ = rot.set_rotation(dir.xyz(), angle / 2.0);
-    let sina = (angle / 2.0).sin();
-    let cosa = (angle / 2.0).cos();
+    let (sina, cosa) = occt_libm::sin_cos(angle / 2.0);
     let mut d = Mat::default();
     d.set_cross(dir.xyz());
     let mut d_prim = Mat::default();
@@ -695,8 +691,7 @@ fn quasi_section_d2(
     let mut v1 = Vec3::from_points(center, first_pnt);
     let mut rot = Mat::default();
     let _ = rot.set_rotation(dir.xyz(), angle / 2.0);
-    let sina = (angle / 2.0).sin();
-    let cosa = (angle / 2.0).cos();
+    let (sina, cosa) = occt_libm::sin_cos(angle / 2.0);
     let mut d = Mat::default();
     d.set_cross(dir.xyz());
     let mut d_prim = Mat::default();
@@ -925,13 +920,12 @@ pub(crate) fn get_circle(
             weights[upp] = 1.0;
             let np2 = nplan.crossed(ns1);
             let alpha = angle / (nb_span as f64);
-            let cosas2 = (alpha / 2.0).cos();
+            let cosas2 = occt_libm::cos(alpha / 2.0);
 
             for i in 1..nb_span {
                 let jj = 2 * i;
                 let lambda = (i as f64) * alpha;
-                let cosa = lambda.cos();
-                let sina = lambda.sin();
+                let (sina, cosa) = occt_libm::sin_cos(lambda);
                 let temp = crate::blend_func::corde::set_linear_form_2(cosa - 1.0, *ns1, sina, np2);
                 poles[jj] = Pnt::from_xyz(pts1.xyz().added(temp.xyz().multiplied(rayon)));
                 weights[jj] = 1.0;
@@ -1013,14 +1007,12 @@ pub(crate) fn get_circle_d1(
             let np2 = nplan.crossed(ns1);
             let dnp2 = dnplan.crossed(ns1).added(&nplan.crossed(dn1w));
             let alpha = angle / (nb_span as f64);
-            let cosas2 = (alpha / 2.0).cos();
-            let sinas2 = (alpha / 2.0).sin();
+            let (sinas2, cosas2) = occt_libm::sin_cos(alpha / 2.0);
 
             for i in 1..nb_span {
                 let jj = 2 * i;
                 let lambda = (i as f64) * alpha;
-                let c = lambda.cos();
-                let s = lambda.sin();
+                let (s, c) = occt_libm::sin_cos(lambda);
                 let temp = crate::blend_func::corde::set_linear_form_2(c - 1.0, *ns1, s, np2);
                 poles[jj] = Pnt::from_xyz(pts1.xyz().added(temp.xyz().multiplied(rayon)));
 
@@ -1165,14 +1157,12 @@ pub(crate) fn get_circle_d2(
             d2np2 = d2np2.added(&dnplan.crossed(dn1w).multiplied(2.0));
 
             let alpha = angle / (nb_span as f64);
-            let cosas2 = (alpha / 2.0).cos();
-            let sinas2 = (alpha / 2.0).sin();
+            let (sinas2, cosas2) = occt_libm::sin_cos(alpha / 2.0);
 
             for i in 1..nb_span {
                 let jj = 2 * i;
                 let lambda = (i as f64) * alpha;
-                let c = lambda.cos();
-                let s = lambda.sin();
+                let (s, c) = occt_libm::sin_cos(lambda);
                 let temp = crate::blend_func::corde::set_linear_form_2(c - 1.0, *ns1, s, np2);
                 poles[jj] = Pnt::from_xyz(pts1.xyz().added(temp.xyz().multiplied(rayon)));
 

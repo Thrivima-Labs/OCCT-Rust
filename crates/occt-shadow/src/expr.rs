@@ -173,8 +173,8 @@ impl<'a> Parser<'a> {
                 }
                 self.pos += 1;
                 match ident.as_str() {
-                    "sin" => arg.sin(),
-                    "cos" => arg.cos(),
+                    "sin" => occt_libm::sin(arg),
+                    "cos" => occt_libm::cos(arg),
                     "tan" => arg.tan(),
                     "sqrt" => arg.sqrt(),
                     "abs" => arg.abs(),

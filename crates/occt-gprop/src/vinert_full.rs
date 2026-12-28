@@ -38,9 +38,15 @@
 //! The same integration gives a shell's surface properties (`Kind::Surface`: the area element
 //! `|N|` in place of the cone's).
 
-use occt_gp::{precision, Mat, Pnt, XYZ};
+use std::collections::HashMap;
+
+use occt_gp::{precision, Mat, Pnt, Pnt2d, XYZ};
 use occt_math::integration::{kronrod_points_and_weights, ordered_gauss_points_and_weights};
 use occt_math::vector::Vector;
+
+use occt_topo::top_abs::Orientation;
+use occt_topo::topods::Vertex;
+use occt_topo::{brep::tool as bt, top_exp};
 
 use crate::domain::Domain;
 use crate::face::{GFace, IsoType};
@@ -272,6 +278,9 @@ fn integrands(kind: Kind, surf: &GFace, p0: Pnt, u: f64, v: f64) -> Result<V> {
     let r = p.xyz() - p0.xyz();
     let f = match kind {
         Kind::Volume => r.dot(n.xyz()),
+        // The boundary of a face with U and V exchanged runs the other way round; the normal makes up
+        // for it above, its length cannot.
+        Kind::Surface if surf.is_exchanged() => -n.magnitude(),
         Kind::Surface => n.magnitude(),
     };
     let (x, y, z) = (r.x, r.y, r.z);
@@ -390,6 +399,133 @@ pub(crate) struct RawFaceProps {
     pub error: f64,
 }
 
+/// The integrals across a face from its first U to the boundary.
+struct Across<'a> {
+    kind: Kind,
+    surf: &'a GFace,
+    p0: Pnt,
+    tol: f64,
+    l: f64,
+    floor: f64,
+}
+
+impl Across<'_> {
+    /// The integral at `v` up to the boundary at `u_max`, times `coeff`, and its error.
+    fn integral(&self, u_max: f64, v: f64, coeff: f64) -> Result<(V, V)> {
+        const MAX_ITER: usize = 1000;
+        let u_tol = 1.0e-9;
+        let (kind, surf, p0) = (self.kind, self.surf, self.p0);
+        let (u_min, _, _, _) = surf.bounds();
+        if u_max - u_min < u_tol || coeff.abs() <= precision::angular() {
+            return Ok(([0.0; N], [0.0; N]));
+        }
+        let u_pieces = surf.u_pieces(u_min, u_max)?;
+        let nb_u = (surf.u_integration_order() / (u_pieces.len() as i32).max(1) + 1)
+            .clamp(MIN_POINTS, MAX_POINTS);
+        let u_rule = Rule::new(nb_u).ok_or(Error::NotDone("Gauss-Kronrod tables"))?;
+        let mut inner = |u: f64| -> Result<(V, V)> {
+            Ok((integrands(kind, surf, p0, u, v)?, [0.0; N]))
+        };
+        let mut val = [0.0; N];
+        let mut err = [0.0; N];
+        for &(a, b, n) in &u_pieces {
+            if b - a < u_tol {
+                continue;
+            }
+            let seed = n.min(SEED_INNER);
+            let floor = self.floor / u_pieces.len() as f64;
+            let (iv, ie) = adaptive(
+                &mut inner,
+                a,
+                b,
+                &u_rule,
+                self.tol,
+                self.l,
+                MAX_ITER,
+                seed,
+                floor,
+            )?;
+            for k in 0..N {
+                val[k] += iv[k];
+                err[k] += ie[k];
+            }
+        }
+        for k in 0..N {
+            val[k] *= coeff;
+            err[k] *= coeff.abs();
+        }
+        Ok((val, err))
+    }
+}
+
+/// The gaps between the pcurves of the face's boundary where two edges meet in a vertex: from
+/// the end of the one to the start of the other.
+///
+/// The integral along the boundary is Green's theorem, which holds for a closed boundary only. The
+/// pcurves of two edges close within the vertex's tolerance, not exactly, and what is missing is the
+/// gap times the whole width of the face: two edges that meet in a vertex of tolerance 1e-4, at the
+/// neck of a plane that nearly touches a torus from inside, left the volume 4e-3 mm³ off. A jump
+/// across the period of a closed surface is not a gap: halfway the surface is far from the vertex.
+fn gaps(surf: &mut GFace, dom: &mut Domain) -> Result<Vec<(Pnt2d, Pnt2d)>> {
+    struct End {
+        vertex: Vertex,
+        at: Pnt2d,
+    }
+    let (mut ends, mut starts) = (Vec::new(), Vec::new());
+    dom.init();
+    while dom.more() {
+        let e = dom.value();
+        if matches!(e.orientation(), Orientation::Forward | Orientation::Reversed) && surf.load_edge(&e) {
+            let (first, last) = top_exp::vertices(&e, true);
+            let (a, b) = (surf.first_parameter(), surf.last_parameter());
+            if !(precision::is_infinite(a) || precision::is_infinite(b)) {
+                starts.push(End { vertex: first, at: surf.d12d(a)?.0 });
+                ends.push(End { vertex: last, at: surf.d12d(b)?.0 });
+            }
+        }
+        dom.next();
+    }
+    let mut pairs = Vec::new();
+    let mut by_vertex: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (j, s) in starts.iter().enumerate() {
+        if !s.vertex.is_null() {
+            by_vertex.entry(s.vertex.tshape_addr()).or_default().push(j);
+        }
+    }
+    for (i, e) in ends.iter().enumerate() {
+        if e.vertex.is_null() {
+            continue;
+        }
+        for &j in by_vertex.get(&e.vertex.tshape_addr()).into_iter().flatten() {
+            if e.vertex.is_same(&starts[j].vertex) {
+                pairs.push((e.at.distance(&starts[j].at), i, j));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut used_end, mut used_start) = (vec![false; ends.len()], vec![false; starts.len()]);
+    let mut out = Vec::new();
+    for (_, i, j) in pairs {
+        if used_end[i] || used_start[j] {
+            continue;
+        }
+        (used_end[i], used_start[j]) = (true, true);
+        let (a, b) = (ends[i].at, starts[j].at);
+        if (b.y() - a.y()).abs() <= precision::angular() {
+            continue;
+        }
+        let tol = 2. * bt::tolerance_vertex(&ends[i].vertex) + precision::confusion();
+        let mid = Pnt2d::new(0.5 * (a.x() + b.x()), 0.5 * (a.y() + b.y()));
+        let p = surf.surface().d0(a.x(), a.y())?;
+        if p.distance(&surf.surface().d0(b.x(), b.y())?) <= tol
+            && p.distance(&surf.surface().d0(mid.x(), mid.y())?) <= tol
+        {
+            out.push((a, b));
+        }
+    }
+    Ok(out)
+}
+
 /// The mass properties of the face `surf` (bounded by `dom`, or natural) by `kind`, about `p0`,
 /// and the largest absolute error of the mass. `l` is the body's length scale.
 ///
@@ -417,8 +553,6 @@ pub(crate) fn face_props(
         0.
     };
     let t_tol = 1.0e-9;
-    let u_tol = 1.0e-9;
-    let (u_min, _, _, _) = surf.bounds();
     let mut value = [0.0; N];
     let mut error = [0.0; N];
     let mut more = match &mut dom {
@@ -450,50 +584,10 @@ pub(crate) fn face_props(
         let surf_ref: &GFace = surf;
         let nb_t = (surf_ref.integration_order() / nb_spans + 1).clamp(MIN_POINTS, MAX_POINTS);
         let t_rule = Rule::new(nb_t).ok_or(Error::NotDone("Gauss-Kronrod tables"))?;
+        let across = Across { kind, surf: surf_ref, p0, tol: 0.1 * tol, l, floor: inner_floor };
         let mut outer = |t: f64| -> Result<(V, V)> {
             let (p2d, v2d) = surf_ref.d12d(t)?;
-            let u_max = p2d.x();
-            let coeff = v2d.y();
-            if u_max - u_min < u_tol || coeff.abs() <= precision::angular() {
-                return Ok(([0.0; N], [0.0; N]));
-            }
-            let vv = p2d.y();
-            let u_pieces = surf_ref.u_pieces(u_min, u_max)?;
-            let nb_u = (surf_ref.u_integration_order() / (u_pieces.len() as i32).max(1) + 1)
-                .clamp(MIN_POINTS, MAX_POINTS);
-            let u_rule = Rule::new(nb_u).ok_or(Error::NotDone("Gauss-Kronrod tables"))?;
-            let mut inner = |u: f64| -> Result<(V, V)> {
-                Ok((integrands(kind, surf_ref, p0, u, vv)?, [0.0; N]))
-            };
-            let mut val = [0.0; N];
-            let mut err = [0.0; N];
-            for &(a, b, n) in &u_pieces {
-                if b - a < u_tol {
-                    continue;
-                }
-                let seed = n.min(SEED_INNER);
-                let floor = inner_floor / u_pieces.len() as f64;
-                let (iv, ie) = adaptive(
-                    &mut inner,
-                    a,
-                    b,
-                    &u_rule,
-                    0.1 * tol,
-                    l,
-                    MAX_ITER,
-                    seed,
-                    floor,
-                )?;
-                for k in 0..N {
-                    val[k] += iv[k];
-                    err[k] += ie[k];
-                }
-            }
-            for k in 0..N {
-                val[k] *= coeff;
-                err[k] *= coeff.abs();
-            }
-            Ok((val, err))
+            across.integral(p2d.x(), p2d.y(), v2d.y())
         };
         for &(a, b, n) in &t_pieces {
             if b - a < t_tol {
@@ -523,6 +617,25 @@ pub(crate) fn face_props(
                 d.more()
             }
         };
+    }
+    if let Some(d) = &mut dom {
+        let open = gaps(surf, d)?;
+        let across = Across { kind, surf, p0, tol: 0.1 * tol, l, floor: inner_floor };
+        for (a, b) in open {
+            // Gauss's rule of three points: a gap is short.
+            for (x, w) in [(-0.6f64.sqrt(), 5. / 18.), (0., 8. / 18.), (0.6f64.sqrt(), 5. / 18.)] {
+                let t = 0.5 * (1. + x);
+                let (v, e) = across.integral(
+                    a.x() + t * (b.x() - a.x()),
+                    a.y() + t * (b.y() - a.y()),
+                    w * (b.y() - a.y()),
+                )?;
+                for k in 0..N {
+                    value[k] += v[k];
+                    error[k] += e[k];
+                }
+            }
+        }
     }
     // The cone's outer coefficients; a surface has none.
     let (c_mass, c_first, c_second) = match kind {

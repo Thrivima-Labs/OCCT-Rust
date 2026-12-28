@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Port of OCCT 8.0.2 Convert, GeomConvert and Geom2dConvert: conics, quadrics and composite curves to B-splines"
 
 [dependencies]
+occt-libm = { path = "../occt-libm" }
 occt-gp = { path = "../occt-gp" }
 occt-bspl = { path = "../occt-bspl" }
 occt-geom = { path = "../occt-geom" }

@@ -178,7 +178,7 @@ impl RmfTwistTrihedron {
         } else {
             0.0
         };
-        let (sp, cp) = phi.sin_cos();
+        let (sp, cp) = occt_libm::sin_cos(phi);
         let n = n_rmf.multiplied(cp).added(&b_rmf.multiplied(sp));
         let b = b_rmf.multiplied(cp).subtracted(&n_rmf.multiplied(sp));
         Ok(Some((t, dt, speed, n, b)))

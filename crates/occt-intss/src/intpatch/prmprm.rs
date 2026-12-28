@@ -616,8 +616,24 @@ fn make_walked_line(
     p3d_fin: &Pnt,
 ) -> Result<Option<(WLine, TypeTrans, TypeTrans)>> {
     let (tg, indextg) = pw.tangent_at_line()?;
-    let tgline = Vec3(tg.xyz());
-    let line = pw.line()?;
+    line_from_points(pw.line()?, Vec3(tg.xyz()), indextg, surf1, d1, surf2, d2, tol_tang, rules, p3d_debut, p3d_fin)
+}
+
+/// The rest of `make_walked_line`, for the points `line` with the tangent `tgline` at point `indextg`.
+#[allow(clippy::too_many_arguments)]
+fn line_from_points(
+    line: &LineOn2S,
+    tgline: Vec3,
+    indextg: i32,
+    surf1: &Surface,
+    d1: &mut TopolTool,
+    surf2: &Surface,
+    d2: &mut TopolTool,
+    tol_tang: f64,
+    rules: LineRules,
+    p3d_debut: &Pnt,
+    p3d_fin: &Pnt,
+) -> Result<Option<(WLine, TypeTrans, TypeTrans)>> {
     let (locu, locv) = line.value(indextg).parameters_on_s1();
     let r1 = eval::d1(surf1, locu, locv)?;
     let norm1 = r1.d1u.crossed(&r1.d1v);
@@ -1365,6 +1381,33 @@ impl PrmPrmIntersection {
         };
         self.slin.push(Line::W(wline));
         self.empt = false;
+        Ok(())
+    }
+
+    /// Not in OCCT: the line through `points`, found by other means where the walk cannot start, with the
+    /// transitions and vertices a walked line gets. `tangent` is the direction at point `index`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn perform_points(
+        &mut self,
+        points: &LineOn2S,
+        (tangent, index): (Vec3, i32),
+        surf1: &Surface,
+        d1: &mut TopolTool,
+        surf2: &Surface,
+        d2: &mut TopolTool,
+        tol_tangency: f64,
+    ) -> Result<()> {
+        self.empt = true;
+        self.done = true;
+        self.slin.clear();
+        let (first, last) = (*points.value(1).value(), *points.value(points.nb_points()).value());
+        let rules = LineRules { strict_transition: true, purging: None };
+        let line =
+            line_from_points(points, tangent, index, surf1, d1, surf2, d2, tol_tangency, rules, &first, &last)?;
+        if let Some((wline, _, _)) = line {
+            self.slin.push(Line::W(wline));
+            self.empt = false;
+        }
         Ok(())
     }
 

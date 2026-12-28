@@ -378,7 +378,7 @@ pub(super) fn cyl_cyl_compute_u2(
 
     let sign = if wl_index != 0 { -1.0 } else { 1.0 };
 
-    let mut arg = (u1par - coeffs.fi1).cos();
+    let mut arg = occt_libm::cos(u1par - coeffs.fi1);
     arg = coeffs.b * arg + coeffs.c;
 
     if arg >= tol {
@@ -1334,7 +1334,7 @@ fn critical_points_computing(
     u1crit[2] = u_surf1f;
     u1crit[3] = u_surf1l;
 
-    let a_cos = coeffs.fi2.cos();
+    let a_cos = occt_libm::cos(coeffs.fi2);
     let bsb = coeffs.b.abs();
     if (coeffs.c - bsb <= a_cos) && (a_cos <= coeffs.c + bsb) {
         let mut arg = (a_cos - coeffs.c) / coeffs.b;
@@ -1349,8 +1349,8 @@ fn critical_points_computing(
         u1crit[5] = arg.acos() + coeffs.fi1;
     }
 
-    let mut sf = (u_surf2f - coeffs.fi2).cos();
-    let mut sl = (u_surf2l - coeffs.fi2).cos();
+    let mut sf = occt_libm::cos(u_surf2f - coeffs.fi2);
+    let mut sl = occt_libm::cos(u_surf2l - coeffs.fi2);
     min_max(&mut sf, &mut sl);
 
     let inf = precision::infinite();

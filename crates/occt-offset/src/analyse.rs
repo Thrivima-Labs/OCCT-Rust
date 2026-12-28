@@ -200,7 +200,7 @@ pub fn is_tangent_faces(edge: &Edge, f1: &Face, f2: &Face) -> bool {
         let _ = n2.normalize();
         nb_valid += 1;
         let sin_ang = n1.crossed(&n2).magnitude();
-        if sin_ang > ang_tol.sin() || n1.dot(&n2) < 0.0 {
+        if sin_ang > occt_libm::sin(ang_tol) || n1.dot(&n2) < 0.0 {
             return false;
         }
     }
@@ -404,7 +404,7 @@ impl Analyse {
         self.map_edge_type.clear();
 
         self.angle = angle;
-        let sin_tol = angle.sin().abs();
+        let sin_tol = occt_libm::sin(angle).abs();
 
         build_ancestors(shape, &mut self.ancestors);
 

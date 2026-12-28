@@ -687,7 +687,7 @@ pub fn curve_grid_geom(c: &HCurve, ps: &[f64]) -> Result<Vec<Pnt>> {
             let (o, x, y) = (*hy.location(), hy.x_axis().direction().xyz(), hy.y_axis().direction().xyz());
             let (ma, mi) = (hy.major_radius(), hy.minor_radius());
             for &u in ps {
-                let (ch, sh) = (u.cosh(), u.sinh());
+                let (ch, sh) = (occt_libm::cosh(u), occt_libm::sinh(u));
                 out.push(Pnt::new(
                     o.x() + ma * ch * x.x + mi * sh * y.x,
                     o.y() + ma * ch * x.y + mi * sh * y.y,

@@ -1967,7 +1967,7 @@ fn try_build_closed_cylinder_face(
     };
 
     // Rotate world_pos around its Z axis by u_seam so the seam sits cleanly at u = 0 (and u = 2π).
-    let (su, cu) = u_seam.sin_cos();
+    let (su, cu) = occt_libm::sin_cos(u_seam);
     let xd = Vec3::from_dir(world_pos.x_direction());
     let yd = Vec3::from_dir(world_pos.y_direction());
     let new_x_vec = xd.multiplied(cu).added(&yd.multiplied(su));

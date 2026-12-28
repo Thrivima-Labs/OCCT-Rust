@@ -156,12 +156,6 @@ fn is_valid(s: &Shape) -> bool {
 /// (at angle `at` round the z axis), and checks Common and Cut: valid, `common` in volume, and
 /// summing to the block.
 fn check(r: f64, c: f64, rr: f64, at: f64, common: f64) {
-    check_valid(r, c, rr, at, common, true);
-}
-
-/// As `check`; `valid` false for a case known to give a self-intersecting wire still (see
-/// docs/STATUS.md): the test then fails as soon as it is valid, to be tightened.
-fn check_valid(r: f64, c: f64, rr: f64, at: f64, common: f64, valid: bool) {
     let f = r - c;
     let x0 = rr - 2.0 * f;
     let blank = MakeOneAxis::cylinder(50.0, 45.0)
@@ -173,8 +167,8 @@ fn check_valid(r: f64, c: f64, rr: f64, at: f64, common: f64, valid: bool) {
     let tool = plunge(r, c, x0 * at.cos(), x0 * at.sin(), 41.0);
     let both = Common::new(block.clone(), tool.clone()).shape().clone();
     let rest = Cut::new(block.clone(), tool).shape().clone();
-    assert_eq!(is_valid(&both), valid, "Common validity ({r}, {c}, {rr}, {at})");
-    assert_eq!(is_valid(&rest), valid, "Cut validity ({r}, {c}, {rr}, {at})");
+    assert!(is_valid(&both), "Common validity ({r}, {c}, {rr}, {at})");
+    assert!(is_valid(&rest), "Cut validity ({r}, {c}, {rr}, {at})");
     let (vb, vc, vr) = (volume(&block), volume(&both), volume(&rest));
     assert!(
         (vc - common).abs() <= 1e-6 * common,
@@ -189,13 +183,12 @@ fn check_valid(r: f64, c: f64, rr: f64, at: f64, common: f64, valid: bool) {
 // The volumes are the integrals of the height between the plunge's end and the block's floor
 // over the plunge's disc, by adaptive quadrature split where either surface changes.
 
-/// Where both seams meet the section runs along the floor's edge, within tolerance of it, for
-/// some 0.05 next to the vertex, and the two pcurves cross there three times: BRepCheck_Wire
-/// (since it analyses free-form pcurves, not refusing them) calls the wire self-intersecting.
-/// OCCT 8.0.2 gives a self-intersecting wire too, and a Common 3e-6 short.
+/// Where both seams meet the section runs along the floor's edge, within tolerance of it, for some 0.05
+/// next to the vertex. A curve that is only close to both surfaces there lies far beside their section, and
+/// its pcurve crosses the edge's. OCCT 8.0.2 gives a self-intersecting wire, and a Common 3e-6 short.
 #[test]
 fn tangent_tori_where_both_seams_meet() {
-    check_valid(8.0, 2.0, 21.0, 0.0, 590.038_409_243_432_2, false);
+    check(8.0, 2.0, 21.0, 0.0, 590.038_409_243_432_2);
 }
 
 #[test]
@@ -528,4 +521,64 @@ fn shallow_crossing_beside_an_edge_keeps_its_own_section() {
         (vc - (plate_volume - theta.tan())).abs() <= 1e-9,
         "cut {vc}"
     );
+}
+
+/// The plunge beside the whole groove at sixteen places around it, touching it, just short of it and up to
+/// 0.01 into it. The two rims then cross in points a hair apart, in which the corner tori touch: the piece of
+/// their section past a torus's seam was missed (it is shorter than the search's mesh), sections stopped
+/// short of the crossing or ran beside it, and at a quarter of the places the Common came out empty, but
+/// valid. Turning both solids does not change the volume.
+#[test]
+fn tangent_tori_all_around() {
+    let (r, c, rr) = (8.0, 2.0, 24.97);
+    let blank = MakeOneAxis::cylinder(50.0, 45.0).solid().unwrap().as_shape().clone();
+    let block = Cut::new(blank, groove(r, c, rr, 41.0)).shape().clone();
+    let vb = volume(&block);
+    // The quadrature of `tangent_tori_full_groove_off_the_seams` is for 1e-4.
+    let mut known = Some(601.294_036_321_455_5);
+    for d in [1.0e-4, 1.0e-2, 1.0e-3, 1.0e-5, 0.0, -1.0e-4] {
+        let x0 = rr - 2.0 * (r - c) + d;
+        for k in 0..16 {
+            let at = 0.05 + 0.39 * f64::from(k);
+            let tool = plunge(r, c, x0 * at.cos(), x0 * at.sin(), 41.0);
+            let both = Common::new(block.clone(), tool.clone()).shape().clone();
+            let rest = Cut::new(block.clone(), tool).shape().clone();
+            assert!(is_valid(&both) && is_valid(&rest), "{d} in at {at}: not valid");
+            let (vc, vr) = (volume(&both), volume(&rest));
+            let want = *known.get_or_insert(vc);
+            // Where they only just touch, the section is the least sure.
+            let sure = if d == 0.0 { 5.0e-8 } else { 1.0e-8 };
+            assert!((vc - want).abs() <= sure * want, "{d} in at {at}: Common {vc}, not {want}");
+            assert!((vc + vr - vb).abs() <= 1.0e-8 * vb, "{d} in at {at}: Common {vc} + Cut {vr} != block {vb}");
+        }
+        known = None;
+    }
+}
+/// As `tangent_tori_all_around`, at exactly 180 degrees, where the seam of the plunge's floor and tori runs
+/// through the touch, and beside it down to 1e-7.
+#[test]
+fn tangent_tori_beside_the_plunges_seam() {
+    let (r, c) = (8.0, 2.0);
+    for rr in [21.0, 24.97] {
+        for d in [0.0, 1.0e-5, 1.0e-4, 1.0e-3, 1.0e-2] {
+            let x0 = rr - 2.0 * (r - c) + d;
+            // Where they only just touch, the section is the least sure.
+            let sure = if d == 0.0 { 1.0e-7 } else { 5.0e-8 };
+            let mut known = None;
+            for off in [0.0, 1.0e-7, -1.0e-7, 1.0e-5, -1.0e-5, 1.0e-3, -1.0e-3, 1.0e-2, -1.0e-2] {
+                let at = std::f64::consts::PI + off;
+                let blank = MakeOneAxis::cylinder(50.0, 45.0).solid().unwrap().as_shape().clone();
+                let block = Cut::new(blank, groove(r, c, rr, 41.0)).shape().clone();
+                let vb = volume(&block);
+                let tool = plunge(r, c, x0 * at.cos(), x0 * at.sin(), 41.0);
+                let both = Common::new(block.clone(), tool.clone()).shape().clone();
+                let rest = Cut::new(block, tool).shape().clone();
+                assert!(is_valid(&both) && is_valid(&rest), "{rr}, {d} in, {off} beside: not valid");
+                let (vc, vr) = (volume(&both), volume(&rest));
+                let want = *known.get_or_insert(vc);
+                assert!((vc - want).abs() <= sure * want, "{rr}, {d} in, {off} beside: {vc}, not {want}");
+                assert!((vc + vr - vb).abs() <= 1.0e-8 * vb, "{rr}, {d} in, {off} beside: {vc} + {vr} != {vb}");
+            }
+        }
+    }
 }

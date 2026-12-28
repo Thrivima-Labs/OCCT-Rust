@@ -399,7 +399,7 @@ impl Tools {
                 angle
             };
             let a1 = tol1 * (std::f64::consts::FRAC_PI_2 - an_angle).tan();
-            let a2 = tol2 / an_angle.sin();
+            let a2 = tol2 / occt_libm::sin(an_angle);
             a1 + a2
         }
     }

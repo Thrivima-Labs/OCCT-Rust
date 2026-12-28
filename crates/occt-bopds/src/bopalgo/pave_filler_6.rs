@@ -1031,6 +1031,8 @@ impl PaveFiller {
         let max_tol_add = 0.001_f64.min(10.0 * tol_check);
         let ic_is_line = matches!(ic.curve_type(), Ok(CurveType::Line));
 
+        // How far two curves between the same vertices may lie apart midway and still be one edge, in tolerances.
+        const BULGE: f64 = 5.0;
         let mut found: Option<(PaveBlockHandle, f64)> = None;
         let mut tol_new = f64::MAX;
         for sel in selected {
@@ -1124,13 +1126,16 @@ impl PaveFiller {
                 // `real_tol` at `tm` while bulging past `real_tol` elsewhere, causing
                 // `update_existing_pave_blocks` to reject the under-toleranced edge and
                 // silently lose the section edge.
+                // (But a bulge of the tolerance's own size is still one edge, whose tolerance grows with
+                // what is measured, here or below: a section laid beside it would leave a gap.)
+                let reach = if coeff > 1.0 { BULGE * real_tol } else { 2.0 * real_tol };
                 let mut all_on = true;
                 for k in 1..8 {
                     let ts = t1 + (t2 - t1) * (k as f64 / 8.0);
                     if let Ok(ps) = c3d_ref.d0(ts) {
-                        match self.context.compute_pe(&ps, real_tol, &sp) {
+                        match self.context.compute_pe(&ps, reach, &sp) {
                             Ok((0, _, d)) => {
-                                if dist_to_sp < d {
+                                if coeff == 1.0 && dist_to_sp < d {
                                     dist_to_sp = d;
                                 }
                             }
@@ -1147,6 +1152,20 @@ impl PaveFiller {
             }
             if iflag1 != 0 && iflag2 != 0 && dist_to_sp < tol_new {
                 tol_new = coeff * dist_to_sp;
+                if coeff > 1.0 {
+                    // Two curves a hair apart need not be farthest apart in the middle. OCCT measures only there, and
+                    // an edge given too small a tolerance is then not found on the other face, which stays uncut.
+                    let ce = bt::curve_transformed(&sp).ok()?.0?;
+                    for k in 1..24 {
+                        let q = c3d_ref.d0(t1 + (t2 - t1) * f64::from(k) / 24.0).ok()?;
+                        if let Ok(Some(te)) = self.context.project_point_on_edge(&q, &sp) {
+                            let d = ce.d0(te).ok()?.distance(&q);
+                            if d <= BULGE * real_tol {
+                                tol_new = tol_new.max(1.05 * d);
+                            }
+                        }
+                    }
+                }
                 found = Some((cand.clone(), tol_new));
             }
         }

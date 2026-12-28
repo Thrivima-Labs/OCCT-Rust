@@ -294,9 +294,9 @@ impl RangeSplitter {
         };
         let ref_r = cone.ref_radius();
         let s_ang = cone.semi_angle();
-        let radius = (ref_r + self.range_v.0 * s_ang.sin())
+        let radius = (ref_r + self.range_v.0 * occt_libm::sin(s_ang))
             .abs()
-            .max((ref_r + self.range_v.1 * s_ang.sin()).abs());
+            .max((ref_r + self.range_v.1 * occt_libm::sin(s_ang)).abs());
         let mut du = TangentialDeflection::arc_angular_step(
             radius,
             self.face_deflection,
@@ -488,7 +488,7 @@ impl RangeSplitter {
         // a spindle torus (radii 323 m, patch 0.03 mm) otherwise got ~16 million U
         // steps. A face whose V range includes v = 0 keeps R + r and R as before.
         let two_pi = 2.0 * std::f64::consts::PI;
-        let (c0, c1) = (self.range_v.0.cos(), self.range_v.1.cos());
+        let (c0, c1) = (occt_libm::cos(self.range_v.0), occt_libm::cos(self.range_v.1));
         let mut cos_min = c0.min(c1);
         let mut cos_max = c0.max(c1);
         if two_pi * (self.range_v.0 / two_pi).ceil() <= self.range_v.1 {

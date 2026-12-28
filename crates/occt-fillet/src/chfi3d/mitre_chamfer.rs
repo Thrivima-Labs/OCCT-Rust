@@ -80,7 +80,7 @@ fn chamfer_distances(sp: &ChamferEdgeSpec, f1: &Face, f2: &Face, theta: f64) -> 
                     "chamfer angle out of range for dihedral angle",
                 ));
             }
-            sp.d1 * a.sin() / (theta + a).sin()
+            sp.d1 * occt_libm::sin(a) / occt_libm::sin(theta + a)
         }
     };
     // `d1` is on the reference face, the edge's first face when none is named.

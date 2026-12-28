@@ -184,7 +184,7 @@ impl Frenet {
         binormal: &mut Vec3,
         new_tangent: &Vec3,
     ) -> bool {
-        let inf_cos = angular().cos();
+        let inf_cos = occt_libm::cos(angular());
         let mut axis = tangent.crossed(new_tangent);
         let nt = axis.magnitude();
         if nt <= REAL_SMALL {

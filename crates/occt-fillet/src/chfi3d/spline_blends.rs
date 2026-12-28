@@ -159,8 +159,8 @@ fn on_a_spline(solid: &Shape, edge: &Edge) -> bool {
 }
 
 /// Which face became which, told by where they lie: a new face with an inner point on an old one is
-/// what is left of it, and the others were made for `edge`.
-fn history_by_place(input: &Shape, edge: &Edge, result: &Shape) -> Result<FilletHistory> {
+/// what is left of it, and the others were made for `edges`.
+pub(crate) fn history_by_place(input: &Shape, edges: &[&Edge], result: &Shape) -> Result<FilletHistory> {
     let failed = |e: occt_inttools::Error| Error::Message(e.to_string());
     let mut ctx = occt_inttools::Context::new();
     let mut history = FilletHistory::default();
@@ -186,7 +186,11 @@ fn history_by_place(input: &Shape, edge: &Edge, result: &Shape) -> Result<Fillet
                 lives[i] = true;
                 history.record_modified(old[i].as_shape(), new.as_shape().clone());
             }
-            None => history.record_generated(edge.as_shape(), new.as_shape().clone()),
+            None => {
+                for e in edges {
+                    history.record_generated(e.as_shape(), new.as_shape().clone());
+                }
+            }
         }
     }
     for (o, lives) in old.iter().zip(lives) {
@@ -545,7 +549,7 @@ fn try_prismatic_wall_fillet(
     let s = flat.shape();
     let e_mapped = map_unplaced_edge(&flat, &spec.edge)?;
     let res = build_prismatic_wall_blend(s, &e_mapped, PrismaticOp::Fillet(spec.r1), None)?;
-    let history = history_by_place(input, &spec.edge, &res)?;
+    let history = history_by_place(input, &[&spec.edge], &res)?;
     Ok((res, history))
 }
 
@@ -575,7 +579,7 @@ fn try_prismatic_wall_chamfer(
         PrismaticOp::Chamfer(d1, d2),
         ref_mapped.as_ref(),
     )?;
-    let history = history_by_place(input, &spec.edge, &res)?;
+    let history = history_by_place(input, &[&spec.edge], &res)?;
     Ok((res, history))
 }
 

@@ -74,10 +74,15 @@ fn run_ccn(r: &mut Rec, a1: &GeomAdaptorCurve, a2: &GeomAdaptorCurve, a: &[f64])
     let k2 = Counting::new(a2);
     r.q(|o| {
         let e = ExtCC::with_ranges(&k1, &k2, a[0], a[1], a[2], a[3], a[4], a[5])?;
-        // occt-extrema's ExtPC::initialized runs SearchOfTolerance (11 D1) once more than OCCT per free-form curve.
-        let extra = 11 * e.extra_tol_searches as u64;
-        o.extend([(k1.n.get() + k2.n.get() - extra) as f64, b(e.is_done())]);
-        o.extend((0..4).map(|i| (k1.k[i].get() + k2.k[i].get() - if i == 1 { extra } else { 0 }) as f64));
+        // Parallel curves have both their ends projected on each other. Before each projection on a free-form
+        // curve OCCT runs SearchOfTolerance (11 D1), with the same result; occt-extrema only before the first.
+        let free = |c: &GeomAdaptorCurve| {
+            use occt_geom::CurveType::*;
+            matches!(c.get_type(), BezierCurve | BSplineCurve | OffsetCurve | OtherCurve)
+        };
+        let saved = if e.is_done() && e.is_parallel()? { 11 * (u64::from(free(a1)) + u64::from(free(a2))) } else { 0 };
+        o.extend([(k1.n.get() + k2.n.get() + saved) as f64, b(e.is_done())]);
+        o.extend((0..4).map(|i| (k1.k[i].get() + k2.k[i].get() + if i == 1 { saved } else { 0 }) as f64));
         if e.is_done() {
             o.push(e.nb_ext()? as f64);
         }

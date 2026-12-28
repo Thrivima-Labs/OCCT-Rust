@@ -63,16 +63,17 @@ pub fn surface(surf: &HSurface, offset: f64, allow_c0: bool) -> Result<(HSurface
         }
         Surface::Cone(c) => {
             let mut alpha = c.semi_angle();
-            let mut radius = c.ref_radius() + offset * alpha.cos();
+            let (sin_alpha, cos_alpha) = occt_libm::sin_cos(alpha);
+            let mut radius = c.ref_radius() + offset * cos_alpha;
             let mut axis = *c.position();
             if radius >= 0.0 {
                 let mut z = Vec3::from_dir(axis.direction());
-                z.multiply(-offset * alpha.sin());
+                z.multiply(-offset * sin_alpha);
                 axis.translate(&z);
             } else {
                 radius = -radius;
                 let mut z = Vec3::from_dir(axis.direction());
-                z.multiply(-offset * alpha.sin());
+                z.multiply(-offset * sin_alpha);
                 axis.translate(&z);
                 let ax1 = Ax1::new(*axis.location(), *axis.direction());
                 axis.rotate(&ax1, std::f64::consts::PI);

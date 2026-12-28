@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Port of OCCT 8.0.2 TKGeomAlgo/{Law, AppBlend, GeomFill}: Law functions, AppBlend_Approx/AppSurf, GeomFill trihedron/location/section laws, Sweep, Pipe, BSplineCurves, Filling (Stretch/Coons/Curved), Profiler, Generator"
 
 [dependencies]
+occt-libm = { path = "../occt-libm" }
 occt-gp = { path = "../occt-gp" }
 occt-math = { path = "../occt-math" }
 occt-bspl = { path = "../occt-bspl" }

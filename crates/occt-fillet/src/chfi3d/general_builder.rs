@@ -53,6 +53,7 @@ use occt_topo::{
 };
 
 use crate::chfi3d::corner_network;
+use crate::chfi3d::turned_end::{earlier_radius, pin};
 use crate::chfi3d::rolling_ball::{
     apply_closed_chamfer_direct, apply_closed_rolling_ball_direct,
     apply_concave_crease_into_rounds_direct, apply_open_chamfer_direct,
@@ -366,7 +367,7 @@ impl Drop for VolumesInScope {
 
 /// The signed volume of a closed shape, its faces integrated about the origin (`VolumeMemo`):
 /// the same number with or without a memo in scope.
-fn shape_volume(s: &Shape) -> f64 {
+pub(crate) fn shape_volume(s: &Shape) -> f64 {
     VOLUMES
         .with(|m| match m.borrow_mut().as_mut() {
             Some(memo) => memo.volume(s),
@@ -383,20 +384,21 @@ fn volume_between(before: &Shape, after: &Shape) -> Result<f64> {
         m
     };
     let (old, new) = (faces(before), faces(after));
-    let of = |a: &IndexedMapOfShape, b: &IndexedMapOfShape| -> Result<f64> {
-        let bb = BRepBuilder;
-        let all = bb.make_compound();
+    // The new faces and the old ones turned round close the space between: its volume does not depend on
+    // the point it is measured from, as those of the two open sets would.
+    let bb = BRepBuilder;
+    let all = bb.make_compound();
+    for (a, b, turned) in [(&new, &old, false), (&old, &new, true)] {
         for i in 1..=a.extent() {
-            if !b.contains(a.find_key(i)) {
-                bb.add(all.as_shape(), a.find_key(i))?;
+            let f = a.find_key(i);
+            if !b.contains(f) {
+                bb.add(all.as_shape(), &if turned { f.reversed() } else { f.clone() })?;
             }
         }
-        // (from the same origin for both: neither compound is located)
-        occt_gprop::brep_gprop::volume_properties_full(all.as_shape(), 1e-9, false)
-            .map(|v| v.0.mass())
-            .map_err(|_| Error::NotDone("a solid's volume could not be measured"))
-    };
-    Ok(of(&new, &old)? - of(&old, &new)?)
+    }
+    occt_gprop::brep_gprop::volume_properties_full(all.as_shape(), 1e-9, false)
+        .map(|v| v.0.mass())
+        .map_err(|_| Error::NotDone("a solid's volume could not be measured"))
 }
 
 /// Unwrap a single-solid Compound returned by `occt_bop` into its Solid.
@@ -624,7 +626,8 @@ fn make_arc_edge_on_plane(
     let z_dir = *pos.direction();
 
     let center_3d = from_2d(&origin, &x_vec, &y_vec, center_uv);
-    let rad_x_3d = Dir::from_vec(x_vec.scaled(a0.cos()).added(&y_vec.scaled(a0.sin())))?;
+    let (sin_a0, cos_a0) = occt_libm::sin_cos(a0);
+    let rad_x_3d = Dir::from_vec(x_vec.scaled(cos_a0).added(&y_vec.scaled(sin_a0)))?;
     let ax2 = Ax2::new(center_3d, z_dir, rad_x_3d)?;
     let circ = Circ::new(ax2, r)?;
     let c3d = Arc::new(Curve::Circle(Circle::from_circ(&circ)));
@@ -638,7 +641,7 @@ fn make_arc_edge_on_plane(
     bb.update_vertex_on_edge(&vr, sweep, &e, TOL)?;
     bb.range(&e, 0.0, sweep, false)?;
 
-    let ax2d = Ax2d::new(Pnt2d::new(center_uv.0, center_uv.1), Dir2d::new(a0.cos(), a0.sin())?);
+    let ax2d = Ax2d::new(Pnt2d::new(center_uv.0, center_uv.1), Dir2d::new(cos_a0, sin_a0)?);
     let c2d = Arc::new(Curve2d::Circle(Circle2d::new(&ax2d, r, true)?));
     bb.update_edge_pcurve_face(&e, Some(c2d), face, TOL)?;
     bb.range(&e, 0.0, sweep, false)?;
@@ -718,7 +721,7 @@ fn build_rim_riding_profile_face(
     let n2 = normalize2(n2_uv)?;
     let ndot = dot2(n1, n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
     let theta = PI - ndot.acos();
-    let sin_h = (0.5 * theta).sin();
+    let sin_h = occt_libm::sin(0.5 * theta);
     if sin_h < 1e-6 {
         return Err(Error::Construction("degenerate dihedral angle"));
     }
@@ -3137,7 +3140,7 @@ fn build_profile_face(
     let ndot = dot2(n1, n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
     let theta = PI - ndot.acos();
     let half = 0.5 * theta;
-    let sin_h = half.sin();
+    let sin_h = occt_libm::sin(half);
     let tan_h = half.tan();
     if sin_h < 1e-6 || tan_h < 1e-6 {
         return Err(Error::Construction("degenerate dihedral angle"));
@@ -3344,7 +3347,7 @@ fn build_section_profile_face(
     let n1 = normalize2(n1_uv)?;
     let n2 = normalize2(n2_uv)?;
     let ndot = dot2(n1, n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
-    let sin_h = (0.5 * (PI - ndot.acos())).sin();
+    let sin_h = occt_libm::sin(0.5 * (PI - ndot.acos()));
     if sin_h < 1e-6 {
         return Err(Error::Construction("degenerate dihedral angle"));
     }
@@ -3455,7 +3458,7 @@ fn resolve_chamfer_dists(
             if !angle.is_finite() || angle <= 1e-6 || theta + angle >= PI - 1e-6 {
                 return Err(Error::Domain("chamfer angle out of range for dihedral angle"));
             }
-            d1 * angle.sin() / (theta + angle).sin()
+            d1 * occt_libm::sin(angle) / occt_libm::sin(theta + angle)
         }
     };
     if let Some(rf) = ref_face_fp {
@@ -3779,7 +3782,8 @@ fn prepare_specs(
                             let s_nappe = if r_signed >= 0.0 { 1.0 } else { -1.0 };
                             // Tangent in (r_hat, z_dir): (s_nappe * sin(alpha), s_z * cos(alpha))
                             // Unit normal in (r_hat, z_dir): (cos(alpha), -s_nappe * s_z * sin(alpha))
-                            Some((alpha.cos(), -s_nappe * s_z * alpha.sin()))
+                            let (sin_alpha, cos_alpha) = occt_libm::sin_cos(alpha);
+                            Some((cos_alpha, -s_nappe * s_z * sin_alpha))
                         }
                         _ => None,
                     }
@@ -5818,7 +5822,7 @@ fn build_step_tool(
             let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
             let theta = PI - ndot.acos();
             let half = 0.5 * theta;
-            let sin_h = half.sin();
+            let sin_h = occt_libm::sin(half);
             let tan_h = half.tan();
 
             // Handle variable-radius planar-planar fillet (`r1 != r2`).
@@ -6715,7 +6719,7 @@ fn build_step_tool(
                     } else {
                         // Concave fuse: verify all backing points stay strictly State::In!
                         let b_out = normalize2(add2(np_uv, nc_e_uv)).unwrap_or(np_uv);
-                        let sin_h = (0.5 * theta_e).sin().max(0.2);
+                        let sin_h = occt_libm::sin(0.5 * theta_e).max(0.2);
                         let anc = p0.translated(&ue_v.scaled(0.5 * len));
                         let mut d = base_m.min(*r_cyl * 0.4);
                         for _ in 0..10 {
@@ -6746,7 +6750,7 @@ fn build_step_tool(
 
                     let poly_pts: Vec<(f64, f64)> = if !*is_convex {
                         let b_out = normalize2(add2(np_uv, nc_e_uv)).unwrap_or(np_uv);
-                        let sin_h = (0.5 * theta_e).sin().max(0.2);
+                        let sin_h = occt_libm::sin(0.5 * theta_e).max(0.2);
                         let bp = sub2(tp_uv, scale2(np_uv, margin));
                         let be = scale2(b_out, -margin / sin_h);
                         let btc = sub2(tc_uv, scale2(nc_tc_uv, margin));
@@ -6759,7 +6763,7 @@ fn build_step_tool(
                         vec![tp_uv, bp, be1, be2, btc, tc_uv]
                     } else {
                         let b_out = normalize2(add2(np_uv, nc_e_uv)).unwrap_or(np_uv);
-                        let sin_h = (0.5 * theta_e).sin().max(0.2);
+                        let sin_h = occt_libm::sin(0.5 * theta_e).max(0.2);
                         let bp = add2(tp_uv, scale2(np_uv, margin));
                         let be = scale2(b_out, margin / sin_h);
                         let btc = add2(tc_uv, scale2(nc_tc_uv, margin));
@@ -6843,7 +6847,7 @@ fn build_step_tool(
                     let gamma = 2.0 * (d_c / (2.0 * *r_cyl)).asin();
                     let rad_e = normalize2(sub2((0.0, 0.0), c_uv))?;
                     let tang_e = wc_uv;
-                    let dir_tc = add2(scale2(rad_e, gamma.cos()), scale2(tang_e, gamma.sin()));
+                    let dir_tc = add2(scale2(rad_e, occt_libm::cos(gamma)), scale2(tang_e, occt_libm::sin(gamma)));
                     let tc_uv = add2(c_uv, scale2(dir_tc, *r_cyl));
                     let s_rad = if *cyl_is_outer { 1.0 } else { -1.0 };
                     let nc_tc_uv = scale2(dir_tc, s_rad);
@@ -6873,7 +6877,7 @@ fn build_step_tool(
 
                     let poly_pts: Vec<(f64, f64)> = if !*is_convex {
                         let b_out = normalize2(add2(np_uv, nc_e_uv)).unwrap_or(np_uv);
-                        let sin_h = (0.5 * theta_e).sin().max(0.2);
+                        let sin_h = occt_libm::sin(0.5 * theta_e).max(0.2);
                         let anc = p0.translated(&ue_v.scaled(0.5 * len));
                         let mut d = base_m.min(*r_cyl * 0.4);
                         for _ in 0..10 {
@@ -6907,7 +6911,7 @@ fn build_step_tool(
                         vec![qp, be1, be2, qc]
                     } else {
                         let b_out = normalize2(add2(np_uv, nc_e_uv)).unwrap_or(np_uv);
-                        let sin_h = (0.5 * theta_e).sin().max(0.2);
+                        let sin_h = occt_libm::sin(0.5 * theta_e).max(0.2);
                         let qp = add2(tp_uv, scale2(chord_dir, chord_ext));
                         let qc = sub2(tc_uv, scale2(chord_dir, chord_ext));
                         let be = scale2(b_out, base_m / sin_h);
@@ -6994,7 +6998,7 @@ fn build_step_tool(
             let ndot = dot2(*n1_rz, *n2_rz).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
             let theta = PI - ndot.acos();
             let half = 0.5 * theta;
-            let sin_h = half.sin();
+            let sin_h = occt_libm::sin(half);
             let tan_h = half.tan();
 
             let (is_fillet, d1, d2) = match &spec.op {
@@ -7044,7 +7048,8 @@ fn build_step_tool(
             let z_v = Vec3::from_dir(z_dir);
 
             let r_hat_at = |ang: f64| -> Vec3 {
-                x_v.scaled(ang.cos()).added(&y_v.scaled(ang.sin()))
+                let (s, c) = occt_libm::sin_cos(ang);
+                x_v.scaled(c).added(&y_v.scaled(s))
             };
             let pnt_rz = |rh: &Vec3, rz: (f64, f64)| -> Pnt {
                 center.translated(&rh.scaled(rz.0)).translated(&z_v.scaled(rz.1))
@@ -7460,8 +7465,8 @@ fn build_step_tool(
                         let s_vol_cur = if shape_volume(current_solid) >= 0.0 { 1.0 } else { -1.0 };
                         let n_r_sign = if n2_rz.0 >= 0.0 { 1.0 } else { -1.0 };
                         let ends_info = [
-                            (a0, false, r_hat_at(a0), x_v.scaled(a0.sin()).added(&y_v.scaled(-a0.cos()))),
-                            (a1, true, r_hat_at(a1), x_v.scaled(-a1.sin()).added(&y_v.scaled(a1.cos()))),
+                            (a0, false, r_hat_at(a0), x_v.scaled(occt_libm::sin(a0)).added(&y_v.scaled(-occt_libm::cos(a0)))),
+                            (a1, true, r_hat_at(a1), x_v.scaled(-occt_libm::sin(a1)).added(&y_v.scaled(occt_libm::cos(a1)))),
                         ];
                         for (ang_e, is_hi, r_hat_e, t_out_e) in ends_info {
                             let p_end = center.translated(&r_hat_e.scaled(*radius));
@@ -8196,8 +8201,14 @@ fn extract_planar_chain_candidate(
 
             let a0 = u0.min(*u1);
             let a1 = u0.max(*u1);
-            let r_hat = |a: f64| x_v.scaled(a.cos()).added(&y_v.scaled(a.sin()));
-            let t_hat = |a: f64| x_v.scaled(-a.sin()).added(&y_v.scaled(a.cos()));
+            let r_hat = |a: f64| {
+                let (s, c) = occt_libm::sin_cos(a);
+                x_v.scaled(c).added(&y_v.scaled(s))
+            };
+            let t_hat = |a: f64| {
+                let (s, c) = occt_libm::sin_cos(a);
+                x_v.scaled(-s).added(&y_v.scaled(c))
+            };
             let n_w_at = |a: f64| r_hat(a).scaled(n2_rz.0).added(&z_v.scaled(n2_rz.1));
             let p_start = center.translated(&r_hat(a0).scaled(*radius));
             let p_end = center.translated(&r_hat(a1).scaled(*radius));
@@ -9018,7 +9029,7 @@ fn build_tangent_chain_tool(
 
     // Validate radial clearance & compute ONE common safe `(margin, chord_ext)` across ALL segments.
     let theta = PI - wall_dot_plane.clamp(-1.0 + 1e-9, 1.0 - 1e-9).acos();
-    let sin_h = (0.5 * theta).sin();
+    let sin_h = occt_libm::sin(0.5 * theta);
     let tan_h = (0.5 * theta).tan();
     let t_plane = if is_fillet { d_plane / tan_h } else { d_plane };
     let t_wall = if is_fillet { d_wall / tan_h } else { d_wall };
@@ -9062,7 +9073,7 @@ fn build_tangent_chain_tool(
                     let span = (a1 - a0).abs();
                     let half_alpha =
                         (0.5 * (PI - span)).clamp(1e-2, std::f64::consts::FRAC_PI_2 - 1e-4);
-                    let reach = seg_r * (1.0 + 1.0 / half_alpha.sin());
+                    let reach = seg_r * (1.0 + 1.0 / occt_libm::sin(half_alpha));
                     let d_max = (reach * reach - 2.0 * seg_r * seg_r).max(0.0).sqrt();
                     let mut l_trans = (seg_t_plane - radius) / half_alpha.tan() + 0.55 * d_max;
 
@@ -9398,9 +9409,10 @@ fn build_tangent_chain_tool(
                         ..
                     } => {
                         let am = 0.5 * (a0 + a1);
+                        let (sin_am, cos_am) = occt_libm::sin_cos(am);
                         let rh = Vec3::from_dir(x_dir)
-                            .scaled(am.cos())
-                            .added(&Vec3::from_dir(y_dir).scaled(am.sin()));
+                            .scaled(cos_am)
+                            .added(&Vec3::from_dir(y_dir).scaled(sin_am));
                         let zv = Vec3::from_dir(z_dir);
                         (
                             center.translated(&rh.scaled(*radius)),
@@ -9584,7 +9596,7 @@ fn build_tangent_chain_tool(
                     let y_v = Vec3::from_dir(y_dir);
                     let z_v = Vec3::from_dir(z_dir);
                     let n_r_sign = if n2_rz.0 >= 0.0 { 1.0 } else { -1.0 };
-                    let r_hat_at = |ang: f64| x_v.scaled(ang.cos()).added(&y_v.scaled(ang.sin()));
+                    let r_hat_at = |ang: f64| x_v.scaled(occt_libm::cos(ang)).added(&y_v.scaled(occt_libm::sin(ang)));
                     let mut ang0 = *a0;
                     let mut ang1 = *a1;
                     let span = ang1 - ang0;
@@ -9901,7 +9913,10 @@ fn build_tangent_chain_tool(
                 let y_v = Vec3::from_dir(y_dir);
                 let z_v = Vec3::from_dir(z_dir);
                 let n_r_sign = if n2_rz.0 >= 0.0 { 1.0 } else { -1.0 };
-                let r_hat_at = |ang: f64| x_v.scaled(ang.cos()).added(&y_v.scaled(ang.sin()));
+                let r_hat_at = |ang: f64| {
+                    let (s, c) = occt_libm::sin_cos(ang);
+                    x_v.scaled(c).added(&y_v.scaled(s))
+                };
 
                 let mut ang0 = *a0;
                 let mut ang1 = *a1;
@@ -10399,7 +10414,7 @@ fn merge_swallowed_tiny_face_specs(prepared: &mut Vec<PreparedSpec>) {
                 // lies strictly on the solid side of `F_mid` at distance > r (meaning the ball passes
                 // completely clear of `F_mid` and swallows it!).
                 let theta_lr = PI - ndot_lr.acos();
-                let sin_h = (0.5 * theta_lr).sin();
+                let sin_h = occt_libm::sin(0.5 * theta_lr);
                 let Ok(b_out) = n_left.added(n_right).normalized() else { continue };
                 let center = v0.translated(&b_out.scaled(-r / sin_h));
                 let dist_to_mid = Vec3::from_points(pa0, &center).dot(n_mid);
@@ -10589,8 +10604,8 @@ fn try_apply_crease_terminal_sphere_fillets(
             Vec3,
             Vec3,
             f64,
-            Option<f64>,
             bool,
+            Option<f64>,
         )> = None;
 
         'search: for i_up in 0..prepared.len() {
@@ -10688,15 +10703,9 @@ fn try_apply_crease_terminal_sphere_fillets(
                     continue;
                 }
                 let r_min_prev = cyl_info.iter().map(|c| c.2).fold(f64::INFINITY, f64::min);
-                let r_max_prev = cyl_info.iter().map(|c| c.2).fold(0.0_f64, f64::max);
                 if rr < r_min_prev * (1.0 - 1e-3) {
                     continue;
                 }
-                let ease_to_r = if rr > r_min_prev + 1e-4 && (r_max_prev - r_min_prev).abs() < 1e-3 {
-                    Some(r_min_prev)
-                } else {
-                    None
-                };
 
                 // Locate the common planar cap face touching `p_cap_tip` and tangent to both cylinders.
                 let Ok(u_up) = Vec3::from_points(&p_far, &p_junc).normalized() else { continue };
@@ -10759,15 +10768,14 @@ fn try_apply_crease_terminal_sphere_fillets(
                     continue;
                 };
 
-                found_pair = Some((
-                    i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, ease_to_r, is_convex,
-                ));
+                let c_sign = if is_convex { -1.0 } else { 1.0 };
+                let earlier = earlier_radius(&cyl_info, (&p_far, [&n1, &n2]), (&u_up, &n_cap), c_sign, rr);
+                found_pair = Some((i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, is_convex, earlier));
                 break 'search;
             }
         }
 
-        let Some((i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, ease_to_r, is_convex)) =
-            found_pair
+        let Some((i_up, i_cr, p_far, p_junc, p_cap, n1, n2, n_cap, rr, is_convex, earlier)) = found_pair
         else {
             break;
         };
@@ -10848,204 +10856,77 @@ fn try_apply_crease_terminal_sphere_fillets(
         let ext_cap = if is_convex { (0.25 * rr).clamp(0.05, 0.5) } else { m };
         let z_start = -ext_far;
         let z_end = t_cap + ext_cap;
+        let orig = p_far.translated(&u_up.scaled(z_start));
 
-        let make_col = |p_center_ref: Pnt, r_col: f64, t0: f64, t1_end: f64| -> Result<Shape> {
-            let orig_c = p_far.translated(&u_up.scaled(t0));
-            let v_op = Vec3::from_points(&orig_c, &p_center_ref);
-            let p_proj = orig_c.translated(&v_op.subtracted(&u_up.scaled(v_op.dot(&u_up))));
-            let t1 = p_proj.translated(&n1.scaled(-c_sign * r_col));
-            let t2 = p_proj.translated(&n2.scaled(-c_sign * r_col));
-            let b1 = t1.translated(&n1.scaled(s_m * m));
-            let b2 = t2.translated(&n2.scaled(s_m * m));
-            let b_e = orig_c.translated(&b_out.scaled(s_m * m / sin_h));
-            let mut poly = [p_proj, b1, b_e, b2];
-            if Vec3::from_points(&p_proj, &b1)
-                .crossed(&Vec3::from_points(&p_proj, &b2))
-                .dot(&u_up)
-                < 0.0
-            {
-                poly.reverse();
-            }
-            let pln_ax3 = Ax3::new(orig_c, Dir::from_vec(u_up)?, Dir::from_vec(n1)?)?;
-            let hs_pln = Arc::new(Surface::Plane(Plane::new(pln_ax3)));
-            let bb = BRepBuilder;
-            let verts: Vec<Vertex> = poly.iter().map(|pt| bb.make_vertex(pt, 1e-7)).collect();
-            let w = bb.make_wire();
-            for i in 0..poly.len() {
-                let pa = poly[i];
-                let pb = poly[(i + 1) % poly.len()];
-                let dv = Vec3::from_points(&pa, &pb);
-                let lc = Arc::new(Curve::Line(Line::from_pnt_dir(pa, Dir::from_vec(dv)?)));
-                let e = occt_brepbuilder::MakeEdge::curve_vertices_params(
-                    &lc,
-                    &verts[i],
-                    &verts[(i + 1) % poly.len()],
-                    0.0,
-                    dv.magnitude(),
-                )?
-                .edge()?
-                .clone();
-                bb.add(w.as_shape(), e.as_shape())?;
-            }
-            w.as_shape().set_closed(true);
-            let f_base = occt_brepbuilder::MakeFace::surface_wire(&hs_pln, &w, false)?
-                .face_result()?
-                .clone();
-            let mut col_s = MakePrism::new(f_base.as_shape(), &u_up.scaled(t1_end - t0), true, true)
-                .map_err(|e| Error::Message(e.to_string()))?
-                .shape
-                .clone();
-            if shape_volume(&col_s) < 0.0 {
-                col_s = col_s.reversed();
-            }
-            Ok(col_s)
-        };
-
-        let is_cap_at = |f_sh: &Shape, t_cut: f64| -> bool {
-            let Ok(ff) = to_face(f_sh) else { return false };
-            let (Some(hs), loc) = brep_tool::surface(&ff) else { return false };
-            let hs_w = if loc.is_identity() {
-                hs
-            } else if let Ok(s) = hs.transformed(loc.transformation()) {
-                Arc::new(s)
-            } else {
-                return false;
-            };
-            if let Surface::Plane(pl) = hs_w.as_ref() {
-                let pn = Vec3::from_dir(pl.position().direction());
-                if pn.dot(&u_up).abs() > 1.0 - 1e-4 {
-                    let pt = Vec3::from_points(&p_far, pl.location()).dot(&u_up);
-                    return (pt - t_cut).abs() < 1e-3;
-                }
-            }
-            false
-        };
-
-        let pole_v = n1.subtracted(&n2).normalized()?;
-        let xref_v = n1.added(&n2).normalized()?;
-        let cyl_xref = b_out.scaled(-s_m);
-
-        // When `rr > R_prev` (wider upright running into equal earlier rounds of radius `R_prev`),
-        // smoothly ease the upright radius from `rr` down to `R_prev` inside the corner zone with
-        // an exact degree-(3,2) rational Bézier S-curve (`r' = 0` at both ends), then terminate on
-        // `Sphere(P_R, R_prev)` so the transition meets both earlier rounds and the floor with
-        // exact C1 tangency and zero cliff/crease.
-        let mut smooth_tool: Option<Shape> = None;
-        if let Some(r_prev) = ease_to_r {
-            if let Some(p_ball_r) = solve_3x3(
-                n1,
-                d1 + c_sign * r_prev,
-                n2,
-                d2 + c_sign * r_prev,
-                n_cap,
-                d_cap + c_sign * r_prev,
-            ) {
-                let t_r = Vec3::from_points(&p_far, &p_ball_r).dot(&u_up);
-                let l_trans = ((t_r - t_p) + 0.5 * rr).clamp(0.4 * r_prev, 1.5 * rr);
-                let t_ease = t_r - l_trans;
-                if t_r > t_p + 1e-5 && t_cap > t_r + 1e-4 && t_ease > z_start + 1e-3 {
-                    let built = (|| -> Result<Shape> {
-                        // 1. Upper constant-`rr` cylinder spandrel on `[z_start, t_ease]`.
-                        let col_up = make_col(p_ball, rr, z_start, t_ease)?;
-                        let cyl_h = (t_ease - z_start) + 1.0;
-                        let cyl_base = p_ball.translated(&u_up.scaled(z_start - t_p - 0.5));
-                        let cyl_ax2 = Ax2::new(cyl_base, Dir::from_vec(u_up)?, Dir::from_vec(cyl_xref)?)?;
-                        let mut cyl_s = occt_prim::api::MakeOneAxis::cylinder_axes(cyl_ax2, rr, cyl_h)
-                            .solid()
-                            .map_err(|e| Error::Message(e.to_string()))?
-                            .clone()
-                            .into_shape();
-                        if shape_volume(&cyl_s) < 0.0 {
-                            cyl_s = cyl_s.reversed();
-                        }
-                        let c_up = Cut::new(col_up, cyl_s);
-                        if !c_up.is_done() || c_up.has_errors() || c_up.shape().is_null() {
-                            return Err(Error::NotDone("smooth crease upper cut failed"));
-                        }
-                        let tool_up = unwrap_single_solid(c_up.shape().clone())?;
-
-                        // 2. Smooth S-curve transition spandrel on `[t_ease, t_r]` (`rr -> r_prev`).
-                        let p_ease = p_far.translated(&u_up.scaled(t_ease));
-                        let (tool_tr, _) = build_smooth_var_rad_planar_tool(
-                            &p_ease,
-                            &Dir::from_vec(u_up)?,
-                            t_r - t_ease,
-                            &n1,
-                            &n2,
-                            is_convex,
-                            rr,
-                            r_prev,
-                            m,
-                        )?;
-
-                        // 3. Lower `Sphere(p_ball_r, r_prev)` corner spandrel on `[t_r, z_end]`.
-                        let col_lo = make_col(p_ball_r, r_prev, t_r, z_end)?;
-                        let sph_ax2 = Ax2::new(p_ball_r, Dir::from_vec(pole_v)?, Dir::from_vec(xref_v)?)?;
-                        let mut sph_s = occt_prim::api::MakeOneAxis::sphere_axes(sph_ax2, r_prev)
-                            .solid()
-                            .map_err(|e| Error::Message(e.to_string()))?
-                            .clone()
-                            .into_shape();
-                        if shape_volume(&sph_s) < 0.0 {
-                            sph_s = sph_s.reversed();
-                        }
-                        let c_lo = Cut::new(col_lo, sph_s);
-                        if !c_lo.is_done() || c_lo.has_errors() || c_lo.shape().is_null() {
-                            return Err(Error::NotDone("smooth crease lower cut failed"));
-                        }
-                        let tool_lo = unwrap_single_solid(c_lo.shape().clone())?;
-
-                        // 4. Sew the 3 pieces directly without internal caps at `t_ease` and `t_r`.
-                        let mut sew = Sewing::new(1e-5, true, true, true, false);
-                        for (part, drop_a, drop_b) in [
-                            (&tool_up, Some(t_ease), None),
-                            (&tool_tr, Some(t_ease), Some(t_r)),
-                            (&tool_lo, Some(t_r), None),
-                        ] {
-                            let mut ex = occt_topo::Explorer::find(part, ShapeEnum::Face);
-                            while ex.more() {
-                                let f = ex.current().clone();
-                                ex.next();
-                                if drop_a.is_some_and(|tc| is_cap_at(&f, tc))
-                                    || drop_b.is_some_and(|tc| is_cap_at(&f, tc))
-                                {
-                                    continue;
-                                }
-                                sew.add(&f).map_err(|e| Error::Message(e.to_string()))?;
-                            }
-                        }
-                        sew.perform().map_err(|e| Error::Message(e.to_string()))?;
-                        let sewn = sew.sewed_shape();
-                        let ex_sh = occt_topo::Explorer::find(sewn, ShapeEnum::Shell);
-                        if !ex_sh.more() {
-                            return Err(Error::NotDone("smooth crease sewing produced no shell"));
-                        }
-                        let sh = to_shell(ex_sh.current())?.clone();
-                        let mut solid = MakeSolid::from_shells(&[sh])?
-                            .solid()
-                            .clone()
-                            .into_shape();
-                        if shape_volume(&solid) < 0.0 {
-                            solid = solid.reversed();
-                        }
-                        Ok(solid)
-                    })();
-                    if let Ok(st) = built {
-                        smooth_tool = Some(st);
-                    }
-                }
-            }
+        // Cross-section quad in plane `(orig, u_up)`: `[p_proj, b1, b_e, b2]`.
+        // Note: `t1` lies strictly on segment `[p_proj, b1]` and `t2` on `[p_proj, b2]` for
+        // every dihedral angle, so omitting `t1`/`t2` avoids collinear split faces on the tangent lines.
+        let v_op = Vec3::from_points(&orig, &p_ball);
+        let p_proj = orig.translated(&v_op.subtracted(&u_up.scaled(v_op.dot(&u_up))));
+        let t1 = p_proj.translated(&n1.scaled(-c_sign * rr));
+        let t2 = p_proj.translated(&n2.scaled(-c_sign * rr));
+        let b1 = t1.translated(&n1.scaled(s_m * m));
+        let b2 = t2.translated(&n2.scaled(s_m * m));
+        let b_e = orig.translated(&b_out.scaled(s_m * m / sin_h));
+        let mut poly = [p_proj, b1, b_e, b2];
+        if Vec3::from_points(&p_proj, &b1)
+            .crossed(&Vec3::from_points(&p_proj, &b2))
+            .dot(&u_up)
+            < 0.0
+        {
+            poly.reverse();
         }
 
-        let tool = if let Some(st) = smooth_tool {
-            st
-        } else {
-            let col = make_col(p_ball, rr, z_start, z_end)?;
+        let pln_ax3 = Ax3::new(orig, Dir::from_vec(u_up)?, Dir::from_vec(n1)?)?;
+        let hs_pln = Arc::new(Surface::Plane(Plane::new(pln_ax3)));
+        let bb = BRepBuilder;
+        let verts: Vec<Vertex> = poly.iter().map(|pt| bb.make_vertex(pt, 1e-7)).collect();
+        let w = bb.make_wire();
+        for i in 0..poly.len() {
+            let pa = poly[i];
+            let pb = poly[(i + 1) % poly.len()];
+            let dv = Vec3::from_points(&pa, &pb);
+            let lc = Arc::new(Curve::Line(Line::from_pnt_dir(pa, Dir::from_vec(dv)?)));
+            let e = occt_brepbuilder::MakeEdge::curve_vertices_params(
+                &lc,
+                &verts[i],
+                &verts[(i + 1) % poly.len()],
+                0.0,
+                dv.magnitude(),
+            )?
+            .edge()?
+            .clone();
+            bb.add(w.as_shape(), e.as_shape())?;
+        }
+        w.as_shape().set_closed(true);
+        let f_base = occt_brepbuilder::MakeFace::surface_wire(&hs_pln, &w, false)?
+            .face_result()?
+            .clone();
+        let mut col = MakePrism::new(f_base.as_shape(), &u_up.scaled(z_end - z_start), true, true)
+            .map_err(|e| Error::Message(e.to_string()))?
+            .shape
+            .clone();
+        if shape_volume(&col) < 0.0 {
+            col = col.reversed();
+        }
 
+        // Under earlier rounds of one smaller radius the round goes up to the top and they go around it.
+        let cut = if let Some(small) = earlier {
+            let mut rod = pin(&p_ball, &u_up, &b_out.scaled(-s_m), t_p + ext_far + 0.5, rr, small)?;
+            if shape_volume(&rod) < 0.0 {
+                rod = rod.reversed();
+            }
+            let cut = Cut::new(col, rod);
+            if !cut.is_done() || cut.has_errors() || cut.shape().is_null() {
+                break;
+            }
+            cut
+        } else {
             // Upright cylinder ending cleanly at `p_ball` (with seam aimed away from the active arc)
             // and sphere centered at `p_ball` (with poles aimed away from the corner octant).
             let cyl_h = t_p + ext_far + 0.5;
             let cyl_base = p_ball.translated(&u_up.scaled(-cyl_h));
+            let cyl_xref = b_out.scaled(-s_m);
             let cyl_ax2 = Ax2::new(cyl_base, Dir::from_vec(u_up)?, Dir::from_vec(cyl_xref)?)?;
             let mut cyl_s = occt_prim::api::MakeOneAxis::cylinder_axes(cyl_ax2, rr, cyl_h)
                 .solid()
@@ -11056,6 +10937,8 @@ fn try_apply_crease_terminal_sphere_fillets(
                 cyl_s = cyl_s.reversed();
             }
 
+            let pole_v = n1.subtracted(&n2).normalized()?;
+            let xref_v = n1.added(&n2).normalized()?;
             let sph_ax2 = Ax2::new(p_ball, Dir::from_vec(pole_v)?, Dir::from_vec(xref_v)?)?;
             let mut sph_s = occt_prim::api::MakeOneAxis::sphere_axes(sph_ax2, rr)
                 .solid()
@@ -11074,14 +10957,14 @@ fn try_apply_crease_terminal_sphere_fillets(
             if !cut2.is_done() || cut2.has_errors() || cut2.shape().is_null() {
                 break;
             }
-            let Ok(mut t) = unwrap_single_solid(cut2.shape().clone()) else {
-                break;
-            };
-            if shape_volume(&t) < 0.0 {
-                t = t.reversed();
-            }
-            t
+            cut2
         };
+        let Ok(mut tool) = unwrap_single_solid(cut.shape().clone()) else {
+            break;
+        };
+        if shape_volume(&tool) < 0.0 {
+            tool = tool.reversed();
+        }
 
         let (next_raw, bop_mod, bop_del): (Shape, Vec<(Shape, Vec<Shape>)>, Vec<Shape>) = if is_convex {
             let bop = Cut::new(current.clone(), tool);
@@ -11155,10 +11038,7 @@ fn try_apply_crease_terminal_sphere_fillets(
             ex_nf.next();
             if let Ok(ff) = to_face(&f_sh) {
                 if let (Some(hs), _) = brep_tool::surface(&ff) {
-                    if matches!(
-                        hs.as_ref(),
-                        Surface::Sphere(_) | Surface::Cylinder(_) | Surface::BSpline(_)
-                    ) {
+                    if matches!(hs.as_ref(), Surface::Sphere(_) | Surface::Cylinder(_) | Surface::Torus(_)) {
                         new_blends.push(f_sh);
                     }
                 }
@@ -11179,8 +11059,8 @@ fn try_apply_crease_terminal_sphere_fillets(
 
 /// Exact analytic terminal-sphere corner solver for a 3-spec convex tangent chain
 /// `(PlanarCylinderLine side–crown, RollingBall side–torus, PlanarPlanar side–end)`
-/// where the side round's radius `rb` reaches or exceeds the earlier end torus's minor radius `ra`
-/// (`rb >= ra * (1 - 1e-3)`).
+/// where the side round's radius `rb` is the earlier end torus's minor radius `ra`. (A wider ball does not end
+/// there: it rolls on over the end round, see `corner_network`.)
 ///
 /// The two runs stop cleanly at the terminal ball `P` tangent to `F_side`, `F_crown`, and `F_end`,
 /// removing the crown-side spandrel up to `x_p`, the end-side spandrel below `z_p`, and the corner
@@ -11275,7 +11155,7 @@ fn try_apply_torus_bridge_terminal_sphere_fillets(
                     continue;
                 };
 
-                // Verify `i_bridge` lies between `F_side` (plane) and a torus of minor radius `ra <= rb`.
+                // Verify `i_bridge` lies between `F_side` (plane) and a torus of minor radius `rb`.
                 let mut torus_minor: Option<f64> = None;
                 let mut has_side_plane = false;
                 let mut ex_f = occt_topo::Explorer::find(current, ShapeEnum::Face);
@@ -11307,7 +11187,7 @@ fn try_apply_torus_bridge_terminal_sphere_fillets(
                     }
                 }
                 let Some(ra) = torus_minor else { continue };
-                if !has_side_plane || rb < ra * (1.0 - 1e-3) {
+                if !has_side_plane || (rb - ra).abs() > 1e-7 {
                     continue;
                 }
 
@@ -11886,26 +11766,10 @@ fn run_general_ops(
                 };
                 if let Ok(Some((next, blends, mod_pairs))) = direct_res {
                     let vol_after = shape_volume(&next);
-                    let mut vol_ok = vol_after.is_finite()
+                    let vol_ok = vol_after.is_finite()
                         && vol_after > 1e-9
                         && ((*is_convex && vol_after < vol_before - 1e-12)
                             || (!*is_convex && vol_after > vol_before + 1e-12));
-                    if !vol_ok {
-                        // On trimmed multi-span B-splines (e.g. repeated C¹ knots), quick Gauss
-                        // quadrature in `shape_volume` can differ from exact volume by more than
-                        // the blend's volume. Re-verify with adaptive high-accuracy volume props.
-                        if let (Ok((pb, _)), Ok((pa, _))) = (
-                            occt_gprop::brep_gprop::volume_properties_full(&current, 1e-7, false),
-                            occt_gprop::brep_gprop::volume_properties_full(&next, 1e-7, false),
-                        ) {
-                            let vb_exact = pb.mass();
-                            let va_exact = pa.mass();
-                            vol_ok = va_exact.is_finite()
-                                && va_exact > 1e-9
-                                && ((*is_convex && va_exact < vb_exact - 1e-12)
-                                    || (!*is_convex && va_exact > vb_exact + 1e-12));
-                        }
-                    }
                     if vol_ok {
                         apply_direct_mod_tracks(&mut gen_tracks, &mut mod_tracks, &mod_pairs, None);
                         for &sp_idx in spec_indices {

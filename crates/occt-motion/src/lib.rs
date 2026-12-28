@@ -162,7 +162,7 @@ impl Pose {
 
     /// Rotation by `angle` (right-handed) about the line through `o` along the unit `a`.
     pub fn rotation(o: V3, a: V3, angle: f64) -> Pose {
-        let (s, c) = angle.sin_cos();
+        let (s, c) = occt_libm::sin_cos(angle);
         let t = 1.0 - c;
         let [x, y, z] = a;
         let r = [
@@ -1552,7 +1552,7 @@ mod tests {
         let c = m.pose(t).apply([5.0, 0.0, 0.0]);
         assert!(close(
             c,
-            [5.0 * (PI * t).cos() + 25.0 * t, 5.0 * (PI * t).sin(), 0.0],
+            [5.0 * occt_libm::cos(PI * t) + 25.0 * t, 5.0 * occt_libm::sin(PI * t), 0.0],
             1e-12
         ));
         let b = m.speed_bound([3.0, 1.0, 0.0], 0.0, 1.0).unwrap();

@@ -401,6 +401,7 @@ impl ChFi3dFilBuilder {
         let built = turned
             .or_else(|_| build(shape, &expanded))
             .or_else(|e| crate::chfi3d::merged_walls::with_merged_walls(shape, &expanded, edge, &build).map_err(|_| e))
+            .or_else(|e| crate::chfi3d::earlier_rounds::with_earlier_rounds_last(shape, &expanded, &build).map_err(|_| e))
             .or_else(|e| crate::chfi3d::sphere_grid::with_turned_grids(shape, &expanded, edge, &build).map_err(|_| e));
         match built {
             Ok((shape, hist)) => {

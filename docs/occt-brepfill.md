@@ -59,6 +59,8 @@ Port of OCCT 8.0.2 `ModelingAlgorithms/TKBool/BRepFill` (sweeps & lofts) and `Mo
     0.3 ms.
   - Plain (non-adaptive) GProp is off by about 2e-3 on faces with an interior C0 knot; use the `*_eps` variants.
 
+- **`ThruSections`** approximates a circle or an ellipse in its own frame, so that a turned loft has the same surfaces,
+  turned. How far OCCT cuts the approximation's degree depends on the axes (`tests/turned_loft.rs`).
 - **`MakePipeShell`** keeps the holes of a section that is added at a vertex of the spine
   (`tests/pipe_shell_section_with_hole.rs`).
 

@@ -21,6 +21,7 @@ pub mod ch_builder;
 pub(crate) mod chain;
 pub(crate) mod closed_skin;
 pub(crate) mod corner_network;
+pub(crate) mod earlier_rounds;
 pub mod fil_builder;
 pub(crate) mod general_builder;
 pub(crate) mod merged_walls;
@@ -32,6 +33,7 @@ pub mod solid_builder;
 pub(crate) mod sphere_grid;
 pub(crate) mod spline_blends;
 pub(crate) mod turned_edge;
+pub(crate) mod turned_end;
 
 pub use blend_section::{BlendSection, SectionBlend, CornerStyle, VariableSection};
 pub use builder::{search_sing, ChFi3dBuilder, FilletShape};

@@ -508,7 +508,7 @@ fn full_props(
     let mut unsigned = 0.0;
     let mut signed = 0.0;
     for f in &faces {
-        face.load_face(f)?;
+        face.load_face_across(f)?;
         let (u, sg, b) = if f.nb_children() == 0 {
             crate::vinert_full::face_estimate(kind, &mut face, None, loc)?
         } else {
@@ -533,7 +533,7 @@ fn full_props(
     let mut total_inertia = occt_gp::Mat::new(0., 0., 0., 0., 0., 0., 0., 0., 0.);
     for (f, mut budget) in faces.iter().zip(budgets) {
         budget.floor = floor;
-        face.load_face(f)?;
+        face.load_face_across(f)?;
         let fp = if f.nb_children() == 0 {
             crate::vinert_full::face_props(kind, &mut face, None, loc, face_eps, l, &budget)?
         } else {

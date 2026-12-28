@@ -471,7 +471,7 @@ fn line_line_geometric_intersection(
         if d > 1.0 {
             d = 1.0;
         }
-        *sin_demi_angle = (0.5 * d.asin()).sin();
+        *sin_demi_angle = occt_libm::sin(0.5 * d.asin());
         1
     }
 }

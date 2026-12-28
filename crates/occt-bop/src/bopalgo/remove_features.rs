@@ -974,10 +974,10 @@ fn surface_dist_and_normal(surf: &Surface, orient_sign: f64, p: Pnt) -> Option<(
             let a = cone.semi_angle();
             let sgn = orient_sign * if ax.direct() { 1.0 } else { -1.0 };
             let n = e_r
-                .multiplied(a.cos())
-                .subtracted(&z_dir.multiplied(a.sin()))
+                .multiplied(occt_libm::cos(a))
+                .subtracted(&z_dir.multiplied(occt_libm::sin(a)))
                 .multiplied(sgn);
-            let sd = ((r - cone.ref_radius()) * a.cos() - z * a.sin()) * sgn;
+            let sd = ((r - cone.ref_radius()) * occt_libm::cos(a) - z * occt_libm::sin(a)) * sgn;
             Some((sd, n))
         }
         Surface::Sphere(sph) => {
@@ -1095,7 +1095,7 @@ fn surfaces_coincident(a: &Surface, sa: f64, b: &Surface, sb: f64) -> bool {
         (Surface::Cone(c1), Surface::Cone(c2)) => {
             let a1 = c1.semi_angle();
             let a2 = c2.semi_angle();
-            if (a1.abs() - a2.abs()).abs() > 1.0e-5 || a1.sin().abs() < 1.0e-9 {
+            if (a1.abs() - a2.abs()).abs() > 1.0e-5 || occt_libm::sin(a1).abs() < 1.0e-9 {
                 return false;
             }
             let d1 = Vec3::from_dir(c1.position().direction());
@@ -1212,12 +1212,12 @@ fn make_enlarged_face(surf: &HSurface, bbox: &BndBox, tol: f64) -> Option<Face> 
             let ax = cone.position();
             let a = cone.semi_angle();
             let v = Vec3::from_points(ax.location(), &center);
-            let vc = v.dot(&Vec3::from_dir(ax.direction())) / a.cos();
+            let vc = v.dot(&Vec3::from_dir(ax.direction())) / occt_libm::cos(a);
             let mut v0 = vc - span;
             let mut v1 = vc + span;
-            if a.sin().abs() > 1.0e-9 {
-                let v_apex = -cone.ref_radius() / a.sin();
-                if a.sin() > 0.0 {
+            if occt_libm::sin(a).abs() > 1.0e-9 {
+                let v_apex = -cone.ref_radius() / occt_libm::sin(a);
+                if occt_libm::sin(a) > 0.0 {
                     v0 = v0.max(v_apex);
                 } else {
                     v1 = v1.min(v_apex);

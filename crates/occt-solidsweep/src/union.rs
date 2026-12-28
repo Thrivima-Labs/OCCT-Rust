@@ -268,7 +268,7 @@ pub(crate) fn trace_ss_guarded(
             let (_, _, _, au1, av1) = eval_ss(ga, gb, yn);
             let v0 = unit(add(mul(au0, t[0]), mul(av0, t[1])));
             let v1 = unit(add(mul(au1, tn[0]), mul(av1, tn[1])));
-            if (dot(v0, v1) < (0.05f64).cos() || d3 > 1.5 * h) && h > hmin {
+            if (dot(v0, v1) < occt_libm::cos(0.05f64) || d3 > 1.5 * h) && h > hmin {
                 h *= 0.5;
                 continue;
             }
