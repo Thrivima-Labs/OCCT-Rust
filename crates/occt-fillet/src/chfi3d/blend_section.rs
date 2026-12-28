@@ -120,7 +120,7 @@ impl BlendSection {
                 if !theta.is_finite() || theta <= 1e-6 || theta >= std::f64::consts::PI - 1e-6 {
                     return Err(Error::Domain("elliptic blend needs faces meeting at an angle"));
                 }
-                conic((0.5 * theta).sin())
+                conic(occt_libm::sin(0.5 * theta))
             }
             BlendSection::Curvature => SectionNet {
                 poles: vec![(1.0, 0.0), (0.5, 0.0), (0.0, 0.0), (0.0, 0.5), (0.0, 1.0)],

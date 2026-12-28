@@ -647,8 +647,8 @@ pub(crate) fn angular_frame(tool: &Tool, fr: &Frame) -> Result<f64> {
     for p in &pts {
         let (q, s) = fr.project(*p, 0.0);
         rmin = rmin.min(q[0]);
-        cx += s.cos();
-        cy += s.sin();
+        cx += occt_libm::cos(s);
+        cy += occt_libm::sin(s);
     }
     if rmin < 1e-6 * tool.scale {
         return Err(SweepError::Envelope(

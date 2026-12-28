@@ -257,8 +257,8 @@ fn face_outward_normal_rz(
             let ang = cone.semi_angle();
             // dS/du x dS/dv points along cos(ang) * r_hat - sin(ang) * ax
             r_hat
-                .scaled(ang.cos())
-                .subtracted(&ax.scaled(ang.sin()))
+                .scaled(occt_libm::cos(ang))
+                .subtracted(&ax.scaled(occt_libm::sin(ang)))
                 .scaled(handedness(pos))
         }
         Surface::Sphere(sph) => {
@@ -346,7 +346,7 @@ fn step_chord_along_segment(seg: &MeridianSeg, at_end: bool, d: f64) -> Result<(
             } else {
                 phi_start + dir_sign * delta
             };
-            let p = RZ::new(radius * phi_new.cos(), z_center + radius * phi_new.sin());
+            let p = RZ::new(radius * occt_libm::cos(phi_new), z_center + radius * occt_libm::sin(phi_new));
             Ok((p, phi_new, false))
         }
     }

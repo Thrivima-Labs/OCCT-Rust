@@ -381,7 +381,7 @@ mod tests {
                 ) < 1e-12
             );
         }
-        let circ = |t: f64| Ok(vec![t.cos(), t.sin(), 0.0]);
+        let circ = |t: f64| Ok(vec![occt_libm::cos(t), occt_libm::sin(t), 0.0]);
         let (s, e) = fit((0.0, 3.0), (4, 512), (1e-9, 1e-9), circ, d).unwrap();
         assert!(e <= 1e-9);
         let c = s.curve3(0).unwrap();

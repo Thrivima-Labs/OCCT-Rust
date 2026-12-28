@@ -299,9 +299,9 @@ fn generator_piece(
     let (uva, uvb) = (at(sa), at(sb));
     // the generators: A cos u + B sin u = C
     let (ca, cb, cc) = (
-        alpha.cos() * dot(d, x),
-        alpha.cos() * dot(d, y),
-        alpha.sin() * dot(d, a),
+        occt_libm::cos(alpha) * dot(d, x),
+        occt_libm::cos(alpha) * dot(d, y),
+        occt_libm::sin(alpha) * dot(d, a),
     );
     let rho = ca.hypot(cb);
     if rho <= 1e-12 * norm(d) || cc.abs() > rho {
@@ -317,8 +317,8 @@ fn generator_piece(
     if (u - uva[0]).abs() > 1e-6 || (u - uvb[0]).abs() > 1e-6 {
         return None;
     }
-    let r = add(mul(x, u.cos()), mul(y, u.sin()));
-    let g = add(mul(r, alpha.sin()), mul(a, alpha.cos()));
+    let r = add(mul(x, occt_libm::cos(u)), mul(y, occt_libm::sin(u)));
+    let g = add(mul(r, occt_libm::sin(alpha)), mul(a, occt_libm::cos(alpha)));
     let p0 = add(o, mul(r, radius));
     let on_line = |p: V3| norm(cross(sub(p, p0), g)) <= 1e-7 * scale;
     if !samples.iter().all(|p| on_line(*p)) {
@@ -934,7 +934,7 @@ fn sector(c: V3, w: V3, x: V3, r0: f64, r1: f64, t0: f64, t1: f64) -> Result<Opt
     )
     .map_err(cons("wall"))?;
     let y = cross(w, x);
-    let at = |r: f64, t: f64| add(c, add(mul(x, r * t.cos()), mul(y, r * t.sin())));
+    let at = |r: f64, t: f64| add(c, add(mul(x, r * occt_libm::cos(t)), mul(y, r * occt_libm::sin(t))));
     let arc = |r: f64, p: &occt_topo::Vertex, q: &occt_topo::Vertex| -> Result<occt_topo::Edge> {
         let circle: HCurve = Rc::new(Curve::Circle(Circle::new(ax, r).map_err(cons("wall"))?));
         let me = MakeEdge::curve_vertices_params(&circle, p, q, t0, t1).map_err(cons("wall"))?;

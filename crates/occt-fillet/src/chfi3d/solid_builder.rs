@@ -1999,7 +1999,7 @@ fn build_uneven_fillet_corner(
     // of the exact quarter-circle of radius `r(phi)` in meridian plane `phi`.
     let eval_station = |phi: f64| -> ([f64; 4], [f64; 4], [f64; 4]) {
         let r = eval_r(phi);
-        let (sp, cp) = phi.sin_cos();
+        let (sp, cp) = occt_libm::sin_cos(phi);
         let p0 = to_world(0.0, r_dom - (r_dom - r) * sp, r_dom - (r_dom - r) * cp);
         let pm = to_world(0.0, r_dom - r_dom * sp, r_dom - r_dom * cp);
         let p2 = to_world(r, r_dom - r_dom * sp, r_dom - r_dom * cp);
@@ -2173,7 +2173,7 @@ fn build_uneven_fillet_corner(
         // Wait: (x(u), y(u)) = ((1-u)^2 + sqrt(2)u(1-u), u^2 + sqrt(2)u(1-u)) / denom ->
         // y / x = tan(t) => let s = u / (1 - u): (s^2 + sqrt(2) s) / (1 + sqrt(2) s) = tan(t)
         // => exact formula: u = tan(t/2) / (tan(t/2) + ...) — let's solve directly via exact formula!
-        let (st, ct) = t.sin_cos();
+        let (st, ct) = occt_libm::sin_cos(t);
         // On the quarter circle from (1,0) to (0,1):
         // x(u) = ((1-u)^2 + sqrt(2)*u*(1-u)) / denom = ct => ... wait:
         // For arc with P0=(1,0), P1=(1,1), w1=1/sqrt(2), P2=(0,1):
@@ -3172,7 +3172,7 @@ fn build_cylinder_rim(
                 // Exact pointed cone chamfer from `r = cyl.radius` at `z_edge` to apex at `z_disk`.
                 // Always keep axis along `+zdir` so u ∈ [0, 2π] runs CCW matching `e_outer`!
                 let semi_ang = (cyl.radius / d_h).atan();
-                let slant = d_h / semi_ang.cos();
+                let slant = d_h / occt_libm::cos(semi_ang);
                 let (cone_ax3, cone_ang, r_ref, v_out, v_in) = if is_top {
                     let c_cone = orig.translated(&Vec3::from_dir(&zdir).scaled(z_edge));
                     (Ax3::new(c_cone, zdir, xdir)?, -semi_ang, cyl.radius, 0.0, slant)
@@ -3276,7 +3276,7 @@ fn build_cylinder_rim(
         } else {
             // Exact frustum cone chamfer! Always keep axis along `+zdir` so u ∈ [0, 2π] runs CCW!
             let semi_ang = (d_rad / d_h).atan();
-            let slant = d_h / semi_ang.cos();
+            let slant = d_h / occt_libm::cos(semi_ang);
             let (cone_ax3, cone_ang, r_ref, v_out, v_in) = if is_top {
                 let c_cone = orig.translated(&Vec3::from_dir(&zdir).scaled(z_edge));
                 (Ax3::new(c_cone, zdir, xdir)?, -semi_ang, cyl.radius, 0.0, slant)
@@ -3457,8 +3457,8 @@ fn try_build_concave_plane_cyl_fillet(
         for k in 0..8 {
             let ang = k as f64 * (PI * 0.25);
             let radial = Vec3::from_dir(&xdir)
-                .scaled(ang.cos())
-                .added(&Vec3::from_dir(&ydir).scaled(ang.sin()));
+                .scaled(occt_libm::cos(ang))
+                .added(&Vec3::from_dir(&ydir).scaled(occt_libm::sin(ang)));
             let p_below = center
                 .translated(&radial.scaled(r_cyl + r + rim_eps))
                 .translated(&Vec3::from_dir(&bdir).scaled(-eps));

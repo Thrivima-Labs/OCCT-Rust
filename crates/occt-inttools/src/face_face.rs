@@ -4171,8 +4171,8 @@ fn intersect_shared_apex_obtuse_cones(
 
     let sa1 = c1.semi_angle();
     let sa2 = c2.semi_angle();
-    let (sin1, cos1) = sa1.sin_cos();
-    let (sin2, cos2) = sa2.sin_cos();
+    let (sin1, cos1) = occt_libm::sin_cos(sa1);
+    let (sin2, cos2) = occt_libm::sin_cos(sa2);
     if sin1.abs() <= 1.0e-12 || sin2.abs() <= 1.0e-12 {
         return Ok(None);
     }

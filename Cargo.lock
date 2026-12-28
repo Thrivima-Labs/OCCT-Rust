@@ -38,6 +38,7 @@ dependencies = [
  "occt-extrema",
  "occt-geom",
  "occt-gp",
+ "occt-libm",
  "occt-math",
  "occt-shapediff",
  "occt-testkit",
@@ -59,6 +60,7 @@ dependencies = [
  "occt-geomfill",
  "occt-gp",
  "occt-intana",
+ "occt-libm",
  "occt-math",
  "occt-testkit",
  "occt-topo",
@@ -72,6 +74,7 @@ dependencies = [
  "occt-bspl",
  "occt-geom",
  "occt-gp",
+ "occt-libm",
  "occt-math",
  "occt-testkit",
  "occt-topo",
@@ -102,6 +105,7 @@ dependencies = [
  "occt-intana",
  "occt-intss",
  "occt-inttools",
+ "occt-libm",
  "occt-math",
  "occt-parallel",
  "occt-prim",
@@ -218,6 +222,7 @@ dependencies = [
  "occt-gprop",
  "occt-int2d",
  "occt-intana",
+ "occt-libm",
  "occt-math",
  "occt-projapprox",
  "occt-sewing",
@@ -279,6 +284,7 @@ dependencies = [
  "occt-bspl",
  "occt-geom",
  "occt-gp",
+ "occt-libm",
  "occt-testkit",
  "serde_json",
 ]
@@ -310,6 +316,7 @@ dependencies = [
  "occt-bspl",
  "occt-geom",
  "occt-gp",
+ "occt-libm",
  "occt-math",
  "occt-testkit",
  "serde_json",
@@ -328,6 +335,7 @@ dependencies = [
  "occt-geom",
  "occt-gp",
  "occt-intana",
+ "occt-libm",
  "occt-math",
  "occt-parallel",
  "occt-testkit",
@@ -389,6 +397,7 @@ dependencies = [
  "occt-intana",
  "occt-intss",
  "occt-inttools",
+ "occt-libm",
  "occt-math",
  "occt-prim",
  "occt-projapprox",
@@ -428,6 +437,7 @@ dependencies = [
  "occt-extrema2",
  "occt-geom",
  "occt-gp",
+ "occt-libm",
  "occt-math",
  "occt-projapprox",
  "occt-testkit",
@@ -460,6 +470,7 @@ dependencies = [
 name = "occt-gp"
 version = "0.1.0"
 dependencies = [
+ "occt-libm",
  "occt-testkit",
  "serde_json",
 ]
@@ -495,6 +506,7 @@ dependencies = [
  "occt-int2d",
  "occt-intana",
  "occt-intss",
+ "occt-libm",
  "occt-math",
  "occt-mesh",
  "occt-prim",
@@ -512,6 +524,7 @@ dependencies = [
  "occt-geom",
  "occt-gp",
  "occt-intana",
+ "occt-libm",
  "occt-math",
  "occt-testkit",
  "serde_json",
@@ -522,6 +535,7 @@ name = "occt-intana"
 version = "0.1.0"
 dependencies = [
  "occt-gp",
+ "occt-libm",
  "occt-math",
  "occt-testkit",
  "serde_json",
@@ -540,6 +554,7 @@ dependencies = [
  "occt-gp",
  "occt-int2d",
  "occt-intana",
+ "occt-libm",
  "occt-math",
  "occt-parallel",
  "occt-testkit",
@@ -568,6 +583,7 @@ dependencies = [
  "occt-int2d",
  "occt-intana",
  "occt-intss",
+ "occt-libm",
  "occt-math",
  "occt-projapprox",
  "occt-testkit",
@@ -598,9 +614,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "occt-libm"
+version = "0.1.0"
+
+[[package]]
 name = "occt-math"
 version = "0.1.0"
 dependencies = [
+ "occt-libm",
  "occt-testkit",
  "serde_json",
 ]
@@ -619,6 +640,7 @@ dependencies = [
  "occt-extrema2",
  "occt-geom",
  "occt-gp",
+ "occt-libm",
  "occt-math",
  "occt-parallel",
  "occt-prim",
@@ -635,6 +657,7 @@ version = "0.1.0"
 dependencies = [
  "occt-geom",
  "occt-gp",
+ "occt-libm",
 ]
 
 [[package]]
@@ -665,6 +688,7 @@ dependencies = [
  "occt-intana",
  "occt-intss",
  "occt-inttools",
+ "occt-libm",
  "occt-math",
  "occt-prim",
  "occt-projapprox",
@@ -694,6 +718,7 @@ dependencies = [
  "occt-geom",
  "occt-gp",
  "occt-gprop",
+ "occt-libm",
  "occt-projapprox",
  "occt-sewing",
  "occt-shapediff",
@@ -761,6 +786,7 @@ dependencies = [
  "occt-gp",
  "occt-gprop",
  "occt-io",
+ "occt-libm",
  "occt-mesh",
  "occt-offset",
  "occt-prim",
@@ -789,6 +815,7 @@ dependencies = [
  "occt-gp",
  "occt-gprop",
  "occt-int2d",
+ "occt-libm",
  "occt-math",
  "occt-shapediff",
  "occt-testkit",
@@ -831,6 +858,7 @@ dependencies = [
  "occt-gp",
  "occt-gprop",
  "occt-int2d",
+ "occt-libm",
  "occt-math",
  "occt-projapprox",
  "occt-sewing",
@@ -887,6 +915,7 @@ dependencies = [
  "occt-gp",
  "occt-gprop",
  "occt-io",
+ "occt-libm",
  "occt-motion",
  "occt-offset",
  "occt-parallel",

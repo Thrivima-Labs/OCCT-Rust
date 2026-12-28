@@ -720,7 +720,7 @@ fn build_rim_riding_profile_face(
     let n2 = normalize2(n2_uv)?;
     let ndot = dot2(n1, n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
     let theta = PI - ndot.acos();
-    let sin_h = (0.5 * theta).sin();
+    let sin_h = occt_libm::sin(0.5 * theta);
     if sin_h < 1e-6 {
         return Err(Error::Construction("degenerate dihedral angle"));
     }
@@ -3346,7 +3346,7 @@ fn build_section_profile_face(
     let n1 = normalize2(n1_uv)?;
     let n2 = normalize2(n2_uv)?;
     let ndot = dot2(n1, n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
-    let sin_h = (0.5 * (PI - ndot.acos())).sin();
+    let sin_h = occt_libm::sin(0.5 * (PI - ndot.acos()));
     if sin_h < 1e-6 {
         return Err(Error::Construction("degenerate dihedral angle"));
     }
@@ -7464,8 +7464,8 @@ fn build_step_tool(
                         let s_vol_cur = if shape_volume(current_solid) >= 0.0 { 1.0 } else { -1.0 };
                         let n_r_sign = if n2_rz.0 >= 0.0 { 1.0 } else { -1.0 };
                         let ends_info = [
-                            (a0, false, r_hat_at(a0), x_v.scaled(a0.sin()).added(&y_v.scaled(-a0.cos()))),
-                            (a1, true, r_hat_at(a1), x_v.scaled(-a1.sin()).added(&y_v.scaled(a1.cos()))),
+                            (a0, false, r_hat_at(a0), x_v.scaled(occt_libm::sin(a0)).added(&y_v.scaled(-occt_libm::cos(a0)))),
+                            (a1, true, r_hat_at(a1), x_v.scaled(-occt_libm::sin(a1)).added(&y_v.scaled(occt_libm::cos(a1)))),
                         ];
                         for (ang_e, is_hi, r_hat_e, t_out_e) in ends_info {
                             let p_end = center.translated(&r_hat_e.scaled(*radius));
@@ -9072,7 +9072,7 @@ fn build_tangent_chain_tool(
                     let span = (a1 - a0).abs();
                     let half_alpha =
                         (0.5 * (PI - span)).clamp(1e-2, std::f64::consts::FRAC_PI_2 - 1e-4);
-                    let reach = seg_r * (1.0 + 1.0 / half_alpha.sin());
+                    let reach = seg_r * (1.0 + 1.0 / occt_libm::sin(half_alpha));
                     let d_max = (reach * reach - 2.0 * seg_r * seg_r).max(0.0).sqrt();
                     let mut l_trans = (seg_t_plane - radius) / half_alpha.tan() + 0.55 * d_max;
 
@@ -9595,7 +9595,7 @@ fn build_tangent_chain_tool(
                     let y_v = Vec3::from_dir(y_dir);
                     let z_v = Vec3::from_dir(z_dir);
                     let n_r_sign = if n2_rz.0 >= 0.0 { 1.0 } else { -1.0 };
-                    let r_hat_at = |ang: f64| x_v.scaled(ang.cos()).added(&y_v.scaled(ang.sin()));
+                    let r_hat_at = |ang: f64| x_v.scaled(occt_libm::cos(ang)).added(&y_v.scaled(occt_libm::sin(ang)));
                     let mut ang0 = *a0;
                     let mut ang1 = *a1;
                     let span = ang1 - ang0;

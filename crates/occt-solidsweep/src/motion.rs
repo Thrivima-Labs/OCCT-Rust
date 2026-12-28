@@ -262,7 +262,7 @@ impl Frame {
                 let p = sub(x, o);
                 let (px, py, pz) = (dot(p, e1), dot(p, e2), dot(p, a));
                 let s = pz / k;
-                let (sn, c) = s.sin_cos();
+                let (sn, c) = occt_libm::sin_cos(s);
                 ([px * c + py * sn, -px * sn + py * c], s)
             }
         }
@@ -285,7 +285,7 @@ impl Frame {
             Frame::Helical { o, e1, e2, a, k } => {
                 let p = sub(x, o);
                 let (px, py, pz) = (dot(p, e1), dot(p, e2), dot(p, a));
-                let (sn, c) = (pz / k).sin_cos();
+                let (sn, c) = occt_libm::sin_cos(pz / k);
                 let (q0, q1) = (px * c + py * sn, -px * sn + py * c);
                 [
                     add(add(mul(e1, c), mul(e2, sn)), mul(a, q1 / k)),
@@ -301,7 +301,7 @@ impl Frame {
         match *self {
             Frame::Linear { e1, e2, d, .. } => add(add(mul(e1, q[0]), mul(e2, q[1])), mul(d, s)),
             Frame::Axial { o, e1, e2, a, k } => {
-                let (c, sn) = (s.cos(), s.sin());
+                let (c, sn) = (occt_libm::cos(s), occt_libm::sin(s));
                 add(
                     o,
                     add(
@@ -311,7 +311,7 @@ impl Frame {
                 )
             }
             Frame::Helical { o, e1, e2, a, k } => {
-                let (sn, c) = s.sin_cos();
+                let (sn, c) = occt_libm::sin_cos(s);
                 add(
                     o,
                     add(

@@ -533,11 +533,11 @@ fn sample_slerp_arc(p2: &Pnt, p1: &Pnt, center: &Pnt, radius: f64, k_pts: usize)
             }
         }
     } else {
-        let sin_a = alpha.sin();
+        let sin_a = occt_libm::sin(alpha);
         for j in 0..k_pts {
             let lam = j as f64 / (k_pts - 1) as f64;
-            let w0 = ((1.0 - lam) * alpha).sin() / sin_a;
-            let w1 = (lam * alpha).sin() / sin_a;
+            let w0 = occt_libm::sin((1.0 - lam) * alpha) / sin_a;
+            let w1 = occt_libm::sin(lam * alpha) / sin_a;
             let dir = e0.scaled(w0).added(&e1.scaled(w1));
             pts.push(center.translated(&dir.scaled(radius)));
         }
@@ -2445,7 +2445,7 @@ pub(crate) fn build_rolling_ball_tool_to_end_planes(
 pub(crate) fn envelope_section_weight(n1: &Vec3, n2: &Vec3, is_convex: bool, slope: f64) -> Result<f64> {
     let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
     let half = 0.5 * (PI - ndot.acos());
-    let (sin_h, tan_h) = (half.sin(), half.tan());
+    let (sin_h, tan_h) = (occt_libm::sin(half), half.tan());
     if slope.abs() < 1e-12 {
         return Ok(sin_h);
     }
@@ -2707,7 +2707,7 @@ pub(crate) fn build_smooth_var_rad_planar_tool(
     let ndot = n1.dot(n2).clamp(-1.0 + 1e-9, 1.0 - 1e-9);
     let theta = PI - ndot.acos();
     let half = 0.5 * theta;
-    let sin_h = half.sin();
+    let sin_h = occt_libm::sin(half);
     let tan_h = half.tan();
     if sin_h < 1e-6 || tan_h < 1e-6 {
         return Err(Error::Construction("degenerate dihedral angle for smooth variable fillet"));

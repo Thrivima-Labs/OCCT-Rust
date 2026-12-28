@@ -815,7 +815,7 @@ fn walk(
         // turn per step in space at most 0.05 rad, so chords stay within 3e-4 of their length
         let cosang = dot2(t, t2) / (norm2(t) * norm2(t2));
         let len3 = norm(sub(fg.point(next[0], next[1]), fg.point(cur[0], cur[1])));
-        if cosang < (0.05f64).cos() || len3 > 1.5 * step || norm2(sub2(next, cur)) > 1.5 * norm2(duv) {
+        if cosang < occt_libm::cos(0.05f64) || len3 > 1.5 * step || norm2(sub2(next, cur)) > 1.5 * norm2(duv) {
             step *= 0.5;
             if step < 1e-12 * cx.scale {
                 return Err(refuse("a section turns too sharply to follow"));
@@ -905,7 +905,7 @@ fn walk(
         cur = next;
         t = t2;
         sp = sp2;
-        if cosang > (0.0125f64).cos() {
+        if cosang > occt_libm::cos(0.0125f64) {
             step = (step * 1.5).min(lmax);
         }
     }

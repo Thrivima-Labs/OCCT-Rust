@@ -1035,7 +1035,7 @@ pub(crate) fn try_offset_spheroid(shape: &Shape, offset: f64, tol: f64) -> Optio
     let el_curve: Arc<Curve> = rev.basis_curve().clone();
     let el_n = *el.position().direction();
     let theta = |t: f64| -> f64 {
-        let (ct, st) = (t.cos(), t.sin());
+        let (ct, st) = (occt_libm::cos(t), occt_libm::sin(t));
         let d = r_vec.multiplied(a * ct).added(&z_vec.multiplied(b * st));
         (d.dot(&ey) / el.minor_radius()).atan2(d.dot(&ex) / el.major_radius())
     };

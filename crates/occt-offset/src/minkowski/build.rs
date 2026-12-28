@@ -257,7 +257,7 @@ pub(super) fn solid(ov: &Overlay, tol: f64, size: f64) -> MinkowskiResult<Shape>
         let mut best = (f64::INFINITY, e1);
         for i in 0..90 {
             let t = std::f64::consts::PI * i as f64 / 90.0;
-            let z = add(scale(e1, t.cos()), scale(e2, t.sin()));
+            let z = add(scale(e1, occt_libm::cos(t)), scale(e2, occt_libm::sin(t)));
             let worst = samples
                 .iter()
                 .map(|&w| dot(w, z).abs())

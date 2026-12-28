@@ -649,8 +649,8 @@ mod tests {
         let around = |r: f64, z: f64| {
             (0..24).map(move |i| {
                 let a = i as f64 * 0.28;
-                let (x, y, z) = (r * a.cos(), r * a.sin(), z + 2.0 * a / std::f64::consts::TAU);
-                Pnt::new(x, y * tilt.cos() - z * tilt.sin(), y * tilt.sin() + z * tilt.cos())
+                let (x, y, z) = (r * occt_libm::cos(a), r * occt_libm::sin(a), z + 2.0 * a / std::f64::consts::TAU);
+                Pnt::new(x, y * occt_libm::cos(tilt) - z * occt_libm::sin(tilt), y * occt_libm::sin(tilt) + z * occt_libm::cos(tilt))
             })
         };
         let flank = around(10.0, 0.0).zip(around(12.0, 0.5)).flat_map(|(a, b)| [a, b]).collect();

@@ -43,7 +43,7 @@ pub(super) fn unit(a: V3) -> Option<V3> {
 
 /// `a` turned by `t` about the unit axis `d`, for `a ⊥ d`.
 pub(super) fn turn(a: V3, d: V3, t: f64) -> V3 {
-    add(scale(a, t.cos()), scale(cross(d, a), t.sin()))
+    add(scale(a, occt_libm::cos(t)), scale(cross(d, a), occt_libm::sin(t)))
 }
 
 /// The angle in `[0, 2π)` from `a` to `b` counterclockwise about `d` (both `⊥ d`).

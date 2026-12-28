@@ -983,7 +983,7 @@ fn project_curve_on_revolution(
     let mut prev: Option<(f64, f64)> = None;
     for k in 0..N_SAMPLES {
         // Chebyshev-clustered nodes resolve sqrt-like behaviour at the ends.
-        let s = 0.5 - 0.5 * (std::f64::consts::PI * k as f64 / (N_SAMPLES - 1) as f64).cos();
+        let s = 0.5 - 0.5 * occt_libm::cos(std::f64::consts::PI * k as f64 / (N_SAMPLES - 1) as f64);
         let t = if k == 0 {
             t1
         } else if k == N_SAMPLES - 1 {
