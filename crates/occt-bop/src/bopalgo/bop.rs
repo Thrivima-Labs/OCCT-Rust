@@ -14,6 +14,7 @@ use occt_topo::{Builder as BRepBuilder, Explorer, Orientation, Shape, ShapeEnum}
 use crate::bopalgo::builder_solid::BuilderSolid;
 use crate::bopalgo::operation::Operation;
 use crate::bopalgo::tools_provider::ToolsProvider;
+use crate::clock::Instant;
 use crate::error::{BopAlertKind, BopReport};
 use crate::history::History;
 use crate::shape_ext::{
@@ -365,15 +366,15 @@ impl Bop {
 
     fn perform_internal_1(&mut self) {
         let prof = std::env::var_os("BOP_PROFILE").is_some();
-        let t_all = std::time::Instant::now();
-        let mut t = std::time::Instant::now();
-        let mark = |name: &str, t: &mut std::time::Instant| {
+        let t_all = Instant::now();
+        let mut t = Instant::now();
+        let mark = |name: &str, t: &mut Instant| {
             if prof {
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 if ms >= 0.05 {
                     eprintln!("  [BOP] {name:<23} {ms:7.3} ms");
                 }
-                *t = std::time::Instant::now();
+                *t = Instant::now();
             }
         };
 

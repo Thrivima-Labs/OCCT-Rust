@@ -19,6 +19,7 @@ use crate::bopalgo::options::AlertKind;
 use crate::bopalgo::pave_filler::{EdgeRangeDistance, GlueEnum, PaveFiller};
 use crate::bopalgo::pave_filler_3::get_pb_box;
 use crate::bopalgo::tools::{AlgoToolsBOP, OrderedPbMap};
+use crate::clock::Instant;
 use crate::bopds::{CoupleOfPaveBlocks, InterfEF, InterfVF, Pair, PaveBlockHandle};
 use crate::boptools::algo_tools_2d::AlgoTools2D;
 use crate::boptools::box_tree::{BoxTree, BvhBox3};
@@ -81,9 +82,9 @@ impl PaveFiller {
     /// `BOPAlgo_PaveFiller::PerformEF`.
     pub(crate) fn perform_ef(&mut self) {
         let prof = std::env::var_os("BOP_PROFILE").is_some();
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         self.fill_shrunk_data_types(ShapeEnum::Edge, ShapeEnum::Face);
-        let t1 = std::time::Instant::now();
+        let t1 = Instant::now();
 
         let pairs = {
             let (Some(ds), Some(iter)) = (&self.ds, &mut self.iterator) else {
@@ -176,7 +177,7 @@ impl PaveFiller {
             }
         }
 
-        let t2 = std::time::Instant::now();
+        let t2 = Instant::now();
         let n_tasks = tasks.len();
         let fuzz = self.options.fuzzy_value();
         let mut m_iefc: BTreeSet<i32> = BTreeSet::new();
@@ -186,7 +187,7 @@ impl PaveFiller {
 
         // As in OCCT, intersect every pair first (they do not depend on each other), then treat the results in order.
         // Each thread has its own context, as in BOPTools_Parallel; this one keeps what it already holds.
-        let te0 = std::time::Instant::now();
+        let te0 = Instant::now();
         let mut inputs: Vec<(Edge, Face, Range, bool)> =
             tasks.iter().map(|t| (t.e.clone(), t.f.clone(), t.pb_range, t.quick)).collect();
         let run_parallel = self.options.run_parallel();
@@ -340,7 +341,7 @@ impl PaveFiller {
                             tol_vnew = tol_vnew.max((r.last() - r.first()) / 2.0);
                         }
                         let pnew = bt::pnt(&vnew);
-                        let ti0 = std::time::Instant::now();
+                        let ti0 = Instant::now();
                         let in_face = self
                             .context
                             .is_point_in_face_3d(&pnew, &task.f, tol_vnew)
@@ -385,7 +386,7 @@ impl PaveFiller {
             }
         }
 
-        let t3 = std::time::Instant::now();
+        let t3 = Instant::now();
         // Post treatment
         let mut ds = self.ds.take().unwrap();
         AlgoToolsBOP::perform_common_blocks_faces(&mpbli, &mut ds, &mut self.context);
@@ -393,7 +394,7 @@ impl PaveFiller {
         self.update_vertices_of_cb();
         self.perform_new_vertices(&mut mvcpb, false);
         self.ds_mut().update_face_info_in_set(&m_iefc);
-        let t4 = std::time::Instant::now();
+        let t4 = Instant::now();
         if prof && (t4 - t0).as_secs_f64() * 1e3 >= 0.4 {
             eprintln!(
                 "    [EF pairs={n_pairs} tasks={n_tasks}] shrunk={:.3}ms prep={:.3}ms ef_perf={:.3}ms in_face={:.3}ms rest_loop={:.3}ms post={:.3}ms",

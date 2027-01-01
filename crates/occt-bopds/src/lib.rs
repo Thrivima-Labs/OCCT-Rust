@@ -22,6 +22,7 @@ pub mod bopalgo;
 pub mod bopds;
 pub mod boptools;
 pub mod error;
+pub(crate) mod clock;
 pub(crate) mod shape_ext;
 
 pub use bopalgo::{Algo, AlertKind, GlueEnum, Options, PaveFiller, Report, SectionAttribute};
