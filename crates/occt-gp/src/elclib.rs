@@ -19,27 +19,36 @@ const PIPI: f64 = PI + PI;
 const NEGATIVE_RESOLUTION: f64 = -precision::REAL_EPSILON;
 const RESOLUTION: f64 = precision::REAL_SMALL;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 extern "C" {
     fn sincos(x: f64, sin: *mut f64, cos: *mut f64);
 }
 
-/// glibc `sincos(x)` -> (sin x, cos x).
+/// glibc `sincos(x)` -> (sin x, cos x) on Linux glibc, and `f64::sin_cos` elsewhere.
 ///
 /// GCC merges `sin(x)` and `cos(x)` of the same argument into one `sincos` call (at -O2, glibc targets), and glibc's
 /// `sincos` differs from its `sin`/`cos` by 1 ulp for about 0.13% of arguments (measured on glibc 2.35: 6,949 sin and
 /// 6,847 cos differences in 10^7 uniform draws on [-100, 100]). Rust has no `sincos`, so wherever the OCCT 8.0.2
-/// binary calls `sincos` (checked function by function in the disassembly of libTKMath) the port calls it too.
+/// binary calls `sincos` (checked function by function in the disassembly of libTKMath) the port calls it too on
+/// Linux glibc, while macOS/Windows/musl fall back to `f64::sin_cos` so `occt-gp` links natively on all desktop OSes.
 ///
 /// No benchmark motivates this `unsafe`: it is the only way to call the same C function OCCT's binary calls, which
 /// is what bit-identical results need. Sound: `sincos` is a pure libm function that writes exactly two f64 through
 /// the two pointers, which point to live, aligned, exclusively borrowed locals.
 #[inline]
 pub fn sin_cos(x: f64) -> (f64, f64) {
-    let mut s = 0.0;
-    let mut c = 0.0;
-    // SAFETY: see above.
-    unsafe { sincos(x, &mut s, &mut c) };
-    (s, c)
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let mut s = 0.0;
+        let mut c = 0.0;
+        // SAFETY: see above.
+        unsafe { sincos(x, &mut s, &mut c) };
+        (s, c)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        x.sin_cos()
+    }
 }
 
 /// `sin(x)` as a lone libm `sin` call, where OCCT's binary calls `sin` (not `sincos`). LLVM merges `sin(x)` and
