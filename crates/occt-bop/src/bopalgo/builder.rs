@@ -20,6 +20,7 @@ use crate::bopalgo::builder_face::BuilderFace;
 use crate::bopalgo::builder_shape::BuilderShapeState;
 use crate::bopalgo::builder_solid::BuilderSolid;
 use crate::bopalgo::operation::Operation;
+use crate::clock::Instant;
 use crate::error::{BopAlertKind, BopReport};
 use crate::history::History;
 use crate::shape_ext::{
@@ -567,19 +568,19 @@ impl Builder {
 
     pub(crate) fn fill_images_faces(&mut self) {
         let prof = std::env::var_os("BOP_PROFILE").is_some();
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         self.build_split_faces();
-        let t1 = std::time::Instant::now();
+        let t1 = Instant::now();
         if self.has_errors() {
             return;
         }
         self.fill_same_domain_faces();
-        let t2 = std::time::Instant::now();
+        let t2 = Instant::now();
         if self.has_errors() {
             return;
         }
         self.fill_internal_vertices();
-        let t3 = std::time::Instant::now();
+        let t3 = Instant::now();
         if prof && (t3 - t0).as_secs_f64() * 1e3 >= 0.3 {
             eprintln!(
                 "    [faces] split={:.3}ms sd={:.3}ms int_v={:.3}ms",
@@ -1073,20 +1074,20 @@ impl Builder {
             return;
         }
         let prof = std::env::var_os("BOP_PROFILE").is_some();
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let mut draft_solids: HashMap<ShapeKey, Shape> = HashMap::new();
         self.fill_in_3d_parts(&mut draft_solids);
-        let t1 = std::time::Instant::now();
+        let t1 = Instant::now();
         if self.has_errors() {
             return;
         }
         self.build_split_solids(&draft_solids);
-        let t2 = std::time::Instant::now();
+        let t2 = Instant::now();
         if self.has_errors() {
             return;
         }
         self.fill_internal_shapes();
-        let t3 = std::time::Instant::now();
+        let t3 = Instant::now();
         if prof && (t3 - t0).as_secs_f64() * 1e3 >= 0.5 {
             eprintln!(
                 "    [solids] fill_in_3d={:.3}ms build_split={:.3}ms fill_int={:.3}ms",

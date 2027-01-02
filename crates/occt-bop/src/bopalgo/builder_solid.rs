@@ -13,6 +13,7 @@ use occt_topo::{Builder as BRepBuilder, Explorer, Orientation, Shape, ShapeEnum,
 
 use crate::bopalgo::builder_area::BuilderAreaState;
 use crate::bopalgo::shell_splitter::ShellSplitter;
+use crate::clock::Instant;
 use crate::error::{BopAlertKind, BopReport};
 use crate::shape_ext::{
     map_shapes_and_ancestors, map_shapes_type, IndexedDataMap, IndexedSet, ShapeExt, ShapeKey,
@@ -90,24 +91,24 @@ impl BuilderSolid {
         self.boxes.clear();
 
         let prof = std::env::var_os("BOP_PROFILE").is_some();
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         self.perform_shapes_to_avoid();
-        let t1 = std::time::Instant::now();
+        let t1 = Instant::now();
         if self.has_errors() {
             return;
         }
         self.perform_loops();
-        let t2 = std::time::Instant::now();
+        let t2 = Instant::now();
         if self.has_errors() {
             return;
         }
         self.perform_areas();
-        let t3 = std::time::Instant::now();
+        let t3 = Instant::now();
         if self.has_errors() {
             return;
         }
         self.perform_internal_shapes();
-        let t4 = std::time::Instant::now();
+        let t4 = Instant::now();
         if prof && (t4 - t0).as_secs_f64() * 1e3 >= 0.2 {
             eprintln!(
                 "      [BS n={}] avoid={:.3}ms loops={:.3}ms areas={:.3}ms int={:.3}ms",

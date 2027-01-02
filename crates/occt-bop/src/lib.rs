@@ -18,6 +18,7 @@
 
 pub mod bopalgo;
 pub mod brepalgoapi;
+pub(crate) mod clock;
 pub mod correct_tolerances;
 pub mod error;
 pub mod history;

@@ -10,6 +10,7 @@ use occt_topo::{Shape, ShapeEnum};
 
 use crate::bopalgo::algo::{Algo, PISteps};
 use crate::bopalgo::options::{AlertKind, Options};
+use crate::clock::Instant;
 use crate::bopds::{Iterator as BOPDSIterator, Pair, DS};
 
 /// Gluing mode (`BOPAlgo_GlueEnum`).
@@ -253,15 +254,15 @@ impl PaveFiller {
 
     pub(crate) fn perform_internal(&mut self) {
         let prof = std::env::var_os("BOP_PROFILE").is_some();
-        let t_all = std::time::Instant::now();
-        let mut t = std::time::Instant::now();
-        let mark = |name: &str, t: &mut std::time::Instant| {
+        let t_all = Instant::now();
+        let mut t = Instant::now();
+        let mark = |name: &str, t: &mut Instant| {
             if prof {
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 if ms >= 0.05 {
                     eprintln!("  [PF] {name:<24} {ms:7.3} ms");
                 }
-                *t = std::time::Instant::now();
+                *t = Instant::now();
             }
         };
 

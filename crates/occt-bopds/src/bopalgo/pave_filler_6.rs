@@ -23,6 +23,7 @@ use crate::bopalgo::pave_filler::{GlueEnum, PaveFiller};
 use crate::bopalgo::pave_filler_6_post::{
     DmExEdges, Mscpb, Mvi, PbFacesMap, ShapeKey,
 };
+use crate::clock::Instant;
 use crate::bopds::{
     CoupleOfPaveBlocks, Curve, IndexedPbSet, InterfFF, Pave, PaveBlockHandle, Point, ShapeInfo,
 };
@@ -841,14 +842,14 @@ impl PaveFiller {
         }
 
         let prof_mb = std::env::var_os("BOP_PROFILE").is_some();
-        let t_mb0 = std::time::Instant::now();
+        let t_mb0 = Instant::now();
         // Remove micro section edges
         self.remove_micro_section_edges(&mut mscpb, &mut micro_pb);
-        let t_mb1 = std::time::Instant::now();
+        let t_mb1 = Instant::now();
 
         // Post treatment matching OCCT BOPAlgo_PaveFiller_6.cxx:1128-1151
         self.make_sd_vertices_ff(&dm_vlv, &mut dm_new_sd);
-        let t_mb2 = std::time::Instant::now();
+        let t_mb2 = Instant::now();
         self.post_treat_ff(
             &mscpb,
             &mut dm_ex_edges,
@@ -858,16 +859,16 @@ impl PaveFiller {
             &stick_adj,
             &self_rank_sticks,
         );
-        let t_mb3 = std::time::Instant::now();
+        let t_mb3 = Instant::now();
         if self.has_errors() {
             return;
         }
         self.update_face_info(&mut dm_ex_edges, &dm_new_sd, &pb_faces_map);
-        let t_mb4 = std::time::Instant::now();
+        let t_mb4 = Instant::now();
         self.update_pave_blocks(&dm_new_sd);
-        let t_mb5 = std::time::Instant::now();
+        let t_mb5 = Instant::now();
         self.put_se_in_other_faces();
-        let t_mb6 = std::time::Instant::now();
+        let t_mb6 = Instant::now();
         if prof_mb && (t_mb6 - t_mb0).as_secs_f64() * 1e3 >= 5.0 {
             eprintln!(
                 "    [MB post] micro={:.1}ms sd_v={:.1}ms post_ff={:.1}ms upd_fi={:.1}ms upd_pb={:.1}ms put_se={:.1}ms",
